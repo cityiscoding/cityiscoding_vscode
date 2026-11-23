@@ -81,6 +81,32 @@ public final class JITStatusService: ObservableObject {
         return true
     }
 
+    public func refresh() {
+        var flags: UInt32 = 0
+        typealias CsopsFn = @convention(c) (pid_t, UInt32, UnsafeMutableRawPointer?, Int) -> Int32
+        var debugged = false
+        if let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "csops") {
+            let csops = unsafeBitCast(sym, to: CsopsFn.self)
+            if csops(getpid(), 0, &flags, MemoryLayout<UInt32>.size) == 0 {
+                debugged = flags & Self.csDebugged != 0
+            }
+        }
+        if debugged {
+            state = .debugged
+            detail = "JIT đang bật (có debugger/JIT enabler gắn vào)."
+        } else if Self.probeMapJIT() {
+            state = .entitled
+            detail = "JIT khả dụng nhờ entitlement (TrollStore)."
+        } else {
+            state = .unavailable
+            if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26 {
+                detail = "JIT chưa bật. iOS 26+ (TXM) cần StikDebug kèm giao thức JIT trong app — 3012 chưa hỗ trợ phần này, JIT có thể không bật dù StikDebug đã gắn vào."
+            } else {
+                detail = "JIT chưa bật. Cần StikDebug (hoặc SideStore/AltStore/TrollStore) để cấp JIT — app sẽ tự yêu cầu khi có."
+            }
+        }
+    }
+
     /// Tries to map RWX memory the way a JIT does.
     nonisolated private static func probeMapJIT() -> Bool {
         let size = 16 * 1024
