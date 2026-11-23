@@ -3,6 +3,7 @@ import Foundation
 /// Turns the raw streamed model text into: visible prose, file edits and terminal commands.
 /// It is called on every stream flush, so it must cope with half-written `<file_edit>` blocks and
 /// reuse ids/state from the previous call so the UI does not flicker or lose user decisions.
+@MainActor
 enum AgentResponseParser {
     struct Output {
         var text: String
