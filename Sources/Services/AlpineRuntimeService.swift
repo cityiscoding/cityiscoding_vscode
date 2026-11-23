@@ -202,6 +202,9 @@ public final class AlpineRuntimeService: ObservableObject {
         let workspace = documentsDirectory.appendingPathComponent("Workspace", isDirectory: true)
         try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
         let docs = documentsDirectory.path
+        let extensionsDir = ExtensionPaths.root
+        try? FileManager.default.createDirectory(at: extensionsDir, withIntermediateDirectories: true)
+        let extensionsPath = extensionsDir.path
         let err: Int32 = await Task.detached(priority: .userInitiated) {
             let fatal: a3012_fatal_fn = { message in
                 let text = message.map { String(cString: $0) } ?? "unknown"
@@ -210,6 +213,8 @@ public final class AlpineRuntimeService: ObservableObject {
             var rc = a3012_boot(root, tmp.path, fatal)
             if rc >= 0 { rc = a3012_mount_host_dir(workspace.path, "/workspace") }
             if rc >= 0 { rc = a3012_mount_host_dir(docs, "/documents") }
+            // VS Code extensions (and their Node host) are visible to Alpine; a failure here must not block boot.
+            if rc >= 0 { _ = a3012_mount_host_dir(extensionsPath, ExtensionPaths.guestMount) }
             return rc
         }.value
         guard err >= 0 else {

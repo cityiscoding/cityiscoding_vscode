@@ -79,6 +79,118 @@ public final class ExtensionStoreService: ObservableObject {
         }
     }
 
+    public struct ImportedContributions {
+        public var themeIDs: [String] = []
+        public var snippetIDs: [String] = []
+        public var themes = 0
+        public var snippets = 0
+    }
+
+    /// Reads the static contributions (themes + snippets) of an unpacked extension folder and registers them.
+    @discardableResult
+    public func importContributions(extRoot: URL, pkg: [String: Any], displayName: String, preferences: EditorPreferences) -> ImportedContributions {
+        var result = ImportedContributions()
+        let contributes = (pkg["contributes"] as? [String: Any]) ?? [:]
+        var importedThemesCount = 0
+        var importedSnippetsCount = 0
+
+        // 1. Import VS Code Color Themes
+        let extRootCanon = WorkspaceManager.canonicalPath(extRoot)
+        let extRootPrefix = extRootCanon == "/" ? "/" : extRootCanon + "/"
+        if let themesArr = contributes["themes"] as? [[String: Any]] {
+            for th in themesArr {
+                guard let relPath = th["path"] as? String else { continue }
+                let label = (th["label"] as? String) ?? displayName
+                let cleanRel = relPath.hasPrefix("./") ? String(relPath.dropFirst(2)) : relPath
+                guard !relPath.hasPrefix("/"), WorkspaceManager.isSafeRelativeSyncPath(cleanRel) else { continue }
+                let themeURL = extRoot.appendingPathComponent(cleanRel)
+                guard WorkspaceManager.canonicalPath(themeURL).hasPrefix(extRootPrefix) else { continue }
+                if let rawThemeData = try? Data(contentsOf: themeURL),
+                   let cleanedData = Self.stripJSONComments(from: rawThemeData),
+                   var parsedPalette = VSCodeThemeImporter.parse(jsonData: cleanedData, fallbackName: label) {
+                    parsedPalette.name = label
+                    preferences.customThemes.removeAll { $0.name == label }
+                    preferences.customThemes.append(parsedPalette)
+                    preferences.selectedThemeID = parsedPalette.id
+                    importedThemesCount += 1
+                    result.themeIDs.append(parsedPalette.id)
+                }
+            }
+        }
+
+        // 2. Import VS Code Snippets
+        if let snippetsArr = contributes["snippets"] as? [[String: Any]] {
+            var newSnippets: [CodeSnippetItem] = []
+            for sn in snippetsArr {
+                guard let relPath = sn["path"] as? String else { continue }
+                let lang = (sn["language"] as? String) ?? "all"
+                let cleanRel = relPath.hasPrefix("./") ? String(relPath.dropFirst(2)) : relPath
+                guard !relPath.hasPrefix("/"), WorkspaceManager.isSafeRelativeSyncPath(cleanRel) else { continue }
+                let snipURL = extRoot.appendingPathComponent(cleanRel)
+                guard WorkspaceManager.canonicalPath(snipURL).hasPrefix(extRootPrefix) else { continue }
+                if let rawData = try? Data(contentsOf: snipURL),
+                   let cleaned = Self.stripJSONComments(from: rawData),
+                   let dict = try? JSONSerialization.jsonObject(with: cleaned) as? [String: Any] {
+                    for (title, val) in dict {
+                        guard let obj = val as? [String: Any] else { continue }
+                        let prefix: String
+                        if let p = obj["prefix"] as? String { prefix = p }
+                        else if let pArr = obj["prefix"] as? [String], let first = pArr.first { prefix = first }
+                        else { continue }
+
+                        let bodyStr: String
+                        if let b = obj["body"] as? String { bodyStr = b }
+                        else if let bArr = obj["body"] as? [String] { bodyStr = bArr.joined(separator: "\n") }
+                        else { continue }
+
+                        let cleanedBody = bodyStr
+                            .replacingOccurrences(of: #"\$\{\d+:([^}]+)\}"#, with: "$1", options: .regularExpression)
+                            .replacingOccurrences(of: #"\$[1-9]\d*"#, with: "", options: .regularExpression)
+                            .replacingOccurrences(of: "$0", with: "")
+                        newSnippets.append(CodeSnippetItem(title: title, prefix: prefix, body: cleanedBody, language: lang))
+                        importedSnippetsCount += 1
+                        if let last = newSnippets.last { result.snippetIDs.append(last.id) }
+                    }
+                }
+            }
+            if !newSnippets.isEmpty {
+                let customExisting = snippets.filter { existing in
+                    !Self.builtInSnippets.contains(where: { $0.id == existing.id })
+                }
+                var dedupByID: [String: CodeSnippetItem] = [:]
+                var orderedIDs: [String] = []
+                for snip in (customExisting + newSnippets) {
+                    if dedupByID[snip.id] == nil {
+                        orderedIDs.append(snip.id)
+                    }
+                    dedupByID[snip.id] = snip
+                }
+                let mergedCustom = orderedIDs.compactMap { dedupByID[$0] }
+                let builtInIDs = Set(Self.builtInSnippets.map(\.id))
+                let filteredCustom = mergedCustom.filter { !builtInIDs.contains($0.id) }
+                snippets = Self.builtInSnippets + filteredCustom
+                if let encoded = try? JSONEncoder().encode(filteredCustom) {
+                    UserDefaults.standard.set(encoded, forKey: "3012.customSnippets")
+                }
+            }
+        }
+        result.themes = importedThemesCount
+        result.snippets = importedSnippetsCount
+        return result
+    }
+
+    /// Removes snippets that were registered by an extension that is disabled or uninstalled.
+    public func removeSnippets(withIDs ids: [String]) {
+        guard !ids.isEmpty else { return }
+        let drop = Set(ids)
+        snippets.removeAll { drop.contains($0.id) && !Self.builtInSnippets.contains($0) }
+        let builtInIDs = Set(Self.builtInSnippets.map(\.id))
+        let custom = snippets.filter { !builtInIDs.contains($0.id) }
+        if let encoded = try? JSONEncoder().encode(custom) {
+            UserDefaults.standard.set(encoded, forKey: "3012.customSnippets")
+        }
+    }
+
     public func installVSIXExtension(_ item: OpenVSXExtensionItem, into preferences: EditorPreferences) async {
         guard let dlString = item.downloadVSIXURL, let dlURL = URL(string: dlString) else {
             storeMessage = "Gói \(item.displayName) không có link tải .vsix trực tiếp."
@@ -109,88 +221,9 @@ public final class ExtensionStoreService: ObservableObject {
                 return
             }
 
-            let contributes = (pkg["contributes"] as? [String: Any]) ?? [:]
-            var importedThemesCount = 0
-            var importedSnippetsCount = 0
-
-            // 1. Import VS Code Color Themes
-            let extRootCanon = WorkspaceManager.canonicalPath(extRoot)
-            let extRootPrefix = extRootCanon == "/" ? "/" : extRootCanon + "/"
-            if let themesArr = contributes["themes"] as? [[String: Any]] {
-                for th in themesArr {
-                    guard let relPath = th["path"] as? String else { continue }
-                    let label = (th["label"] as? String) ?? item.displayName
-                    let cleanRel = relPath.hasPrefix("./") ? String(relPath.dropFirst(2)) : relPath
-                    guard !relPath.hasPrefix("/"), WorkspaceManager.isSafeRelativeSyncPath(cleanRel) else { continue }
-                    let themeURL = extRoot.appendingPathComponent(cleanRel)
-                    guard WorkspaceManager.canonicalPath(themeURL).hasPrefix(extRootPrefix) else { continue }
-                    if let rawThemeData = try? Data(contentsOf: themeURL),
-                       let cleanedData = Self.stripJSONComments(from: rawThemeData),
-                       var parsedPalette = VSCodeThemeImporter.parse(jsonData: cleanedData, fallbackName: label) {
-                        parsedPalette.name = label
-                        preferences.customThemes.removeAll { $0.name == label }
-                        preferences.customThemes.append(parsedPalette)
-                        preferences.selectedThemeID = parsedPalette.id
-                        importedThemesCount += 1
-                    }
-                }
-            }
-
-            // 2. Import VS Code Snippets
-            if let snippetsArr = contributes["snippets"] as? [[String: Any]] {
-                var newSnippets: [CodeSnippetItem] = []
-                for sn in snippetsArr {
-                    guard let relPath = sn["path"] as? String else { continue }
-                    let lang = (sn["language"] as? String) ?? "all"
-                    let cleanRel = relPath.hasPrefix("./") ? String(relPath.dropFirst(2)) : relPath
-                    guard !relPath.hasPrefix("/"), WorkspaceManager.isSafeRelativeSyncPath(cleanRel) else { continue }
-                    let snipURL = extRoot.appendingPathComponent(cleanRel)
-                    guard WorkspaceManager.canonicalPath(snipURL).hasPrefix(extRootPrefix) else { continue }
-                    if let rawData = try? Data(contentsOf: snipURL),
-                       let cleaned = Self.stripJSONComments(from: rawData),
-                       let dict = try? JSONSerialization.jsonObject(with: cleaned) as? [String: Any] {
-                        for (title, val) in dict {
-                            guard let obj = val as? [String: Any] else { continue }
-                            let prefix: String
-                            if let p = obj["prefix"] as? String { prefix = p }
-                            else if let pArr = obj["prefix"] as? [String], let first = pArr.first { prefix = first }
-                            else { continue }
-
-                            let bodyStr: String
-                            if let b = obj["body"] as? String { bodyStr = b }
-                            else if let bArr = obj["body"] as? [String] { bodyStr = bArr.joined(separator: "\n") }
-                            else { continue }
-
-                            let cleanedBody = bodyStr
-                                .replacingOccurrences(of: #"\$\{\d+:([^}]+)\}"#, with: "$1", options: .regularExpression)
-                                .replacingOccurrences(of: #"\$[1-9]\d*"#, with: "", options: .regularExpression)
-                                .replacingOccurrences(of: "$0", with: "")
-                            newSnippets.append(CodeSnippetItem(title: title, prefix: prefix, body: cleanedBody, language: lang))
-                            importedSnippetsCount += 1
-                        }
-                    }
-                }
-                if !newSnippets.isEmpty {
-                    let customExisting = snippets.filter { existing in
-                        !Self.builtInSnippets.contains(where: { $0.id == existing.id })
-                    }
-                    var dedupByID: [String: CodeSnippetItem] = [:]
-                    var orderedIDs: [String] = []
-                    for snip in (customExisting + newSnippets) {
-                        if dedupByID[snip.id] == nil {
-                            orderedIDs.append(snip.id)
-                        }
-                        dedupByID[snip.id] = snip
-                    }
-                    let mergedCustom = orderedIDs.compactMap { dedupByID[$0] }
-                    let builtInIDs = Set(Self.builtInSnippets.map(\.id))
-                    let filteredCustom = mergedCustom.filter { !builtInIDs.contains($0.id) }
-                    snippets = Self.builtInSnippets + filteredCustom
-                    if let encoded = try? JSONEncoder().encode(filteredCustom) {
-                        UserDefaults.standard.set(encoded, forKey: "3012.customSnippets")
-                    }
-                }
-            }
+            let imported = importContributions(extRoot: extRoot, pkg: pkg, displayName: item.displayName, preferences: preferences)
+            let importedThemesCount = imported.themes
+            let importedSnippetsCount = imported.snippets
 
             installedExtensionIDs.insert(item.id)
             UserDefaults.standard.set(Array(installedExtensionIDs), forKey: "3012.installedExts")

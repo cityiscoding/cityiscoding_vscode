@@ -26,6 +26,7 @@ struct App3012Main: App {
     @StateObject private var xtoolService = XtoolBuildService()
     @StateObject private var daemonService = LocalDaemonService()
     @StateObject private var pcSyncService = PCSyncService()
+    @StateObject private var extensionManager = ExtensionManagerService()
 
     var body: some Scene {
         WindowGroup {
@@ -43,7 +44,8 @@ struct App3012Main: App {
                 theosService: theosService,
                 xtoolService: xtoolService,
                 daemonService: daemonService,
-                pcSyncService: pcSyncService
+                pcSyncService: pcSyncService,
+                extensionManager: extensionManager
             )
             .preferredColorScheme(preferences.activePalette.isDark ? .dark : .light)
             .environment(\.locale, Locale(identifier: preferences.appLanguage.localeIdentifier))
@@ -66,6 +68,7 @@ public struct MainIDEWorkspaceView: View {
     @ObservedObject var xtoolService: XtoolBuildService
     @ObservedObject var daemonService: LocalDaemonService
     @ObservedObject var pcSyncService: PCSyncService
+    @ObservedObject var extensionManager: ExtensionManagerService
     @ObservedObject private var githubAuth = GitHubAccountService.shared
 
     @Environment(\.scenePhase) private var scenePhase
@@ -86,6 +89,7 @@ public struct MainIDEWorkspaceView: View {
     @State private var showSSHQuickSheet: Bool = false
     @State private var showDaemonManagerSheet: Bool = false
     @State private var showPCSyncSheet: Bool = false
+    @State private var showExtensionsSheet: Bool = false
     @State private var showLiveShareSheet: Bool = false
     @State private var showPowerToolsSheet: Bool = false
     @State private var showOpenFolderHubSheet: Bool = false
@@ -252,6 +256,10 @@ public struct MainIDEWorkspaceView: View {
                             pcSync: pcSyncService,
                             onInsertSnippet: { snippetBody in
                                 insertTextIntoActiveTab(snippetBody)
+                            },
+                            onOpenExtensionsManager: {
+                                showLeftExplorer = false
+                                showExtensionsSheet = true
                             },
                             onOpenTheosBuilder: {
                                 showLeftExplorer = false
@@ -464,6 +472,15 @@ public struct MainIDEWorkspaceView: View {
                 runner: runner,
                 preferences: preferences
             )
+        }
+        .sheet(isPresented: $showExtensionsSheet) {
+            ExtensionsManagerSheet(manager: extensionManager, store: extStore, preferences: preferences, workspace: workspace)
+        }
+        .onAppear {
+            extensionManager.onFilesChanged = {
+                workspace.reloadTree()
+                workspace.reloadOpenTabsFromDisk()
+            }
         }
         .sheet(isPresented: $showCommandPalette) {
             CommandPaletteSheet(
@@ -2968,7 +2985,18 @@ public struct MainIDEWorkspaceView: View {
     }
 
     private func buildPaletteCommands() -> [(title: String, icon: String, action: () -> Void)] {
-        [
+        var extensionCommands: [(title: String, icon: String, action: () -> Void)] = [
+            (preferences.tr("Extensions: Quản lý & nhập .vsix", "Extensions: Manage & import .vsix"), "puzzlepiece.extension", { showExtensionsSheet = true })
+        ]
+        for ext in extensionManager.installed where ext.enabled && ext.hasMain {
+            for command in ext.commands {
+                extensionCommands.append((ext.displayName + ": " + command.title, "puzzlepiece.extension", {
+                    let file = workspace.activeTab?.fileURL
+                    Task { await extensionManager.runCommand(command, of: ext, activeFile: file, workspaceRoot: workspace.rootURL) }
+                }))
+            }
+        }
+        let base: [(title: String, icon: String, action: () -> Void)] = [
             (preferences.tr("Chạy File hiện tại (Cmd+R)", "Run Active File (Cmd+R)"), "play.fill", { triggerSmartRun() }),
             (preferences.tr("Lưu File & Tạo Mốc Lịch Sử (Cmd+S)", "Save File & Record Snapshot (Cmd+S)"), "externaldrive.badge.checkmark", { saveActiveTabWithCheckpoint() }),
             (preferences.tr("Đi tới Symbol Outline trong File", "Go to Symbol Outline in File"), "list.bullet.indent", {
@@ -3082,6 +3110,7 @@ public struct MainIDEWorkspaceView: View {
                 showSettingsSheet = true
             })
         ]
+        return extensionCommands + base
     }
 
     @ViewBuilder

@@ -41,6 +41,7 @@ public struct LeftExplorerDrawer: View {
     @ObservedObject var timelineService: FileTimelineAndArchiveService
     var pcSync: PCSyncService? = nil
     var onInsertSnippet: (String) -> Void
+    var onOpenExtensionsManager: () -> Void = {}
     var onOpenTheosBuilder: () -> Void
     var onOpenXtoolBuilder: () -> Void
     var onRequestOpenSingleFile: (() -> Void)?
@@ -107,6 +108,7 @@ public struct LeftExplorerDrawer: View {
         timelineService: FileTimelineAndArchiveService,
         pcSync: PCSyncService? = nil,
         onInsertSnippet: @escaping (String) -> Void,
+        onOpenExtensionsManager: @escaping () -> Void = {},
         onOpenTheosBuilder: @escaping () -> Void = {},
         onOpenXtoolBuilder: @escaping () -> Void = {},
         onRequestOpenSingleFile: (() -> Void)? = nil,
@@ -129,6 +131,7 @@ public struct LeftExplorerDrawer: View {
         self.timelineService = timelineService
         self.pcSync = pcSync
         self.onInsertSnippet = onInsertSnippet
+        self.onOpenExtensionsManager = onOpenExtensionsManager
         self.onOpenTheosBuilder = onOpenTheosBuilder
         self.onOpenXtoolBuilder = onOpenXtoolBuilder
         self.onRequestOpenSingleFile = onRequestOpenSingleFile
@@ -1729,6 +1732,19 @@ public struct LeftExplorerDrawer: View {
             .cornerRadius(7)
             .padding(.horizontal, 10)
             .padding(.top, 8)
+
+            Button {
+                onOpenExtensionsManager()
+            } label: {
+                Label(preferences.tr("Nhập .vsix & quản lý extension", "Import .vsix & manage extensions"), systemImage: "puzzlepiece.extension")
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(Color(hex: palette.accent).opacity(0.18))
+                    .foregroundColor(Color(hex: palette.accent))
+                    .cornerRadius(7)
+            }
+            .padding(.horizontal, 10)
 
             Text(extStore.storeMessage)
                 .font(.system(size: 10.5))
