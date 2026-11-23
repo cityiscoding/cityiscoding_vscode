@@ -128,6 +128,16 @@ public final class AlpineRuntimeService: ObservableObject {
         Bundle.main.url(forResource: "alpine-rootfs", withExtension: "zip") != nil
     }
 
+    /// True once the rootfs has been unpacked on this device (no first-run install needed).
+    public var isInstalled: Bool {
+        FileManager.default.fileExists(atPath: rootDirectory.appendingPathComponent("data").path)
+    }
+
+    /// True when Alpine can be used (rootfs already installed, or bundled so the first use installs it).
+    public var isAvailable: Bool {
+        isBundledRootfsAvailable || FileManager.default.fileExists(atPath: rootDirectory.appendingPathComponent("data").path)
+    }
+
     private init() {
         if FileManager.default.fileExists(atPath: rootDirectory.appendingPathComponent("data").path) {
             state = .stopped

@@ -105,6 +105,13 @@ public final class CodeRunnerService: ObservableObject {
             return (vpsOut, failed, elapsed, "SSH VPS: \(ssh.connectedProfile?.host ?? "Remote")")
         }
 
+        // 0b. Local Alpine Linux terminal (real toolchains, works offline once packages are installed)
+        if UserDefaults.standard.object(forKey: "3012.runner.preferAlpine") as? Bool ?? true,
+           let local = await executeViaLocalAlpine(language: language, code: code, stdin: stdin) {
+            let elapsed = Int(Date().timeIntervalSince(startTime) * 1000)
+            return (local.output, local.failed, elapsed, "Alpine Linux (local)")
+        }
+
         // 1. Local JavaScriptCore for plain JS (off MainActor)
         if language == .javascript {
             let jsResult = await executeJavaScriptOffMainActor(code)
@@ -148,6 +155,53 @@ public final class CodeRunnerService: ObservableObject {
             0,
             "Static Preview"
         )
+    }
+
+    private struct AlpineRunSpec {
+        let ext: String
+        let probe: String
+        let packages: String
+        let command: String
+    }
+
+    private static func alpineSpec(for language: CodeLanguage) -> AlpineRunSpec? {
+        switch language {
+        case .python: return AlpineRunSpec(ext: "py", probe: "python3", packages: "python3", command: "python3 main.py")
+        case .c: return AlpineRunSpec(ext: "c", probe: "gcc", packages: "build-base", command: "gcc main.c -o /tmp/a3012.out && /tmp/a3012.out")
+        case .cpp: return AlpineRunSpec(ext: "cpp", probe: "g++", packages: "build-base", command: "g++ -std=c++17 main.cpp -o /tmp/a3012.out && /tmp/a3012.out")
+        case .shell: return AlpineRunSpec(ext: "sh", probe: "sh", packages: "", command: "sh main.sh")
+        case .ruby: return AlpineRunSpec(ext: "rb", probe: "ruby", packages: "ruby", command: "ruby main.rb")
+        case .perl: return AlpineRunSpec(ext: "pl", probe: "perl", packages: "perl", command: "perl main.pl")
+        case .lua: return AlpineRunSpec(ext: "lua", probe: "lua5.4", packages: "lua5.4", command: "lua5.4 main.lua")
+        case .php: return AlpineRunSpec(ext: "php", probe: "php83", packages: "php83", command: "php83 main.php")
+        default: return nil
+        }
+    }
+
+    /// Runs the snapshot inside the on-device Alpine terminal. Returns nil when it is unavailable so
+    /// the caller can fall back to the online compilers.
+    private func executeViaLocalAlpine(language: CodeLanguage, code: String, stdin: String) async -> (output: String, failed: Bool)? {
+        let alpine = AlpineRuntimeService.shared
+        guard let spec = Self.alpineSpec(for: language), alpine.isInstalled else { return nil }
+        let fm = FileManager.default
+        guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
+        let dirName = ".3012-run-\(UUID().uuidString.prefix(8))"
+        let dir = docs.appendingPathComponent(dirName, isDirectory: true)
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try code.write(to: dir.appendingPathComponent("main.\(spec.ext)"), atomically: true, encoding: .utf8)
+            try stdin.write(to: dir.appendingPathComponent("stdin.txt"), atomically: true, encoding: .utf8)
+        } catch {
+            return nil
+        }
+        defer { try? fm.removeItem(at: dir) }
+        let install = spec.packages.isEmpty ? "" : "command -v \(spec.probe) >/dev/null 2>&1 || apk add --no-cache \(spec.packages) >&2; "
+        let command = "\(install)cd /documents/\(dirName) && \(spec.command) < stdin.txt"
+        let result = await alpine.exec(command, cwd: "/documents/\(dirName)", timeout: 300, maxBytes: 128 * 1024)
+        if result.exitCode == -1 && !result.timedOut { return nil }
+        var output = result.output
+        if result.timedOut { output += "\n[Timeout]" }
+        return (output, result.exitCode != 0 || result.timedOut)
     }
 
     private func storeCache(key: String, output: String, backend: String, failed: Bool) {

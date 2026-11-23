@@ -249,11 +249,13 @@ struct TerminalTabsHost<Legacy: View>: View {
     @ObservedObject var alpine = AlpineRuntimeService.shared
     @ObservedObject var preferences: EditorPreferences
     let workspaceRoot: URL
+    let onOpenSSH: () -> Void
     let legacy: Legacy
 
-    init(preferences: EditorPreferences, workspaceRoot: URL, @ViewBuilder legacy: () -> Legacy) {
+    init(preferences: EditorPreferences, workspaceRoot: URL, onOpenSSH: @escaping () -> Void = {}, @ViewBuilder legacy: () -> Legacy) {
         self.preferences = preferences
         self.workspaceRoot = workspaceRoot
+        self.onOpenSSH = onOpenSSH
         self.legacy = legacy()
     }
 
@@ -270,16 +272,62 @@ struct TerminalTabsHost<Legacy: View>: View {
                                       onSelect: { manager.selectedID = session.id },
                                       onClose: { manager.close(session) })
                     }
-                    Button {
-                        manager.newSession(cwd: alpine.guestPath(for: workspaceRoot))
+                    Menu {
+                        Section(preferences.tr("Terminal mới", "New terminal")) {
+                            Button {
+                                manager.newSession(cwd: alpine.guestPath(for: workspaceRoot))
+                            } label: {
+                                Label(preferences.tr("Alpine Linux — thư mục dự án", "Alpine Linux — project folder"), systemImage: "shippingbox")
+                            }
+                            .disabled(!alpine.isAvailable)
+                            Button {
+                                manager.newSession(cwd: "/documents")
+                            } label: {
+                                Label(preferences.tr("Alpine Linux — Documents", "Alpine Linux — Documents"), systemImage: "folder")
+                            }
+                            .disabled(!alpine.isAvailable)
+                            Button {
+                                manager.newSession(cwd: "/")
+                            } label: {
+                                Label(preferences.tr("Alpine Linux — thư mục gốc /", "Alpine Linux — root /"), systemImage: "externaldrive")
+                            }
+                            .disabled(!alpine.isAvailable)
+                        }
+                        Section(preferences.tr("Khác", "Other")) {
+                            Button {
+                                manager.selectedID = nil
+                            } label: {
+                                Label(preferences.tr("Workstation (trình thông dịch cũ)", "Workstation (legacy shell)"), systemImage: "terminal")
+                            }
+                            Button {
+                                onOpenSSH()
+                            } label: {
+                                Label(preferences.tr("SSH tới VPS…", "SSH to VPS…"), systemImage: "network")
+                            }
+                        }
+                        if !alpine.isAvailable {
+                            Text(preferences.tr("Bản build này không kèm rootfs Alpine", "This build has no Alpine rootfs"))
+                        }
                     } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 12, weight: .bold))
-                            .padding(6)
-                            .foregroundColor(Color(hex: palette.accent))
+                        HStack(spacing: 3) {
+                            Image(systemName: "plus")
+                            Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+                        }
+                        .font(.system(size: 12, weight: .bold))
+                        .padding(6)
+                        .foregroundColor(Color(hex: palette.accent))
                     }
                     if alpine.state == .installing || alpine.state == .booting {
                         ProgressView().scaleEffect(0.7)
+                        Text(alpine.state == .installing ? preferences.tr("Đang cài Alpine…", "Installing Alpine…") : preferences.tr("Đang khởi động…", "Booting…"))
+                            .font(.system(size: 10.5))
+                            .foregroundColor(Color(hex: palette.gutterForeground))
+                    }
+                    if case .failed(let reason) = alpine.state {
+                        Label(reason, systemImage: "exclamationmark.triangle")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.orange)
+                            .lineLimit(1)
                     }
                 }
                 .padding(.horizontal, 8)

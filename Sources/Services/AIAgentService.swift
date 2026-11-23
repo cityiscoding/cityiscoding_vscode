@@ -109,18 +109,39 @@ public struct AgentProposedEdit: Identifiable, Codable, Equatable {
     public let removedCount: Int
     public var state: DecisionState
     public let existedBeforeEdit: Bool
+    /// True while the model is still streaming this file (content is incomplete).
+    public var isPartial: Bool = false
+    /// Independent parts of the change; filled once the block is complete.
+    public var hunks: [DiffHunk] = []
+    public var acceptedHunks: [Int] = []
+    public var rejectedHunks: [Int] = []
 
-    public init(relativePath: String, oldContent: String?, newContent: String) {
-        self.id = UUID()
+    public init(id: UUID = UUID(), relativePath: String, oldContent: String?, newContent: String, partial: Bool = false) {
+        self.id = id
         self.relativePath = relativePath
         self.previousContent = oldContent
         self.newContent = newContent
         self.existedBeforeEdit = (oldContent != nil)
-        let (lines, added, removed) = Self.computeOrderedDiff(oldText: oldContent ?? "", newText: newContent)
-        self.diffPreviewLines = lines
-        self.addedCount = added
-        self.removedCount = removed
+        self.isPartial = partial
+        if partial {
+            // Cheap preview while streaming: show the tail of what has been written so far.
+            let lines = newContent.components(separatedBy: "\n")
+            self.diffPreviewLines = lines.suffix(40).map { "+ " + $0 }
+            self.addedCount = lines.count
+            self.removedCount = 0
+        } else {
+            let (lines, added, removed) = Self.computeOrderedDiff(oldText: oldContent ?? "", newText: newContent)
+            self.diffPreviewLines = lines
+            self.addedCount = added
+            self.removedCount = removed
+            self.hunks = AgentDiffEngine.hunks(old: oldContent ?? "", new: newContent)
+        }
         self.state = .pending
+    }
+
+    /// File text for the hunks accepted so far (used when the user accepts part of a change).
+    public var contentForAcceptedHunks: String {
+        AgentDiffEngine.merge(old: previousContent ?? "", new: newContent, accepted: Set(acceptedHunks))
     }
 
     public init(from decoder: Decoder) throws {
@@ -135,6 +156,10 @@ public struct AgentProposedEdit: Identifiable, Codable, Equatable {
         self.removedCount = try container.decode(Int.self, forKey: .removedCount)
         self.state = try container.decode(DecisionState.self, forKey: .state)
         self.existedBeforeEdit = try container.decodeIfPresent(Bool.self, forKey: .existedBeforeEdit) ?? (prev != nil)
+        self.isPartial = false
+        self.hunks = try container.decodeIfPresent([DiffHunk].self, forKey: .hunks) ?? []
+        self.acceptedHunks = try container.decodeIfPresent([Int].self, forKey: .acceptedHunks) ?? []
+        self.rejectedHunks = try container.decodeIfPresent([Int].self, forKey: .rejectedHunks) ?? []
     }
 
     private static func computeOrderedDiff(oldText: String, newText: String) -> ([String], Int, Int) {
@@ -206,6 +231,36 @@ public struct AgentProposedEdit: Identifiable, Codable, Equatable {
     }
 }
 
+/// A shell command the agent wants to run in the Alpine terminal (`<run_command>` block).
+public struct AgentProposedCommand: Identifiable, Codable, Equatable {
+    public enum State: String, Codable, Equatable {
+        case pending, running, done, rejected
+    }
+
+    public let id: UUID
+    public let command: String
+    public var state: State
+    public var output: String
+    public var exitCode: Int32?
+    public var timedOut: Bool
+
+    public init(id: UUID = UUID(), command: String) {
+        self.id = id
+        self.command = command
+        self.state = .pending
+        self.output = ""
+        self.exitCode = nil
+        self.timedOut = false
+    }
+
+    /// Commands that can destroy the project or the guest system are never auto-run.
+    public var isRisky: Bool {
+        let c = command.lowercased()
+        let needles = ["rm -rf", "rm -fr", "rm -r ", "mkfs", "dd if=", ":(){", "> /dev/", "chmod -r 777 /", "shutdown", "reboot"]
+        return needles.contains { c.contains($0) }
+    }
+}
+
 public struct AIChatMessage: Identifiable, Codable, Equatable {
     public enum Role: String, Codable, Equatable {
         case user
@@ -218,6 +273,7 @@ public struct AIChatMessage: Identifiable, Codable, Equatable {
     public var text: String
     public var attachedImages: [AIAttachmentImage]
     public var proposedEdits: [AgentProposedEdit]
+    public var proposedCommands: [AgentProposedCommand]
     public var isStreaming: Bool
     public var modelLabel: String?
     public let timestamp: Date
@@ -228,6 +284,7 @@ public struct AIChatMessage: Identifiable, Codable, Equatable {
         text: String,
         attachedImages: [AIAttachmentImage] = [],
         proposedEdits: [AgentProposedEdit] = [],
+        proposedCommands: [AgentProposedCommand] = [],
         isStreaming: Bool = false,
         modelLabel: String? = nil,
         timestamp: Date = Date()
@@ -237,9 +294,27 @@ public struct AIChatMessage: Identifiable, Codable, Equatable {
         self.text = text
         self.attachedImages = attachedImages
         self.proposedEdits = proposedEdits
+        self.proposedCommands = proposedCommands
         self.isStreaming = isStreaming
         self.modelLabel = modelLabel
         self.timestamp = timestamp
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, role, text, attachedImages, proposedEdits, proposedCommands, isStreaming, modelLabel, timestamp
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        role = try c.decode(Role.self, forKey: .role)
+        text = try c.decode(String.self, forKey: .text)
+        attachedImages = try c.decodeIfPresent([AIAttachmentImage].self, forKey: .attachedImages) ?? []
+        proposedEdits = try c.decodeIfPresent([AgentProposedEdit].self, forKey: .proposedEdits) ?? []
+        proposedCommands = try c.decodeIfPresent([AgentProposedCommand].self, forKey: .proposedCommands) ?? []
+        isStreaming = try c.decodeIfPresent(Bool.self, forKey: .isStreaming) ?? false
+        modelLabel = try c.decodeIfPresent(String.self, forKey: .modelLabel)
+        timestamp = try c.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
     }
 }
 
@@ -289,6 +364,22 @@ public final class AIAgentService: ObservableObject {
     @Published public var lastRefreshMessage: [UUID: String] = [:]
     /// Bumped while streaming so the chat view can keep scrolled to the bottom.
     @Published public private(set) var streamRevision: Int = 0
+
+    /// Cursor-style: write finished `<file_edit>` blocks into the workspace right away (each stays undoable).
+    @Published public var autoApplyEdits: Bool = UserDefaults.standard.bool(forKey: "3012.ai.autoApplyEdits") {
+        didSet { UserDefaults.standard.set(autoApplyEdits, forKey: "3012.ai.autoApplyEdits") }
+    }
+    /// Run agent terminal commands without asking (risky ones such as `rm -rf` still need a tap).
+    @Published public var autoRunCommands: Bool = UserDefaults.standard.bool(forKey: "3012.ai.autoRunCommands") {
+        didSet { UserDefaults.standard.set(autoRunCommands, forKey: "3012.ai.autoRunCommands") }
+    }
+    /// Set by the side panel: writes a file into the workspace (and refreshes open tabs).
+    public var editApplier: ((String, String) -> Void)?
+    /// Set by the side panel: guest path (inside Alpine) of the project root.
+    public var commandWorkingDirectory: (() -> String)?
+    private static let maxCommandRounds = 5
+    private var commandRounds = 0
+    private var lastRun: (profileID: UUID, apiKey: String, context: PromptContext, reader: (String) -> String?)?
 
     private var generationTask: Task<Void, Never>?
     private var activeGenerationID = UUID()
@@ -645,6 +736,14 @@ public final class AIAgentService: ObservableObject {
         guard let mIdx = messages.firstIndex(where: { $0.id == messageID }),
               let eIdx = messages[mIdx].proposedEdits.firstIndex(where: { $0.id == editID }) else { return }
         messages[mIdx].proposedEdits[eIdx].state = newState
+        let ids = messages[mIdx].proposedEdits[eIdx].hunks.map { $0.id }
+        if newState == .applied {
+            messages[mIdx].proposedEdits[eIdx].acceptedHunks = ids
+            messages[mIdx].proposedEdits[eIdx].rejectedHunks = []
+        } else if newState == .rejected {
+            messages[mIdx].proposedEdits[eIdx].acceptedHunks = []
+            messages[mIdx].proposedEdits[eIdx].rejectedHunks = ids
+        }
     }
 
     public func acceptAllEdits(in messageID: UUID, applyHandler: (String, String) -> Void) {
@@ -655,6 +754,8 @@ public final class AIAgentService: ObservableObject {
             let edit = editsCopy[eIdx]
             applyHandler(edit.relativePath, edit.newContent)
             editsCopy[eIdx].state = .applied
+            editsCopy[eIdx].acceptedHunks = edit.hunks.map { $0.id }
+            editsCopy[eIdx].rejectedHunks = []
             changed = true
         }
         if changed {
@@ -687,9 +788,13 @@ public final class AIAgentService: ObservableObject {
         if edit.existedBeforeEdit, let prev = edit.previousContent {
             restoreHandler(edit.relativePath, prev)
             messages[mIdx].proposedEdits[eIdx].state = .pending
+            messages[mIdx].proposedEdits[eIdx].acceptedHunks = []
+            messages[mIdx].proposedEdits[eIdx].rejectedHunks = []
         } else if !edit.existedBeforeEdit, let deleteHandler {
             deleteHandler(edit.relativePath)
             messages[mIdx].proposedEdits[eIdx].state = .pending
+            messages[mIdx].proposedEdits[eIdx].acceptedHunks = []
+            messages[mIdx].proposedEdits[eIdx].rejectedHunks = []
         }
     }
 
@@ -731,9 +836,7 @@ public final class AIAgentService: ObservableObject {
         let activeSkillInstructions = resolveActiveSkills(in: userText)
         let mentionedFilesBlock = resolveMentionedFiles(in: userText, activeFilePath: activeFilePath, existingFileReader: existingFileReader)
 
-        isThinking = true
-        let generationID = UUID()
-        activeGenerationID = generationID
+        commandRounds = 0
         let context = PromptContext(
             workspaceTree: workspaceTree,
             activeFilePath: activeFilePath,
@@ -745,14 +848,27 @@ public final class AIAgentService: ObservableObject {
             mentionedFilesBlock: mentionedFilesBlock,
             activeSkillInstructions: activeSkillInstructions
         )
+        await launchGeneration(profileID: profile.id, apiKey: key, context: context, reader: existingFileReader)
+    }
+
+    private func launchGeneration(
+        profileID: UUID,
+        apiKey: String,
+        context: PromptContext,
+        reader: @escaping (String) -> String?
+    ) async {
+        lastRun = (profileID, apiKey, context, reader)
+        isThinking = true
+        let generationID = UUID()
+        activeGenerationID = generationID
         let task = Task { [weak self] () -> Void in
             guard let self else { return }
             await self.runGeneration(
                 generationID: generationID,
-                profileID: profile.id,
-                apiKey: key,
+                profileID: profileID,
+                apiKey: apiKey,
                 context: context,
-                existingFileReader: existingFileReader
+                existingFileReader: reader
             )
         }
         generationTask = task
@@ -974,13 +1090,15 @@ public final class AIAgentService: ObservableObject {
             }
             let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
             let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
-            let (cleaned, rawEdits) = Self.extractFileEdits(from: accumulated) { rel in
+            let parsedCLI = AgentResponseParser.parse(accumulated, partial: false, previousEdits: [], previousCommands: []) { rel in
                 let resolvedRel = resolveWorkspaceRelativePath(rel, cwd: cwd, workspace: workspace)
                 guard WorkspaceManager.isSafeRelativeSyncPath(resolvedRel) else { return nil }
                 let targetURL = workspace.rootURL.appendingPathComponent(resolvedRel)
                 guard WorkspaceManager.canonicalPath(targetURL).hasPrefix(rootPrefix) else { return nil }
                 return try? String(contentsOf: targetURL, encoding: .utf8)
             }
+            let cleaned = parsedCLI.text
+            let rawEdits = parsedCLI.edits
 
             var finalEdits = rawEdits
             if !finalEdits.isEmpty {
@@ -1186,7 +1304,7 @@ public final class AIAgentService: ObservableObject {
                 accumulated += chunk
                 let now = Date()
                 if now.timeIntervalSince(lastFlush) > 0.05 {
-                    updateMessage(messageID) { $0.text = accumulated }
+                    applyParsed(accumulated, partial: true, messageID: messageID, reader: existingFileReader)
                     streamRevision &+= 1
                     lastFlush = now
                 }
@@ -1195,12 +1313,14 @@ public final class AIAgentService: ObservableObject {
             if Task.isCancelled {
                 finishStopped(messageID, accumulated: accumulated)
             } else {
-                let (cleaned, edits) = Self.extractFileEdits(from: accumulated, existingFileReader: existingFileReader)
+                applyParsed(accumulated, partial: false, messageID: messageID, reader: existingFileReader)
                 updateMessage(messageID) {
-                    $0.text = cleaned.isEmpty ? "(Model không trả về nội dung.)" : cleaned
-                    $0.proposedEdits = edits
+                    if $0.text.isEmpty && $0.proposedEdits.isEmpty && $0.proposedCommands.isEmpty {
+                        $0.text = "(Model không trả về nội dung.)"
+                    }
                     $0.isStreaming = false
                 }
+                scheduleAutoRun(messageID: messageID)
             }
         } catch {
             guard self.activeGenerationID == generationID else { return }
@@ -1312,6 +1432,9 @@ public final class AIAgentService: ObservableObject {
             Do NOT wrap <file_edit> inside markdown code fences. You may output multiple <file_edit> blocks in one reply.
             """
         ]
+        if let terminal = terminalPromptSection() {
+            sections.append(terminal)
+        }
 
         if !ctx.activeSkillInstructions.isEmpty {
             sections.append("Active Slash Skills:\n\(ctx.activeSkillInstructions)")
@@ -1342,6 +1465,7 @@ public final class AIAgentService: ObservableObject {
         return """
         You are a concise coding assistant inside the 3012 iOS code editor. Reply in the user's language.
         To change a file, output the complete file inside <file_edit path="relative/path">...</file_edit>.
+        \(AlpineRuntimeService.shared.isAvailable ? "To run a shell command in the Alpine terminal output <run_command>cmd</run_command> (project root is /workspace)." : "")
         Active file: \(ctx.activeFilePath ?? "None")
         \(ctx.selectedSnippet.map { "Selection:\n\(String($0.prefix(1200)))\n" } ?? "")
         File content:
@@ -1420,46 +1544,152 @@ public final class AIAgentService: ObservableObject {
         return [profile]
     }
 
-    // MARK: - File Edit Extraction
+    // MARK: - Live parsing, edits and terminal commands
 
-    private static func extractFileEdits(
-        from rawText: String,
-        existingFileReader: (String) -> String?
-    ) -> (String, [AgentProposedEdit]) {
-        let pattern = #"<file_edit\b[^>]*path\s*=\s*["']([^"']+)["'][^>]*>[ \t]*(?:\r?\n)?([\s\S]*?)(?:\r?\n[ \t]*)?</file_edit>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
-            return (rawText, [])
-        }
-        let nsText = rawText as NSString
-        let matches = regex.matches(in: rawText, options: [], range: NSRange(location: 0, length: nsText.length))
-        guard !matches.isEmpty else {
-            return (rawText, [])
-        }
-
-        var edits: [AgentProposedEdit] = []
-        var stripped = rawText
-
-        for match in matches.reversed() {
-            let rawPath = nsText.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
-            let normalizedPath = rawPath.hasPrefix("./") ? String(rawPath.dropFirst(2)) : rawPath
-            guard !rawPath.hasPrefix("/"), WorkspaceManager.isSafeRelativeSyncPath(normalizedPath) else {
-                continue
-            }
-            var code = nsText.substring(with: match.range(at: 2))
-            // Unwrap accidental outer markdown code fence inside <file_edit>
-            if code.hasPrefix("```") {
-                var lines = code.components(separatedBy: "\n")
-                if lines.first?.hasPrefix("```") == true { lines.removeFirst() }
-                if lines.last?.trimmingCharacters(in: .whitespaces) == "```" { lines.removeLast() }
-                code = lines.joined(separator: "\n")
-            }
-            let existing = existingFileReader(normalizedPath)
-            edits.insert(AgentProposedEdit(relativePath: normalizedPath, oldContent: existing, newContent: code), at: 0)
-            if let swiftRange = Range(match.range, in: stripped) {
-                stripped.replaceSubrange(swiftRange, with: "\n*Đề xuất cập nhật file `\(normalizedPath)` (xem bảng Diff bên dưới)*\n")
+    /// Re-parses the streamed text into prose + edit cards + command cards (called on every flush).
+    private func applyParsed(_ raw: String, partial: Bool, messageID: UUID, reader: (String) -> String?) {
+        guard let idx = messages.firstIndex(where: { $0.id == messageID }) else { return }
+        let parsed = AgentResponseParser.parse(
+            raw,
+            partial: partial,
+            previousEdits: messages[idx].proposedEdits,
+            previousCommands: messages[idx].proposedCommands,
+            existingFileReader: reader
+        )
+        messages[idx].text = parsed.text
+        messages[idx].proposedEdits = parsed.edits
+        messages[idx].proposedCommands = parsed.commands
+        if autoApplyEdits, let applier = editApplier {
+            for i in parsed.completedEditIndices where messages[idx].proposedEdits[i].state == .pending {
+                let edit = messages[idx].proposedEdits[i]
+                applier(edit.relativePath, edit.newContent)
+                messages[idx].proposedEdits[i].state = .applied
+                messages[idx].proposedEdits[i].acceptedHunks = edit.hunks.map { $0.id }
             }
         }
-
-        return (stripped.trimmingCharacters(in: .whitespacesAndNewlines), edits)
     }
+
+    public func acceptHunk(messageID: UUID, editID: UUID, hunkID: Int, applyHandler: (String, String) -> Void) {
+        decideHunk(messageID: messageID, editID: editID, hunkID: hunkID, accept: true, applyHandler: applyHandler)
+    }
+
+    public func rejectHunk(messageID: UUID, editID: UUID, hunkID: Int) {
+        decideHunk(messageID: messageID, editID: editID, hunkID: hunkID, accept: false, applyHandler: { _, _ in })
+    }
+
+    private func decideHunk(messageID: UUID, editID: UUID, hunkID: Int, accept: Bool, applyHandler: (String, String) -> Void) {
+        guard let m = messages.firstIndex(where: { $0.id == messageID }),
+              let e = messages[m].proposedEdits.firstIndex(where: { $0.id == editID }) else { return }
+        var edit = messages[m].proposedEdits[e]
+        guard edit.state == .pending,
+              !edit.acceptedHunks.contains(hunkID), !edit.rejectedHunks.contains(hunkID) else { return }
+        if accept {
+            edit.acceptedHunks.append(hunkID)
+            applyHandler(edit.relativePath, edit.contentForAcceptedHunks)
+        } else {
+            edit.rejectedHunks.append(hunkID)
+        }
+        if edit.acceptedHunks.count + edit.rejectedHunks.count >= edit.hunks.count {
+            edit.state = edit.acceptedHunks.isEmpty ? .rejected : .applied
+        }
+        messages[m].proposedEdits[e] = edit
+    }
+
+    private func appendCommandOutput(messageID: UUID, commandID: UUID, text: String) {
+        guard let m = messages.firstIndex(where: { $0.id == messageID }),
+              let c = messages[m].proposedCommands.firstIndex(where: { $0.id == commandID }) else { return }
+        var output = messages[m].proposedCommands[c].output + text
+        if output.count > 8000 { output = String(output.suffix(8000)) }
+        messages[m].proposedCommands[c].output = output
+        streamRevision &+= 1
+    }
+
+    public func rejectCommand(messageID: UUID, commandID: UUID) {
+        guard let m = messages.firstIndex(where: { $0.id == messageID }),
+              let c = messages[m].proposedCommands.firstIndex(where: { $0.id == commandID }),
+              messages[m].proposedCommands[c].state == .pending else { return }
+        messages[m].proposedCommands[c].state = .rejected
+        Task { await continueAfterCommands(messageID: messageID) }
+    }
+
+    /// Runs one agent command inside Alpine and, once every command of the message is settled, feeds the output back.
+    public func runCommand(messageID: UUID, commandID: UUID) async {
+        guard let m = messages.firstIndex(where: { $0.id == messageID }),
+              let c = messages[m].proposedCommands.firstIndex(where: { $0.id == commandID }),
+              messages[m].proposedCommands[c].state == .pending else { return }
+        messages[m].proposedCommands[c].state = .running
+        messages[m].proposedCommands[c].output = ""
+        let command = messages[m].proposedCommands[c].command
+        let cwd = commandWorkingDirectory?() ?? "/workspace"
+        let result = await AlpineRuntimeService.shared.exec(command, cwd: cwd, timeout: 180, maxBytes: 64 * 1024) { [weak self] bytes in
+            let text = String(decoding: bytes, as: UTF8.self)
+            Task { @MainActor in self?.appendCommandOutput(messageID: messageID, commandID: commandID, text: text) }
+        }
+        if let m2 = messages.firstIndex(where: { $0.id == messageID }),
+           let c2 = messages[m2].proposedCommands.firstIndex(where: { $0.id == commandID }) {
+            messages[m2].proposedCommands[c2].state = .done
+            messages[m2].proposedCommands[c2].output = result.output
+            messages[m2].proposedCommands[c2].exitCode = result.exitCode
+            messages[m2].proposedCommands[c2].timedOut = result.timedOut
+        }
+        streamRevision &+= 1
+        persistSessions()
+        await continueAfterCommands(messageID: messageID)
+    }
+
+    /// Auto-run mode: starts every non-risky pending command right after the reply is complete.
+    private func scheduleAutoRun(messageID: UUID) {
+        guard autoRunCommands, AlpineRuntimeService.shared.isAvailable,
+              let m = messages.firstIndex(where: { $0.id == messageID }) else { return }
+        let runnable = messages[m].proposedCommands.filter { $0.state == .pending && !$0.isRisky }.map { $0.id }
+        guard !runnable.isEmpty else { return }
+        Task { [weak self] in
+            for id in runnable { await self?.runCommand(messageID: messageID, commandID: id) }
+        }
+    }
+
+    private func continueAfterCommands(messageID: UUID) async {
+        guard let m = messages.firstIndex(where: { $0.id == messageID }), !isThinking,
+              commandRounds < Self.maxCommandRounds, let run = lastRun else { return }
+        let commands = messages[m].proposedCommands
+        guard !commands.isEmpty,
+              !commands.contains(where: { $0.state == .pending || $0.state == .running }),
+              commands.contains(where: { $0.state == .done }) else { return }
+        // Only the newest assistant message may continue the loop.
+        guard messages.last(where: { $0.role == .assistant })?.id == messageID else { return }
+        var report = "Kết quả chạy lệnh trong terminal Alpine:"
+        for command in commands {
+            report += "\n\n$ \(command.command)\n"
+            switch command.state {
+            case .done:
+                let tail = command.output.count > 4000 ? "…" + String(command.output.suffix(4000)) : command.output
+                report += tail.isEmpty ? "(không có output)" : tail
+                report += "\n[exit \(command.exitCode ?? -1)\(command.timedOut ? ", quá thời gian" : "")]"
+            default:
+                report += "(người dùng đã bỏ qua lệnh này)"
+            }
+        }
+        report += "\n\nHãy tiếp tục: sửa lỗi nếu có hoặc tóm tắt kết quả."
+        commandRounds += 1
+        messages.append(AIChatMessage(role: .user, text: report))
+        await launchGeneration(profileID: run.profileID, apiKey: run.apiKey, context: run.context, reader: run.reader)
+    }
+
+    /// Tells the model that the Alpine terminal exists so it can detect and use it on its own.
+    private func terminalPromptSection() -> String? {
+        let alpine = AlpineRuntimeService.shared
+        guard alpine.isAvailable else { return nil }
+        let status: String
+        switch alpine.state {
+        case .ready: status = "running"
+        case .failed(let reason): status = "failed to start (\(reason))"
+        default: status = "installed, boots on first command"
+        }
+        return """
+        Terminal: a real Alpine Linux terminal is available (\(status)). It is x86 32-bit under emulation, so keep commands short and non-interactive.
+        The project root is /workspace (current directory); /documents is the app Documents folder. You are root; `apk add <pkg>` installs packages (`apt`/`sudo` shims exist). Python 3 + pip and git work; `node` runs scripts but `npm` is unreliable.
+        To run a command, output it inside <run_command>command</run_command> (one block per command, no markdown fences). The user approves it (or it auto-runs), then you receive the output and can continue. Use it to run code, tests and installs instead of guessing results. Never run destructive commands such as rm -rf on the project.
+        """
+    }
+
 }

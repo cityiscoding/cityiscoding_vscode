@@ -147,6 +147,13 @@ public struct AIAgentSidePanel: View {
                         }
                     }
                     Divider()
+                    Toggle(isOn: $aiService.autoApplyEdits) {
+                        Label(preferences.tr("Tự áp dụng sửa file", "Auto-apply file edits"), systemImage: "bolt")
+                    }
+                    Toggle(isOn: $aiService.autoRunCommands) {
+                        Label(preferences.tr("Tự chạy lệnh terminal", "Auto-run terminal commands"), systemImage: "terminal")
+                    }
+                    Divider()
                     Button {
                         showSkillCreatorSheet = true
                     } label: {
@@ -457,6 +464,14 @@ public struct AIAgentSidePanel: View {
         .task {
             await aiService.refreshStaleModelsIfNeeded()
         }
+        .onAppear {
+            aiService.editApplier = { [weak workspace] rel, body in
+                workspace?.applyAgentFileEdit(relativePath: rel, newContent: body)
+            }
+            aiService.commandWorkingDirectory = { [weak workspace] in
+                AlpineRuntimeService.shared.guestPath(for: workspace?.rootURL)
+            }
+        }
         .sheet(isPresented: $showConfigSheet) {
             AIProviderSettingsSheet(aiService: aiService)
         }
@@ -717,6 +732,10 @@ public struct AIAgentSidePanel: View {
             ForEach(msg.proposedEdits) { edit in
                 diffCard(messageID: msg.id, edit: edit, palette: palette)
             }
+
+            ForEach(msg.proposedCommands) { command in
+                commandCard(messageID: msg.id, command: command, palette: palette)
+            }
         }
         .padding(9)
         .background(
@@ -740,6 +759,12 @@ public struct AIAgentSidePanel: View {
                 Text("+\(edit.addedCount) -\(edit.removedCount)")
                     .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                     .foregroundColor(Color(hex: palette.gutterForeground))
+                if edit.isPartial {
+                    ProgressView().scaleEffect(0.6)
+                    Text(preferences.tr("đang viết", "writing"))
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(Color(hex: palette.accent))
+                }
                 Spacer()
                 switch edit.state {
                 case .applied:
@@ -801,7 +826,11 @@ public struct AIAgentSidePanel: View {
             .background(Color.black.opacity(0.28))
             .cornerRadius(6)
 
-            if edit.state == .pending {
+            if edit.state == .pending && !edit.isPartial && edit.hunks.count > 1 {
+                hunkList(messageID: messageID, edit: edit, palette: palette)
+            }
+
+            if edit.state == .pending && !edit.isPartial {
                 HStack(spacing: 8) {
                     Button {
                         workspace.applyAgentFileEdit(relativePath: edit.relativePath, newContent: edit.newContent)
@@ -820,6 +849,130 @@ public struct AIAgentSidePanel: View {
                         aiService.markEditState(messageID: messageID, editID: edit.id, newState: .rejected)
                     } label: {
                         Label("Reject", systemImage: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.red.opacity(0.2))
+                            .foregroundColor(.red)
+                            .cornerRadius(6)
+                    }
+                }
+            }
+        }
+        .padding(8)
+        .background(Color(hex: palette.currentLineBackground))
+        .cornerRadius(8)
+    }
+
+    /// Accept/reject each independent change of a file separately.
+    @ViewBuilder
+    private func hunkList(messageID: UUID, edit: AgentProposedEdit, palette: IDEColorPalette) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(preferences.tr("\(edit.hunks.count) thay đổi — chọn từng phần", "\(edit.hunks.count) changes — pick individually"))
+                .font(.system(size: 10, weight: .bold))
+                .foregroundColor(Color(hex: palette.gutterForeground))
+            ForEach(edit.hunks) { hunk in
+                let accepted = edit.acceptedHunks.contains(hunk.id)
+                let rejected = edit.rejectedHunks.contains(hunk.id)
+                HStack(alignment: .top, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("L\(hunk.oldLine) · -\(hunk.removed.count) +\(hunk.added.count)")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(Color(hex: palette.gutterForeground))
+                        ForEach(Array(hunk.removed.prefix(3).enumerated()), id: \.offset) { _, line in
+                            Text("- " + line).font(.system(size: 10, design: .monospaced)).foregroundColor(.red).lineLimit(1)
+                        }
+                        ForEach(Array(hunk.added.prefix(3).enumerated()), id: \.offset) { _, line in
+                            Text("+ " + line).font(.system(size: 10, design: .monospaced)).foregroundColor(.green).lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if accepted {
+                        Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
+                    } else if rejected {
+                        Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
+                    } else {
+                        Button {
+                            aiService.acceptHunk(messageID: messageID, editID: edit.id, hunkID: hunk.id) { rel, body in
+                                workspace.applyAgentFileEdit(relativePath: rel, newContent: body)
+                            }
+                        } label: {
+                            Image(systemName: "checkmark.circle").foregroundColor(.green)
+                        }
+                        Button {
+                            aiService.rejectHunk(messageID: messageID, editID: edit.id, hunkID: hunk.id)
+                        } label: {
+                            Image(systemName: "xmark.circle").foregroundColor(.red)
+                        }
+                    }
+                }
+                .padding(6)
+                .background(Color.black.opacity(0.2))
+                .cornerRadius(6)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func commandCard(messageID: UUID, command: AgentProposedCommand, palette: IDEColorPalette) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "terminal.fill").foregroundColor(Color(hex: palette.accent))
+                Text(command.command)
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundColor(Color(hex: palette.foreground))
+                    .lineLimit(4)
+                Spacer(minLength: 4)
+                switch command.state {
+                case .running:
+                    ProgressView().scaleEffect(0.7)
+                case .done:
+                    let ok = (command.exitCode ?? -1) == 0 && !command.timedOut
+                    Label(command.timedOut ? "timeout" : "exit \(command.exitCode ?? -1)", systemImage: ok ? "checkmark" : "exclamationmark.triangle")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(ok ? .green : .orange)
+                case .rejected:
+                    Label(preferences.tr("Đã bỏ qua", "Skipped"), systemImage: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.secondary)
+                case .pending:
+                    EmptyView()
+                }
+            }
+            if !command.output.isEmpty {
+                ScrollView([.horizontal, .vertical], showsIndicators: true) {
+                    Text(command.output)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(Color(hex: palette.foreground))
+                        .padding(6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 150)
+                .background(Color.black.opacity(0.28))
+                .cornerRadius(6)
+            }
+            if command.state == .pending {
+                if command.isRisky {
+                    Label(preferences.tr("Lệnh có thể xóa dữ liệu — hãy kiểm tra kỹ", "Potentially destructive — review carefully"), systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.orange)
+                }
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await aiService.runCommand(messageID: messageID, commandID: command.id) }
+                    } label: {
+                        Label(preferences.tr("Chạy trong Alpine", "Run in Alpine"), systemImage: "play.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.green.opacity(0.85))
+                            .foregroundColor(.black)
+                            .cornerRadius(6)
+                    }
+                    Button {
+                        aiService.rejectCommand(messageID: messageID, commandID: command.id)
+                    } label: {
+                        Label(preferences.tr("Bỏ qua", "Skip"), systemImage: "xmark")
                             .font(.system(size: 11, weight: .semibold))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
