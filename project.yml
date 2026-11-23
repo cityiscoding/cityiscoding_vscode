@@ -120,6 +120,9 @@ targets:
               - 3012sync
         UIBackgroundModes:
           - audio
+          - location
+        NSLocationAlwaysAndWhenInUseUsageDescription: 3012 dùng vị trí nền (độ chính xác thấp, không lưu) để iOS không đóng app khi terminal/bot đang chạy.
+        NSLocationWhenInUseUsageDescription: 3012 dùng vị trí để giữ app hoạt động khi terminal/bot đang chạy.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true

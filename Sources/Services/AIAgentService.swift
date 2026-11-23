@@ -1634,6 +1634,10 @@ public final class AIAgentService: ObservableObject {
         }
         streamRevision &+= 1
         persistSessions()
+        let lowered = command.lowercased()
+        if lowered.contains("apk ") || lowered.contains("pip") || lowered.contains("npm") || lowered.contains("apt") {
+            Task { await AlpineRuntimeService.shared.refreshEnvironmentSummary(force: true) }
+        }
         await continueAfterCommands(messageID: messageID)
     }
 
@@ -1685,10 +1689,13 @@ public final class AIAgentService: ObservableObject {
         case .failed(let reason): status = "failed to start (\(reason))"
         default: status = "installed, boots on first command"
         }
+        let environment = alpine.environmentSummary.isEmpty
+            ? ""
+            : "\nInstalled in Alpine right now (rely on these libraries/tools before installing anything; add more with `apk add <pkg>` or `pip install --break-system-packages <pkg>`):\n\(String(alpine.environmentSummary.prefix(2500)))\n"
         return """
         Terminal: a real Alpine Linux terminal is available (\(status)). It is x86 32-bit under emulation, so keep commands short and non-interactive.
         The project root is /workspace (current directory); /documents is the app Documents folder. You are root; `apk add <pkg>` installs packages (`apt`/`sudo` shims exist). Python 3 + pip and git work; `node` runs scripts but `npm` is unreliable.
-        To run a command, output it inside <run_command>command</run_command> (one block per command, no markdown fences). The user approves it (or it auto-runs), then you receive the output and can continue. Use it to run code, tests and installs instead of guessing results. Never run destructive commands such as rm -rf on the project.
+        To run a command, output it inside <run_command>command</run_command> (one block per command, no markdown fences). The user approves it (or it auto-runs), then you receive the output and can continue. Use it to run code, tests and installs instead of guessing results. Never run destructive commands such as rm -rf on the project.\(environment)
         """
     }
 

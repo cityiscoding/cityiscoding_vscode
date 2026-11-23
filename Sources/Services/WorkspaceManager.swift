@@ -68,6 +68,12 @@ public final class WorkspaceManager: ObservableObject {
     public var canReopenClosedTab: Bool { !recentlyClosedTabs.isEmpty }
 
     private var baselineSnapshots: [String: String] = [:]
+    private var baselinePartial = false
+    private var loadGeneration = 0
+    private var statusGeneration = 0
+    private var loadedLazyPaths: Set<String> = []
+    /// True while a project is being scanned in the background (show a spinner instead of freezing the UI).
+    @Published public private(set) var isLoadingWorkspace = false
     private var deletedGhostContents: [String: String] = [:]
     private var externalMirroredFolderURL: URL? = nil
     private var externalMirrorHasSecurityScope: Bool = false
@@ -101,8 +107,9 @@ public final class WorkspaceManager: ObservableObject {
     public var onWorkspaceMutation: ((WorkspaceMutationEvent) -> Void)?
     public var suppressOutboundSyncEvents: Bool = false
 
+    /// Folder that contains every project. Documents by default; Alpine's `/workspace` when Alpine uses shared storage.
     public var documentsDirectory: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        AlpineStorage.shared.projectsDirectory
     }
 
     public var activeTab: OpenTab? {
@@ -115,15 +122,15 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     public init() {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        AlpineStorage.shared.ensureLayout()
+        let docs = AlpineStorage.shared.projectsDirectory
+        try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
         let defaultWorkspace = docs.appendingPathComponent("Workspace", isDirectory: true)
         self.rootURL = defaultWorkspace
         self.workspaceDisplayName = defaultWorkspace.lastPathComponent
         bootstrapDefaultWorkspaceIfNeeded(at: defaultWorkspace)
-        loadOrInitializeBaseline(at: defaultWorkspace)
-        reloadTree()
         refreshAvailableWorkspaces()
-        openPreferredEntryFile()
+        loadCurrentWorkspaceAsync(openEntryFile: true)
     }
 
     public func refreshAvailableWorkspaces() {
@@ -187,7 +194,9 @@ public final class WorkspaceManager: ObservableObject {
         }
     }
 
-    private func isArchiveOrBinaryExtension(_ ext: String) -> Bool {
+    private func isArchiveOrBinaryExtension(_ ext: String) -> Bool { Self.isBinaryExtension(ext) }
+
+    nonisolated static func isBinaryExtension(_ ext: String) -> Bool {
         [
             "zip", "rar", "7z", "tar", "gz", "deb", "ipa", "dylib", "o", "a", "so",
             "png", "jpg", "jpeg", "gif", "webp", "ico", "pdf", "woff", "woff2", "ttf", "otf",
@@ -346,61 +355,250 @@ public final class WorkspaceManager: ObservableObject {
         try? readmeSample.write(to: root.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
     }
 
+    /// Directories that are listed but not scanned until the user expands them (huge and rarely edited).
+    nonisolated static let lazyDirectoryNames: Set<String> = [
+        "node_modules", "Pods", ".build", "build", "DerivedData", "__pycache__", ".venv", "venv", ".tox",
+        ".gradle", "target", "dist", ".next", ".nuxt", ".cache", ".idea", "site-packages"
+    ]
+    nonisolated static let ignoredNames: Set<String> = [
+        ".git", ".DS_Store", "__MACOSX", ".3012meta", ".ExternalMirror", ".3012baseline.json", ".3012deleted.json"
+    ]
+    /// Directory levels scanned eagerly; deeper folders become lazy stubs.
+    nonisolated static let eagerTreeLevels = 8
+
+    /// Quick synchronous rebuild (file operations). Statuses are recomputed in the background.
     public func reloadTree() {
-        fileTree = buildNodes(at: rootURL)
+        var tree = Self.buildTree(directory: rootURL, eagerLevels: Self.eagerTreeLevels, expandedLazy: loadedLazyPaths)
+        tree = Self.injectingGhosts(into: tree, root: rootURL, ghostKeys: Set(deletedGhostContents.keys), baselineKeys: baselineSnapshots.keys)
+        fileTree = tree
         recomputeAllFileStatuses()
     }
 
     private func buildNodes(at directory: URL) -> [FileNode] {
+        Self.buildTree(directory: directory, eagerLevels: Self.eagerTreeLevels, expandedLazy: [])
+    }
+
+    nonisolated static func buildTree(directory: URL, eagerLevels: Int, expandedLazy: Set<String>) -> [FileNode] {
         let fm = FileManager.default
-        let items = (try? fm.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-            options: []
-        )) ?? []
-
-        let ignoredNames: Set<String> = [
-            ".git", ".DS_Store", "__MACOSX", ".3012meta", ".ExternalMirror",
-            ".3012baseline.json", ".3012deleted.json"
-        ]
-
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        let items = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys), options: [])) ?? []
         var dirs: [FileNode] = []
         var files: [FileNode] = []
-        var existingNamesLower = Set<String>()
-
         for url in items {
             let name = url.lastPathComponent
             if ignoredNames.contains(name) { continue }
-            existingNamesLower.insert(name.lowercased())
-            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            let vals = try? url.resourceValues(forKeys: keys)
             let isDir = vals?.isDirectory ?? false
             let isSym = vals?.isSymbolicLink ?? false
             if isDir && !isSym {
-                let children = buildNodes(at: url)
-                dirs.append(FileNode(url: url, isDirectory: true, children: children))
+                let expanded = expandedLazy.contains(url.standardizedFileURL.path)
+                if expanded {
+                    dirs.append(FileNode(url: url, isDirectory: true, children: buildTree(directory: url, eagerLevels: 1, expandedLazy: expandedLazy)))
+                } else if eagerLevels <= 0 || lazyDirectoryNames.contains(name) {
+                    dirs.append(FileNode(url: url, isDirectory: true, children: [], isLazy: true))
+                } else {
+                    dirs.append(FileNode(url: url, isDirectory: true, children: buildTree(directory: url, eagerLevels: eagerLevels - 1, expandedLazy: expandedLazy)))
+                }
             } else if !isDir {
                 files.append(FileNode(url: url, isDirectory: false, isDeletedGhost: false, children: nil))
             }
         }
-
-        // Inject recently deleted / baseline-deleted files belonging to this exact folder so they show in Red ("D")
-        let dirCanonicalPath = canonicalPath(directory)
-        let allDeletedRelPaths = Set(deletedGhostContents.keys).union(
-            baselineSnapshots.keys.filter { rel in
-                !fm.fileExists(atPath: rootURL.appendingPathComponent(rel).path)
-            }
-        )
-        for rel in allDeletedRelPaths {
-            let deletedURL = rootURL.appendingPathComponent(rel)
-            let parentPath = canonicalPath(deletedURL.deletingLastPathComponent())
-            if parentPath == dirCanonicalPath && !existingNamesLower.contains(deletedURL.lastPathComponent.lowercased()) {
-                files.append(FileNode(url: deletedURL, isDirectory: false, isDeletedGhost: true, children: nil))
-            }
-        }
-
         dirs.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         files.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         return dirs + files
+    }
+
+    /// Adds red "deleted" ghost entries (files that were in the baseline or recently deleted) without any per-file disk access.
+    nonisolated static func injectingGhosts(into tree: [FileNode], root: URL, ghostKeys: Set<String>, baselineKeys: Dictionary<String, String>.Keys) -> [FileNode] {
+        let rootPath = root.standardizedFileURL.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        func rel(_ url: URL) -> String? {
+            let p = url.standardizedFileURL.path
+            return p.hasPrefix(rootPrefix) ? String(p.dropFirst(rootPrefix.count)) : nil
+        }
+        var existing = Set<String>()
+        var lazyPrefixes: [String] = []
+        func collect(_ nodes: [FileNode]) {
+            for node in nodes {
+                guard let r = rel(node.url) else { continue }
+                if node.isDirectory {
+                    if node.isLazy { lazyPrefixes.append(r + "/") }
+                    collect(node.children ?? [])
+                } else if !node.isDeletedGhost {
+                    existing.insert(r)
+                }
+            }
+        }
+        collect(tree)
+        var missing = ghostKeys
+        for key in baselineKeys where !existing.contains(key) && !lazyPrefixes.contains(where: { key.hasPrefix($0) }) {
+            missing.insert(key)
+        }
+        guard !missing.isEmpty else { return tree }
+        var byParent: [String: [URL]] = [:]
+        for key in missing {
+            let url = root.appendingPathComponent(key)
+            byParent[url.deletingLastPathComponent().standardizedFileURL.path, default: []].append(url)
+        }
+        func insert(_ nodes: [FileNode], directory: URL) -> [FileNode] {
+            var result = nodes.map { node -> FileNode in
+                guard node.isDirectory, !node.isLazy, let children = node.children else { return node }
+                var copy = node
+                copy.children = insert(children, directory: node.url)
+                return copy
+            }
+            if let ghosts = byParent[directory.standardizedFileURL.path] {
+                let names = Set(result.map { $0.name.lowercased() })
+                for url in ghosts.sorted(by: { $0.path < $1.path }) where !names.contains(url.lastPathComponent.lowercased()) {
+                    result.append(FileNode(url: url, isDirectory: false, isDeletedGhost: true, children: nil))
+                }
+                let dirs = result.filter { $0.isDirectory }
+                let files = result.filter { !$0.isDirectory }.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+                result = dirs + files
+            }
+            return result
+        }
+        return insert(tree, directory: root)
+    }
+
+    nonisolated static func replacingChildren(in nodes: [FileNode], of url: URL, with children: [FileNode]) -> [FileNode] {
+        nodes.map { node in
+            guard node.isDirectory else { return node }
+            var copy = node
+            if node.url.standardizedFileURL == url.standardizedFileURL {
+                copy.children = children
+                copy.isLazy = false
+            } else if let kids = node.children, !kids.isEmpty {
+                copy.children = replacingChildren(in: kids, of: url, with: children)
+            }
+            return copy
+        }
+    }
+
+    /// Called by the explorer when a lazy folder (node_modules, build...) is expanded.
+    public func loadLazyChildren(of node: FileNode) {
+        guard node.isLazy else { return }
+        let url = node.url
+        loadedLazyPaths.insert(url.standardizedFileURL.path)
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let kids = Self.buildTree(directory: url, eagerLevels: 1, expandedLazy: [])
+            await MainActor.run {
+                guard let self else { return }
+                self.fileTree = Self.replacingChildren(in: self.fileTree, of: url, with: kids)
+            }
+        }
+    }
+
+    // MARK: - Background project loading (keeps the UI responsive when switching to a big project)
+
+    /// Loads baseline + tree + diff statuses off the main thread, then publishes them in one go.
+    private func loadCurrentWorkspaceAsync(openEntryFile: Bool) {
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        let root = rootURL
+        isLoadingWorkspace = true
+        baselineSnapshots = [:]
+        deletedGhostContents = [:]
+        baselinePartial = false
+        loadedLazyPaths = []
+        fileStatuses = [:]
+        fileTree = []
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let meta = Self.loadOrSeedMeta(root: root)
+            var tree = Self.buildTree(directory: root, eagerLevels: Self.eagerTreeLevels, expandedLazy: [])
+            tree = Self.injectingGhosts(into: tree, root: root, ghostKeys: Set(meta.ghosts.keys), baselineKeys: meta.baseline.keys)
+            let statuses = meta.seeded
+                ? [:]
+                : Self.computeStatuses(root: root, baseline: meta.baseline, ghosts: meta.ghosts, partial: meta.partial, openContents: [:])
+            await MainActor.run {
+                guard let self, generation == self.loadGeneration else { return }
+                self.baselineSnapshots = meta.baseline
+                self.deletedGhostContents = meta.ghosts
+                self.baselinePartial = meta.partial
+                self.fileTree = tree
+                self.fileStatuses = statuses
+                self.isLoadingWorkspace = false
+                if openEntryFile { self.openPreferredEntryFile() }
+            }
+        }
+    }
+
+    nonisolated static func loadOrSeedMeta(root: URL) -> (baseline: [String: String], ghosts: [String: String], partial: Bool, seeded: Bool) {
+        let fm = FileManager.default
+        let metaDir = metaDirectory(for: root)
+        var ghosts: [String: String] = [:]
+        if let data = (try? Data(contentsOf: metaDir.appendingPathComponent("deleted.json"))) ?? (try? Data(contentsOf: root.appendingPathComponent(".3012deleted.json"))),
+           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+            ghosts = decoded
+        }
+        let partialMarker = metaDir.appendingPathComponent("baseline.partial")
+        if let data = (try? Data(contentsOf: metaDir.appendingPathComponent("baseline.json"))) ?? (try? Data(contentsOf: root.appendingPathComponent(".3012baseline.json"))),
+           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+            return (decoded, ghosts, fm.fileExists(atPath: partialMarker.path), false)
+        }
+        let snap = diskTextSnapshot(root: root, limitFiles: 3000, limitBytes: 24 * 1024 * 1024)
+        if let data = try? JSONEncoder().encode(snap.files) {
+            try? data.write(to: metaDir.appendingPathComponent("baseline.json"), options: .atomic)
+        }
+        if snap.truncated { try? Data().write(to: partialMarker) } else { try? fm.removeItem(at: partialMarker) }
+        return (snap.files, ghosts, snap.truncated, true)
+    }
+
+    /// Reads text files under `root` (skipping heavy/ignored folders and big or binary files), bounded in count and bytes.
+    nonisolated static func diskTextSnapshot(root: URL, limitFiles: Int, limitBytes: Int) -> (files: [String: String], truncated: Bool) {
+        var map: [String: String] = [:]
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
+        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys, options: []) else { return (map, false) }
+        let rootPath = root.standardizedFileURL.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        var total = 0
+        for case let url as URL in enumerator {
+            let name = url.lastPathComponent
+            if ignoredNames.contains(name) {
+                enumerator.skipDescendants()
+                continue
+            }
+            let vals = try? url.resourceValues(forKeys: Set(keys))
+            if vals?.isSymbolicLink == true { continue }
+            if vals?.isDirectory == true {
+                if lazyDirectoryNames.contains(name) { enumerator.skipDescendants() }
+                continue
+            }
+            if (vals?.fileSize ?? 0) > 512_000 || isBinaryExtension(url.pathExtension.lowercased()) { continue }
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            if map.count >= limitFiles || total + text.utf8.count > limitBytes { return (map, true) }
+            let p = url.standardizedFileURL.path
+            var rel = p.hasPrefix(rootPrefix) ? String(p.dropFirst(rootPrefix.count)) : canonicalPath(url)
+            if rel.hasPrefix(rootPrefix) { rel = String(rel.dropFirst(rootPrefix.count)) }
+            if rel.isEmpty { continue }
+            total += text.utf8.count
+            map[rel] = text
+        }
+        return (map, false)
+    }
+
+    nonisolated static func computeStatuses(
+        root: URL,
+        baseline: [String: String],
+        ghosts: [String: String],
+        partial: Bool,
+        openContents: [String: String]
+    ) -> [String: WorkspaceFileDiffStatus] {
+        let disk = diskTextSnapshot(root: root, limitFiles: 3000, limitBytes: 24 * 1024 * 1024).files
+        var updated: [String: WorkspaceFileDiffStatus] = [:]
+        for (rel, diskContent) in disk {
+            // A truncated baseline cannot tell "new" from "not recorded": do not flag unknown files.
+            if partial && baseline[rel] == nil { continue }
+            let status = WorkspaceFileDiffStatus.classify(baselineContent: baseline[rel], currentContent: openContents[rel] ?? diskContent)
+            if status != .unchanged { updated[rel] = status }
+        }
+        let fm = FileManager.default
+        let candidates = Set(ghosts.keys).union(baseline.keys.filter { disk[$0] == nil })
+        for rel in candidates where disk[rel] == nil {
+            let exists = fm.fileExists(atPath: root.appendingPathComponent(rel).path)
+            if !exists || ghosts[rel] != nil { updated[rel] = .deleted }
+        }
+        return updated
     }
 
     public func flattenFiles(in nodes: [FileNode]) -> [URL] {
@@ -432,6 +630,14 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     public func relativePathIfInsideRoot(_ url: URL) -> String? {
+        // Fast path without any file system access (called for every explorer row).
+        let rootPath = rootURL.standardizedFileURL.path
+        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        let plain = url.standardizedFileURL.path
+        if plain.hasPrefix(prefix) {
+            let rel = String(plain.dropFirst(prefix.count))
+            return rel.isEmpty ? nil : rel
+        }
         let rootCanonical = canonicalPath(rootURL)
         let targetCanonical = canonicalPath(url)
         let rootPrefix = rootCanonical.hasSuffix("/") ? rootCanonical : (rootCanonical + "/")
@@ -1131,14 +1337,28 @@ public final class WorkspaceManager: ObservableObject {
         self.openTabs.removeAll()
         self.recentlyClosedTabs.removeAll()
         self.activeTabID = nil
-        loadOrInitializeBaseline(at: self.rootURL)
-        reloadTree()
         refreshAvailableWorkspaces()
-        openPreferredEntryFile()
+        loadCurrentWorkspaceAsync(openEntryFile: true)
         lastFolderOpenError = nil
         lastFolderOpenSucceeded = true
         statusBannerMessage = "Đã mở thư mục: \(self.workspaceDisplayName)"
         onFileSavedOrChanged?()
+    }
+
+    /// Alpine storage moved (projects folder changed): reopen the same project at its new place.
+    public func relocateAfterStorageChange(oldProjects: URL) {
+        let newProjects = documentsDirectory
+        try? FileManager.default.createDirectory(at: newProjects, withIntermediateDirectories: true)
+        var target = newProjects.appendingPathComponent("Workspace", isDirectory: true)
+        let current = canonicalPath(rootURL)
+        let old = canonicalPath(oldProjects)
+        if current.hasPrefix(old + "/") {
+            let rel = String(current.dropFirst(old.count + 1))
+            let candidate = newProjects.appendingPathComponent(rel, isDirectory: true)
+            if FileManager.default.fileExists(atPath: candidate.path) { target = candidate }
+        }
+        try? FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        switchWorkspaceFolder(to: target)
     }
 
     public func listInternalProjectFolders() -> [URL] {
@@ -1229,10 +1449,8 @@ public final class WorkspaceManager: ObservableObject {
         self.openTabs.removeAll()
         self.recentlyClosedTabs.removeAll()
         self.activeTabID = nil
-        loadOrInitializeBaseline(at: importedDir)
-        reloadTree()
         refreshAvailableWorkspaces()
-        openPreferredEntryFile()
+        loadCurrentWorkspaceAsync(openEntryFile: true)
         lastFolderOpenError = nil
         lastFolderOpenSucceeded = true
         statusBannerMessage = "Đã giải nén & mở dự án: \(importedDir.lastPathComponent)"
@@ -1466,7 +1684,7 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     // MARK: - VS Code Working-Tree Diff Baseline & Status Decoration Engine
-    public static func metaDirectory(for root: URL) -> URL {
+    nonisolated public static func metaDirectory(for root: URL) -> URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let canonical = canonicalPath(root)
         let digest = SHA256.hash(data: Data(canonical.utf8))
@@ -1508,28 +1726,10 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     private func loadOrInitializeBaseline(at root: URL) {
-        deletedGhostContents = [:]
-        let metaDir = workspaceMetaDirectory(for: root)
-        let newGhostURL = metaDir.appendingPathComponent("deleted.json")
-        let legacyGhostURL = root.appendingPathComponent(".3012deleted.json")
-
-        if let ghostData = (try? Data(contentsOf: newGhostURL)) ?? (try? Data(contentsOf: legacyGhostURL)),
-           let decodedGhosts = try? JSONDecoder().decode([String: String].self, from: ghostData) {
-            deletedGhostContents = decodedGhosts
-        }
-
-        let newBaselineURL = metaDir.appendingPathComponent("baseline.json")
-        let legacyBaselineURL = root.appendingPathComponent(".3012baseline.json")
-
-        if let data = (try? Data(contentsOf: newBaselineURL)) ?? (try? Data(contentsOf: legacyBaselineURL)),
-           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
-            baselineSnapshots = decoded
-            return
-        }
-
-        // Seed initial clean baseline from existing files on disk
-        baselineSnapshots = snapshotCurrentDiskTextFiles(at: root)
-        saveBaselineMeta()
+        let meta = Self.loadOrSeedMeta(root: root)
+        baselineSnapshots = meta.baseline
+        deletedGhostContents = meta.ghosts
+        baselinePartial = meta.partial
     }
 
     public func resetDiffBaselineToCurrentDisk(with customSnapshot: [String: String]? = nil) {
@@ -1555,35 +1755,7 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     private func snapshotCurrentDiskTextFiles(at root: URL) -> [String: String] {
-        var map: [String: String] = [:]
-        guard let enumerator = FileManager.default.enumerator(
-            at: root,
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-            options: []
-        ) else { return map }
-
-        let ignoredNames: Set<String> = [".git", ".DS_Store", "__MACOSX", ".3012meta", ".ExternalMirror"]
-        let rootPrefix = canonicalPath(root)
-        for case let fileURL as URL in enumerator {
-            let name = fileURL.lastPathComponent
-            if ignoredNames.contains(name) {
-                enumerator.skipDescendants()
-                continue
-            }
-            let vals = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            if vals?.isSymbolicLink == true { continue }
-            let isDir = vals?.isDirectory ?? false
-            guard !isDir else { continue }
-            guard let text = try? String(contentsOf: fileURL, encoding: .utf8), text.utf8.count < 512_000 else { continue }
-            var rel = canonicalPath(fileURL)
-            if rel.hasPrefix(rootPrefix) {
-                rel = String(rel.dropFirst(rootPrefix.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            }
-            if !rel.isEmpty {
-                map[rel] = text
-            }
-        }
-        return map
+        Self.diskTextSnapshot(root: root, limitFiles: 6000, limitBytes: 48 * 1024 * 1024).files
     }
 
     private func updateSingleFileStatus(for url: URL, liveContent: String) {
@@ -1601,34 +1773,24 @@ public final class WorkspaceManager: ObservableObject {
         }
     }
 
+    /// Recomputes diff decorations on a background queue (reads files); the latest request wins.
     public func recomputeAllFileStatuses() {
-        var updated: [String: WorkspaceFileDiffStatus] = [:]
-        let diskFiles = snapshotCurrentDiskTextFiles(at: rootURL)
-
-        for (rel, diskContent) in diskFiles {
-            let openContent = openTabs.first(where: { relativePath(for: $0.fileURL) == rel })?.content
-            let status = WorkspaceFileDiffStatus.classify(
-                baselineContent: baselineSnapshots[rel],
-                currentContent: openContent ?? diskContent
-            )
-            if status != .unchanged {
-                updated[rel] = status
-            }
+        statusGeneration &+= 1
+        let generation = statusGeneration
+        let root = rootURL
+        let baseline = baselineSnapshots
+        let ghosts = deletedGhostContents
+        let partial = baselinePartial
+        var openContents: [String: String] = [:]
+        for tab in openTabs {
+            if let rel = relativePathIfInsideRoot(tab.fileURL) { openContents[rel] = tab.content }
         }
-
-        let deletedPaths = Set(deletedGhostContents.keys).union(
-            baselineSnapshots.keys.filter { diskFiles[$0] == nil }
-        )
-        let fm = FileManager.default
-        for delRel in deletedPaths where diskFiles[delRel] == nil {
-            let diskExists = fm.fileExists(atPath: rootURL.appendingPathComponent(delRel).path)
-            if !diskExists || deletedGhostContents[delRel] != nil {
-                updated[delRel] = .deleted
+        Task.detached(priority: .utility) { [weak self] in
+            let updated = Self.computeStatuses(root: root, baseline: baseline, ghosts: ghosts, partial: partial, openContents: openContents)
+            await MainActor.run {
+                guard let self, generation == self.statusGeneration else { return }
+                if self.fileStatuses != updated { self.fileStatuses = updated }
             }
-        }
-
-        if fileStatuses != updated {
-            fileStatuses = updated
         }
     }
 

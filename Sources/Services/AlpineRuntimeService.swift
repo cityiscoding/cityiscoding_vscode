@@ -37,6 +37,7 @@ public final class AlpineProcess {
             isRunning = false
             a3012_session_release(handle)
             onExit?(status)
+            Task { @MainActor in AlpineRuntimeService.shared.processEnded() }
             Unmanaged.passUnretained(self).release() // balances passRetained in startProcess
         }
     }
@@ -111,9 +112,54 @@ public final class AlpineRuntimeService: ObservableObject {
 
     private var prepareTask: Task<Bool, Never>?
 
-    public var rootDirectory: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return base.appendingPathComponent("3012/alpine", isDirectory: true)
+    /// Where the root filesystem lives (see `AlpineStorage`: app container, Documents or a folder shared through Files).
+    public var rootDirectory: URL { AlpineStorage.shared.rootDirectory }
+
+    /// The kernel keeps files open once booted, so the storage location can only change before the first boot.
+    public var canChangeStorage: Bool {
+        switch state {
+        case .ready, .booting, .installing: return false
+        default: return activeProcessCount == 0
+        }
+    }
+
+    /// Called by `AlpineStorage` after the rootfs moved.
+    func storageDidChange() {
+        state = FileManager.default.fileExists(atPath: rootDirectory.appendingPathComponent("data").path) ? .stopped : .notInstalled
+    }
+
+    /// Number of live processes (interactive shells included); used to decide whether to keep the app alive in background.
+    @Published public private(set) var activeProcessCount = 0
+
+    func processStarted() { activeProcessCount += 1 }
+    func processEnded() { activeProcessCount = max(0, activeProcessCount - 1) }
+
+    // MARK: - Environment summary (what the coding agent may rely on)
+
+    /// Installed packages and tool versions, refreshed after boot and after package-changing commands.
+    @Published public private(set) var environmentSummary: String = UserDefaults.standard.string(forKey: "3012.alpine.envSummary") ?? ""
+    private var environmentRefreshedAt: Date?
+    private var isRefreshingEnvironment = false
+
+    /// Cheap probe (reads the apk database and the Python site-packages folder, runs no interpreters).
+    public func refreshEnvironmentSummary(force: Bool = false) async {
+        guard state == .ready, !isRefreshingEnvironment else { return }
+        if !force, let at = environmentRefreshedAt, Date().timeIntervalSince(at) < 600 { return }
+        isRefreshingEnvironment = true
+        defer { isRefreshingEnvironment = false }
+        let script = """
+        echo "alpine $(cat /etc/alpine-release 2>/dev/null) $(uname -m)"; \
+        echo "apk packages:"; apk info -v 2>/dev/null | sort | head -300 | tr '\\n' ' '; echo; \
+        echo "python site-packages:"; ls /usr/lib/python3*/site-packages 2>/dev/null | grep -v -e dist-info -e egg-info -e __pycache__ | head -120 | tr '\\n' ' '; echo; \
+        echo "global npm modules:"; ls /usr/lib/node_modules 2>/dev/null | head -40 | tr '\\n' ' '; echo
+        """
+        let result = await exec(script, cwd: "/", timeout: 40, maxBytes: 24 * 1024)
+        guard result.exitCode == 0 else { return }
+        let text = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        environmentSummary = String(text.prefix(6000))
+        environmentRefreshedAt = Date()
+        UserDefaults.standard.set(environmentSummary, forKey: "3012.alpine.envSummary")
     }
 
     private var tmpDirectory: URL {
@@ -199,7 +245,11 @@ public final class AlpineRuntimeService: ObservableObject {
         let root = rootDirectory.path
         let tmp = tmpDirectory
         try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
-        let workspace = documentsDirectory.appendingPathComponent("Workspace", isDirectory: true)
+        AlpineStorage.shared.ensureLayout()
+        // Shared layout: /workspace is the whole projects folder inside the Alpine folder; legacy: Documents/Workspace.
+        let workspace = AlpineStorage.shared.usesSharedLayout
+            ? AlpineStorage.shared.projectsDirectory
+            : documentsDirectory.appendingPathComponent("Workspace", isDirectory: true)
         try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
         let docs = documentsDirectory.path
         let extensionsDir = ExtensionPaths.root
@@ -222,6 +272,7 @@ public final class AlpineRuntimeService: ObservableObject {
                 "Không khởi động được nhân Alpine (mã lỗi \(err))."])
         }
         state = .ready
+        Task { await self.refreshEnvironmentSummary(force: true) }
     }
 
     // MARK: - Paths
@@ -230,7 +281,10 @@ public final class AlpineRuntimeService: ObservableObject {
     public func guestPath(for host: URL?) -> String {
         guard let host else { return "/workspace" }
         let h = host.standardizedFileURL.path
-        let ws = documentsDirectory.appendingPathComponent("Workspace").standardizedFileURL.path
+        let storage = AlpineStorage.shared
+        let ws = (storage.usesSharedLayout
+                  ? storage.projectsDirectory
+                  : documentsDirectory.appendingPathComponent("Workspace")).standardizedFileURL.path
         let docs = documentsDirectory.standardizedFileURL.path
         if h == ws { return "/workspace" }
         if h.hasPrefix(ws + "/") { return "/workspace" + h.dropFirst(ws.count) }
@@ -288,6 +342,7 @@ public final class AlpineRuntimeService: ObservableObject {
             return nil
         }
         process.handle = id
+        processStarted()
         return process
     }
 

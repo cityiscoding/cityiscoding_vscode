@@ -216,6 +216,14 @@ jobs:
           zip -qry 3012-Unsigned.ipa Payload
           ls -lh 3012-Unsigned.ipa
 
+      - name: Package JIT-entitled .ipa (for TrollStore / JIT installers)
+        run: |
+          rm -rf jit-build && mkdir -p jit-build/Payload
+          cp -R "Payload/3012.app" jit-build/Payload/
+          codesign --force --deep --sign - --entitlements Tools/entitlements/3012-jit.entitlements --timestamp=none jit-build/Payload/3012.app
+          (cd jit-build && zip -qry ../3012-JIT.ipa Payload)
+          ls -lh 3012-JIT.ipa
+
       - name: Build 3012 VS Code Sync Extension (.vsix)
         run: |
           python3 Tools/vscode-3012-sync/build_vsix.py 3012-vscode-sync.vsix
@@ -226,6 +234,14 @@ jobs:
         with:
           name: 3012-Unsigned-IPA
           path: 3012-Unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload 3012-JIT-IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: 3012-JIT-IPA
+          path: 3012-JIT.ipa
           if-no-files-found: error
           retention-days: 30
 
@@ -247,7 +263,7 @@ jobs:
           SHORT_SHA=$(git rev-parse --short HEAD)
           COMMIT_MSG=$(git log -1 --pretty=%s)
           IPA_SIZE=$(du -h 3012-Unsigned.ipa | cut -f1 | tr -d ' ')
-          shasum -a 256 3012-Unsigned.ipa 3012-vscode-sync.vsix > SHA256SUMS.txt
+          shasum -a 256 3012-Unsigned.ipa 3012-JIT.ipa 3012-vscode-sync.vsix > SHA256SUMS.txt
           SHA256_VAL=$(grep '3012-Unsigned.ipa' SHA256SUMS.txt | cut -d ' ' -f1)
 
           cat <<EOF > RELEASE_NOTES.md
@@ -266,13 +282,14 @@ jobs:
 
           ### Direct Download
           - **[Download 3012-Unsigned.ipa](https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}/3012-Unsigned.ipa)**
+          - **[Download 3012-JIT.ipa](https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}/3012-JIT.ipa)** *(JIT entitlements — TrollStore / JIT-capable installers)*
           - **[Download 3012-vscode-sync.vsix](https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}/3012-vscode-sync.vsix)** *(VS Code 2-Way E2EE Sync Extension)*
           EOF
 
           if gh release view "${TAG_NAME}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "${TAG_NAME}" 3012-Unsigned.ipa 3012-vscode-sync.vsix SHA256SUMS.txt --clobber --repo "${{ github.repository }}"
+            gh release upload "${TAG_NAME}" 3012-Unsigned.ipa 3012-JIT.ipa 3012-vscode-sync.vsix SHA256SUMS.txt --clobber --repo "${{ github.repository }}"
           else
-            gh release create "${TAG_NAME}" 3012-Unsigned.ipa 3012-vscode-sync.vsix SHA256SUMS.txt \
+            gh release create "${TAG_NAME}" 3012-Unsigned.ipa 3012-JIT.ipa 3012-vscode-sync.vsix SHA256SUMS.txt \
               --repo "${{ github.repository }}" \
               --title "3012 v${APP_VERSION} (Build #${{ github.run_number }})" \
               --notes-file RELEASE_NOTES.md \

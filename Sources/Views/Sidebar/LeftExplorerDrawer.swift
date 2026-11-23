@@ -1920,7 +1920,8 @@ private struct FileNodeRow: View {
     let onRestoreDeleted: (URL) -> Void
     let onDismissDeleted: (URL) -> Void
 
-    @State private var isExpanded: Bool = true
+    @State private var isExpanded: Bool = false
+    @State private var didSetInitialExpansion = false
 
     private var itemDiffStatus: WorkspaceFileDiffStatus {
         if node.isDirectory {
@@ -1939,10 +1940,12 @@ private struct FileNodeRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
             Button {
+                didSetInitialExpansion = true
                 if node.isDirectory {
                     withAnimation(.easeInOut(duration: 0.15)) {
                         isExpanded.toggle()
                     }
+                    if isExpanded && node.isLazy { workspace.loadLazyChildren(of: node) }
                 } else if node.isDeletedGhost {
                     onRestoreDeleted(node.url)
                 } else {
@@ -2021,6 +2024,9 @@ private struct FileNodeRow: View {
                 }
             }
 
+            if node.isDirectory, isExpanded, node.isLazy {
+                ProgressView().scaleEffect(0.6).padding(.leading, CGFloat(depth + 1) * 14 + 8)
+            }
             if node.isDirectory, isExpanded, let children = node.children {
                 ForEach(children) { child in
                     FileNodeRow(
@@ -2039,6 +2045,13 @@ private struct FileNodeRow: View {
                         onDismissDeleted: onDismissDeleted
                     )
                 }
+            }
+        }
+        .onAppear {
+            // Only the first level opens by itself: rendering the whole tree is what froze big projects.
+            if !didSetInitialExpansion {
+                didSetInitialExpansion = true
+                if node.isDirectory && depth == 0 && !node.isLazy { isExpanded = true }
             }
         }
     }

@@ -795,8 +795,11 @@ public struct FileNode: Identifiable, Hashable {
     public let isDeletedGhost: Bool
     public let language: CodeLanguage
     public var children: [FileNode]?
+    /// Folder whose content is not scanned yet (loaded when the user expands it).
+    public var isLazy: Bool
 
-    public init(url: URL, isDirectory: Bool, isDeletedGhost: Bool = false, children: [FileNode]? = nil) {
+    public init(url: URL, isDirectory: Bool, isDeletedGhost: Bool = false, children: [FileNode]? = nil, isLazy: Bool = false) {
+        self.isLazy = isLazy
         self.id = isDeletedGhost ? "deleted::\(url.path)" : url.path
         self.url = url
         self.name = url.lastPathComponent

@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 
 public struct LocalDaemonManagerSheet: View {
+    @ObservedObject private var jit = JITStatusService.shared
     @ObservedObject var daemonService: LocalDaemonService
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject var preferences: EditorPreferences
@@ -83,6 +84,17 @@ public struct LocalDaemonManagerSheet: View {
 
                     Toggle(
                         preferences.tr(
+                            "Giữ app sống bằng vị trí nền (chống iOS đóng khi treo)",
+                            "Keep app alive with background location (stops iOS killing it)"
+                        ),
+                        isOn: $daemonService.useLocationKeepAlive
+                    )
+                    if daemonService.useLocationKeepAlive && !daemonService.locationStatus.isEmpty {
+                        Text(daemonService.locationStatus).font(.system(size: 11.5)).foregroundColor(.secondary)
+                    }
+
+                    Toggle(
+                        preferences.tr(
                             "Tự động thử lại kết nối khi mạng gián đoạn",
                             "Auto-Retry Network Connections on Drop"
                         ),
@@ -104,6 +116,23 @@ public struct LocalDaemonManagerSheet: View {
                         "24/7 Keep-Alive prevents iOS from suspending running scripts and network sockets when you lock the screen or switch apps. Plug in power for overnight bot hosting."
                     ))
                 }
+
+                Section {
+                    HStack {
+                        Image(systemName: jit.isEnabled ? "bolt.fill" : "bolt.slash")
+                            .foregroundColor(jit.isEnabled ? .green : .orange)
+                        Text(jit.detail.isEmpty ? "…" : jit.detail).font(.system(size: 12.5))
+                    }
+                    Button(preferences.tr("Kiểm tra lại JIT", "Re-check JIT")) { jit.refresh() }
+                } header: {
+                    Text("JIT")
+                } footer: {
+                    Text(preferences.tr(
+                        "JIT giúp JavaScriptCore (extension, bot JS) nhanh hơn. Trình giả lập x86 của Alpine (iSH) không có JIT nên tốc độ terminal không đổi.",
+                        "JIT speeds up JavaScriptCore (extensions, JS bots). The Alpine x86 emulator (iSH) has no JIT backend, so terminal speed is unchanged."
+                    ))
+                }
+                .onAppear { jit.refresh() }
 
                 // MARK: - 3. 1-Tap Telegram Bot & Active Script Runner
                 Section {

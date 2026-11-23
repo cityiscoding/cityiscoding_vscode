@@ -407,7 +407,7 @@ public struct BottomConsolePreviewPanel: View {
             Group {
                 switch selectedTab {
                 case .terminal:
-                    TerminalTabsHost(preferences: preferences, workspaceRoot: workspace.rootURL, onOpenSSH: { onOpenSSHQuickSheet() }) {
+                    TerminalTabsHost(preferences: preferences, workspaceRoot: workspace.rootURL, sshConnected: sshService.isConnected, onOpenSSH: { onOpenSSHQuickSheet() }) {
                         SwiftTermTerminalContainer(
                             sshService: sshService,
                             runner: runner,

@@ -243,61 +243,68 @@ struct AlpineTerminalHost: UIViewRepresentable {
     }
 }
 
-/// Terminal tab strip (Workstation + Alpine tabs) shown inside the bottom panel's Terminal tab.
-struct TerminalTabsHost<Legacy: View>: View {
+/// Terminal tab strip. Alpine Linux is the default (and only local) terminal; an SSH tab appears while a VPS is connected.
+struct TerminalTabsHost<SSHView: View>: View {
     @ObservedObject var manager = AlpineTerminalManager.shared
     @ObservedObject var alpine = AlpineRuntimeService.shared
     @ObservedObject var preferences: EditorPreferences
     let workspaceRoot: URL
+    let sshConnected: Bool
     let onOpenSSH: () -> Void
-    let legacy: Legacy
+    let sshView: SSHView
+    @State private var showStorageSheet = false
 
-    init(preferences: EditorPreferences, workspaceRoot: URL, onOpenSSH: @escaping () -> Void = {}, @ViewBuilder legacy: () -> Legacy) {
+    init(preferences: EditorPreferences, workspaceRoot: URL, sshConnected: Bool, onOpenSSH: @escaping () -> Void = {}, @ViewBuilder sshView: () -> SSHView) {
         self.preferences = preferences
         self.workspaceRoot = workspaceRoot
+        self.sshConnected = sshConnected
         self.onOpenSSH = onOpenSSH
-        self.legacy = legacy()
+        self.sshView = sshView()
     }
+
+    private var showingSSH: Bool { sshConnected && manager.selectedID == nil }
 
     var body: some View {
         let palette = preferences.activePalette
         VStack(spacing: 0) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    chip(title: "Workstation", icon: "terminal", selected: manager.selectedID == nil, palette: palette) {
-                        manager.selectedID = nil
+                    if sshConnected {
+                        chip(title: "SSH", icon: "network", selected: showingSSH, palette: palette) {
+                            manager.selectedID = nil
+                        }
                     }
                     ForEach(manager.sessions) { session in
                         AlpineTabChip(session: session, selected: manager.selectedID == session.id, palette: palette,
                                       onSelect: { manager.selectedID = session.id },
-                                      onClose: { manager.close(session) })
+                                      onClose: { closeSession(session) })
                     }
                     Menu {
-                        Section(preferences.tr("Terminal mới", "New terminal")) {
+                        Section(preferences.tr("Terminal Alpine mới", "New Alpine terminal")) {
                             Button {
                                 manager.newSession(cwd: alpine.guestPath(for: workspaceRoot))
                             } label: {
-                                Label(preferences.tr("Alpine Linux — thư mục dự án", "Alpine Linux — project folder"), systemImage: "shippingbox")
+                                Label(preferences.tr("Thư mục dự án", "Project folder"), systemImage: "shippingbox")
                             }
                             .disabled(!alpine.isAvailable)
                             Button {
                                 manager.newSession(cwd: "/documents")
                             } label: {
-                                Label(preferences.tr("Alpine Linux — Documents", "Alpine Linux — Documents"), systemImage: "folder")
+                                Label("Documents", systemImage: "folder")
                             }
                             .disabled(!alpine.isAvailable)
                             Button {
                                 manager.newSession(cwd: "/")
                             } label: {
-                                Label(preferences.tr("Alpine Linux — thư mục gốc /", "Alpine Linux — root /"), systemImage: "externaldrive")
+                                Label(preferences.tr("Thư mục gốc /", "Root /"), systemImage: "externaldrive")
                             }
                             .disabled(!alpine.isAvailable)
                         }
                         Section(preferences.tr("Khác", "Other")) {
                             Button {
-                                manager.selectedID = nil
+                                showStorageSheet = true
                             } label: {
-                                Label(preferences.tr("Workstation (trình thông dịch cũ)", "Workstation (legacy shell)"), systemImage: "terminal")
+                                Label(preferences.tr("Nơi lưu dữ liệu Alpine…", "Alpine data location…"), systemImage: "externaldrive.badge.icloud")
                             }
                             Button {
                                 onOpenSSH()
@@ -336,15 +343,55 @@ struct TerminalTabsHost<Legacy: View>: View {
             .background(Color(hex: palette.headerBackground))
             Divider().overlay(Color.white.opacity(0.08))
             ZStack {
-                legacy
-                    .opacity(manager.selectedID == nil ? 1 : 0)
-                    .allowsHitTesting(manager.selectedID == nil)
+                if sshConnected {
+                    sshView
+                        .opacity(showingSSH ? 1 : 0)
+                        .allowsHitTesting(showingSSH)
+                }
                 if let session = manager.sessions.first(where: { $0.id == manager.selectedID }) {
                     AlpineTerminalHost(session: session, preferences: preferences)
                         .id(session.id)
+                } else if !showingSSH {
+                    placeholder(palette: palette)
                 }
             }
         }
+        .onAppear { ensureDefaultSession() }
+        .onChange(of: sshConnected) { connected in
+            if connected { manager.selectedID = nil } else { ensureDefaultSession() }
+        }
+        .onChange(of: alpine.isAvailable) { _ in ensureDefaultSession() }
+        .sheet(isPresented: $showStorageSheet) {
+            AlpineStorageSheet(preferences: preferences)
+        }
+    }
+
+    /// Alpine is the default terminal: open one as soon as the panel is shown.
+    private func ensureDefaultSession() {
+        guard !sshConnected || manager.sessions.isEmpty else { return }
+        if manager.sessions.isEmpty {
+            if alpine.isAvailable { manager.newSession(cwd: alpine.guestPath(for: workspaceRoot)) }
+        } else if manager.selectedID == nil || !manager.sessions.contains(where: { $0.id == manager.selectedID }) {
+            if !sshConnected { manager.selectedID = manager.sessions.last?.id }
+        }
+    }
+
+    private func closeSession(_ session: AlpineTerminalSession) {
+        manager.close(session)
+        if manager.sessions.isEmpty { ensureDefaultSession() }
+    }
+
+    @ViewBuilder
+    private func placeholder(palette: IDEColorPalette) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: "terminal").font(.system(size: 30)).foregroundColor(Color(hex: palette.gutterForeground))
+            Text(alpine.isAvailable
+                 ? preferences.tr("Bấm + để mở terminal Alpine", "Tap + to open an Alpine terminal")
+                 : preferences.tr("Bản build này không kèm Alpine Linux", "This build does not include Alpine Linux"))
+                .font(.system(size: 13))
+                .foregroundColor(Color(hex: palette.gutterForeground))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func chip(title: String, icon: String, selected: Bool, palette: IDEColorPalette, action: @escaping () -> Void) -> some View {

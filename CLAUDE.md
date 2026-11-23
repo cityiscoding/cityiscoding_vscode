@@ -37,3 +37,12 @@ All app code is in `Sources/` (single target, ~28k lines), organized as `App/` (
 
 - `BuildServer/` — `server/build_server.py` is a **stdlib-only Python 3.10+** server (default port 8787, `/v1/health`, `/v1/builds`): queues zipped Theos projects and builds them in throwaway network-less Docker containers (`image/Dockerfile`), and hosts the zero-knowledge AES-256-GCM WebSocket relay `/v1/sync` plus `/sync.mjs`. Deployed on Ubuntu via `install.sh` (systemd unit, env in `config/3012-build.env.example`). CI (`build-server.yml`) runs a Docker end-to-end test: builds the image, starts the server, submits `samples/HelloTweak`.
 - `Tools/vscode-3012-sync/` — VS Code extension (`extension.js`, packaged by `build_vsix.py`) that is the PC end of the PCSync relay. Protocol changes must stay compatible between `PCSyncService.swift`, `extension.js` and `build_server.py`.
+
+## Alpine as the default terminal, storage, perf, keep-alive, JIT
+
+- `TerminalTabsHost` (AlpineTerminalView.swift) is Alpine-only: it auto-opens a session; the legacy Workstation tab is gone from the UI; an SSH tab shows only while connected.
+- `AlpineStorage` decides where the rootfs lives (app container / `Documents/Alpine` / a security-scoped folder picked in Files, shareable across re-signed copies). Non-default locations use the shared layout: `<folder>/data`, `meta.db`, and `<folder>/workspace` = Alpine `/workspace` = the projects folder (`WorkspaceManager.documentsDirectory`). Storage can only change before the kernel boots (`canChangeStorage`).
+- `AlpineRuntimeService.environmentSummary` (apk/pip/npm listing) is injected into the agent prompt (`terminalPromptSection`).
+- Project switching loads off the main thread (`loadCurrentWorkspaceAsync`); the tree is bounded (`eagerTreeLevels`, lazy `node_modules`/build dirs loaded on expand via `loadLazyChildren`), baseline/status scans are capped (`diskTextSnapshot`) and run in the background.
+- Keep-alive: silent audio + optional background location (`LocationKeepAlive`, `UIBackgroundModes: location`), also active while Alpine processes run.
+- JIT: `JITStatusService` only detects (CS_DEBUGGED / MAP_JIT probe). CI also emits `3012-JIT.ipa` (same build re-signed with `Tools/entitlements/3012-jit.entitlements`). iSH has no JIT backend, so the emulator speed is unchanged.

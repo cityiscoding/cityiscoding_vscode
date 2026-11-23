@@ -3,6 +3,8 @@ import UIKit
 import AVFoundation
 import Network
 import JavaScriptCore
+import CoreLocation
+import Combine
 
 public struct LocalDaemonJob: Identifiable, Equatable {
     public let id: UUID
@@ -66,6 +68,18 @@ public final class LocalDaemonService: ObservableObject {
             UIApplication.shared.isIdleTimerDisabled = preventScreenSleep
         }
     }
+
+    /// Background location keeps the process eligible to run while suspended (iOS does not kill apps that use location).
+    @Published public var useLocationKeepAlive: Bool {
+        didSet {
+            UserDefaults.standard.set(useLocationKeepAlive, forKey: "3012.keepAliveLocation")
+            if useLocationKeepAlive { locationKeeper.requestAuthorization() }
+            syncKeepAliveState()
+        }
+    }
+    @Published public private(set) var locationStatus: String = ""
+    private let locationKeeper = LocationKeepAlive()
+    private var alpineWatcher: AnyCancellable?
 
     @Published public private(set) var isKeepAliveActive: Bool = false
     @Published public private(set) var keepAliveStartedAt: Date? = nil
@@ -157,6 +171,11 @@ public final class LocalDaemonService: ObservableObject {
         self.keepTerminalAliveInBackground = savedKeep
         self.autoRestartOnError = savedRestart
         self.preventScreenSleep = savedSleep
+        self.useLocationKeepAlive = UserDefaults.standard.bool(forKey: "3012.keepAliveLocation")
+        locationKeeper.onStatus = { [weak self] text in self?.locationStatus = text }
+        alpineWatcher = AlpineRuntimeService.shared.$activeProcessCount
+            .removeDuplicates()
+            .sink { [weak self] _ in Task { @MainActor in self?.syncKeepAliveState() } }
         UIApplication.shared.isIdleTimerDisabled = savedSleep
 
         startDeviceMonitors()
@@ -171,12 +190,14 @@ public final class LocalDaemonService: ObservableObject {
 
     // MARK: - 24/7 Screen-Off Background Keep-Alive (Lazy audio session only when bots/jobs are active)
     public func syncKeepAliveState() {
-        let shouldStayAlive = runningJobsCount > 0 && keepTerminalAliveInBackground
+        let busy = runningJobsCount > 0 || AlpineRuntimeService.shared.activeProcessCount > 0
+        let shouldStayAlive = busy && keepTerminalAliveInBackground
         if shouldStayAlive {
             startSilentAudioLoopIfNeeded()
         } else {
             stopSilentAudioLoop()
         }
+        if busy && useLocationKeepAlive { locationKeeper.start() } else { locationKeeper.stop() }
         statusSnapshot.updateMetrics(
             battery: batteryPercentage,
             charging: isCharging,
@@ -265,7 +286,7 @@ public final class LocalDaemonService: ObservableObject {
         observerBag.add(nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.runningJobsCount > 0 && self.keepTerminalAliveInBackground {
+                if (self.runningJobsCount > 0 || AlpineRuntimeService.shared.activeProcessCount > 0) && self.keepTerminalAliveInBackground {
                     self.beginTransientBackgroundAssertion()
                     self.startSilentAudioLoopIfNeeded()
                 }
@@ -1144,4 +1165,57 @@ private final class DeviceStatusSnapshotBox: @unchecked Sendable {
             "platform": "iOS-Local-3012"
         ]
     }
+}
+
+
+/// Low-power background location session used purely to keep the app running (positions are discarded).
+final class LocationKeepAlive: NSObject, CLLocationManagerDelegate {
+    private let manager = CLLocationManager()
+    var onStatus: ((String) -> Void)?
+    private var wantsRunning = false
+
+    override init() {
+        super.init()
+        manager.delegate = self
+        manager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
+        manager.distanceFilter = 3000
+        manager.pausesLocationUpdatesAutomatically = false
+        manager.activityType = .other
+    }
+
+    func requestAuthorization() {
+        manager.requestAlwaysAuthorization()
+    }
+
+    func start() {
+        wantsRunning = true
+        guard CLLocationManager.locationServicesEnabled() else { onStatus?("Dịch vụ vị trí đang tắt"); return }
+        if manager.authorizationStatus == .notDetermined { manager.requestAlwaysAuthorization() }
+        manager.allowsBackgroundLocationUpdates = true
+        manager.showsBackgroundLocationIndicator = true
+        manager.startUpdatingLocation()
+        report()
+    }
+
+    func stop() {
+        wantsRunning = false
+        manager.stopUpdatingLocation()
+        manager.allowsBackgroundLocationUpdates = false
+    }
+
+    private func report() {
+        switch manager.authorizationStatus {
+        case .authorizedAlways: onStatus?("Vị trí: Luôn cho phép — đang giữ app sống")
+        case .authorizedWhenInUse: onStatus?("Vị trí: chỉ khi dùng app — hãy chọn “Luôn cho phép” trong Cài đặt")
+        case .denied, .restricted: onStatus?("Vị trí bị từ chối — bật trong Cài đặt › 3012 › Vị trí")
+        default: onStatus?("Chưa cấp quyền vị trí")
+        }
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        report()
+        if wantsRunning { start() }
+    }
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {}
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {}
 }

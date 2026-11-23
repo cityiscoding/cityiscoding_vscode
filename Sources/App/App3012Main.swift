@@ -482,6 +482,9 @@ public struct MainIDEWorkspaceView: View {
                 workspace.reloadOpenTabsFromDisk()
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .alpineStorageRelocated)) { note in
+            if let old = note.userInfo?["oldProjects"] as? URL { workspace.relocateAfterStorageChange(oldProjects: old) }
+        }
         .sheet(isPresented: $showCommandPalette) {
             CommandPaletteSheet(
                 workspace: workspace,
