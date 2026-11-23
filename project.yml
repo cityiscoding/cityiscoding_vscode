@@ -1,0 +1,232 @@
+name: App3012
+options:
+  bundleIdPrefix: com.dev
+  deploymentTarget:
+    iOS: "15.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+
+packages:
+  Runestone:
+    url: https://github.com/simonbs/Runestone
+    revision: 00426ba7f8681a90c1ea0b5c03a0e0bec8cba883
+  TreeSitterLanguages:
+    url: https://github.com/simonbs/TreeSitterLanguages
+    revision: 4442182303a00bf2764b10ead923a1066a0946f6
+  SwiftTerm:
+    url: https://github.com/migueldeicaza/SwiftTerm
+    minVersion: 1.11.2
+    maxVersion: 1.13.99
+  Citadel:
+    path: VendorPackages/Citadel
+  SwiftNIO:
+    url: https://github.com/apple/swift-nio.git
+    from: 2.81.0
+  SwiftNIOSSH:
+    url: https://github.com/Wellz26/swift-nio-ssh.git
+    minVersion: 0.3.4
+    maxVersion: 0.3.99
+  SwiftCrypto:
+    url: https://github.com/apple/swift-crypto.git
+    from: 3.12.3
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation
+    from: 0.9.20
+
+targets:
+  App3012:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_NAME: "3012"
+        PRODUCT_MODULE_NAME: App3012
+        PRODUCT_BUNDLE_IDENTIFIER: com.dev.app3012
+        MARKETING_VERSION: "5.5.0"
+        CURRENT_PROJECT_VERSION: "28"
+        SWIFT_VERSION: "5.10"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: YES
+        INFOPLIST_KEY_CFBundleDisplayName: "3012"
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_IDENTITY: ""
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGNING_ALLOWED: NO
+    info:
+      path: Config/Info.plist
+      properties:
+        CFBundleName: "3012"
+        CFBundleDisplayName: "3012"
+        CFBundleIconName: AppIcon
+        CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundlePackageType: APPL
+        CFBundleExecutable: $(EXECUTABLE_NAME)
+        LSRequiresIPhoneOS: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UILaunchScreen: {}
+        UIRequiresFullScreen: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSLocalNetworkUsageDescription: "3012 kết nối tới PC VS Code Sync, máy chủ AI offline (Ollama, LM Studio), VPS và Live Server trong mạng Wi-Fi của bạn."
+        NSPhotoLibraryUsageDescription: "3012 cho phép đính kèm ảnh chụp màn hình giao diện hoặc log lỗi vào AI Coding Agent để phân tích trực quan."
+        NSCameraUsageDescription: "3012 cho phép chụp ảnh sơ đồ hoặc màn hình lỗi để gửi trực tiếp cho AI Coding Agent."
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UISupportsDocumentBrowser: false
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: "ZIP Archive & Project Package"
+            CFBundleTypeRole: Editor
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.zip-archive
+              - com.pkware.zip-archive
+              - public.archive
+          - CFBundleTypeName: "Source Code & Text Files"
+            CFBundleTypeRole: Editor
+            LSHandlerRank: Alternate
+            LSItemContentTypes:
+              - public.source-code
+              - public.plain-text
+              - public.script
+              - public.json
+              - public.xml
+              - public.data
+              - public.folder
+        CFBundleURLTypes:
+          - CFBundleTypeRole: Editor
+            CFBundleURLName: com.dev.app3012.pcsync
+            CFBundleURLSchemes:
+              - 3012sync
+        UIBackgroundModes:
+          - audio
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
+    dependencies:
+      - package: Runestone
+        product: Runestone
+      - package: TreeSitterLanguages
+        product: TreeSitterAstroRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterBashRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterBicepRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterCMakeRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterCPPRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterCRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterCSharpRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterCSSRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterDartRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterDiffRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterElixirRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterElmRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterFishRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterGoRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterHCLRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterHTMLRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterHaskellRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterJSON5Runestone
+      - package: TreeSitterLanguages
+        product: TreeSitterJSONRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterJavaRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterJavaScriptRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterJuliaRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterLaTeXRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterLuaRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterMarkdownInlineRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterMarkdownRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterNixRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterOCamlRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterObjectiveCRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterPHPRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterPascalRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterPerlRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterProtoRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterPythonRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterRRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterRegexRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterRubyRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterRustRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterSCSSRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterSQLRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterScalaRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterSvelteRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterSwiftRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterTOMLRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterTSXRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterTypeScriptRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterXMLRunestone
+      - package: TreeSitterLanguages
+        product: TreeSitterYAMLRunestone
+      - package: SwiftTerm
+        product: SwiftTerm
+      - package: Citadel
+        product: Citadel
+      - package: SwiftNIO
+        product: NIOCore
+      - package: SwiftNIO
+        product: NIO
+      - package: SwiftNIOSSH
+        product: NIOSSH
+      - package: SwiftCrypto
+        product: Crypto
+      - package: ZIPFoundation
+        product: ZIPFoundation

@@ -1,0 +1,27 @@
+# Xcode & macOS
+build/
+DerivedData/
+*.xcodeproj/project.xcworkspace/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+*.ipa
+*.vsix
+*.dSYM.zip
+*.dSYM
+.DS_Store
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Packages/
+VendorPackages/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Internal Planning & AI Docs (Local Only)
+/task_plan.md
+/BLUEPRINT.md
+/AGENTS.md

@@ -1,0 +1,2127 @@
+import CryptoKit
+import Foundation
+import SwiftUI
+
+public enum WorkspaceMutationEvent: Equatable {
+    case upsertFile(relativePath: String, content: String)
+    case deleteItem(relativePath: String, isDirectory: Bool)
+    case renameItem(oldRelativePath: String, newRelativePath: String, isDirectory: Bool)
+    case createDirectory(relativePath: String)
+}
+
+public enum ProjectStarterKind: String, CaseIterable, Identifiable {
+    case modernWebLanding
+    case cppCompetitive
+    case pythonAutomation
+    case markdownDocs
+
+    public var id: String { rawValue }
+
+    public var folderPrefix: String {
+        switch self {
+        case .modernWebLanding: return "WebStarter"
+        case .cppCompetitive: return "CPPSolution"
+        case .pythonAutomation: return "PyBotScript"
+        case .markdownDocs: return "DocsMermaid"
+        }
+    }
+}
+
+public struct ClosedTabRecord: Equatable {
+    public let fileURL: URL
+    public let content: String
+    public let languageOverride: CodeLanguage?
+    public let isPinned: Bool
+    public let selectedRangeLocation: Int
+
+    public init(
+        fileURL: URL,
+        content: String,
+        languageOverride: CodeLanguage? = nil,
+        isPinned: Bool = false,
+        selectedRangeLocation: Int = 0
+    ) {
+        self.fileURL = fileURL
+        self.content = content
+        self.languageOverride = languageOverride
+        self.isPinned = isPinned
+        self.selectedRangeLocation = selectedRangeLocation
+    }
+}
+
+@MainActor
+public final class WorkspaceManager: ObservableObject {
+    @Published public private(set) var rootURL: URL
+    @Published public private(set) var workspaceDisplayName: String = "Workspace"
+    @Published public private(set) var availableWorkspaces: [URL] = []
+    @Published public var statusBannerMessage: String? = nil
+    @Published public var lastFolderOpenError: String? = nil
+    @Published public var lastFolderOpenSucceeded: Bool = false
+    @Published public private(set) var fileTree: [FileNode] = []
+    @Published public var openTabs: [OpenTab] = []
+    @Published public var activeTabID: URL?
+    @Published public private(set) var recentlyClosedTabs: [ClosedTabRecord] = []
+    @Published public var searchQuery: String = ""
+    @Published public var searchResults: [(url: URL, line: Int, preview: String)] = []
+    @Published public private(set) var fileStatuses: [String: WorkspaceFileDiffStatus] = [:]
+
+    public var canReopenClosedTab: Bool { !recentlyClosedTabs.isEmpty }
+
+    private var baselineSnapshots: [String: String] = [:]
+    private var deletedGhostContents: [String: String] = [:]
+    private var externalMirroredFolderURL: URL? = nil
+    private var externalMirrorHasSecurityScope: Bool = false
+    private var directScopedRootURL: URL? = nil
+    private var directRootHasSecurityScope: Bool = false
+    private var externalSingleFileURLs: [String: (url: URL, hasScope: Bool)] = [:]
+
+    private func releaseExternalSingleFileScopes() {
+        for entry in externalSingleFileURLs.values where entry.hasScope {
+            entry.url.stopAccessingSecurityScopedResource()
+        }
+        externalSingleFileURLs.removeAll()
+    }
+
+    private func releaseActiveFolderSecurityScopes() {
+        if let prevMirror = externalMirroredFolderURL, externalMirrorHasSecurityScope {
+            prevMirror.stopAccessingSecurityScopedResource()
+        }
+        externalMirroredFolderURL = nil
+        externalMirrorHasSecurityScope = false
+
+        if let prevDirect = directScopedRootURL, directRootHasSecurityScope {
+            prevDirect.stopAccessingSecurityScopedResource()
+        }
+        directScopedRootURL = nil
+        directRootHasSecurityScope = false
+    }
+
+    public var onFileSavedOrChanged: (() -> Void)?
+    public var onAnyTabSavedWithURL: ((URL, String) -> Void)?
+    public var onWorkspaceMutation: ((WorkspaceMutationEvent) -> Void)?
+    public var suppressOutboundSyncEvents: Bool = false
+
+    public var documentsDirectory: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    public var activeTab: OpenTab? {
+        guard let activeTabID else { return nil }
+        return openTabs.first(where: { $0.id == activeTabID })
+    }
+
+    public var totalDecoratedFilesCount: Int {
+        fileStatuses.values.filter { $0 != .unchanged }.count
+    }
+
+    public init() {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let defaultWorkspace = docs.appendingPathComponent("Workspace", isDirectory: true)
+        self.rootURL = defaultWorkspace
+        self.workspaceDisplayName = defaultWorkspace.lastPathComponent
+        bootstrapDefaultWorkspaceIfNeeded(at: defaultWorkspace)
+        loadOrInitializeBaseline(at: defaultWorkspace)
+        reloadTree()
+        refreshAvailableWorkspaces()
+        openPreferredEntryFile()
+    }
+
+    public func refreshAvailableWorkspaces() {
+        let fm = FileManager.default
+        let docs = documentsDirectory
+        let defaultWorkspace = docs.appendingPathComponent("Workspace", isDirectory: true)
+        if !fm.fileExists(atPath: defaultWorkspace.path) {
+            try? fm.createDirectory(at: defaultWorkspace, withIntermediateDirectories: true)
+        }
+        let items = (try? fm.contentsOfDirectory(
+            at: docs,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+
+        var folders: [URL] = []
+        for url in items {
+            let name = url.lastPathComponent
+            if name == "_ExternalFolders" || name == "Inbox" || name == "_RemoteVPS" { continue }
+            let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isDir {
+                folders.append(url)
+            }
+        }
+        folders.sort { a, b in
+            if a.lastPathComponent == "Workspace" { return true }
+            if b.lastPathComponent == "Workspace" { return false }
+            return a.lastPathComponent.localizedCaseInsensitiveCompare(b.lastPathComponent) == .orderedAscending
+        }
+        availableWorkspaces = folders
+    }
+
+    public func createNewProjectWorkspace(named rawName: String) {
+        let clean = rawName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: "\\", with: "-")
+        let forbidden: Set<String> = ["", ".", "..", "_ExternalFolders", "Inbox", "_RemoteVPS"]
+        let folderName = forbidden.contains(clean) ? "Project_\(Int(Date().timeIntervalSince1970) % 10000)" : clean
+        let target = documentsDirectory.appendingPathComponent(folderName, isDirectory: true)
+        try? FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        let readme = target.appendingPathComponent("README.md")
+        if !FileManager.default.fileExists(atPath: readme.path) {
+            try? "# \(folderName)\n\nCreated in 3012 Mobile IDE.\n".write(to: readme, atomically: true, encoding: .utf8)
+        }
+        switchWorkspaceFolder(to: target)
+    }
+
+    private func openPreferredEntryFile() {
+        let flat = flattenFiles(in: fileTree)
+        let preferredNames = ["index.html", "main.cpp", "main.c", "main.py", "app.py", "index.js", "main.js", "Tweak.xm", "Tweak.x", "Main.swift", "Package.swift", "README.md"]
+        for name in preferredNames {
+            if let match = flat.first(where: { $0.lastPathComponent.caseInsensitiveCompare(name) == .orderedSame }) {
+                openFile(at: match)
+                return
+            }
+        }
+        let nonArchiveFiles = flat.filter { !isArchiveOrBinaryExtension($0.pathExtension.lowercased()) }
+        if let first = nonArchiveFiles.first ?? flat.first {
+            openFile(at: first)
+        }
+    }
+
+    private func isArchiveOrBinaryExtension(_ ext: String) -> Bool {
+        [
+            "zip", "rar", "7z", "tar", "gz", "deb", "ipa", "dylib", "o", "a", "so",
+            "png", "jpg", "jpeg", "gif", "webp", "ico", "pdf", "woff", "woff2", "ttf", "otf",
+            "mp3", "mp4", "mov", "sqlite", "db",
+            "p12", "pfx", "cer", "crt", "der", "p8", "key", "mobileprovision", "provisionprofile",
+            "keystore", "jks", "exe", "dll", "wasm", "bin", "class", "pyc", "dmg", "pkg"
+        ].contains(ext)
+    }
+
+    private func persistTabContentIfTextFile(_ tab: OpenTab, emitSync: Bool = true) {
+        let ext = tab.fileURL.pathExtension.lowercased()
+        guard !isArchiveOrBinaryExtension(ext) else { return }
+        try? tab.content.write(to: tab.fileURL, atomically: true, encoding: .utf8)
+        syncFileChangeBackToExternalMirror(localFileURL: tab.fileURL, content: tab.content)
+        if emitSync && !suppressOutboundSyncEvents,
+           let rel = relativePathIfInsideRoot(tab.fileURL) {
+            onWorkspaceMutation?(.upsertFile(relativePath: rel, content: tab.content))
+        }
+    }
+
+    private func bootstrapDefaultWorkspaceIfNeeded(at root: URL) {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: root.path) {
+            try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        }
+        let existing = (try? fm.contentsOfDirectory(atPath: root.path)) ?? []
+        guard existing.isEmpty else { return }
+
+        let html = """
+        <!DOCTYPE html>
+        <html lang="vi">
+        <head>
+          <meta charset="UTF-8" />
+          <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+          <title>3012 Live Server</title>
+          <link rel="stylesheet" href="style.css" />
+        </head>
+        <body>
+          <div class="container">
+            <span class="badge">LIVE SERVER :5500</span>
+            <h1>3012 Mobile IDE</h1>
+            <p>Sửa code trong <b>3012</b> và mở <code>localhost:5500</code> trên <b>Safari</b> để xem tự động Hot-Reload!</p>
+            <button id="counterBtn">Bấm thử: 0</button>
+          </div>
+          <script src="app.js"></script>
+        </body>
+        </html>
+        """
+
+        let css = """
+        * { box-sizing: border-box; }
+        body {
+          margin: 0;
+          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+          background: radial-gradient(circle at top, #1e293b, #0f172a);
+          color: #f8fafc;
+          min-height: 100vh;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          padding: 20px;
+        }
+        .container {
+          background: rgba(30, 41, 59, 0.85);
+          border: 1px solid rgba(148, 163, 184, 0.25);
+          border-radius: 20px;
+          padding: 28px;
+          max-width: 440px;
+          text-align: center;
+          box-shadow: 0 20px 50px rgba(0, 0, 0, 0.4);
+        }
+        .badge {
+          background: #3b82f6;
+          color: white;
+          font-size: 11px;
+          font-weight: 700;
+          padding: 4px 10px;
+          border-radius: 999px;
+          letter-spacing: 0.08em;
+        }
+        button {
+          margin-top: 16px;
+          background: #10b981;
+          color: #052e16;
+          border: none;
+          padding: 12px 22px;
+          border-radius: 12px;
+          font-size: 15px;
+          font-weight: 700;
+          cursor: pointer;
+        }
+        """
+
+        let js = """
+        let count = 0;
+        const btn = document.getElementById("counterBtn");
+        if (btn) {
+          btn.addEventListener("click", () => {
+            count++;
+            btn.textContent = `Bấm thử: ${count}`;
+            console.log("Counter updated:", count);
+          });
+        }
+        """
+
+        let cpp = """
+        #include <iostream>
+        #include <vector>
+        #include <algorithm>
+
+        int main() {
+            std::vector<int> nums = {42, 7, 19, 88, 3};
+            std::sort(nums.begin(), nums.end());
+            std::cout << "3012 Zero-Config C++20 Sorted: ";
+            for (int n : nums) std::cout << n << " ";
+            std::cout << "\\n";
+            return 0;
+        }
+        """
+
+        let py = """
+        def fib(n: int):
+            a, b = 0, 1
+            res = []
+            for _ in range(n):
+                res.append(a)
+                a, b = b, a + b
+            return res
+
+        print("3012 Zero-Config Python:", fib(10))
+        """
+
+        let swiftSample = CodeLanguage.swift.starterTemplate
+        let readmeSample = """
+        # 3012 Mobile IDE Workspace
+
+        Chào mừng bạn đến với **3012** — AI-Native Mobile IDE trên iOS.
+
+        ## Kiến trúc thực thi nhanh
+        ```mermaid
+        flowchart LR
+            Editor["3012 Code Editor"] --> Live["Live Server :5500"]
+            Editor --> Runner["Zero-Config Runner / SSH VPS"]
+            Editor --> Agent["Coding Agent + Diff Review"]
+        ```
+
+        - Bấm biểu tượng **Preview** trên thanh công cụ khi mở file `.md` để xem trực tiếp tài liệu và sơ đồ Mermaid.
+        """
+
+        try? html.write(to: root.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
+        try? css.write(to: root.appendingPathComponent("style.css"), atomically: true, encoding: .utf8)
+        try? js.write(to: root.appendingPathComponent("app.js"), atomically: true, encoding: .utf8)
+        try? cpp.write(to: root.appendingPathComponent("main.cpp"), atomically: true, encoding: .utf8)
+        try? py.write(to: root.appendingPathComponent("script.py"), atomically: true, encoding: .utf8)
+        try? swiftSample.write(to: root.appendingPathComponent("Main.swift"), atomically: true, encoding: .utf8)
+        try? readmeSample.write(to: root.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+    }
+
+    public func reloadTree() {
+        fileTree = buildNodes(at: rootURL)
+        recomputeAllFileStatuses()
+    }
+
+    private func buildNodes(at directory: URL) -> [FileNode] {
+        let fm = FileManager.default
+        let items = (try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        )) ?? []
+
+        let ignoredNames: Set<String> = [
+            ".git", ".DS_Store", "__MACOSX", ".3012meta", ".ExternalMirror",
+            ".3012baseline.json", ".3012deleted.json"
+        ]
+
+        var dirs: [FileNode] = []
+        var files: [FileNode] = []
+        var existingNamesLower = Set<String>()
+
+        for url in items {
+            let name = url.lastPathComponent
+            if ignoredNames.contains(name) { continue }
+            existingNamesLower.insert(name.lowercased())
+            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            let isDir = vals?.isDirectory ?? false
+            let isSym = vals?.isSymbolicLink ?? false
+            if isDir && !isSym {
+                let children = buildNodes(at: url)
+                dirs.append(FileNode(url: url, isDirectory: true, children: children))
+            } else if !isDir {
+                files.append(FileNode(url: url, isDirectory: false, isDeletedGhost: false, children: nil))
+            }
+        }
+
+        // Inject recently deleted / baseline-deleted files belonging to this exact folder so they show in Red ("D")
+        let dirCanonicalPath = canonicalPath(directory)
+        let allDeletedRelPaths = Set(deletedGhostContents.keys).union(
+            baselineSnapshots.keys.filter { rel in
+                !fm.fileExists(atPath: rootURL.appendingPathComponent(rel).path)
+            }
+        )
+        for rel in allDeletedRelPaths {
+            let deletedURL = rootURL.appendingPathComponent(rel)
+            let parentPath = canonicalPath(deletedURL.deletingLastPathComponent())
+            if parentPath == dirCanonicalPath && !existingNamesLower.contains(deletedURL.lastPathComponent.lowercased()) {
+                files.append(FileNode(url: deletedURL, isDirectory: false, isDeletedGhost: true, children: nil))
+            }
+        }
+
+        dirs.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        files.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        return dirs + files
+    }
+
+    public func flattenFiles(in nodes: [FileNode]) -> [URL] {
+        var result: [URL] = []
+        for node in nodes {
+            if node.isDeletedGhost { continue }
+            if node.isDirectory, let children = node.children {
+                result.append(contentsOf: flattenFiles(in: children))
+            } else {
+                result.append(node.url)
+            }
+        }
+        return result
+    }
+
+    nonisolated public static func canonicalPath(_ url: URL) -> String {
+        var path = url.resolvingSymlinksInPath().standardizedFileURL.path
+        if path.hasPrefix("/private/var/") || path.hasPrefix("/private/tmp/") {
+            path = String(path.dropFirst("/private".count))
+        }
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        return path
+    }
+
+    private func canonicalPath(_ url: URL) -> String {
+        Self.canonicalPath(url)
+    }
+
+    public func relativePathIfInsideRoot(_ url: URL) -> String? {
+        let rootCanonical = canonicalPath(rootURL)
+        let targetCanonical = canonicalPath(url)
+        let rootPrefix = rootCanonical.hasSuffix("/") ? rootCanonical : (rootCanonical + "/")
+        if targetCanonical.hasPrefix(rootPrefix) {
+            let rel = String(targetCanonical.dropFirst(rootPrefix.count))
+            return rel.isEmpty ? nil : rel
+        }
+        return nil
+    }
+
+    public func relativePath(for url: URL) -> String {
+        relativePathIfInsideRoot(url) ?? url.lastPathComponent
+    }
+
+    public func workspaceSummaryTree() -> String {
+        let urls = flattenFiles(in: fileTree)
+        if urls.isEmpty { return "(Empty workspace)" }
+        return urls.map { "- \(relativePath(for: $0))" }.joined(separator: "\n")
+    }
+
+    public func openFile(at url: URL) {
+        let ext = url.pathExtension.lowercased()
+        if ext == "zip" {
+            extractZipAtURL(url)
+            return
+        }
+        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        if isDir {
+            switchWorkspaceFolder(to: url)
+            return
+        }
+        if let existing = openTabs.first(where: { $0.fileURL.standardizedFileURL == url.standardizedFileURL }) {
+            activeTabID = existing.id
+            return
+        }
+        let text: String
+        if isArchiveOrBinaryExtension(ext) {
+            text = "// [Binary / Archive File: \(url.lastPathComponent)]\n// Không thể hiển thị trực tiếp dưới dạng văn bản."
+        } else {
+            text = readTextWithEncodingFallback(from: url) ?? ""
+        }
+        recentlyClosedTabs.removeAll { $0.fileURL.standardizedFileURL == url.standardizedFileURL }
+        let tab = OpenTab(fileURL: url, content: text)
+        let insertIdx = openTabs.firstIndex(where: { !$0.isPinned }) ?? openTabs.count
+        openTabs.insert(tab, at: insertIdx)
+        activeTabID = tab.id
+    }
+
+    private func readTextWithEncodingFallback(from url: URL) -> String? {
+        if let utf8 = try? String(contentsOf: url, encoding: .utf8) {
+            return utf8
+        }
+        if let utf16 = try? String(contentsOf: url, encoding: .utf16) {
+            return utf16
+        }
+        if let latin1 = try? String(contentsOf: url, encoding: .isoLatin1) {
+            return latin1
+        }
+        return nil
+    }
+
+    public func updateActiveContent(_ newText: String, selectedRange: NSRange? = nil, autoSave: Bool = true) {
+        guard let activeTabID,
+              let idx = openTabs.firstIndex(where: { $0.id == activeTabID }) else { return }
+        openTabs[idx].content = newText
+        if let selectedRange {
+            openTabs[idx].selectedRangeLocation = selectedRange.location
+            openTabs[idx].selectedRangeLength = selectedRange.length
+        }
+        if autoSave {
+            persistTabContentIfTextFile(openTabs[idx])
+            openTabs[idx].savedContent = newText
+            onFileSavedOrChanged?()
+            onAnyTabSavedWithURL?(openTabs[idx].fileURL, newText)
+        }
+        updateSingleFileStatus(for: openTabs[idx].fileURL, liveContent: newText)
+    }
+
+    public func updateSelectionOnly(_ range: NSRange) {
+        guard let activeTabID,
+              let idx = openTabs.firstIndex(where: { $0.id == activeTabID }) else { return }
+        openTabs[idx].selectedRangeLocation = range.location
+        openTabs[idx].selectedRangeLength = range.length
+    }
+
+    public func setLanguageOverrideForActiveTab(_ overrideLanguage: CodeLanguage?) {
+        guard let activeTabID,
+              let idx = openTabs.firstIndex(where: { $0.id == activeTabID }) else { return }
+        openTabs[idx].languageOverride = overrideLanguage
+    }
+
+    public func selectedSnippetInActiveTab() -> String? {
+        guard let tab = activeTab, tab.selectedRangeLength > 0 else { return nil }
+        let ns = tab.content as NSString
+        let safeLoc = max(0, min(tab.selectedRangeLocation, ns.length))
+        let safeLen = max(0, min(tab.selectedRangeLength, ns.length - safeLoc))
+        guard safeLen > 0 else { return nil }
+        return ns.substring(with: NSRange(location: safeLoc, length: safeLen))
+    }
+
+    public func saveActiveTab() {
+        guard let activeTabID,
+              let idx = openTabs.firstIndex(where: { $0.id == activeTabID }) else { return }
+        persistTabContentIfTextFile(openTabs[idx])
+        openTabs[idx].savedContent = openTabs[idx].content
+        if relativePathIfInsideRoot(openTabs[idx].fileURL) != nil {
+            updateSingleFileStatus(for: openTabs[idx].fileURL, liveContent: openTabs[idx].content)
+        }
+        onFileSavedOrChanged?()
+        onAnyTabSavedWithURL?(openTabs[idx].fileURL, openTabs[idx].content)
+    }
+
+    public func saveAllTabs() {
+        var didSaveAny = false
+        for idx in openTabs.indices {
+            guard openTabs[idx].isDirty else { continue }
+            persistTabContentIfTextFile(openTabs[idx])
+            openTabs[idx].savedContent = openTabs[idx].content
+            onAnyTabSavedWithURL?(openTabs[idx].fileURL, openTabs[idx].content)
+            didSaveAny = true
+        }
+        if didSaveAny {
+            recomputeAllFileStatuses()
+            onFileSavedOrChanged?()
+        }
+    }
+
+    private func recordClosedTab(_ tab: OpenTab) {
+        let std = tab.fileURL.standardizedFileURL
+        recentlyClosedTabs.removeAll { $0.fileURL.standardizedFileURL == std }
+        recentlyClosedTabs.insert(
+            ClosedTabRecord(
+                fileURL: tab.fileURL,
+                content: tab.content,
+                languageOverride: tab.languageOverride,
+                isPinned: tab.isPinned,
+                selectedRangeLocation: tab.selectedRangeLocation
+            ),
+            at: 0
+        )
+        if recentlyClosedTabs.count > 25 {
+            recentlyClosedTabs.removeLast(recentlyClosedTabs.count - 25)
+        }
+    }
+
+    public func togglePinTab(_ tabID: URL) {
+        guard let idx = openTabs.firstIndex(where: { $0.id == tabID }) else { return }
+        openTabs[idx].isPinned.toggle()
+        let pinned = openTabs.filter { $0.isPinned }
+        let unpinned = openTabs.filter { !$0.isPinned }
+        openTabs = pinned + unpinned
+    }
+
+    public func closeTab(_ tabID: URL) {
+        guard let idx = openTabs.firstIndex(where: { $0.id == tabID }) else { return }
+        let closing = openTabs[idx]
+        if closing.isDirty {
+            persistTabContentIfTextFile(closing)
+        }
+        recordClosedTab(closing)
+        openTabs.remove(at: idx)
+        if activeTabID == tabID {
+            if openTabs.indices.contains(idx) {
+                activeTabID = openTabs[idx].id
+            } else {
+                activeTabID = openTabs.first?.id
+            }
+        }
+    }
+
+    public func closeOtherTabs(keeping tabID: URL) {
+        let toClose = openTabs.filter { $0.id != tabID && !$0.isPinned }
+        for tab in toClose {
+            if tab.isDirty {
+                persistTabContentIfTextFile(tab)
+            }
+            recordClosedTab(tab)
+        }
+        openTabs.removeAll { $0.id != tabID && !$0.isPinned }
+        if !openTabs.contains(where: { $0.id == activeTabID }) {
+            activeTabID = openTabs.first(where: { $0.id == tabID })?.id ?? openTabs.first?.id
+        }
+    }
+
+    public func closeAllTabs() {
+        let hasUnpinned = openTabs.contains { !$0.isPinned }
+        let toClose = hasUnpinned ? openTabs.filter { !$0.isPinned } : openTabs
+        for tab in toClose {
+            if tab.isDirty {
+                persistTabContentIfTextFile(tab)
+            }
+            recordClosedTab(tab)
+        }
+        if hasUnpinned {
+            openTabs.removeAll { !$0.isPinned }
+            if let current = activeTabID, !openTabs.contains(where: { $0.id == current }) {
+                activeTabID = openTabs.first?.id
+            }
+        } else {
+            openTabs.removeAll()
+            activeTabID = nil
+        }
+    }
+
+    public func reopenLastClosedTab() {
+        guard !recentlyClosedTabs.isEmpty else { return }
+        let record = recentlyClosedTabs.removeFirst()
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: record.fileURL.path),
+           !isArchiveOrBinaryExtension(record.fileURL.pathExtension.lowercased()) {
+            let parent = record.fileURL.deletingLastPathComponent()
+            try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            try? record.content.write(to: record.fileURL, atomically: true, encoding: .utf8)
+            syncFileChangeBackToExternalMirror(localFileURL: record.fileURL, content: record.content)
+            reloadTree()
+        }
+        if let existingIdx = openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == record.fileURL.standardizedFileURL }) {
+            openTabs[existingIdx].languageOverride = record.languageOverride
+            openTabs[existingIdx].selectedRangeLocation = record.selectedRangeLocation
+            activeTabID = openTabs[existingIdx].id
+            return
+        }
+        let diskText = readTextWithEncodingFallback(from: record.fileURL) ?? record.content
+        var restored = OpenTab(
+            fileURL: record.fileURL,
+            content: diskText,
+            languageOverride: record.languageOverride,
+            isPinned: record.isPinned
+        )
+        restored.selectedRangeLocation = record.selectedRangeLocation
+        if restored.isPinned {
+            openTabs.insert(restored, at: 0)
+        } else {
+            let insertIdx = openTabs.firstIndex(where: { !$0.isPinned }) ?? openTabs.count
+            openTabs.insert(restored, at: insertIdx)
+        }
+        activeTabID = restored.id
+    }
+
+    public func moveTabToFront(_ tabID: URL) {
+        let stdID = tabID.standardizedFileURL
+        guard let idx = openTabs.firstIndex(where: { $0.id == stdID || $0.id == tabID }) else {
+            return
+        }
+        let tab = openTabs.remove(at: idx)
+        if tab.isPinned {
+            openTabs.insert(tab, at: 0)
+        } else {
+            let insertIdx = openTabs.firstIndex(where: { !$0.isPinned }) ?? openTabs.count
+            openTabs.insert(tab, at: insertIdx)
+        }
+        activeTabID = tab.id
+    }
+
+    private func sanitizedSafeRelativePath(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !trimmed.isEmpty, !trimmed.contains("\\") else { return nil }
+        let parts = trimmed.split(separator: "/").map(String.init)
+        guard !parts.isEmpty, !parts.contains(".."), !parts.contains(".") else { return nil }
+        return parts.joined(separator: "/")
+    }
+
+    @discardableResult
+    public func createFile(named rawName: String, in directory: URL? = nil, initialContent: String? = nil) -> URL? {
+        guard let safeName = sanitizedSafeRelativePath(rawName) else { return nil }
+        let parent = directory ?? rootURL
+        let target = parent.appendingPathComponent(safeName)
+        let targetCanonical = canonicalPath(target)
+        let rootCanonical = canonicalPath(rootURL)
+        let parentCanonical = canonicalPath(parent)
+        guard targetCanonical.hasPrefix(rootCanonical + "/") || targetCanonical.hasPrefix(parentCanonical + "/") else {
+            return nil
+        }
+        try? FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var targetIsDir: ObjCBool = false
+        if initialContent == nil,
+           FileManager.default.fileExists(atPath: target.path, isDirectory: &targetIsDir) {
+            if !targetIsDir.boolValue {
+                reloadTree()
+                openFile(at: target)
+                return target
+            }
+            return nil
+        }
+        let rel = relativePath(for: target)
+        deletedGhostContents.removeValue(forKey: rel)
+        saveDeletedGhostsMeta()
+        let lang = CodeLanguage.detect(from: target)
+        let body = initialContent ?? lang.starterTemplate
+        do {
+            try body.write(to: target, atomically: true, encoding: .utf8)
+            syncFileChangeBackToExternalMirror(localFileURL: target, content: body)
+            reloadTree()
+            openFile(at: target)
+            onFileSavedOrChanged?()
+            if !suppressOutboundSyncEvents, let insideRel = relativePathIfInsideRoot(target) {
+                onWorkspaceMutation?(.upsertFile(relativePath: insideRel, content: body))
+            }
+            return target
+        } catch {
+            return nil
+        }
+    }
+
+    public func applyAgentFileEdit(relativePath: String, newContent: String) {
+        guard let cleaned = sanitizedSafeRelativePath(relativePath) else { return }
+        let targetURL = rootURL.appendingPathComponent(cleaned)
+        guard canonicalPath(targetURL).hasPrefix(canonicalPath(rootURL) + "/") else { return }
+        let parent = targetURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        if let existing = openTabs.first(where: { $0.fileURL.standardizedFileURL == targetURL.standardizedFileURL })?.content
+            ?? (try? String(contentsOf: targetURL, encoding: .utf8)),
+           existing != newContent {
+            FileTimelineAndArchiveService.shared.recordSnapshot(for: targetURL, content: existing, label: "AI Agent")
+        }
+        try? newContent.write(to: targetURL, atomically: true, encoding: .utf8)
+        syncFileChangeBackToExternalMirror(localFileURL: targetURL, content: newContent)
+
+        if let idx = openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == targetURL.standardizedFileURL }) {
+            openTabs[idx].content = newContent
+            openTabs[idx].savedContent = newContent
+            activeTabID = openTabs[idx].id
+        } else {
+            reloadTree()
+            openFile(at: targetURL)
+            if !suppressOutboundSyncEvents {
+                onWorkspaceMutation?(.upsertFile(relativePath: cleaned, content: newContent))
+            }
+            return
+        }
+        reloadTree()
+        onFileSavedOrChanged?()
+        if !suppressOutboundSyncEvents {
+            onWorkspaceMutation?(.upsertFile(relativePath: cleaned, content: newContent))
+        }
+    }
+
+    public func createFolder(named rawName: String, in directory: URL? = nil) {
+        guard let safeName = sanitizedSafeRelativePath(rawName) else { return }
+        let parent = directory ?? rootURL
+        let target = parent.appendingPathComponent(safeName, isDirectory: true)
+        let targetCanonical = canonicalPath(target)
+        guard targetCanonical.hasPrefix(canonicalPath(rootURL) + "/") || targetCanonical.hasPrefix(canonicalPath(parent) + "/") else {
+            return
+        }
+        try? FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        let rel = relativePathIfInsideRoot(target) ?? relativePath(for: target)
+        if let externalRoot = externalMirroredFolderURL, !rel.isEmpty {
+            try? FileManager.default.createDirectory(at: externalRoot.appendingPathComponent(rel, isDirectory: true), withIntermediateDirectories: true)
+        }
+        reloadTree()
+        if !suppressOutboundSyncEvents, let insideRel = relativePathIfInsideRoot(target) {
+            onWorkspaceMutation?(.createDirectory(relativePath: insideRel))
+        }
+    }
+
+    public func deleteItem(at url: URL) {
+        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        let stdPath = url.standardizedFileURL.path
+        let prefixPath = stdPath + "/"
+        let rel = relativePath(for: url)
+        let insideRel = relativePathIfInsideRoot(url)
+
+        if isDir {
+            if let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isDirectoryKey], options: []) {
+                var savedGhosts = 0
+                for case let childURL as URL in enumerator {
+                    let childName = childURL.lastPathComponent
+                    if childName == ".git" || childName == ".DS_Store" || childName == "__MACOSX" {
+                        enumerator.skipDescendants()
+                        continue
+                    }
+                    let childIsDir = (try? childURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                    guard !childIsDir else { continue }
+                    let childRel = relativePath(for: childURL)
+                    if let content = openTabs.first(where: { $0.fileURL.standardizedFileURL == childURL.standardizedFileURL })?.content
+                        ?? (try? String(contentsOf: childURL, encoding: .utf8)) {
+                        deletedGhostContents[childRel] = content
+                        savedGhosts += 1
+                    }
+                    if savedGhosts >= 50 { break }
+                }
+                saveDeletedGhostsMeta()
+            }
+            openTabs.removeAll { tab in
+                let tPath = tab.fileURL.standardizedFileURL.path
+                return tPath == stdPath || tPath.hasPrefix(prefixPath)
+            }
+            recentlyClosedTabs.removeAll { rec in
+                let rPath = rec.fileURL.standardizedFileURL.path
+                return rPath == stdPath || rPath.hasPrefix(prefixPath)
+            }
+            if let activeID = activeTabID, !openTabs.contains(where: { $0.id == activeID }) {
+                activeTabID = openTabs.last?.id
+            }
+            let linkedKeysToRemove = externalSingleFileURLs.keys.filter { $0 == stdPath || $0.hasPrefix(prefixPath) }
+            for key in linkedKeysToRemove {
+                if let entry = externalSingleFileURLs.removeValue(forKey: key), entry.hasScope {
+                    entry.url.stopAccessingSecurityScopedResource()
+                }
+            }
+        } else {
+            let priorContent = openTabs.first(where: { $0.fileURL.standardizedFileURL == url.standardizedFileURL })?.content
+                ?? (try? String(contentsOf: url, encoding: .utf8))
+                ?? baselineSnapshots[rel]
+                ?? ""
+            deletedGhostContents[rel] = priorContent
+            saveDeletedGhostsMeta()
+            if let tab = openTabs.first(where: { $0.fileURL.standardizedFileURL == url.standardizedFileURL }) {
+                openTabs.removeAll { $0.id == tab.id }
+                if activeTabID == tab.id {
+                    activeTabID = openTabs.last?.id
+                }
+            }
+            recentlyClosedTabs.removeAll { $0.fileURL.standardizedFileURL == url.standardizedFileURL }
+            if let entry = externalSingleFileURLs.removeValue(forKey: stdPath), entry.hasScope {
+                entry.url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        if let externalRoot = externalMirroredFolderURL, let insideRel {
+            let extTarget = externalRoot.appendingPathComponent(insideRel)
+            try? FileManager.default.removeItem(at: extTarget)
+        }
+        try? FileManager.default.removeItem(at: url)
+        reloadTree()
+        onFileSavedOrChanged?()
+        if !suppressOutboundSyncEvents, let insideRel {
+            onWorkspaceMutation?(.deleteItem(relativePath: insideRel, isDirectory: isDir))
+        }
+    }
+
+    public func restoreDeletedFile(at url: URL) {
+        let rel = relativePath(for: url)
+        let restoredBody = deletedGhostContents[rel] ?? baselineSnapshots[rel] ?? ""
+        let parent = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        try? restoredBody.write(to: url, atomically: true, encoding: .utf8)
+        syncFileChangeBackToExternalMirror(localFileURL: url, content: restoredBody)
+        deletedGhostContents.removeValue(forKey: rel)
+        saveDeletedGhostsMeta()
+        reloadTree()
+        openFile(at: url)
+        onFileSavedOrChanged?()
+        if !suppressOutboundSyncEvents, let insideRel = relativePathIfInsideRoot(url) {
+            onWorkspaceMutation?(.upsertFile(relativePath: insideRel, content: restoredBody))
+        }
+    }
+
+    public func dismissDeletedGhost(at url: URL) {
+        let rel = relativePath(for: url)
+        deletedGhostContents.removeValue(forKey: rel)
+        baselineSnapshots.removeValue(forKey: rel)
+        saveDeletedGhostsMeta()
+        saveBaselineMeta()
+        reloadTree()
+    }
+
+    public func renameItem(at url: URL, to newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed != ".",
+              trimmed != "..",
+              trimmed != url.lastPathComponent,
+              !trimmed.contains("/"),
+              !trimmed.contains("\\") else { return }
+        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        let dest = url.deletingLastPathComponent().appendingPathComponent(trimmed)
+        let isCaseOnlyRename = url.lastPathComponent.lowercased() == trimmed.lowercased()
+        if !isCaseOnlyRename && FileManager.default.fileExists(atPath: dest.path) {
+            return
+        }
+        let oldStd = url.standardizedFileURL.path
+        let oldPrefix = oldStd + "/"
+        let oldRel = relativePath(for: url)
+        let newRel = relativePath(for: dest)
+        let insideOldBeforeMove = relativePathIfInsideRoot(url)
+
+        do {
+            if isCaseOnlyRename && FileManager.default.fileExists(atPath: dest.path) {
+                // Case-insensitive APFS requires a two-step move for case-only renames (e.g. test.c -> Test.c)
+                let tempURL = url.deletingLastPathComponent()
+                    .appendingPathComponent(".3012_rename_\(UUID().uuidString)_\(trimmed)")
+                try FileManager.default.moveItem(at: url, to: tempURL)
+                try FileManager.default.moveItem(at: tempURL, to: dest)
+            } else {
+                try FileManager.default.moveItem(at: url, to: dest)
+            }
+            if isDir {
+                let oldBaselinePrefix = oldRel + "/"
+                let matchingBaseKeys = baselineSnapshots.keys.filter { $0 == oldRel || $0.hasPrefix(oldBaselinePrefix) }
+                for k in matchingBaseKeys {
+                    if let val = baselineSnapshots.removeValue(forKey: k) {
+                        let suffix = String(k.dropFirst(oldRel.count))
+                        baselineSnapshots[newRel + suffix] = val
+                    }
+                }
+                if !matchingBaseKeys.isEmpty { saveBaselineMeta() }
+
+                let matchingGhostKeys = deletedGhostContents.keys.filter { $0 == oldRel || $0.hasPrefix(oldBaselinePrefix) }
+                for k in matchingGhostKeys {
+                    if let val = deletedGhostContents.removeValue(forKey: k) {
+                        let suffix = String(k.dropFirst(oldRel.count))
+                        deletedGhostContents[newRel + suffix] = val
+                    }
+                }
+                if !matchingGhostKeys.isEmpty { saveDeletedGhostsMeta() }
+
+                let oldActiveID = activeTabID
+                for idx in openTabs.indices {
+                    let tPath = openTabs[idx].fileURL.standardizedFileURL.path
+                    if tPath == oldStd || tPath.hasPrefix(oldPrefix) {
+                        let tail = String(tPath.dropFirst(oldStd.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                        let newTabURL = tail.isEmpty ? dest : dest.appendingPathComponent(tail)
+                        let oldTab = openTabs[idx]
+                        var replacement = OpenTab(
+                            fileURL: newTabURL,
+                            content: oldTab.content,
+                            languageOverride: oldTab.languageOverride,
+                            isPinned: oldTab.isPinned
+                        )
+                        replacement.savedContent = oldTab.savedContent
+                        replacement.selectedRangeLocation = oldTab.selectedRangeLocation
+                        replacement.selectedRangeLength = oldTab.selectedRangeLength
+                        openTabs[idx] = replacement
+                        if oldActiveID == oldTab.id {
+                            activeTabID = replacement.id
+                        }
+                    }
+                }
+                for idx in recentlyClosedTabs.indices {
+                    let rPath = recentlyClosedTabs[idx].fileURL.standardizedFileURL.path
+                    if rPath == oldStd || rPath.hasPrefix(oldPrefix) {
+                        let tail = String(rPath.dropFirst(oldStd.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                        let newRecURL = tail.isEmpty ? dest : dest.appendingPathComponent(tail)
+                        let oldRec = recentlyClosedTabs[idx]
+                        recentlyClosedTabs[idx] = ClosedTabRecord(
+                            fileURL: newRecURL,
+                            content: oldRec.content,
+                            languageOverride: oldRec.languageOverride,
+                            isPinned: oldRec.isPinned,
+                            selectedRangeLocation: oldRec.selectedRangeLocation
+                        )
+                    }
+                }
+            } else {
+                if let baseVal = baselineSnapshots.removeValue(forKey: oldRel) {
+                    baselineSnapshots[newRel] = baseVal
+                    saveBaselineMeta()
+                }
+                if let ghostVal = deletedGhostContents.removeValue(forKey: oldRel) {
+                    deletedGhostContents[newRel] = ghostVal
+                    saveDeletedGhostsMeta()
+                }
+                if let entry = externalSingleFileURLs.removeValue(forKey: oldStd) {
+                    externalSingleFileURLs[dest.standardizedFileURL.path] = entry
+                }
+                if let idx = openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == url.standardizedFileURL }) {
+                    let oldTab = openTabs[idx]
+                    let wasActive = (activeTabID == oldTab.id)
+                    openTabs.remove(at: idx)
+                    var updated = OpenTab(
+                        fileURL: dest,
+                        content: oldTab.content,
+                        languageOverride: oldTab.languageOverride,
+                        isPinned: oldTab.isPinned
+                    )
+                    updated.savedContent = oldTab.savedContent
+                    updated.selectedRangeLocation = oldTab.selectedRangeLocation
+                    updated.selectedRangeLength = oldTab.selectedRangeLength
+                    openTabs.insert(updated, at: idx)
+                    if wasActive { activeTabID = updated.id }
+                }
+                for idx in recentlyClosedTabs.indices where recentlyClosedTabs[idx].fileURL.standardizedFileURL == url.standardizedFileURL {
+                    let oldRec = recentlyClosedTabs[idx]
+                    recentlyClosedTabs[idx] = ClosedTabRecord(
+                        fileURL: dest,
+                        content: oldRec.content,
+                        languageOverride: oldRec.languageOverride,
+                        isPinned: oldRec.isPinned,
+                        selectedRangeLocation: oldRec.selectedRangeLocation
+                    )
+                }
+            }
+
+            if let externalRoot = externalMirroredFolderURL, !oldRel.isEmpty, !newRel.isEmpty {
+                let extSrc = externalRoot.appendingPathComponent(oldRel)
+                let extDst = externalRoot.appendingPathComponent(newRel)
+                if isCaseOnlyRename && FileManager.default.fileExists(atPath: extDst.path) {
+                    let extTmp = extSrc.deletingLastPathComponent()
+                        .appendingPathComponent(".3012_rename_\(UUID().uuidString)_\(trimmed)")
+                    try? FileManager.default.moveItem(at: extSrc, to: extTmp)
+                    try? FileManager.default.moveItem(at: extTmp, to: extDst)
+                } else {
+                    try? FileManager.default.moveItem(at: extSrc, to: extDst)
+                }
+            }
+
+            reloadTree()
+            onFileSavedOrChanged?()
+            if !suppressOutboundSyncEvents,
+               let insideOld = insideOldBeforeMove ?? (oldRel.isEmpty ? nil : oldRel),
+               let insideNew = relativePathIfInsideRoot(dest) ?? (newRel.isEmpty ? nil : newRel) {
+                onWorkspaceMutation?(.renameItem(oldRelativePath: insideOld, newRelativePath: insideNew, isDirectory: isDir))
+            }
+        } catch {}
+    }
+
+    private func stableShortHash(_ input: String) -> String {
+        var hash: UInt64 = 14695981039346656037
+        for b in input.utf8 {
+            hash ^= UInt64(b)
+            hash &*= 1099511628211
+        }
+        return String(format: "%08llx", hash & 0xFFFF_FFFF)
+    }
+
+    public func switchWorkspaceFolder(to externalURL: URL, hasSecurityScope: Bool = false) {
+        lastFolderOpenError = nil
+        lastFolderOpenSucceeded = false
+
+        if externalURL.pathExtension.lowercased() == "zip" {
+            importAndOpenZip(from: externalURL, hasSecurityScope: hasSecurityScope)
+            return
+        }
+
+        // Persist any unsaved buffer edits before closing the current workspace
+        saveAllTabs()
+
+        let fm = FileManager.default
+        let docsCanonical = canonicalPath(documentsDirectory)
+        let targetCanonical = canonicalPath(externalURL)
+        let rawFolderName = externalURL.lastPathComponent
+        let safeFolderName = rawFolderName.isEmpty ? "ExternalProject" : rawFolderName
+
+        if targetCanonical == docsCanonical || targetCanonical.hasPrefix(docsCanonical + "/") {
+            // Already inside Documents/ container -> full direct R/W
+            if hasSecurityScope {
+                externalURL.stopAccessingSecurityScopedResource()
+            }
+            releaseActiveFolderSecurityScopes()
+            releaseExternalSingleFileScopes()
+            try? fm.createDirectory(at: externalURL, withIntermediateDirectories: true)
+            self.rootURL = externalURL
+            self.workspaceDisplayName = safeFolderName
+            self.externalMirroredFolderURL = nil
+            self.externalMirrorHasSecurityScope = false
+            self.directScopedRootURL = nil
+            self.directRootHasSecurityScope = false
+        } else {
+            // External folder picked from Files.app / iCloud Drive / Downloads:
+            let acquiredScope = hasSecurityScope ? true : externalURL.startAccessingSecurityScopedResource()
+            if let bookmark = try? externalURL.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil) {
+                UserDefaults.standard.set(bookmark, forKey: "3012.lastExternalFolderBookmark")
+            }
+
+            let mirrorContainer = documentsDirectory.appendingPathComponent("_ExternalFolders", isDirectory: true)
+            try? fm.createDirectory(at: mirrorContainer, withIntermediateDirectories: true)
+            let localMirror = mirrorContainer.appendingPathComponent("\(safeFolderName)-\(stableShortHash(targetCanonical))", isDirectory: true)
+            let mirrorResult = mirrorExternalDirectory(from: externalURL, to: localMirror)
+            if mirrorResult.success {
+                releaseActiveFolderSecurityScopes()
+                releaseExternalSingleFileScopes()
+                self.rootURL = localMirror
+                self.workspaceDisplayName = safeFolderName
+                self.externalMirroredFolderURL = externalURL
+                self.externalMirrorHasSecurityScope = acquiredScope
+                self.directScopedRootURL = nil
+                self.directRootHasSecurityScope = false
+            } else if (try? fm.contentsOfDirectory(at: externalURL, includingPropertiesForKeys: nil, options: [])) != nil {
+                // Direct read works even without mirror
+                releaseActiveFolderSecurityScopes()
+                releaseExternalSingleFileScopes()
+                self.rootURL = externalURL
+                self.workspaceDisplayName = safeFolderName
+                self.externalMirroredFolderURL = nil
+                self.externalMirrorHasSecurityScope = false
+                self.directScopedRootURL = externalURL
+                self.directRootHasSecurityScope = acquiredScope
+            } else {
+                // iOS (.p12 sideload) denied folder FileProvider access — preserve active workspace and show banner!
+                if acquiredScope {
+                    externalURL.stopAccessingSecurityScopedResource()
+                }
+                let detail = mirrorResult.errorDetail ?? "Permission denied (Code=257)"
+                let msg = L10n.tr(
+                    "iOS (.p12 sideload) từ chối quyền mở trực tiếp thư mục \"\(safeFolderName)\" qua Files.app (\(detail)). Hãy dùng \"Chọn các File trong thư mục\" hoặc nhập file \".zip\" để mở 100% thành công.",
+                    "iOS (.p12 sideload) blocked direct Files.app folder access for \"\(safeFolderName)\" (\(detail)). Use \"Pick Folder Files\" or import a .zip archive instead."
+                )
+                lastFolderOpenError = msg
+                lastFolderOpenSucceeded = false
+                statusBannerMessage = msg
+                return
+            }
+        }
+
+        self.openTabs.removeAll()
+        self.recentlyClosedTabs.removeAll()
+        self.activeTabID = nil
+        loadOrInitializeBaseline(at: self.rootURL)
+        reloadTree()
+        refreshAvailableWorkspaces()
+        openPreferredEntryFile()
+        lastFolderOpenError = nil
+        lastFolderOpenSucceeded = true
+        statusBannerMessage = "Đã mở thư mục: \(self.workspaceDisplayName)"
+        onFileSavedOrChanged?()
+    }
+
+    public func listInternalProjectFolders() -> [URL] {
+        refreshAvailableWorkspaces()
+        return availableWorkspaces
+    }
+
+    @discardableResult
+    public func importCopiedItemsIntoProjectFolder(folderName rawName: String, resources: [PickedDocumentResource]) -> URL? {
+        guard !resources.isEmpty else { return nil }
+        if resources.count == 1, resources[0].url.pathExtension.lowercased() == "zip" {
+            let ok = importAndOpenZip(from: resources[0].url, hasSecurityScope: resources[0].hasSecurityScope)
+            return ok ? self.rootURL : nil
+        }
+        let clean = rawName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: "\\", with: "-")
+        let baseName = clean.isEmpty ? "Imported_\(Int(Date().timeIntervalSince1970) % 10000)" : clean
+        let target = documentsDirectory.appendingPathComponent(baseName, isDirectory: true)
+        let fm = FileManager.default
+        try? fm.createDirectory(at: target, withIntermediateDirectories: true)
+
+        var importedCount = 0
+        for res in resources {
+            defer {
+                if res.hasSecurityScope {
+                    res.url.stopAccessingSecurityScopedResource()
+                }
+            }
+            let fileName = res.url.lastPathComponent
+            guard !fileName.isEmpty, fileName != ".", fileName != ".." else { continue }
+            let dst = target.appendingPathComponent(fileName)
+            var fileData: Data? = try? Data(contentsOf: res.url)
+            if fileData == nil {
+                let coordinator = NSFileCoordinator(filePresenter: nil)
+                var coordErr: NSError?
+                coordinator.coordinate(readingItemAt: res.url, options: .withoutChanges, error: &coordErr) { coordURL in
+                    fileData = try? Data(contentsOf: coordURL)
+                }
+            }
+            if let data = fileData {
+                try? data.write(to: dst, options: .atomic)
+                importedCount += 1
+            } else if (try? fm.copyItem(at: res.url, to: dst)) != nil {
+                importedCount += 1
+            }
+        }
+
+        guard importedCount > 0 else {
+            let msg = L10n.tr(
+                "Không thể đọc nội dung các file đã chọn.",
+                "Could not read the selected files."
+            )
+            lastFolderOpenError = msg
+            lastFolderOpenSucceeded = false
+            statusBannerMessage = msg
+            return nil
+        }
+
+        switchWorkspaceFolder(to: target, hasSecurityScope: false)
+        statusBannerMessage = L10n.tr(
+            "Đã nhập \(importedCount) file vào thư mục \(target.lastPathComponent)/",
+            "Imported \(importedCount) file(s) into \(target.lastPathComponent)/"
+        )
+        return target
+    }
+
+    @discardableResult
+    public func importAndOpenZip(from zipURL: URL, hasSecurityScope: Bool = false) -> Bool {
+        saveAllTabs()
+        defer {
+            if hasSecurityScope {
+                zipURL.stopAccessingSecurityScopedResource()
+            }
+        }
+        guard let importedDir = FileTimelineAndArchiveService.shared.importProjectZip(from: zipURL, into: documentsDirectory) else {
+            let msg = FileTimelineAndArchiveService.shared.archiveStatusMessage
+            lastFolderOpenError = msg
+            lastFolderOpenSucceeded = false
+            statusBannerMessage = msg
+            return false
+        }
+        releaseActiveFolderSecurityScopes()
+        releaseExternalSingleFileScopes()
+        self.rootURL = importedDir
+        self.workspaceDisplayName = importedDir.lastPathComponent
+        self.openTabs.removeAll()
+        self.recentlyClosedTabs.removeAll()
+        self.activeTabID = nil
+        loadOrInitializeBaseline(at: importedDir)
+        reloadTree()
+        refreshAvailableWorkspaces()
+        openPreferredEntryFile()
+        lastFolderOpenError = nil
+        lastFolderOpenSucceeded = true
+        statusBannerMessage = "Đã giải nén & mở dự án: \(importedDir.lastPathComponent)"
+        onFileSavedOrChanged?()
+        return true
+    }
+
+    public func extractZipAtURL(_ zipURL: URL) {
+        if let extractedDir = FileTimelineAndArchiveService.shared.extractZipInPlace(from: zipURL) {
+            reloadTree()
+            let flatInExtracted = flattenFiles(in: buildNodes(at: extractedDir))
+                .filter { !isArchiveOrBinaryExtension($0.pathExtension.lowercased()) }
+            if let firstFile = flatInExtracted.first {
+                openFile(at: firstFile)
+            }
+            statusBannerMessage = "Đã giải nén \(zipURL.lastPathComponent) -> \(extractedDir.lastPathComponent)/"
+            onFileSavedOrChanged?()
+        } else {
+            statusBannerMessage = FileTimelineAndArchiveService.shared.archiveStatusMessage
+        }
+    }
+
+    public func openExternalSingleFiles(from resources: [PickedDocumentResource]) {
+        for resource in resources {
+            openExternalSingleFile(
+                from: resource.url,
+                hasSecurityScope: resource.hasSecurityScope,
+                isTemporaryCopy: resource.isTemporaryCopy
+            )
+        }
+    }
+
+    public func openExternalSingleFile(
+        from externalURL: URL,
+        hasSecurityScope: Bool = false,
+        isTemporaryCopy: Bool = false
+    ) {
+        let actualScope = hasSecurityScope ? true : (!isTemporaryCopy && externalURL.startAccessingSecurityScopedResource())
+        let ext = externalURL.pathExtension.lowercased()
+        let isDir = (try? externalURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+
+        if ext == "zip" {
+            importAndOpenZip(from: externalURL, hasSecurityScope: actualScope)
+            return
+        }
+        if isDir {
+            switchWorkspaceFolder(to: externalURL, hasSecurityScope: actualScope)
+            return
+        }
+
+        let docsCanonical = canonicalPath(documentsDirectory)
+        let inboxCanonical = canonicalPath(documentsDirectory.appendingPathComponent("Inbox", isDirectory: true))
+        let targetCanonical = canonicalPath(externalURL)
+        let isInboxURL = targetCanonical.hasPrefix(inboxCanonical + "/")
+        if !isTemporaryCopy && !isInboxURL && targetCanonical.hasPrefix(docsCanonical + "/") {
+            if actualScope { externalURL.stopAccessingSecurityScopedResource() }
+            reloadTree()
+            openFile(at: externalURL)
+            statusBannerMessage = "Đã mở file: \(externalURL.lastPathComponent)"
+            return
+        }
+
+        // External standalone file (or Inbox copy) from Files.app / iCloud Drive / Downloads:
+        // Copy into active workspace so Live Server, 1-Tap Run, Terminal & AI Agent work immediately,
+        // and retain security scope (when not temporary) so edits sync back to the original external file on save.
+        let dest = rootURL.appendingPathComponent(externalURL.lastPathComponent)
+        if canonicalPath(externalURL) == canonicalPath(dest) {
+            if actualScope { externalURL.stopAccessingSecurityScopedResource() }
+            reloadTree()
+            openFile(at: dest)
+            statusBannerMessage = "Đã mở file: \(dest.lastPathComponent)"
+            onFileSavedOrChanged?()
+            return
+        }
+
+        var fileData: Data? = try? Data(contentsOf: externalURL)
+        if fileData == nil {
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            var coordErr: NSError?
+            coordinator.coordinate(readingItemAt: externalURL, options: .withoutChanges, error: &coordErr) { coordURL in
+                fileData = try? Data(contentsOf: coordURL)
+            }
+        }
+
+        guard let data = fileData else {
+            if actualScope { externalURL.stopAccessingSecurityScopedResource() }
+            statusBannerMessage = "Không đọc được file: \(externalURL.lastPathComponent)"
+            return
+        }
+
+        do {
+            try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: dest, options: .atomic)
+        } catch {
+            if actualScope { externalURL.stopAccessingSecurityScopedResource() }
+            statusBannerMessage = "Không thể lưu bản sao file \(externalURL.lastPathComponent): \(error.localizedDescription)"
+            return
+        }
+
+        if isInboxURL {
+            try? FileManager.default.removeItem(at: externalURL)
+        }
+
+        if isTemporaryCopy || isInboxURL {
+            if actualScope { externalURL.stopAccessingSecurityScopedResource() }
+        } else {
+            let destKey = dest.standardizedFileURL.path
+            if let oldEntry = externalSingleFileURLs[destKey],
+               oldEntry.hasScope,
+               oldEntry.url.standardizedFileURL != externalURL.standardizedFileURL {
+                oldEntry.url.stopAccessingSecurityScopedResource()
+            }
+            externalSingleFileURLs[destKey] = (url: externalURL, hasScope: actualScope)
+        }
+
+        reloadTree()
+        if let existingIdx = openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == dest.standardizedFileURL }) {
+            let refreshed = readTextWithEncodingFallback(from: dest) ?? openTabs[existingIdx].content
+            openTabs[existingIdx].content = refreshed
+            openTabs[existingIdx].savedContent = refreshed
+            activeTabID = openTabs[existingIdx].id
+        } else {
+            openFile(at: dest)
+        }
+        statusBannerMessage = "Đã mở file lẻ: \(dest.lastPathComponent)"
+        onFileSavedOrChanged?()
+    }
+
+    public func handleIncomingURL(_ url: URL) {
+        openExternalSingleFile(from: url)
+    }
+
+    private func mirrorExternalDirectory(from externalURL: URL, to localMirror: URL) -> (success: Bool, errorDetail: String?) {
+        let fm = FileManager.default
+        let tempCopy = fm.temporaryDirectory.appendingPathComponent("mirror_\(UUID().uuidString)", isDirectory: true)
+
+        func performDirectCopy(from sourceDir: URL) throws {
+            let _ = try fm.contentsOfDirectory(at: sourceDir, includingPropertiesForKeys: [.isDirectoryKey], options: [])
+            if fm.fileExists(atPath: tempCopy.path) {
+                try? fm.removeItem(at: tempCopy)
+            }
+            try fm.createDirectory(at: tempCopy, withIntermediateDirectories: true)
+            try copyDirectoryContentsRecursively(from: sourceDir, to: tempCopy)
+            if fm.fileExists(atPath: localMirror.path) {
+                try? fm.removeItem(at: localMirror)
+            }
+            try fm.createDirectory(at: localMirror.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.moveItem(at: tempCopy, to: localMirror)
+        }
+
+        // 1. Direct filesystem traversal FIRST (avoids NSFileCoordinator Code=257 trap on .p12 sideloads)
+        do {
+            try performDirectCopy(from: externalURL)
+            return (true, nil)
+        } catch let directErr {
+            try? fm.removeItem(at: tempCopy)
+            // 2. Coordinated fallback for iCloud / FileProvider items that require downloading/coordination
+            var success = false
+            var coordError: NSError?
+            var innerErrorDetail: String?
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            coordinator.coordinate(readingItemAt: externalURL, options: .withoutChanges, error: &coordError) { coordinatedURL in
+                do {
+                    try performDirectCopy(from: coordinatedURL)
+                    success = true
+                } catch {
+                    try? fm.removeItem(at: tempCopy)
+                    innerErrorDetail = error.localizedDescription
+                    success = false
+                }
+            }
+            if success {
+                return (true, nil)
+            }
+            let combinedErr = coordError?.localizedDescription ?? innerErrorDetail ?? directErr.localizedDescription
+            return (false, combinedErr)
+        }
+    }
+
+    private func copyDirectoryContentsRecursively(from srcDir: URL, to dstDir: URL) throws {
+        let fm = FileManager.default
+        let items = try fm.contentsOfDirectory(at: srcDir, includingPropertiesForKeys: [.isDirectoryKey], options: [])
+        for item in items {
+            let name = item.lastPathComponent
+            if name == ".DS_Store" || name == "__MACOSX" { continue }
+            let dstItem = dstDir.appendingPathComponent(name)
+            let vals = try? item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
+            if vals?.isSymbolicLink == true { continue }
+            let isDir = vals?.isDirectory ?? false
+            if vals?.isUbiquitousItem == true && vals?.ubiquitousItemDownloadingStatus != .current {
+                try? fm.startDownloadingUbiquitousItem(at: item)
+            }
+            if isDir {
+                try fm.createDirectory(at: dstItem, withIntermediateDirectories: true)
+                try copyDirectoryContentsRecursively(from: item, to: dstItem)
+            } else {
+                if let data = try? Data(contentsOf: item) {
+                    try data.write(to: dstItem, options: .atomic)
+                } else {
+                    try? fm.copyItem(at: item, to: dstItem)
+                }
+            }
+        }
+    }
+
+    private func syncFileChangeBackToExternalMirror(localFileURL: URL, content: String) {
+        let localKey = localFileURL.standardizedFileURL.path
+        if let linked = externalSingleFileURLs[localKey] {
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            var coordErr: NSError?
+            var wrote = false
+            coordinator.coordinate(writingItemAt: linked.url, options: .forReplacing, error: &coordErr) { coordinatedURL in
+                if (try? content.write(to: coordinatedURL, atomically: true, encoding: .utf8)) != nil {
+                    wrote = true
+                }
+            }
+            if !wrote {
+                try? content.write(to: linked.url, atomically: true, encoding: .utf8)
+            }
+        }
+        guard let externalRoot = externalMirroredFolderURL,
+              let rel = relativePathIfInsideRoot(localFileURL),
+              !rel.isEmpty else { return }
+        let extTarget = externalRoot.appendingPathComponent(rel)
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        var coordErr: NSError?
+        coordinator.coordinate(writingItemAt: extTarget, options: .forReplacing, error: &coordErr) { coordinatedURL in
+            try? FileManager.default.createDirectory(at: coordinatedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? content.write(to: coordinatedURL, atomically: true, encoding: .utf8)
+        }
+    }
+
+    // MARK: - VS Code Working-Tree Diff Baseline & Status Decoration Engine
+    public static func metaDirectory(for root: URL) -> URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let canonical = canonicalPath(root)
+        let digest = SHA256.hash(data: Data(canonical.utf8))
+        let safeKey = digest.map { String(format: "%02x", $0) }.joined()
+        let dir = appSupport
+            .appendingPathComponent("3012WorkspaceMeta", isDirectory: true)
+            .appendingPathComponent(safeKey, isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            // Migrate legacy suffix(64) base64 folder if present
+            let rawLegacy = root.standardizedFileURL.path.data(using: .utf8)?
+                .base64EncodedString()
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "") ?? ""
+            let legacyKey = String(rawLegacy.suffix(64))
+            if !legacyKey.isEmpty {
+                let legacyDir = appSupport
+                    .appendingPathComponent("3012WorkspaceMeta", isDirectory: true)
+                    .appendingPathComponent(legacyKey, isDirectory: true)
+                if FileManager.default.fileExists(atPath: legacyDir.path) {
+                    try? FileManager.default.createDirectory(at: dir.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try? FileManager.default.copyItem(at: legacyDir, to: dir)
+                }
+            }
+        }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func workspaceMetaDirectory(for root: URL) -> URL {
+        Self.metaDirectory(for: root)
+    }
+
+    private var baselineMetaURL: URL {
+        workspaceMetaDirectory(for: rootURL).appendingPathComponent("baseline.json")
+    }
+
+    private var deletedGhostsMetaURL: URL {
+        workspaceMetaDirectory(for: rootURL).appendingPathComponent("deleted.json")
+    }
+
+    private func loadOrInitializeBaseline(at root: URL) {
+        deletedGhostContents = [:]
+        let metaDir = workspaceMetaDirectory(for: root)
+        let newGhostURL = metaDir.appendingPathComponent("deleted.json")
+        let legacyGhostURL = root.appendingPathComponent(".3012deleted.json")
+
+        if let ghostData = (try? Data(contentsOf: newGhostURL)) ?? (try? Data(contentsOf: legacyGhostURL)),
+           let decodedGhosts = try? JSONDecoder().decode([String: String].self, from: ghostData) {
+            deletedGhostContents = decodedGhosts
+        }
+
+        let newBaselineURL = metaDir.appendingPathComponent("baseline.json")
+        let legacyBaselineURL = root.appendingPathComponent(".3012baseline.json")
+
+        if let data = (try? Data(contentsOf: newBaselineURL)) ?? (try? Data(contentsOf: legacyBaselineURL)),
+           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+            baselineSnapshots = decoded
+            return
+        }
+
+        // Seed initial clean baseline from existing files on disk
+        baselineSnapshots = snapshotCurrentDiskTextFiles(at: root)
+        saveBaselineMeta()
+    }
+
+    public func resetDiffBaselineToCurrentDisk(with customSnapshot: [String: String]? = nil) {
+        baselineSnapshots = customSnapshot ?? snapshotCurrentDiskTextFiles(at: rootURL)
+        deletedGhostContents.removeAll()
+        saveBaselineMeta()
+        saveDeletedGhostsMeta()
+        reloadTree()
+    }
+
+    private func saveBaselineMeta() {
+        if let data = try? JSONEncoder().encode(baselineSnapshots) {
+            try? data.write(to: baselineMetaURL, options: .atomic)
+        }
+    }
+
+    private func saveDeletedGhostsMeta() {
+        if deletedGhostContents.isEmpty {
+            try? FileManager.default.removeItem(at: deletedGhostsMetaURL)
+        } else if let data = try? JSONEncoder().encode(deletedGhostContents) {
+            try? data.write(to: deletedGhostsMetaURL, options: .atomic)
+        }
+    }
+
+    private func snapshotCurrentDiskTextFiles(at root: URL) -> [String: String] {
+        var map: [String: String] = [:]
+        guard let enumerator = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        ) else { return map }
+
+        let ignoredNames: Set<String> = [".git", ".DS_Store", "__MACOSX", ".3012meta", ".ExternalMirror"]
+        let rootPrefix = canonicalPath(root)
+        for case let fileURL as URL in enumerator {
+            let name = fileURL.lastPathComponent
+            if ignoredNames.contains(name) {
+                enumerator.skipDescendants()
+                continue
+            }
+            let vals = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if vals?.isSymbolicLink == true { continue }
+            let isDir = vals?.isDirectory ?? false
+            guard !isDir else { continue }
+            guard let text = try? String(contentsOf: fileURL, encoding: .utf8), text.utf8.count < 512_000 else { continue }
+            var rel = canonicalPath(fileURL)
+            if rel.hasPrefix(rootPrefix) {
+                rel = String(rel.dropFirst(rootPrefix.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            }
+            if !rel.isEmpty {
+                map[rel] = text
+            }
+        }
+        return map
+    }
+
+    private func updateSingleFileStatus(for url: URL, liveContent: String) {
+        let rel = relativePath(for: url)
+        let status = WorkspaceFileDiffStatus.classify(
+            baselineContent: baselineSnapshots[rel],
+            currentContent: liveContent
+        )
+        if fileStatuses[rel] != status {
+            if status == .unchanged {
+                fileStatuses.removeValue(forKey: rel)
+            } else {
+                fileStatuses[rel] = status
+            }
+        }
+    }
+
+    public func recomputeAllFileStatuses() {
+        var updated: [String: WorkspaceFileDiffStatus] = [:]
+        let diskFiles = snapshotCurrentDiskTextFiles(at: rootURL)
+
+        for (rel, diskContent) in diskFiles {
+            let openContent = openTabs.first(where: { relativePath(for: $0.fileURL) == rel })?.content
+            let status = WorkspaceFileDiffStatus.classify(
+                baselineContent: baselineSnapshots[rel],
+                currentContent: openContent ?? diskContent
+            )
+            if status != .unchanged {
+                updated[rel] = status
+            }
+        }
+
+        let deletedPaths = Set(deletedGhostContents.keys).union(
+            baselineSnapshots.keys.filter { diskFiles[$0] == nil }
+        )
+        let fm = FileManager.default
+        for delRel in deletedPaths where diskFiles[delRel] == nil {
+            let diskExists = fm.fileExists(atPath: rootURL.appendingPathComponent(delRel).path)
+            if !diskExists || deletedGhostContents[delRel] != nil {
+                updated[delRel] = .deleted
+            }
+        }
+
+        if fileStatuses != updated {
+            fileStatuses = updated
+        }
+    }
+
+    public func diffStatus(for url: URL, isDeletedGhost: Bool = false) -> WorkspaceFileDiffStatus {
+        if isDeletedGhost { return .deleted }
+        let rel = relativePath(for: url)
+        return fileStatuses[rel] ?? .unchanged
+    }
+
+    public func folderDiffStatus(for node: FileNode) -> WorkspaceFileDiffStatus {
+        guard node.isDirectory, let children = node.children else { return .unchanged }
+        var highest: WorkspaceFileDiffStatus = .unchanged
+        for child in children {
+            let childStatus = child.isDirectory ? folderDiffStatus(for: child) : diffStatus(for: child.url, isDeletedGhost: child.isDeletedGhost)
+            if childStatus.priorityRank > highest.priorityRank {
+                highest = childStatus
+            }
+        }
+        return highest
+    }
+
+    public func performWorkspaceSearch(_ query: String, caseSensitive: Bool = false) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            searchResults = []
+            return
+        }
+        var hits: [(url: URL, line: Int, preview: String)] = []
+        for fileURL in flattenFiles(in: fileTree) {
+            let stdURL = fileURL.standardizedFileURL
+            let bufferContent = openTabs.first(where: { $0.fileURL.standardizedFileURL == stdURL })?.content
+            guard let content = bufferContent ?? readTextWithEncodingFallback(from: fileURL) else { continue }
+            let normalized = content
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+            let lines = normalized.components(separatedBy: "\n")
+            for (idx, lineText) in lines.enumerated() {
+                let matched = caseSensitive
+                    ? lineText.contains(trimmed)
+                    : lineText.localizedCaseInsensitiveContains(trimmed)
+                if matched {
+                    hits.append((fileURL, idx + 1, lineText.trimmingCharacters(in: .whitespaces)))
+                    if hits.count >= 150 { break }
+                }
+            }
+            if hits.count >= 150 { break }
+        }
+        searchResults = hits
+    }
+
+    @discardableResult
+    public func performWorkspaceReplace(query: String, replacement: String, caseSensitive: Bool = false) -> (filesUpdated: Int, replacements: Int) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (0, 0) }
+        var filesUpdated = 0
+        var totalReplacements = 0
+        let compareOpts: String.CompareOptions = caseSensitive ? [] : [.caseInsensitive]
+
+        for fileURL in flattenFiles(in: fileTree) {
+            let ext = fileURL.pathExtension.lowercased()
+            guard !isArchiveOrBinaryExtension(ext) else { continue }
+            let stdURL = fileURL.standardizedFileURL
+            let openIdx = openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == stdURL })
+            guard let original = openIdx.map({ openTabs[$0].content }) ?? readTextWithEncodingFallback(from: fileURL) else { continue }
+
+            var countInFile = 0
+            var searchStart = original.startIndex
+            while let foundRange = original.range(of: trimmed, options: compareOpts, range: searchStart..<original.endIndex) {
+                countInFile += 1
+                searchStart = foundRange.upperBound
+            }
+            guard countInFile > 0 else { continue }
+
+            let updatedText = original.replacingOccurrences(of: trimmed, with: replacement, options: compareOpts)
+            FileTimelineAndArchiveService.shared.recordSnapshot(for: fileURL, content: original, label: "Find & Replace")
+            try? updatedText.write(to: fileURL, atomically: true, encoding: .utf8)
+            syncFileChangeBackToExternalMirror(localFileURL: fileURL, content: updatedText)
+
+            if let openIdx {
+                openTabs[openIdx].content = updatedText
+                openTabs[openIdx].savedContent = updatedText
+                onAnyTabSavedWithURL?(fileURL, updatedText)
+            }
+
+            let rel = relativePath(for: fileURL)
+            if !suppressOutboundSyncEvents && !rel.isEmpty {
+                onWorkspaceMutation?(.upsertFile(relativePath: rel, content: updatedText))
+            }
+            filesUpdated += 1
+            totalReplacements += countInFile
+        }
+
+        if filesUpdated > 0 {
+            recomputeAllFileStatuses()
+            onFileSavedOrChanged?()
+            performWorkspaceSearch(query, caseSensitive: caseSensitive)
+            statusBannerMessage = "Đã thay thế \(totalReplacements) vị trí trong \(filesUpdated) file."
+        }
+        return (filesUpdated, totalReplacements)
+    }
+
+    // MARK: - Two-Way PC Sync Inbound Operations (Zero Echo)
+    public static func isSafeRelativeSyncPath(_ rel: String) -> Bool {
+        let trimmed = rel.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !trimmed.isEmpty else { return false }
+        let parts = trimmed.split(separator: "/").map(String.init)
+        return !parts.contains("..") && !parts.contains(".") && !trimmed.contains("\\")
+    }
+
+    private func isSafeRelativeSyncPath(_ rel: String) -> Bool {
+        Self.isSafeRelativeSyncPath(rel)
+    }
+
+    public func collectAllSyncableTextFiles(maxFileBytes: Int = 512_000) -> [String: String] {
+        var result = snapshotCurrentDiskTextFiles(at: rootURL)
+        for tab in openTabs {
+            let rel = relativePath(for: tab.fileURL)
+            guard !rel.isEmpty, !isArchiveOrBinaryExtension(tab.fileURL.pathExtension.lowercased()) else { continue }
+            if tab.content.utf8.count < maxFileBytes {
+                result[rel] = tab.content
+            }
+        }
+        return result
+    }
+
+    public func applyRemoteUpsert(relativePath rel: String, content: String, recordConflictTimeline: Bool = true) {
+        guard isSafeRelativeSyncPath(rel) else { return }
+        let targetURL = rootURL.appendingPathComponent(rel)
+        let prevSuppression = suppressOutboundSyncEvents
+        suppressOutboundSyncEvents = true
+        defer { suppressOutboundSyncEvents = prevSuppression }
+
+        if recordConflictTimeline {
+            if let openIdx = openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == targetURL.standardizedFileURL }),
+               openTabs[openIdx].isDirty,
+               openTabs[openIdx].content != content {
+                FileTimelineAndArchiveService.shared.recordSnapshot(for: targetURL, content: openTabs[openIdx].content, label: "PC Sync Conflict Backup")
+            } else if let diskPrev = readTextWithEncodingFallback(from: targetURL), diskPrev != content {
+                FileTimelineAndArchiveService.shared.recordSnapshot(for: targetURL, content: diskPrev, label: "PC Sync Before")
+            }
+        }
+
+        try? FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? content.write(to: targetURL, atomically: true, encoding: .utf8)
+        syncFileChangeBackToExternalMirror(localFileURL: targetURL, content: content)
+        deletedGhostContents.removeValue(forKey: rel)
+
+        if let idx = openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == targetURL.standardizedFileURL }) {
+            let clampedLoc = min(openTabs[idx].selectedRangeLocation, (content as NSString).length)
+            openTabs[idx].content = content
+            openTabs[idx].savedContent = content
+            openTabs[idx].selectedRangeLocation = clampedLoc
+            openTabs[idx].selectedRangeLength = 0
+        }
+
+        reloadTree()
+        onFileSavedOrChanged?()
+    }
+
+    public func applyRemoteDelete(relativePath rel: String) {
+        guard isSafeRelativeSyncPath(rel) else { return }
+        let targetURL = rootURL.appendingPathComponent(rel)
+        guard FileManager.default.fileExists(atPath: targetURL.path) else { return }
+        let prevSuppression = suppressOutboundSyncEvents
+        suppressOutboundSyncEvents = true
+        defer { suppressOutboundSyncEvents = prevSuppression }
+        deleteItem(at: targetURL)
+    }
+
+    public func applyRemoteRename(oldRelativePath: String, newRelativePath: String) {
+        guard isSafeRelativeSyncPath(oldRelativePath), isSafeRelativeSyncPath(newRelativePath) else { return }
+        let srcURL = rootURL.appendingPathComponent(oldRelativePath)
+        let dstURL = rootURL.appendingPathComponent(newRelativePath)
+        guard FileManager.default.fileExists(atPath: srcURL.path) else { return }
+        let prevSuppression = suppressOutboundSyncEvents
+        suppressOutboundSyncEvents = true
+        defer { suppressOutboundSyncEvents = prevSuppression }
+
+        try? FileManager.default.createDirectory(at: dstURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if srcURL.deletingLastPathComponent().standardizedFileURL == dstURL.deletingLastPathComponent().standardizedFileURL {
+            renameItem(at: srcURL, to: dstURL.lastPathComponent)
+        } else {
+            let isDir = (try? srcURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            let oldStd = srcURL.standardizedFileURL.path
+            let oldPrefix = oldStd + "/"
+            do {
+                let dstCanon = Self.canonicalPath(dstURL)
+                if Self.canonicalPath(srcURL) != dstCanon && FileManager.default.fileExists(atPath: dstURL.path) {
+                    try FileManager.default.removeItem(at: dstURL)
+                }
+                try FileManager.default.moveItem(at: srcURL, to: dstURL)
+                if isDir {
+                    let oldBasePrefix = oldRelativePath + "/"
+                    let baseKeys = baselineSnapshots.keys.filter { $0 == oldRelativePath || $0.hasPrefix(oldBasePrefix) }
+                    for k in baseKeys {
+                        if let val = baselineSnapshots.removeValue(forKey: k) {
+                            let suffix = String(k.dropFirst(oldRelativePath.count))
+                            baselineSnapshots[newRelativePath + suffix] = val
+                        }
+                    }
+                    if !baseKeys.isEmpty { saveBaselineMeta() }
+
+                    let ghostKeys = deletedGhostContents.keys.filter { $0 == oldRelativePath || $0.hasPrefix(oldBasePrefix) }
+                    for k in ghostKeys {
+                        if let val = deletedGhostContents.removeValue(forKey: k) {
+                            let suffix = String(k.dropFirst(oldRelativePath.count))
+                            deletedGhostContents[newRelativePath + suffix] = val
+                        }
+                    }
+                    if !ghostKeys.isEmpty { saveDeletedGhostsMeta() }
+
+                    for idx in openTabs.indices {
+                        let tPath = openTabs[idx].fileURL.standardizedFileURL.path
+                        if tPath == oldStd || tPath.hasPrefix(oldPrefix) {
+                            let tail = String(tPath.dropFirst(oldStd.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                            let newTabURL = tail.isEmpty ? dstURL : dstURL.appendingPathComponent(tail)
+                            let oldTab = openTabs[idx]
+                            var updated = OpenTab(
+                                fileURL: newTabURL,
+                                content: oldTab.content,
+                                languageOverride: oldTab.languageOverride,
+                                isPinned: oldTab.isPinned
+                            )
+                            updated.savedContent = oldTab.savedContent
+                            updated.selectedRangeLocation = oldTab.selectedRangeLocation
+                            updated.selectedRangeLength = oldTab.selectedRangeLength
+                            openTabs[idx] = updated
+                            if activeTabID == oldTab.id { activeTabID = updated.id }
+                        }
+                    }
+                    for idx in recentlyClosedTabs.indices {
+                        let rPath = recentlyClosedTabs[idx].fileURL.standardizedFileURL.path
+                        if rPath == oldStd || rPath.hasPrefix(oldPrefix) {
+                            let tail = String(rPath.dropFirst(oldStd.count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                            let newRecURL = tail.isEmpty ? dstURL : dstURL.appendingPathComponent(tail)
+                            let oldRec = recentlyClosedTabs[idx]
+                            recentlyClosedTabs[idx] = ClosedTabRecord(
+                                fileURL: newRecURL,
+                                content: oldRec.content,
+                                languageOverride: oldRec.languageOverride,
+                                isPinned: oldRec.isPinned,
+                                selectedRangeLocation: oldRec.selectedRangeLocation
+                            )
+                        }
+                    }
+                } else {
+                    if let baseVal = baselineSnapshots.removeValue(forKey: oldRelativePath) {
+                        baselineSnapshots[newRelativePath] = baseVal
+                        saveBaselineMeta()
+                    }
+                    if let ghostVal = deletedGhostContents.removeValue(forKey: oldRelativePath) {
+                        deletedGhostContents[newRelativePath] = ghostVal
+                        saveDeletedGhostsMeta()
+                    }
+                    if let entry = externalSingleFileURLs.removeValue(forKey: oldStd) {
+                        externalSingleFileURLs[dstURL.standardizedFileURL.path] = entry
+                    }
+                    if let oldIdx = openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == srcURL.standardizedFileURL }) {
+                        let oldTab = openTabs[oldIdx]
+                        var updated = OpenTab(
+                            fileURL: dstURL,
+                            content: oldTab.content,
+                            languageOverride: oldTab.languageOverride,
+                            isPinned: oldTab.isPinned
+                        )
+                        updated.savedContent = oldTab.savedContent
+                        updated.selectedRangeLocation = oldTab.selectedRangeLocation
+                        updated.selectedRangeLength = oldTab.selectedRangeLength
+                        openTabs[oldIdx] = updated
+                        if activeTabID == oldTab.id { activeTabID = updated.id }
+                    }
+                    for idx in recentlyClosedTabs.indices where recentlyClosedTabs[idx].fileURL.standardizedFileURL == srcURL.standardizedFileURL {
+                        let oldRec = recentlyClosedTabs[idx]
+                        recentlyClosedTabs[idx] = ClosedTabRecord(
+                            fileURL: dstURL,
+                            content: oldRec.content,
+                            languageOverride: oldRec.languageOverride,
+                            isPinned: oldRec.isPinned,
+                            selectedRangeLocation: oldRec.selectedRangeLocation
+                        )
+                    }
+                }
+                if let externalRoot = externalMirroredFolderURL {
+                    let extSrc = externalRoot.appendingPathComponent(oldRelativePath)
+                    let extDst = externalRoot.appendingPathComponent(newRelativePath)
+                    try? FileManager.default.createDirectory(at: extDst.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try? FileManager.default.moveItem(at: extSrc, to: extDst)
+                }
+                reloadTree()
+                onFileSavedOrChanged?()
+            } catch {}
+        }
+    }
+
+    public func applyRemoteCreateDirectory(relativePath rel: String) {
+        guard isSafeRelativeSyncPath(rel) else { return }
+        let dirURL = rootURL.appendingPathComponent(rel, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        reloadTree()
+    }
+
+    public func applyRemoteFullSnapshot(_ files: [String: String]) {
+        let prevSuppression = suppressOutboundSyncEvents
+        suppressOutboundSyncEvents = true
+        defer { suppressOutboundSyncEvents = prevSuppression }
+
+        for (rel, content) in files {
+            guard isSafeRelativeSyncPath(rel) else { continue }
+            let targetURL = rootURL.appendingPathComponent(rel)
+            if let existing = openTabs.first(where: { $0.fileURL.standardizedFileURL == targetURL.standardizedFileURL })?.content
+                ?? readTextWithEncodingFallback(from: targetURL),
+               existing != content {
+                FileTimelineAndArchiveService.shared.recordSnapshot(for: targetURL, content: existing, label: "PC Sync Pull")
+            }
+            try? FileManager.default.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? content.write(to: targetURL, atomically: true, encoding: .utf8)
+            syncFileChangeBackToExternalMirror(localFileURL: targetURL, content: content)
+            if let idx = openTabs.firstIndex(where: { $0.fileURL.standardizedFileURL == targetURL.standardizedFileURL }) {
+                let clampedLoc = min(openTabs[idx].selectedRangeLocation, (content as NSString).length)
+                openTabs[idx].content = content
+                openTabs[idx].savedContent = content
+                openTabs[idx].selectedRangeLocation = clampedLoc
+                openTabs[idx].selectedRangeLength = 0
+            }
+        }
+        reloadTree()
+        onFileSavedOrChanged?()
+    }
+
+    // MARK: - 1-Tap Project Starter Templates
+    @discardableResult
+    public func scaffoldStarterTemplate(kind: ProjectStarterKind) -> URL {
+        saveAllTabs()
+        let folderName = "\(kind.folderPrefix)_\(Int(Date().timeIntervalSince1970) % 10000)"
+        let target = documentsDirectory.appendingPathComponent(folderName, isDirectory: true)
+        try? FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+
+        let files: [String: String]
+        switch kind {
+        case .modernWebLanding:
+            files = [
+                "index.html": """
+                <!DOCTYPE html>
+                <html lang="vi">
+                <head>
+                  <meta charset="UTF-8" />
+                  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+                  <title>\(folderName) - 3012 Live Web</title>
+                  <link rel="stylesheet" href="styles.css" />
+                </head>
+                <body>
+                  <main class="card">
+                    <span class="tag">LIVE :5500</span>
+                    <h1>\(folderName)</h1>
+                    <p>Chỉnh sửa HTML/CSS/JS trong 3012 Mobile IDE và chia sẻ link ngay lập tức.</p>
+                    <button id="actionBtn">Bấm thử tương tác</button>
+                    <p id="statusText" class="muted"></p>
+                  </main>
+                  <script src="app.js"></script>
+                </body>
+                </html>
+                """,
+                "styles.css": """
+                :root { color-scheme: dark; }
+                * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+                body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0f172a; color: #f8fafc; padding: 20px; }
+                .card { max-width: 440px; width: 100%; background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 24px; }
+                .tag { display: inline-block; font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 999px; background: #0284c7; color: #fff; }
+                button { width: 100%; padding: 12px; border: 0; border-radius: 10px; background: #10b981; color: #052e16; font-weight: 700; font-size: 15px; cursor: pointer; }
+                .muted { color: #94a3b8; font-size: 13px; min-height: 18px; }
+                """,
+                "app.js": """
+                let clicks = 0;
+                const btn = document.getElementById("actionBtn");
+                const statusText = document.getElementById("statusText");
+                if (btn && statusText) {
+                  btn.addEventListener("click", () => {
+                    clicks += 1;
+                    statusText.textContent = `Đã tương tác ${clicks} lần lúc ${new Date().toLocaleTimeString()}`;
+                    console.log("Interactive click:", clicks);
+                  });
+                }
+                """
+            ]
+        case .cppCompetitive:
+            files = [
+                "main.cpp": """
+                #include <bits/stdc++.h>
+                using namespace std;
+
+                int main() {
+                    ios::sync_with_stdio(false);
+                    cin.tie(nullptr);
+
+                    int n;
+                    if (!(cin >> n)) return 0;
+                    vector<long long> a(n);
+                    for (int i = 0; i < n; ++i) cin >> a[i];
+                    sort(a.begin(), a.end());
+                    for (int i = 0; i < n; ++i) {
+                        if (i) cout << ' ';
+                        cout << a[i];
+                    }
+                    cout << '\\n';
+                    return 0;
+                }
+                """,
+                "input.txt": "5\n42 7 19 88 3\n",
+                "README.md": "# C++20 Competitive Programming\n\n- Bấm **Run** để chạy nhanh ~1-2s qua Smart Execution Router.\n- Dùng **Developer Tools -> CP Multi-Test Judge** để chấm nhiều test case tự động.\n"
+            ]
+        case .pythonAutomation:
+            files = [
+                "main.py": """
+                import json
+                from datetime import datetime
+
+                def build_summary(items):
+                    return {
+                        "total": len(items),
+                        "sum": sum(items),
+                        "avg": round(sum(items) / max(1, len(items)), 2),
+                        "timestamp": datetime.utcnow().isoformat() + "Z",
+                    }
+
+                if __name__ == "__main__":
+                    sample = [12, 25, 38, 44, 51]
+                    print(json.dumps(build_summary(sample), ensure_ascii=False, indent=2))
+                """,
+                "requirements.txt": "requests>=2.31.0\n",
+                "README.md": "# Python Automation Starter\n\nChạy Python 3.12 ổn định trong 1 chạm không lỗi PID 1.\n"
+            ]
+        case .markdownDocs:
+            files = [
+                "README.md": """
+                # Tài Liệu Hệ Thống & Sơ Đồ Mermaid
+
+                ## Luồng Đồng Bộ 2 Chiều PC <-> Mobile
+                ```mermaid
+                sequenceDiagram
+                    participant PC as VS Code / PC Folder
+                    participant Relay as 3012-pc-sync (Wi-Fi / 4G)
+                    participant App as 3012 iOS IDE
+                    PC->>Relay: Save file (fs.watch)
+                    Relay->>App: WebSocket JSON upsert
+                    App-->>PC: Auto-Save Patch (2-Way)
+                ```
+                """,
+                "NOTES.md": "# Ghi chú nhanh\n\n- Bấm nút Preview khi đang mở `.md` để render đầy đủ Markdown & Mermaid.\n"
+            ]
+        }
+
+        for (rel, body) in files {
+            let fileURL = target.appendingPathComponent(rel)
+            try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? body.write(to: fileURL, atomically: true, encoding: .utf8)
+        }
+        switchWorkspaceFolder(to: target)
+        return target
+    }
+
+    public func reloadOpenTabsFromDisk() {
+        let fm = FileManager.default
+        var removedIDs: [URL] = []
+        for i in openTabs.indices {
+            let url = openTabs[i].fileURL
+            if !fm.fileExists(atPath: url.path) {
+                if !openTabs[i].isDirty {
+                    removedIDs.append(openTabs[i].id)
+                }
+                continue
+            }
+            guard !openTabs[i].isDirty,
+                  let text = readTextWithEncodingFallback(from: url) else { continue }
+            let clampedLoc = min(openTabs[i].selectedRangeLocation, (text as NSString).length)
+            openTabs[i].content = text
+            openTabs[i].savedContent = text
+            openTabs[i].selectedRangeLocation = clampedLoc
+            openTabs[i].selectedRangeLength = 0
+        }
+        if !removedIDs.isEmpty {
+            let removedSet = Set(removedIDs)
+            openTabs.removeAll { removedSet.contains($0.id) }
+            if let active = activeTabID, removedSet.contains(active) {
+                activeTabID = openTabs.first?.id
+            }
+        }
+        recomputeAllFileStatuses()
+    }
+
+    public func clearDeletedGhostEntry(relativePath: String) {
+        if deletedGhostContents.removeValue(forKey: relativePath) != nil {
+            saveDeletedGhostsMeta()
+            recomputeAllFileStatuses()
+        }
+    }
+}

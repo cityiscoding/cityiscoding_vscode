@@ -1,0 +1,1465 @@
+import Foundation
+
+public struct AgentSkill: Identifiable, Codable, Equatable {
+    public let id: String
+    public var slashCommand: String
+    public var title: String
+    public var summary: String
+    public var instruction: String
+    public let isBuiltIn: Bool
+
+    public init(
+        id: String = UUID().uuidString,
+        slashCommand: String,
+        title: String,
+        summary: String,
+        instruction: String,
+        isBuiltIn: Bool = false
+    ) {
+        let normalized = slashCommand.hasPrefix("/") ? slashCommand : "/\(slashCommand)"
+        self.id = id
+        self.slashCommand = normalized.lowercased()
+        self.title = title
+        self.summary = summary
+        self.instruction = instruction
+        self.isBuiltIn = isBuiltIn
+    }
+
+    public static let builtInSkills: [AgentSkill] = [
+        AgentSkill(
+            id: "skill.fix",
+            slashCommand: "/fix",
+            title: "Fix Compile & Runtime Bugs",
+            summary: "Tự chẩn đoán lỗi syntax/runtime từ console & @problems rồi vá sạch.",
+            instruction: "Focus on finding and fixing all compiler errors, runtime crashes, edge cases, and warnings. Output complete fixed <file_edit> blocks.",
+            isBuiltIn: true
+        ),
+        AgentSkill(
+            id: "skill.ui",
+            slashCommand: "/ui",
+            title: "Pro UI / Vision Clone",
+            summary: "Thiết kế giao diện HTML/CSS/SwiftUI đẹp chuẩn từ mô tả hoặc ảnh.",
+            instruction: "Act as a senior UI/UX engineer. Match layout, spacing, typography, dark/light contrast, responsive design, and visual polish accurately. If images are attached, inspect every visual element closely.",
+            isBuiltIn: true
+        ),
+        AgentSkill(
+            id: "skill.refactor",
+            slashCommand: "/refactor",
+            title: "Clean Refactor",
+            summary: "Tách hàm gọn gàng, bỏ trùng lặp, giữ nguyên hành vi.",
+            instruction: "Refactor for readability, modularity, zero duplicated logic, and strong error handling while preserving existing public APIs and behavior.",
+            isBuiltIn: true
+        ),
+        AgentSkill(
+            id: "skill.test",
+            slashCommand: "/test",
+            title: "Write Unit Tests & Edge Cases",
+            summary: "Sinh test case kiểm thử đầy đủ cả happy-path & biên.",
+            instruction: "Generate thorough, deterministic test cases covering boundary conditions, empty inputs, and error handling.",
+            isBuiltIn: true
+        ),
+        AgentSkill(
+            id: "skill.explain",
+            slashCommand: "/explain",
+            title: "Deep Code Walkthrough",
+            summary: "Giải thích luồng chạy, độ phức tạp và điểm nghẽn.",
+            instruction: "Explain architecture, control flow, state transitions, complexity, and potential pitfalls clearly and concisely.",
+            isBuiltIn: true
+        ),
+        AgentSkill(
+            id: "skill.security",
+            slashCommand: "/security",
+            title: "Security & Privacy Audit",
+            summary: "Quét lỗ hổng XSS, injection, path traversal, rò rỉ token.",
+            instruction: "Audit code thoroughly for injection, XSS, path traversal, insecure secrets, auth bypasses, and race conditions; provide hardened fixes.",
+            isBuiltIn: true
+        ),
+        AgentSkill(
+            id: "skill.mermaid",
+            slashCommand: "/mermaid",
+            title: "Architecture Mermaid Diagram",
+            summary: "Vẽ sơ đồ flowchart/sequence Mermaid cho code hiện tại.",
+            instruction: "Produce clear, syntactically valid Mermaid diagrams (flowchart LR / sequenceDiagram) documenting the system or active file.",
+            isBuiltIn: true
+        ),
+        AgentSkill(
+            id: "skill.commit",
+            slashCommand: "/commit",
+            title: "Draft Git Commit Message",
+            summary: "Tóm tắt các thay đổi @git thành commit message chuẩn.",
+            instruction: "Review @git changes and produce a concise Conventional Commit message with a bulleted summary of key changes.",
+            isBuiltIn: true
+        )
+    ]
+}
+
+public struct AgentProposedEdit: Identifiable, Codable, Equatable {
+    public enum DecisionState: String, Codable, Equatable {
+        case pending
+        case applied
+        case rejected
+    }
+
+    public let id: UUID
+    public let relativePath: String
+    public let previousContent: String?
+    public let newContent: String
+    public let diffPreviewLines: [String]
+    public let addedCount: Int
+    public let removedCount: Int
+    public var state: DecisionState
+    public let existedBeforeEdit: Bool
+
+    public init(relativePath: String, oldContent: String?, newContent: String) {
+        self.id = UUID()
+        self.relativePath = relativePath
+        self.previousContent = oldContent
+        self.newContent = newContent
+        self.existedBeforeEdit = (oldContent != nil)
+        let (lines, added, removed) = Self.computeOrderedDiff(oldText: oldContent ?? "", newText: newContent)
+        self.diffPreviewLines = lines
+        self.addedCount = added
+        self.removedCount = removed
+        self.state = .pending
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.relativePath = try container.decode(String.self, forKey: .relativePath)
+        let prev = try container.decodeIfPresent(String.self, forKey: .previousContent)
+        self.previousContent = prev
+        self.newContent = try container.decode(String.self, forKey: .newContent)
+        self.diffPreviewLines = try container.decode([String].self, forKey: .diffPreviewLines)
+        self.addedCount = try container.decode(Int.self, forKey: .addedCount)
+        self.removedCount = try container.decode(Int.self, forKey: .removedCount)
+        self.state = try container.decode(DecisionState.self, forKey: .state)
+        self.existedBeforeEdit = try container.decodeIfPresent(Bool.self, forKey: .existedBeforeEdit) ?? (prev != nil)
+    }
+
+    private static func computeOrderedDiff(oldText: String, newText: String) -> ([String], Int, Int) {
+        let oldLines = oldText.isEmpty ? [] : oldText.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        let newLines = newText.isEmpty ? [] : newText.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+
+        if oldLines.isEmpty {
+            let addLines = newLines.prefix(40).map { "+ " + $0 }
+            return (addLines, newLines.count, 0)
+        }
+        if newLines.isEmpty {
+            let remLines = oldLines.prefix(40).map { "- " + $0 }
+            return (remLines, 0, oldLines.count)
+        }
+
+        if oldLines.count * newLines.count > 800_000 {
+            var preview: [String] = []
+            for l in oldLines.prefix(15) { preview.append("- " + l) }
+            for l in newLines.prefix(25) { preview.append("+ " + l) }
+            return (preview, newLines.count, oldLines.count)
+        }
+
+        let m = oldLines.count
+        let n = newLines.count
+        var dp = Array(repeating: Array(repeating: 0, count: n + 1), count: m + 1)
+        for i in stride(from: m - 1, through: 0, by: -1) {
+            for j in stride(from: n - 1, through: 0, by: -1) {
+                if oldLines[i] == newLines[j] {
+                    dp[i][j] = dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i][j] = max(dp[i + 1][j], dp[i][j + 1])
+                }
+            }
+        }
+
+        var preview: [String] = []
+        var added = 0
+        var removed = 0
+        var i = 0
+        var j = 0
+        while i < m && j < n {
+            if oldLines[i] == newLines[j] {
+                i += 1
+                j += 1
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                removed += 1
+                if preview.count < 55 { preview.append("- " + oldLines[i]) }
+                i += 1
+            } else {
+                added += 1
+                if preview.count < 55 { preview.append("+ " + newLines[j]) }
+                j += 1
+            }
+        }
+        while i < m {
+            removed += 1
+            if preview.count < 55 { preview.append("- " + oldLines[i]) }
+            i += 1
+        }
+        while j < n {
+            added += 1
+            if preview.count < 55 { preview.append("+ " + newLines[j]) }
+            j += 1
+        }
+        if preview.isEmpty {
+            preview = newLines.prefix(10).map { "  " + $0 }
+        }
+        return (preview, added, removed)
+    }
+}
+
+public struct AIChatMessage: Identifiable, Codable, Equatable {
+    public enum Role: String, Codable, Equatable {
+        case user
+        case assistant
+        case system
+    }
+
+    public let id: UUID
+    public let role: Role
+    public var text: String
+    public var attachedImages: [AIAttachmentImage]
+    public var proposedEdits: [AgentProposedEdit]
+    public var isStreaming: Bool
+    public var modelLabel: String?
+    public let timestamp: Date
+
+    public init(
+        id: UUID = UUID(),
+        role: Role,
+        text: String,
+        attachedImages: [AIAttachmentImage] = [],
+        proposedEdits: [AgentProposedEdit] = [],
+        isStreaming: Bool = false,
+        modelLabel: String? = nil,
+        timestamp: Date = Date()
+    ) {
+        self.id = id
+        self.role = role
+        self.text = text
+        self.attachedImages = attachedImages
+        self.proposedEdits = proposedEdits
+        self.isStreaming = isStreaming
+        self.modelLabel = modelLabel
+        self.timestamp = timestamp
+    }
+}
+
+public struct AIChatSession: Identifiable, Codable, Equatable {
+    public let id: UUID
+    public var title: String
+    public let createdAt: Date
+    public var updatedAt: Date
+    public var messages: [AIChatMessage]
+
+    public init(id: UUID = UUID(), title: String, messages: [AIChatMessage]) {
+        self.id = id
+        self.title = title
+        self.createdAt = Date()
+        self.updatedAt = Date()
+        self.messages = messages
+    }
+}
+
+/// Generic, user-configurable AI agent: any number of provider profiles, live model discovery
+/// (always tracks the provider's newest model), realtime streaming, online + offline backends.
+@MainActor
+public final class AIAgentService: ObservableObject {
+    private static let profilesKey = "3012.ai.profiles.v2"
+    private static let activeProfileKey = "3012.ai.activeProfileID"
+    private static let customSkillsKey = "3012.ai.customSkills.v1"
+    /// How often the model catalogue is re-fetched to pick up newly released models.
+    private static let modelRefreshInterval: TimeInterval = 6 * 3600
+
+    private static let defaultWelcomeMessage = AIChatMessage(
+        role: .assistant,
+        text: "Xin chào! Mình là **3012 Coding Agent**.\n\nGõ `/` để gọi Skill (`/fix`, `/ui`, `/refactor`, `/test`...), `@` để gắn file hoặc context (`@problems`, `@terminal`, `@git`), hoặc đính kèm ảnh chụp giao diện / lỗi để mình sửa trực tiếp."
+    )
+
+    @Published public private(set) var profiles: [AIProviderProfile] = []
+    @Published public var activeProfileID: UUID? {
+        didSet { UserDefaults.standard.set(activeProfileID?.uuidString, forKey: Self.activeProfileKey) }
+    }
+    @Published public private(set) var customSkills: [AgentSkill] = []
+    @Published public private(set) var sessions: [AIChatSession] = []
+    @Published public var activeSessionID: UUID?
+    @Published public var messages: [AIChatMessage] = [AIAgentService.defaultWelcomeMessage] {
+        didSet { syncMessagesToActiveSession() }
+    }
+    @Published public private(set) var isThinking: Bool = false
+    @Published public private(set) var refreshingProfileIDs: Set<UUID> = []
+    @Published public var lastRefreshMessage: [UUID: String] = [:]
+    /// Bumped while streaming so the chat view can keep scrolled to the bottom.
+    @Published public private(set) var streamRevision: Int = 0
+
+    private var generationTask: Task<Void, Never>?
+    private var activeGenerationID = UUID()
+    private var isLoadingSession = false
+
+    public var allSkills: [AgentSkill] {
+        AgentSkill.builtInSkills + customSkills
+    }
+
+    public init() {
+        loadProfiles()
+        loadCustomSkills()
+        loadSessions()
+    }
+
+    // MARK: - Slash Skills
+    public func addCustomSkill(slashCommand: String, title: String, instruction: String) {
+        let cleanCmd = slashCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanInst = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanCmd.isEmpty, !cleanInst.isEmpty else { return }
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let skill = AgentSkill(
+            slashCommand: cleanCmd,
+            title: cleanTitle.isEmpty ? cleanCmd : cleanTitle,
+            summary: String(cleanInst.prefix(64)),
+            instruction: cleanInst,
+            isBuiltIn: false
+        )
+        customSkills.removeAll { $0.slashCommand == skill.slashCommand }
+        customSkills.append(skill)
+        persistCustomSkills()
+    }
+
+    public func deleteCustomSkill(id: String) {
+        customSkills.removeAll { $0.id == id }
+        persistCustomSkills()
+    }
+
+    private func loadCustomSkills() {
+        if let data = UserDefaults.standard.data(forKey: Self.customSkillsKey),
+           let decoded = try? JSONDecoder().decode([AgentSkill].self, from: data) {
+            customSkills = decoded
+        }
+    }
+
+    private func persistCustomSkills() {
+        if let data = try? JSONEncoder().encode(customSkills) {
+            UserDefaults.standard.set(data, forKey: Self.customSkillsKey)
+        }
+    }
+
+    // MARK: - Multi-Session Chat History
+    private var sessionsFileURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let dir = appSupport.appendingPathComponent("3012AIAgent", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("sessions.json")
+    }
+
+    private func loadSessions() {
+        isLoadingSession = true
+        defer { isLoadingSession = false }
+        if let data = try? Data(contentsOf: sessionsFileURL),
+           let decoded = try? JSONDecoder().decode([AIChatSession].self, from: data),
+           !decoded.isEmpty {
+            sessions = decoded
+            activeSessionID = decoded.first?.id
+            messages = decoded.first?.messages ?? [Self.defaultWelcomeMessage]
+            return
+        }
+        let initial = AIChatSession(title: "Phiên mới", messages: [Self.defaultWelcomeMessage])
+        sessions = [initial]
+        activeSessionID = initial.id
+        messages = initial.messages
+    }
+
+    private func syncMessagesToActiveSession() {
+        guard !isLoadingSession, !sessions.isEmpty else { return }
+        if let activeSessionID, let idx = sessions.firstIndex(where: { $0.id == activeSessionID }) {
+            sessions[idx].messages = messages
+            sessions[idx].updatedAt = Date()
+            if sessions[idx].title == "Phiên mới",
+               let firstUser = messages.first(where: { $0.role == .user && !$0.text.isEmpty }) {
+                sessions[idx].title = String(firstUser.text.prefix(34))
+            }
+            if !(messages.last?.isStreaming ?? false) {
+                persistSessions()
+            }
+        }
+    }
+
+    private func persistSessions() {
+        guard !isLoadingSession else { return }
+        let trimmed = Array(sessions.prefix(15)).map { session -> AIChatSession in
+            var copy = session
+            copy.messages = session.messages.map { msg in
+                var m = msg
+                m.isStreaming = false
+                return m
+            }
+            return copy
+        }
+        if let data = try? JSONEncoder().encode(trimmed) {
+            try? data.write(to: sessionsFileURL, options: .atomic)
+        }
+    }
+
+    public func createNewSession() {
+        stopGenerating()
+        let fresh = AIChatSession(title: "Phiên mới", messages: [Self.defaultWelcomeMessage])
+        sessions.insert(fresh, at: 0)
+        if sessions.count > 15 {
+            sessions = Array(sessions.prefix(15))
+        }
+        activeSessionID = fresh.id
+        messages = fresh.messages
+        persistSessions()
+    }
+
+    public func switchSession(to id: UUID) {
+        guard activeSessionID != id else { return }
+        stopGenerating()
+        guard let target = sessions.first(where: { $0.id == id }) else { return }
+        activeSessionID = id
+        messages = target.messages
+    }
+
+    public func deleteSession(id: UUID) {
+        stopGenerating()
+        sessions.removeAll { $0.id == id }
+        if sessions.isEmpty {
+            createNewSession()
+        } else if activeSessionID == id {
+            activeSessionID = sessions.first?.id
+            messages = sessions.first?.messages ?? [Self.defaultWelcomeMessage]
+        }
+        persistSessions()
+    }
+
+    // MARK: - Profile Accessors
+
+    public var activeProfile: AIProviderProfile? {
+        profiles.first(where: { $0.id == activeProfileID }) ?? profiles.first
+    }
+
+    public var modelName: String {
+        guard let profile = activeProfile else { return "Chưa cấu hình" }
+        let model = profile.resolvedModelID
+        return model.isEmpty ? "Chọn model" : model
+    }
+
+    public func profile(id: UUID) -> AIProviderProfile? {
+        profiles.first(where: { $0.id == id })
+    }
+
+    public func isRefreshing(_ profileID: UUID) -> Bool {
+        refreshingProfileIDs.contains(profileID)
+    }
+
+    public func apiKey(for profile: AIProviderProfile) -> String {
+        KeychainVault.loadString(forKey: profile.keychainAccount) ?? ""
+    }
+
+    public func setAPIKey(_ key: String, for profileID: UUID) {
+        guard let profile = self.profile(id: profileID) else { return }
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            KeychainVault.delete(forKey: profile.keychainAccount)
+        } else {
+            KeychainVault.saveString(trimmed, forKey: profile.keychainAccount)
+        }
+    }
+
+    public func loadCustomHeaderSecrets(for profile: AIProviderProfile) -> [String: String] {
+        guard let raw = KeychainVault.loadString(forKey: profile.customHeadersKeychainAccount),
+              let data = raw.data(using: .utf8),
+              let dict = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return [:]
+        }
+        return dict
+    }
+
+    public func saveCustomHeaderSecrets(from profile: AIProviderProfile) {
+        guard let cfg = profile.customPostConfig else {
+            KeychainVault.delete(forKey: profile.customHeadersKeychainAccount)
+            return
+        }
+        var secrets: [String: String] = [:]
+        for item in cfg.headers where item.isSecret {
+            let trimmedVal = item.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedVal.isEmpty {
+                secrets[item.id.uuidString] = item.value
+            }
+        }
+        if secrets.isEmpty {
+            KeychainVault.delete(forKey: profile.customHeadersKeychainAccount)
+        } else if let data = try? JSONEncoder().encode(secrets),
+                  let jsonStr = String(data: data, encoding: .utf8) {
+            KeychainVault.saveString(jsonStr, forKey: profile.customHeadersKeychainAccount)
+        }
+    }
+
+    public func hydratedProfile(_ profile: AIProviderProfile) -> AIProviderProfile {
+        guard var cfg = profile.customPostConfig else { return profile }
+        let secrets = loadCustomHeaderSecrets(for: profile)
+        guard !secrets.isEmpty else { return profile }
+        cfg.headers = cfg.headers.map { item in
+            var copy = item
+            if copy.isSecret, let secret = secrets[copy.id.uuidString], !secret.isEmpty {
+                copy.value = secret
+            }
+            return copy
+        }
+        var updated = profile
+        updated.customPostConfig = cfg
+        return updated
+    }
+
+    // MARK: - Profile Management
+
+    @discardableResult
+    public func addProfile(preset: AIProviderPreset) -> UUID {
+        var profile = AIProviderProfile(preset: preset)
+        let sameCount = profiles.filter { $0.presetID == preset.id }.count
+        if sameCount > 0 { profile.name = "\(preset.name) \(sameCount + 1)" }
+        profiles.append(profile)
+        saveCustomHeaderSecrets(from: profile)
+        persistProfiles()
+        activeProfileID = profile.id
+        return profile.id
+    }
+
+    public func updateProfile(_ updated: AIProviderProfile) {
+        guard let idx = profiles.firstIndex(where: { $0.id == updated.id }) else { return }
+        saveCustomHeaderSecrets(from: updated)
+        guard profiles[idx] != updated else { return }
+        profiles[idx] = updated
+        persistProfiles()
+    }
+
+    public func deleteProfile(id: UUID) {
+        if let profile = self.profile(id: id) {
+            KeychainVault.delete(forKey: profile.keychainAccount)
+            KeychainVault.delete(forKey: profile.customHeadersKeychainAccount)
+        }
+        profiles.removeAll { $0.id == id }
+        lastRefreshMessage[id] = nil
+        persistProfiles()
+        if activeProfileID == id || !profiles.contains(where: { $0.id == activeProfileID }) {
+            activeProfileID = profiles.first?.id
+        }
+    }
+
+    public func setActiveProfile(_ id: UUID) {
+        guard profiles.contains(where: { $0.id == id }) else { return }
+        activeProfileID = id
+    }
+
+    public func selectFixedModel(_ modelID: String, for profileID: UUID) {
+        guard var profile = self.profile(id: profileID) else { return }
+        profile.selectionMode = .fixed
+        profile.fixedModelID = modelID
+        updateProfile(profile)
+    }
+
+    // MARK: - Live Model Discovery (auto-tracks newest releases)
+
+    @discardableResult
+    public func refreshModels(for profileID: UUID, announceChanges: Bool = true) async -> Bool {
+        guard let profile = self.profile(id: profileID), !refreshingProfileIDs.contains(profileID) else { return false }
+        let key = apiKey(for: profile)
+        if profile.requiresAPIKey && key.isEmpty {
+            lastRefreshMessage[profileID] = "Chưa nhập API Key."
+            return false
+        }
+
+        let discoveryBaseURL: String
+        if profile.format == .customPost {
+            let trimmedBase = profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallbackEndpoint = profile.customPostConfig?.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            discoveryBaseURL = !trimmedBase.isEmpty && trimmedBase != "https://" ? trimmedBase : fallbackEndpoint
+        } else {
+            discoveryBaseURL = profile.baseURL
+        }
+
+        refreshingProfileIDs.insert(profileID)
+        defer { refreshingProfileIDs.remove(profileID) }
+        let previousModel = profile.resolvedModelID
+
+        do {
+            let models = try await AIProviderClient.listModels(format: profile.format, baseURL: discoveryBaseURL, apiKey: key)
+            guard var latest = self.profile(id: profileID) else { return false }
+            latest.cachedModels = models
+            latest.lastModelRefresh = Date()
+            updateProfile(latest)
+
+            let resolved = latest.resolvedModelID
+            let chatCount = AIModelRanker.rankedCandidates(
+                from: models,
+                presetID: latest.presetID,
+                filter: latest.modelFilter,
+                format: latest.format
+            ).count
+            lastRefreshMessage[profileID] = "Đã tải \(models.count) model (\(chatCount) model chat). Đang dùng: \(resolved.isEmpty ? "chưa chọn" : resolved)"
+
+            if announceChanges, latest.selectionMode != .fixed, !previousModel.isEmpty,
+               previousModel != resolved, !resolved.isEmpty, profileID == activeProfile?.id {
+                messages.append(AIChatMessage(
+                    role: .system,
+                    text: "\(latest.name) có model mới hơn: \(resolved) — đã tự động chuyển từ \(previousModel)."
+                ))
+            }
+            return true
+        } catch {
+            lastRefreshMessage[profileID] = "Không tải được danh sách model: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    /// Called when the agent panel appears; re-fetches the catalogue if it is older than the refresh interval.
+    public func refreshStaleModelsIfNeeded() async {
+        guard let profile = activeProfile,
+              profile.format != .customPost,
+              profile.format != .appleOnDevice else { return }
+        let isStale = profile.lastModelRefresh.map { Date().timeIntervalSince($0) > Self.modelRefreshInterval } ?? true
+        if isStale {
+            await refreshModels(for: profile.id)
+        }
+    }
+
+    // MARK: - Conversation
+
+    public func clearConversation() {
+        stopGenerating()
+        messages = [
+            AIChatMessage(role: .assistant, text: "Đã làm mới phiên trò chuyện. Hãy giao yêu cầu mới cho mình nhé!")
+        ]
+    }
+
+    public func stopGenerating() {
+        activeGenerationID = UUID()
+        generationTask?.cancel()
+        generationTask = nil
+        isThinking = false
+        for idx in messages.indices where messages[idx].isStreaming {
+            let existing = messages[idx].text
+            messages[idx].text = (existing.isEmpty ? "" : existing + "\n\n") + "_(Đã dừng)_"
+            messages[idx].isStreaming = false
+        }
+        streamRevision &+= 1
+    }
+
+    public func markEditState(messageID: UUID, editID: UUID, newState: AgentProposedEdit.DecisionState) {
+        guard let mIdx = messages.firstIndex(where: { $0.id == messageID }),
+              let eIdx = messages[mIdx].proposedEdits.firstIndex(where: { $0.id == editID }) else { return }
+        messages[mIdx].proposedEdits[eIdx].state = newState
+    }
+
+    public func acceptAllEdits(in messageID: UUID, applyHandler: (String, String) -> Void) {
+        guard let mIdx = messages.firstIndex(where: { $0.id == messageID }) else { return }
+        var editsCopy = messages[mIdx].proposedEdits
+        var changed = false
+        for eIdx in editsCopy.indices where editsCopy[eIdx].state == .pending {
+            let edit = editsCopy[eIdx]
+            applyHandler(edit.relativePath, edit.newContent)
+            editsCopy[eIdx].state = .applied
+            changed = true
+        }
+        if changed {
+            messages[mIdx].proposedEdits = editsCopy
+        }
+    }
+
+    public func rejectAllEdits(in messageID: UUID) {
+        guard let mIdx = messages.firstIndex(where: { $0.id == messageID }) else { return }
+        var editsCopy = messages[mIdx].proposedEdits
+        var changed = false
+        for eIdx in editsCopy.indices where editsCopy[eIdx].state == .pending {
+            editsCopy[eIdx].state = .rejected
+            changed = true
+        }
+        if changed {
+            messages[mIdx].proposedEdits = editsCopy
+        }
+    }
+
+    public func revertAppliedEdit(
+        messageID: UUID,
+        editID: UUID,
+        restoreHandler: (String, String) -> Void,
+        deleteHandler: ((String) -> Void)? = nil
+    ) {
+        guard let mIdx = messages.firstIndex(where: { $0.id == messageID }),
+              let eIdx = messages[mIdx].proposedEdits.firstIndex(where: { $0.id == editID }) else { return }
+        let edit = messages[mIdx].proposedEdits[eIdx]
+        if edit.existedBeforeEdit, let prev = edit.previousContent {
+            restoreHandler(edit.relativePath, prev)
+            messages[mIdx].proposedEdits[eIdx].state = .pending
+        } else if !edit.existedBeforeEdit, let deleteHandler {
+            deleteHandler(edit.relativePath)
+            messages[mIdx].proposedEdits[eIdx].state = .pending
+        }
+    }
+
+    public func sendPrompt(
+        userPrompt: String,
+        workspaceTree: String,
+        activeFilePath: String?,
+        activeFileContent: String?,
+        selectedSnippet: String?,
+        lastConsoleOutput: String,
+        attachedImages: [AIAttachmentImage] = [],
+        diagnosticsSummary: String = "",
+        gitDiffSummary: String = "",
+        existingFileReader: @escaping (String) -> String?
+    ) async {
+        let cleanPrompt = userPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (!cleanPrompt.isEmpty || !attachedImages.isEmpty), !isThinking else { return }
+
+        let userText = cleanPrompt.isEmpty ? "Hãy phân tích hình ảnh đính kèm và đề xuất chỉnh sửa." : cleanPrompt
+        messages.append(AIChatMessage(role: .user, text: userText, attachedImages: attachedImages))
+
+        guard let profile = activeProfile else {
+            messages.append(AIChatMessage(
+                role: .assistant,
+                text: "Chưa có nhà cung cấp AI nào. Bấm vào tên model ở đầu khung Agent > **Cấu hình AI** để thêm OpenAI, Claude, Gemini, DeepSeek, OpenRouter, Ollama, Apple On-Device hoặc endpoint riêng của bạn."
+            ))
+            return
+        }
+        let key = apiKey(for: profile)
+        if profile.requiresAPIKey && key.isEmpty {
+            messages.append(AIChatMessage(
+                role: .assistant,
+                text: "Cấu hình **\(profile.name)** chưa có API Key. Mở **Cấu hình AI** để nhập key (được lưu an toàn trong iOS Keychain)."
+            ))
+            return
+        }
+
+        // Resolve @mentions & /skills cleanly before invoking provider
+        let activeSkillInstructions = resolveActiveSkills(in: userText)
+        let mentionedFilesBlock = resolveMentionedFiles(in: userText, activeFilePath: activeFilePath, existingFileReader: existingFileReader)
+
+        isThinking = true
+        let generationID = UUID()
+        activeGenerationID = generationID
+        let context = PromptContext(
+            workspaceTree: workspaceTree,
+            activeFilePath: activeFilePath,
+            activeFileContent: activeFileContent,
+            selectedSnippet: selectedSnippet,
+            lastConsoleOutput: lastConsoleOutput,
+            diagnosticsSummary: diagnosticsSummary,
+            gitDiffSummary: gitDiffSummary,
+            mentionedFilesBlock: mentionedFilesBlock,
+            activeSkillInstructions: activeSkillInstructions
+        )
+        let task = Task { [weak self] () -> Void in
+            guard let self else { return }
+            await self.runGeneration(
+                generationID: generationID,
+                profileID: profile.id,
+                apiKey: key,
+                context: context,
+                existingFileReader: existingFileReader
+            )
+        }
+        generationTask = task
+        await task.value
+        if activeGenerationID == generationID {
+            generationTask = nil
+            isThinking = false
+        }
+    }
+
+    private func resolveActiveSkills(in prompt: String) -> String {
+        let lower = prompt.lowercased()
+        let ns = lower as NSString
+        let matched = allSkills.filter { skill in
+            let escaped = NSRegularExpression.escapedPattern(for: skill.slashCommand.lowercased())
+            let pattern = "(?:^|\\s)\(escaped)(?=$|[\\s.,!?;:)])"
+            guard let rx = try? NSRegularExpression(pattern: pattern, options: []) else { return false }
+            return rx.firstMatch(in: lower, range: NSRange(location: 0, length: ns.length)) != nil
+        }
+        guard !matched.isEmpty else { return "" }
+        return matched.map { "Skill \($0.slashCommand) (\($0.title)): \($0.instruction)" }.joined(separator: "\n")
+    }
+
+    private func resolveMentionedFiles(
+        in prompt: String,
+        activeFilePath: String?,
+        existingFileReader: (String) -> String?
+    ) -> String {
+        guard let regex = try? NSRegularExpression(pattern: #"@([A-Za-z0-9_\-./]+)"#) else { return "" }
+        let ns = prompt as NSString
+        let matches = regex.matches(in: prompt, range: NSRange(location: 0, length: ns.length))
+        var seen: Set<String> = []
+        var sections: [String] = []
+        let reserved: Set<String> = ["active", "selection", "problems", "terminal", "git"]
+
+        for m in matches where sections.count < 5 {
+            let rawToken = ns.substring(with: m.range(at: 1))
+            let token = rawToken.hasPrefix("./") ? String(rawToken.dropFirst(2)) : rawToken
+            let low = token.lowercased()
+            if reserved.contains(low) || seen.contains(token) { continue }
+            guard !rawToken.hasPrefix("/"), WorkspaceManager.isSafeRelativeSyncPath(token) else { continue }
+            if token == activeFilePath { continue }
+            seen.insert(token)
+            if let body = existingFileReader(token) {
+                let clipped = String(body.prefix(4500))
+                sections.append("=== @\(token) ===\n\(clipped)")
+            }
+        }
+        return sections.joined(separator: "\n\n")
+    }
+
+    // MARK: - Terminal Coding Agent CLI (claude / opencode / ai)
+    public func runTerminalAgentCLI(
+        cliName: String,
+        rawArgs: String,
+        cwd: URL,
+        workspace: WorkspaceManager,
+        lastConsoleOutput: String,
+        onPrint: @escaping @MainActor (String) -> Void
+    ) async {
+        let trimmed = rawArgs.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokens = trimmed.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+        let firstCmd = tokens.first.map { String($0).lowercased() } ?? ""
+        let restArg = tokens.count > 1 ? String(tokens[1]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+
+        if firstCmd == "help" || firstCmd == "--help" || firstCmd == "-h" {
+            onPrint("""
+            \(cliName) — 3012 On-Device AI Coding CLI (Full Workspace Sandbox Access)
+            Usage:
+              \(cliName) "<prompt>"        Run AI task reading/writing files directly in current folder
+              \(cliName)                   Enter interactive \(cliName) REPL mode
+              \(cliName) auth <API_KEY>    Save API key to iOS Keychain (auto-detects Claude/OpenAI/Gemini/OpenRouter/DeepSeek)
+              \(cliName) models            List configured AI provider profiles & active model
+              \(cliName) model <model_id>  Pin specific model ID (or switch profile by name)
+              \(cliName) clear             Reset conversation context
+            \n
+            """)
+            return
+        }
+
+        if firstCmd == "clear" || firstCmd == "/clear" {
+            clearConversation()
+            onPrint("\u{001B}[32m[\(cliName.uppercased())]\u{001B}[0m Cleared conversation history.\n")
+            return
+        }
+
+        if firstCmd == "models" || firstCmd == "/models" {
+            if profiles.isEmpty {
+                onPrint("No AI profiles configured yet. Run: \(cliName) auth <YOUR_API_KEY>\n")
+                return
+            }
+            onPrint("Configured AI Profiles (active: *):\n")
+            for p in profiles {
+                let mark = (p.id == activeProfile?.id) ? "*" : " "
+                let mod = p.resolvedModelID.isEmpty ? "(auto-latest)" : p.resolvedModelID
+                let hasKey = !p.requiresAPIKey || !apiKey(for: p).isEmpty
+                onPrint("  \(mark) \(p.name) | model: \(mod) | key: \(hasKey ? "OK" : "MISSING")\n")
+            }
+            return
+        }
+
+        if firstCmd == "model" || firstCmd == "/model" {
+            if restArg.isEmpty {
+                onPrint("Active: \(activeProfile?.name ?? "None") -> \(modelName)\n")
+                return
+            }
+            if let matchedProfile = profiles.first(where: { $0.name.localizedCaseInsensitiveContains(restArg) || $0.presetID.localizedCaseInsensitiveContains(restArg) }) {
+                setActiveProfile(matchedProfile.id)
+                onPrint("\u{001B}[32m[\(cliName.uppercased())]\u{001B}[0m Switched profile to \(matchedProfile.name) (\(modelName)).\n")
+            } else if let current = activeProfile {
+                selectFixedModel(restArg, for: current.id)
+                onPrint("\u{001B}[32m[\(cliName.uppercased())]\u{001B}[0m Pinned model to \(restArg) on \(current.name).\n")
+            } else {
+                onPrint("No active profile. Run: \(cliName) auth <YOUR_API_KEY>\n")
+            }
+            return
+        }
+
+        if firstCmd == "auth" || firstCmd == "/key" || firstCmd == "login" {
+            guard !restArg.isEmpty else {
+                onPrint("Usage: \(cliName) auth <YOUR_API_KEY>\n")
+                return
+            }
+            var targetID = activeProfile?.id
+            if targetID == nil {
+                let detectedPresetID: String = {
+                    if restArg.hasPrefix("sk-ant-") { return "anthropic" }
+                    if restArg.hasPrefix("AIza") { return "gemini" }
+                    if restArg.hasPrefix("sk-or-") { return "openrouter" }
+                    if restArg.hasPrefix("gsk_") { return "groq" }
+                    if cliName == "claude" { return "anthropic" }
+                    return "openai"
+                }()
+                if let preset = AIProviderPreset.preset(id: detectedPresetID) {
+                    targetID = addProfile(preset: preset)
+                }
+            }
+            if let id = targetID, let p = profile(id: id) {
+                setAPIKey(restArg, for: id)
+                onPrint("\u{001B}[32m[\(cliName.uppercased())]\u{001B}[0m Saved API key securely in iOS Keychain for \(p.name).\n")
+                let ok = await refreshModels(for: id, announceChanges: false)
+                if ok {
+                    onPrint("\u{001B}[32m[\(cliName.uppercased())]\u{001B}[0m Active model ready: \(modelName)\n")
+                }
+            }
+            return
+        }
+
+        let promptText = stripSurroundingQuotes(trimmed)
+        guard !promptText.isEmpty else { return }
+
+        let relCWD = workspace.relativePath(for: cwd)
+        let displayDir = (cwd.standardizedFileURL == workspace.rootURL.standardizedFileURL) ? "." : relCWD
+        onPrint("\u{001B}[36m[SCAN]\u{001B}[0m Reading files in \(displayDir) (Full Sandbox Access)...\n")
+
+        let (scannedTree, scannedSnapshot) = collectDirectoryContext(cwd: cwd, workspace: workspace)
+
+        guard var active = activeProfile, (!active.requiresAPIKey || !apiKey(for: active).isEmpty) else {
+            await offlineSynthesizeCLIResponse(cliName: cliName, prompt: promptText, cwd: cwd, workspace: workspace, scannedTree: scannedTree, onPrint: onPrint)
+            return
+        }
+
+        let hydratedActive = hydratedProfile(active)
+        let key = apiKey(for: hydratedActive)
+        var model = hydratedActive.resolvedModelID
+        if model.isEmpty && hydratedActive.format != .customPost {
+            _ = await refreshModels(for: hydratedActive.id, announceChanges: false)
+            if let refreshed = profile(id: hydratedActive.id) {
+                active = hydratedProfile(refreshed)
+                model = active.resolvedModelID
+            }
+        }
+        let allowsEmptyModel = (hydratedActive.format == .customPost) && (hydratedActive.customPostConfig?.allowEmptyModel ?? true)
+        guard !model.isEmpty || allowsEmptyModel else {
+            onPrint("\u{001B}[33m[\(cliName.uppercased())]\u{001B}[0m Could not resolve model ID. Switching to built-in offline scaffolder...\n")
+            await offlineSynthesizeCLIResponse(cliName: cliName, prompt: promptText, cwd: cwd, workspace: workspace, scannedTree: scannedTree, onPrint: onPrint)
+            return
+        }
+
+        let displayModel = model.isEmpty ? "custom-post" : model
+        onPrint("\u{001B}[1;35m[\(cliName.uppercased()) • \(displayModel)]\u{001B}[0m Thinking & editing files...\n")
+        messages.append(AIChatMessage(role: .user, text: "[\(cliName) CLI @ \(displayDir)] \(promptText)"))
+
+        let cliContext = PromptContext(
+            workspaceTree: scannedTree,
+            activeFilePath: workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) },
+            activeFileContent: scannedSnapshot + (workspace.activeTab.map { "\n--- ACTIVE TAB ---\n\($0.content)" } ?? ""),
+            selectedSnippet: nil,
+            lastConsoleOutput: lastConsoleOutput,
+            diagnosticsSummary: "",
+            gitDiffSummary: "",
+            mentionedFilesBlock: "",
+            activeSkillInstructions: resolveActiveSkills(in: promptText)
+        )
+        let systemPrompt = hydratedActive.format == .appleOnDevice
+            ? buildCompactSystemPrompt(cliContext)
+            : buildSystemPrompt(cliContext)
+
+        isThinking = true
+        defer { isThinking = false }
+
+        let stream = AIProviderClient.streamChat(
+            format: hydratedActive.format,
+            baseURL: hydratedActive.baseURL,
+            apiKey: key,
+            model: model,
+            systemPrompt: systemPrompt,
+            history: [AIChatTurn(role: .user, text: promptText)],
+            temperature: hydratedActive.useCustomTemperature ? hydratedActive.temperature : nil,
+            maxOutputTokens: hydratedActive.maxOutputTokens,
+            customConfig: hydratedActive.customPostConfig
+        )
+
+        var accumulated = ""
+        do {
+            for try await chunk in stream {
+                accumulated += chunk
+                onPrint(chunk)
+            }
+            let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
+            let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+            let (cleaned, rawEdits) = Self.extractFileEdits(from: accumulated) { rel in
+                let resolvedRel = resolveWorkspaceRelativePath(rel, cwd: cwd, workspace: workspace)
+                guard WorkspaceManager.isSafeRelativeSyncPath(resolvedRel) else { return nil }
+                let targetURL = workspace.rootURL.appendingPathComponent(resolvedRel)
+                guard WorkspaceManager.canonicalPath(targetURL).hasPrefix(rootPrefix) else { return nil }
+                return try? String(contentsOf: targetURL, encoding: .utf8)
+            }
+
+            var finalEdits = rawEdits
+            if !finalEdits.isEmpty {
+                onPrint("\n")
+                for idx in finalEdits.indices {
+                    let finalRel = resolveWorkspaceRelativePath(finalEdits[idx].relativePath, cwd: cwd, workspace: workspace)
+                    let targetURL = workspace.rootURL.appendingPathComponent(finalRel)
+                    guard WorkspaceManager.isSafeRelativeSyncPath(finalRel),
+                          WorkspaceManager.canonicalPath(targetURL).hasPrefix(rootPrefix) else {
+                        finalEdits[idx].state = .rejected
+                        onPrint("\u{001B}[31m[SKIP]\u{001B}[0m Unsafe path rejected: \(finalEdits[idx].relativePath)\n")
+                        continue
+                    }
+                    workspace.applyAgentFileEdit(relativePath: finalRel, newContent: finalEdits[idx].newContent)
+                    finalEdits[idx].state = .applied
+                    let lines = finalEdits[idx].newContent.components(separatedBy: "\n").count
+                    onPrint("\u{001B}[1;32m[WRITE]\u{001B}[0m \(finalRel) (\(lines) lines) -> opened in Editor.\n")
+                }
+            } else {
+                onPrint("\n")
+            }
+            messages.append(AIChatMessage(role: .assistant, text: cleaned.isEmpty ? accumulated : cleaned, proposedEdits: finalEdits, modelLabel: model))
+            persistSessions()
+        } catch {
+            onPrint("\n\u{001B}[31m[\(cliName.uppercased()) ERROR]\u{001B}[0m \(error.localizedDescription)\n")
+        }
+    }
+
+    private func collectDirectoryContext(cwd: URL, workspace: WorkspaceManager) -> (tree: String, contents: String) {
+        let tree = workspace.workspaceSummaryTree()
+        var urls: [URL] = []
+        if let items = try? FileManager.default.contentsOfDirectory(
+            at: cwd,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for u in items {
+                let isDir = (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                if !isDir { urls.append(u) }
+            }
+        }
+        if urls.count < 8 {
+            for u in workspace.flattenFiles(in: workspace.fileTree) where !urls.contains(u) {
+                urls.append(u)
+            }
+        }
+        var budget = 22_000
+        var blocks: [String] = []
+        for url in urls.prefix(12) {
+            guard budget > 0,
+                  let text = try? String(contentsOf: url, encoding: .utf8),
+                  !text.isEmpty else { continue }
+            let rel = workspace.relativePath(for: url)
+            let clipped = String(text.prefix(min(budget, 4_000)))
+            budget -= clipped.count
+            blocks.append("=== FILE: \(rel) ===\n\(clipped)")
+        }
+        return (tree, blocks.joined(separator: "\n\n"))
+    }
+
+    private func resolveWorkspaceRelativePath(_ rawPath: String, cwd: URL, workspace: WorkspaceManager) -> String {
+        let cleaned = rawPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        if cwd.standardizedFileURL == workspace.rootURL.standardizedFileURL {
+            return cleaned
+        }
+        let relCWD = workspace.relativePath(for: cwd)
+        let rootCandidate = workspace.rootURL.appendingPathComponent(cleaned)
+        if cleaned.hasPrefix(relCWD + "/") || FileManager.default.fileExists(atPath: rootCandidate.path) {
+            return cleaned
+        }
+        return "\(relCWD)/\(cleaned)"
+    }
+
+    private func stripSurroundingQuotes(_ text: String) -> String {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.count >= 2, ((t.hasPrefix("\"") && t.hasSuffix("\"")) || (t.hasPrefix("'") && t.hasSuffix("'"))) {
+            return String(t.dropFirst().dropLast())
+        }
+        return t
+    }
+
+    private func offlineSynthesizeCLIResponse(
+        cliName: String,
+        prompt: String,
+        cwd: URL,
+        workspace: WorkspaceManager,
+        scannedTree: String,
+        onPrint: @escaping @MainActor (String) -> Void
+    ) async {
+        let lower = prompt.lowercased()
+        let explicitFile = extractFilename(from: prompt)
+        onPrint("\u{001B}[1;33m[\(cliName.uppercased()) LOCAL]\u{001B}[0m Running offline workspace assistant (no API key required)...\n")
+
+        if let fileName = explicitFile {
+            let ext = URL(fileURLWithPath: fileName).pathExtension.lowercased()
+            let codeBody: String = {
+                switch ext {
+                case "html", "htm":
+                    return "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"UTF-8\" />\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\" />\n  <title>\(fileName)</title>\n</head>\n<body>\n  <h1>Generated by 3012 \(cliName) CLI</h1>\n  <p>Prompt: \(prompt)</p>\n</body>\n</html>\n"
+                case "js", "mjs":
+                    if lower.contains("bot") || lower.contains("telegram") {
+                        return "const token = process.env.TELEGRAM_BOT_TOKEN || '';\nconst bot = new TelegramBot(token);\nbot.onCommand('start', async (msg) => {\n  await bot.sendMessage(msg.chat.id, 'Hello from 3012 \(cliName) CLI!');\n});\nbot.startPolling(1200);\n"
+                    }
+                    return "// Generated by 3012 \(cliName) CLI\nconsole.log('Running \(fileName) on 3012!');\n"
+                case "py":
+                    return "# Generated by 3012 \(cliName) CLI\ndef main():\n    print(\"Hello from \(fileName)!\")\n\nif __name__ == \"__main__\":\n    main()\n"
+                case "cpp", "cc":
+                    return "#include <iostream>\nusing namespace std;\nint main() {\n    cout << \"Hello from \(fileName)!\" << endl;\n    return 0;\n}\n"
+                case "c":
+                    return "#include <stdio.h>\nint main(void) {\n    printf(\"Hello from \(fileName)!\\n\");\n    return 0;\n}\n"
+                default:
+                    return "// \(fileName) — generated by 3012 \(cliName) CLI\n// Task: \(prompt)\n"
+                }
+            }()
+            let finalRel = resolveWorkspaceRelativePath(fileName, cwd: cwd, workspace: workspace)
+            workspace.applyAgentFileEdit(relativePath: finalRel, newContent: codeBody)
+            onPrint("\u{001B}[1;32m[WRITE]\u{001B}[0m Created \(finalRel) and opened it in 3012 Editor.\n")
+        } else {
+            onPrint("Workspace files scanned:\n\(scannedTree)\n")
+        }
+        onPrint("\u{001B}[36m[TIP]\u{001B}[0m Run '\(cliName) auth <YOUR_API_KEY>' or configure Agent Settings to enable full LLM coding streaming.\n")
+    }
+
+    private func extractFilename(from text: String) -> String? {
+        let pattern = #"\b([A-Za-z0-9_\-./]+\.(?:html|htm|css|js|ts|py|c|cpp|h|hpp|swift|json|md|txt|sh|xm|x|lua|go|rs))\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
+        let ns = text as NSString
+        guard let m = regex.firstMatch(in: text, options: [], range: NSRange(location: 0, length: ns.length)) else { return nil }
+        return ns.substring(with: m.range(at: 1))
+    }
+
+    // MARK: - Generation Pipeline
+
+    private struct PromptContext {
+        let workspaceTree: String
+        let activeFilePath: String?
+        let activeFileContent: String?
+        let selectedSnippet: String?
+        let lastConsoleOutput: String
+        let diagnosticsSummary: String
+        let gitDiffSummary: String
+        let mentionedFilesBlock: String
+        let activeSkillInstructions: String
+    }
+
+    private func runGeneration(
+        generationID: UUID,
+        profileID: UUID,
+        apiKey: String,
+        context: PromptContext,
+        existingFileReader: @escaping (String) -> String?
+    ) async {
+        guard let rawProfile = self.profile(id: profileID), self.activeGenerationID == generationID else { return }
+        var profile = hydratedProfile(rawProfile)
+
+        var model = profile.resolvedModelID
+        if model.isEmpty && profile.format != .customPost {
+            await refreshModels(for: profileID, announceChanges: false)
+            guard self.activeGenerationID == generationID else { return }
+            if let refreshed = self.profile(id: profileID) {
+                profile = hydratedProfile(refreshed)
+                model = profile.resolvedModelID
+            }
+        }
+        guard self.activeGenerationID == generationID else { return }
+        let allowsEmptyModel = (profile.format == .customPost) && (profile.customPostConfig?.allowEmptyModel ?? true)
+        guard !model.isEmpty || allowsEmptyModel else {
+            let detail = lastRefreshMessage[profileID].map { "\n\n\($0)" } ?? ""
+            messages.append(AIChatMessage(
+                role: .assistant,
+                text: "Chưa xác định được model cho **\(profile.name)**. Mở **Cấu hình AI** để làm mới danh sách model hoặc nhập tay model ID.\(detail)"
+            ))
+            return
+        }
+
+        let systemPrompt = profile.format == .appleOnDevice
+            ? buildCompactSystemPrompt(context)
+            : buildSystemPrompt(context)
+        let history = buildHistory()
+
+        let displayModel = model.isEmpty ? "custom-post" : model
+        let placeholder = AIChatMessage(role: .assistant, text: "", isStreaming: true, modelLabel: displayModel)
+        messages.append(placeholder)
+        let messageID = placeholder.id
+
+        let stream = AIProviderClient.streamChat(
+            format: profile.format,
+            baseURL: profile.baseURL,
+            apiKey: apiKey,
+            model: model,
+            systemPrompt: systemPrompt,
+            history: history,
+            temperature: profile.useCustomTemperature ? profile.temperature : nil,
+            maxOutputTokens: profile.maxOutputTokens,
+            customConfig: profile.customPostConfig
+        )
+
+        var accumulated = ""
+        var lastFlush = Date.distantPast
+        do {
+            for try await chunk in stream {
+                guard self.activeGenerationID == generationID else { return }
+                accumulated += chunk
+                let now = Date()
+                if now.timeIntervalSince(lastFlush) > 0.05 {
+                    updateMessage(messageID) { $0.text = accumulated }
+                    streamRevision &+= 1
+                    lastFlush = now
+                }
+            }
+            guard self.activeGenerationID == generationID else { return }
+            if Task.isCancelled {
+                finishStopped(messageID, accumulated: accumulated)
+            } else {
+                let (cleaned, edits) = Self.extractFileEdits(from: accumulated, existingFileReader: existingFileReader)
+                updateMessage(messageID) {
+                    $0.text = cleaned.isEmpty ? "(Model không trả về nội dung.)" : cleaned
+                    $0.proposedEdits = edits
+                    $0.isStreaming = false
+                }
+            }
+        } catch {
+            guard self.activeGenerationID == generationID else { return }
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                finishStopped(messageID, accumulated: accumulated)
+            } else {
+                let errorText = friendlyErrorText(error, profile: profile, model: model)
+                updateMessage(messageID) {
+                    $0.text = accumulated.isEmpty ? errorText : accumulated + "\n\n" + errorText
+                    $0.isStreaming = false
+                }
+            }
+        }
+        if self.activeGenerationID == generationID {
+            streamRevision &+= 1
+        }
+    }
+
+    private func finishStopped(_ id: UUID, accumulated: String) {
+        updateMessage(id) {
+            $0.text = (accumulated.isEmpty ? "" : accumulated + "\n\n") + "_(Đã dừng)_"
+            $0.isStreaming = false
+        }
+    }
+
+    private func updateMessage(_ id: UUID, _ mutate: (inout AIChatMessage) -> Void) {
+        guard let idx = messages.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&messages[idx])
+    }
+
+    private func friendlyErrorText(_ error: Error, profile: AIProviderProfile, model: String) -> String {
+        let raw = error.localizedDescription
+        switch (error as? AIProviderError)?.statusCode {
+        case 401, 403:
+            return "Lỗi xác thực với \(profile.name): API Key không hợp lệ hoặc không có quyền dùng model `\(model)`.\n\n\(raw)"
+        case 404:
+            return "Model `\(model)` không tồn tại hoặc không hỗ trợ endpoint này. Hãy làm mới danh sách model hoặc chọn model khác.\n\n\(raw)"
+        case 429:
+            return "\(profile.name) báo vượt hạn mức (rate limit / hết credit). Thử lại sau hoặc chuyển sang cấu hình khác.\n\n\(raw)"
+        default:
+            if let urlError = error as? URLError {
+                switch urlError.code {
+                case .notConnectedToInternet, .networkConnectionLost:
+                    return "Không có kết nối mạng. Bạn có thể chuyển sang Apple On-Device hoặc Ollama/LM Studio trong mạng LAN để dùng offline."
+                case .cannotConnectToHost, .cannotFindHost, .timedOut:
+                    return "Không kết nối được tới \(profile.baseURL). Kiểm tra Base URL" + (profile.isLocal ? ", máy chủ local đang chạy và iPhone cùng mạng Wi-Fi." : ".")
+                default:
+                    break
+                }
+            }
+            return "Lỗi khi gọi \(profile.name): \(raw)"
+        }
+    }
+
+    private func buildHistory() -> [AIChatTurn] {
+        let nonStreaming = messages.filter { $0.role != .system && !$0.isStreaming }
+        var turns: [AIChatTurn] = []
+        for (idx, msg) in nonStreaming.enumerated() {
+            var text = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if idx < nonStreaming.count - 1 {
+                text = Self.compactFileEditBlocks(in: text)
+            }
+            guard !text.isEmpty || !msg.attachedImages.isEmpty else { continue }
+            let role: AIChatTurn.Role = msg.role == .user ? .user : .assistant
+            if let last = turns.last, last.role == role {
+                turns[turns.count - 1] = AIChatTurn(
+                    role: role,
+                    text: last.text + (text.isEmpty ? "" : "\n\n" + text),
+                    attachments: last.attachments + msg.attachedImages
+                )
+            } else {
+                turns.append(AIChatTurn(role: role, text: text, attachments: msg.attachedImages))
+            }
+        }
+        var recent = Array(turns.suffix(12))
+        while let first = recent.first, first.role == .assistant {
+            recent.removeFirst()
+        }
+        return recent
+    }
+
+    private static func compactFileEditBlocks(in text: String) -> String {
+        guard text.contains("<file_edit"),
+              let regex = try? NSRegularExpression(pattern: #"<file_edit\b[^>]*path\s*=\s*["']([^"']+)["'][^>]*>[\s\S]*?</file_edit>"#, options: []) else {
+            return text
+        }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, options: [], range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        var output = text
+        for match in matches.reversed() {
+            let path = ns.substring(with: match.range(at: 1))
+            if let swiftRange = Range(match.range, in: output) {
+                output.replaceSubrange(swiftRange, with: "[file_edit: \(path)]")
+            }
+        }
+        return output
+    }
+
+    private func buildSystemPrompt(_ ctx: PromptContext) -> String {
+        var sections: [String] = [
+            """
+            You are the built-in Coding Agent inside '3012', a native iOS / iPadOS code editor (similar to Cursor, VS Code Copilot and Antigravity).
+            Reply in the user's language. Keep explanations concise and mobile-friendly.
+            Whenever you create a new file or modify an existing file in the user's project, you MUST output the COMPLETE updated file content wrapped in this exact XML block:
+            <file_edit path="relative/path/to/file.ext">
+            ...full file content...
+            </file_edit>
+            Do NOT wrap <file_edit> inside markdown code fences. You may output multiple <file_edit> blocks in one reply.
+            """
+        ]
+
+        if !ctx.activeSkillInstructions.isEmpty {
+            sections.append("Active Slash Skills:\n\(ctx.activeSkillInstructions)")
+        }
+        sections.append("Workspace files:\n\(ctx.workspaceTree)")
+        sections.append("Active file: \(ctx.activeFilePath ?? "None")")
+        if let snippet = ctx.selectedSnippet, !snippet.isEmpty {
+            sections.append("Selected snippet:\n\(snippet)")
+        }
+        sections.append("Active file content:\n\(ctx.activeFileContent ?? "(No open file)")")
+        if !ctx.mentionedFilesBlock.isEmpty {
+            sections.append("Referenced @files:\n\(ctx.mentionedFilesBlock)")
+        }
+        if !ctx.diagnosticsSummary.isEmpty {
+            sections.append("Current @problems diagnostics:\n\(ctx.diagnosticsSummary)")
+        }
+        if !ctx.gitDiffSummary.isEmpty {
+            sections.append("Current @git status/diff:\n\(ctx.gitDiffSummary)")
+        }
+        sections.append("Latest @terminal / console output:\n\(String(ctx.lastConsoleOutput.suffix(1800)))")
+
+        return sections.joined(separator: "\n\n")
+    }
+
+    /// The on-device model has a small context window, so the context is trimmed aggressively.
+    private func buildCompactSystemPrompt(_ ctx: PromptContext) -> String {
+        let file = ctx.activeFileContent.map { String($0.prefix(4000)) } ?? "(No open file)"
+        return """
+        You are a concise coding assistant inside the 3012 iOS code editor. Reply in the user's language.
+        To change a file, output the complete file inside <file_edit path="relative/path">...</file_edit>.
+        Active file: \(ctx.activeFilePath ?? "None")
+        \(ctx.selectedSnippet.map { "Selection:\n\(String($0.prefix(1200)))\n" } ?? "")
+        File content:
+        \(file)
+        Console: \(String(ctx.lastConsoleOutput.suffix(500)))
+        """
+    }
+
+    // MARK: - Persistence & Migration
+
+    private func persistProfiles() {
+        if let data = try? JSONEncoder().encode(profiles) {
+            UserDefaults.standard.set(data, forKey: Self.profilesKey)
+        }
+    }
+
+    private func loadProfiles() {
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: Self.profilesKey),
+           let decoded = try? JSONDecoder().decode([AIProviderProfile].self, from: data) {
+            profiles = decoded.map { hydratedProfile($0) }
+        } else {
+            profiles = migrateLegacyConfiguration()
+            persistProfiles()
+        }
+        if let raw = defaults.string(forKey: Self.activeProfileKey),
+           let id = UUID(uuidString: raw),
+           profiles.contains(where: { $0.id == id }) {
+            activeProfileID = id
+        } else {
+            activeProfileID = profiles.first?.id
+        }
+    }
+
+    /// Converts the single-provider settings of v3.3 and earlier into a profile and moves
+    /// the API key out of UserDefaults into the Keychain.
+    private func migrateLegacyConfiguration() -> [AIProviderProfile] {
+        let defaults = UserDefaults.standard
+        let legacyKeys = ["3012.aiProvider", "3012.aiApiKey", "3012.aiModel", "3012.aiBaseURL"]
+        let apiKey = (defaults.string(forKey: "3012.aiApiKey") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let providerRaw = defaults.string(forKey: "3012.aiProvider") ?? ""
+        let model = (defaults.string(forKey: "3012.aiModel") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseURL = (defaults.string(forKey: "3012.aiBaseURL") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        defer { legacyKeys.forEach { defaults.removeObject(forKey: $0) } }
+
+        guard !apiKey.isEmpty else { return [] }
+
+        let presetID: String
+        switch providerRaw {
+        case "Google Gemini":
+            presetID = "gemini"
+        case "Anthropic Claude":
+            presetID = "anthropic"
+        default:
+            let host = baseURL.lowercased()
+            if host.contains("deepseek") {
+                presetID = "deepseek"
+            } else if host.contains("openrouter") {
+                presetID = "openrouter"
+            } else if host.isEmpty || host.contains("api.openai.com") {
+                presetID = "openai"
+            } else {
+                presetID = "custom"
+            }
+        }
+        guard let preset = AIProviderPreset.preset(id: presetID) else { return [] }
+
+        var profile = AIProviderProfile(preset: preset)
+        if !baseURL.isEmpty { profile.baseURL = baseURL }
+        let oldBuiltInDefaults: Set<String> = ["gemini-2.5-flash", "gpt-4o-mini", "claude-3-5-sonnet-latest"]
+        if !model.isEmpty && !oldBuiltInDefaults.contains(model) {
+            profile.selectionMode = .fixed
+            profile.fixedModelID = model
+        }
+        KeychainVault.saveString(apiKey, forKey: profile.keychainAccount)
+        return [profile]
+    }
+
+    // MARK: - File Edit Extraction
+
+    private static func extractFileEdits(
+        from rawText: String,
+        existingFileReader: (String) -> String?
+    ) -> (String, [AgentProposedEdit]) {
+        let pattern = #"<file_edit\b[^>]*path\s*=\s*["']([^"']+)["'][^>]*>[ \t]*(?:\r?\n)?([\s\S]*?)(?:\r?\n[ \t]*)?</file_edit>"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
+            return (rawText, [])
+        }
+        let nsText = rawText as NSString
+        let matches = regex.matches(in: rawText, options: [], range: NSRange(location: 0, length: nsText.length))
+        guard !matches.isEmpty else {
+            return (rawText, [])
+        }
+
+        var edits: [AgentProposedEdit] = []
+        var stripped = rawText
+
+        for match in matches.reversed() {
+            let rawPath = nsText.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedPath = rawPath.hasPrefix("./") ? String(rawPath.dropFirst(2)) : rawPath
+            guard !rawPath.hasPrefix("/"), WorkspaceManager.isSafeRelativeSyncPath(normalizedPath) else {
+                continue
+            }
+            var code = nsText.substring(with: match.range(at: 2))
+            // Unwrap accidental outer markdown code fence inside <file_edit>
+            if code.hasPrefix("```") {
+                var lines = code.components(separatedBy: "\n")
+                if lines.first?.hasPrefix("```") == true { lines.removeFirst() }
+                if lines.last?.trimmingCharacters(in: .whitespaces) == "```" { lines.removeLast() }
+                code = lines.joined(separator: "\n")
+            }
+            let existing = existingFileReader(normalizedPath)
+            edits.insert(AgentProposedEdit(relativePath: normalizedPath, oldContent: existing, newContent: code), at: 0)
+            if let swiftRange = Range(match.range, in: stripped) {
+                stripped.replaceSubrange(swiftRange, with: "\n*Đề xuất cập nhật file `\(normalizedPath)` (xem bảng Diff bên dưới)*\n")
+            }
+        }
+
+        return (stripped.trimmingCharacters(in: .whitespacesAndNewlines), edits)
+    }
+}
