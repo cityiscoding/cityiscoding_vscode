@@ -123,12 +123,17 @@ public struct LocalDaemonManagerSheet: View {
                             .foregroundColor(jit.isEnabled ? .green : .orange)
                         Text(jit.detail.isEmpty ? "…" : jit.detail).font(.system(size: 12.5))
                     }
+                    Toggle(preferences.tr("Tự động yêu cầu bật JIT khi mở app", "Auto-request JIT on launch"), isOn: $jit.autoEnable)
+                    Button(preferences.tr("Bật JIT ngay (StikDebug/SideStore)", "Enable JIT now (StikDebug/SideStore)")) {
+                        if !jit.requestEnable() { jit.refresh() }
+                    }
+                    .disabled(jit.isEnabled)
                     Button(preferences.tr("Kiểm tra lại JIT", "Re-check JIT")) { jit.refresh() }
                 } header: {
                     Text("JIT")
                 } footer: {
                     Text(preferences.tr(
-                        "JIT giúp JavaScriptCore (extension, bot JS) nhanh hơn. Trình giả lập x86 của Alpine (iSH) không có JIT nên tốc độ terminal không đổi.",
+                        "Một bản IPA duy nhất; app tự phát hiện JIT. Khi JIT bật, JavaScriptCore (extension, bot JS, chạy JS) được nhanh hơn. Trình giả lập x86 của Alpine (iSH) không có JIT nên tốc độ terminal không đổi; WebView do iOS tự quản lý.",
                         "JIT speeds up JavaScriptCore (extensions, JS bots). The Alpine x86 emulator (iSH) has no JIT backend, so terminal speed is unchanged."
                     ))
                 }

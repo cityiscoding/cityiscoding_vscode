@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import UIKit
 
 /// Detects whether this process may generate executable code (JIT). iOS only allows it when a debugger is
 /// attached (CS_DEBUGGED: StikDebug, SideStore, AltStore, Xcode) or when the IPA was installed with JIT
@@ -18,6 +19,60 @@ public final class JITStatusService: ObservableObject {
 
     public var isEnabled: Bool { state == .debugged || state == .entitled }
 
+    /// Ask an installed JIT enabler (StikDebug / SideStore / AltStore) to attach automatically.
+    @Published public var autoEnable: Bool = UserDefaults.standard.object(forKey: "3012.jit.auto") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoEnable, forKey: "3012.jit.auto") }
+    }
+    @Published public private(set) var enabler: String = ""
+    private var attempts = 0
+    private var observing = false
+
+    /// Call once at launch: detects JIT now, on every return to foreground, and requests it when missing.
+    public func start() {
+        refresh()
+        if !observing {
+            observing = true
+            NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.refresh()
+                    self.autoRequestIfNeeded()
+                }
+            }
+        }
+        autoRequestIfNeeded()
+    }
+
+    private var bundleID: String { Bundle.main.bundleIdentifier ?? "com.dev.app3012" }
+
+    private var enablerCandidates: [(name: String, url: String)] {
+        let id = bundleID
+        return [
+            ("StikDebug", "stikjit://enable-jit?bundle-id=\(id)"),
+            ("SideStore", "sidestore://enable-jit?bundle-id=\(id)"),
+            ("AltStore", "altstore://enable-jit?bundle-id=\(id)")
+        ]
+    }
+
+    /// Opens the first installed enabler (at most 2 automatic attempts per launch, so it never loops).
+    public func autoRequestIfNeeded() {
+        guard autoEnable, !isEnabled, attempts < 2 else { return }
+        requestEnable()
+    }
+
+    @discardableResult
+    public func requestEnable() -> Bool {
+        for c in enablerCandidates {
+            guard let url = URL(string: c.url), UIApplication.shared.canOpenURL(url) else { continue }
+            attempts += 1
+            enabler = c.name
+            UIApplication.shared.open(url)
+            return true
+        }
+        enabler = ""
+        return false
+    }
+
     public func refresh() {
         var flags: UInt32 = 0
         typealias CsopsFn = @convention(c) (pid_t, UInt32, UnsafeMutableRawPointer?, Int) -> Int32
@@ -34,10 +89,10 @@ public final class JITStatusService: ObservableObject {
             detail = "JIT đang bật (có debugger/JIT enabler gắn vào)."
         } else if probe {
             state = .entitled
-            detail = "JIT khả dụng nhờ entitlement (TrollStore / bản 3012-JIT)."
+            detail = "JIT khả dụng nhờ entitlement (TrollStore)."
         } else {
             state = .unavailable
-            detail = "JIT chưa bật. Bật bằng StikDebug/SideStore/AltStore, hoặc cài bản 3012-JIT.ipa bằng TrollStore."
+            detail = "JIT chưa bật. Cần StikDebug/SideStore/AltStore (hoặc TrollStore) để cấp JIT — app sẽ tự yêu cầu khi có."
         }
     }
 

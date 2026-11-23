@@ -16,9 +16,5 @@
     <true/>
     <key>com.apple.developer.kernel.increased-memory-limit</key>
     <true/>
-    <key>com.apple.private.security.no-container</key>
-    <true/>
-    <key>platform-application</key>
-    <true/>
 </dict>
 </plist>

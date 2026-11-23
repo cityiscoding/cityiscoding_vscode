@@ -118,6 +118,11 @@ targets:
             CFBundleURLName: com.dev.app3012.pcsync
             CFBundleURLSchemes:
               - 3012sync
+        LSApplicationQueriesSchemes:
+          - stikjit
+          - sidestore
+          - altstore
+          - feather
         UIBackgroundModes:
           - audio
           - location
