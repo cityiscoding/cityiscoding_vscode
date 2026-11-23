@@ -12,6 +12,8 @@ public enum MarkdownDisplayMode: String, CaseIterable, Identifiable {
 
 @main
 struct App3012Main: App {
+    init() { FilePickerFix.install() }
+
     @StateObject private var preferences = EditorPreferences()
     @StateObject private var workspace = WorkspaceManager()
     @StateObject private var liveServer = LiveServerService()
