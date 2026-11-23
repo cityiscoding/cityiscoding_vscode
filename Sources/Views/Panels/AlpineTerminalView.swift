@@ -4,6 +4,7 @@ import SwiftTerm
 
 /// One Alpine Linux terminal tab: a SwiftTerm view bound to a process in the emulated kernel.
 /// The session owns its TerminalView so scrollback survives tab switches.
+@MainActor
 public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiable, TerminalViewDelegate {
     public let id = UUID()
     @Published public var title: String

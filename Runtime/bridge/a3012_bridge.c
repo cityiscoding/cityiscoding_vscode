@@ -16,6 +16,7 @@
 
 #include "fs/devices.h"
 #include "fs/fd.h"
+#include "fs/path.h"
 #include "fs/real.h"
 #include "fs/sock.h"
 #include "fs/tty.h"
@@ -179,6 +180,7 @@ static char *pack_strings(const char *const *v, size_t *count) {
 
 static void configure_dns(void) {
     char text[2048] = "";
+#ifdef __APPLE__
     struct __res_state res;
     if (res_ninit(&res) == 0) {
         union res_sockaddr_union servers[8];
@@ -196,6 +198,7 @@ static void configure_dns(void) {
         }
         res_nclose(&res);
     }
+#endif
     if (text[0] == '\0')
         strcpy(text, "nameserver 1.1.1.1\nnameserver 8.8.8.8\n");
     struct fd *fd = generic_open("/etc/resolv.conf", O_WRONLY_ | O_CREAT_ | O_TRUNC_, 0666);

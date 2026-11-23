@@ -43,9 +43,10 @@ public final class AlpineProcess {
 
     private func drain() {
         guard isRunning, handle > 0 else { return }
-        var buf = [UInt8](repeating: 0, count: 16 * 1024)
+        let capacity = 16 * 1024
+        var buf = [UInt8](repeating: 0, count: capacity)
         while true {
-            let n = a3012_session_read(handle, &buf, buf.count)
+            let n = a3012_session_read(handle, &buf, capacity)
             if n == 0 { break }
             deliver(Array(buf[0..<n]))
         }
@@ -194,7 +195,7 @@ public final class AlpineRuntimeService: ObservableObject {
         let err: Int32 = await Task.detached(priority: .userInitiated) {
             let fatal: a3012_fatal_fn = { message in
                 let text = message.map { String(cString: $0) } ?? "unknown"
-                DispatchQueue.main.async { AlpineRuntimeService.shared.lastFatalMessage = text }
+                Task { @MainActor in AlpineRuntimeService.shared.lastFatalMessage = text }
             }
             var rc = a3012_boot(root, tmp.path, fatal)
             if rc >= 0 { rc = a3012_mount_host_dir(workspace.path, "/workspace") }
