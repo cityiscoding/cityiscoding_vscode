@@ -65,7 +65,8 @@ echo "$SHA  $TAR" | shasum -a 256 -c -
 python3 "$RT/scripts/make_rootfs.py" "$TAR" rootfs.tar.gz "$RT/overlay" "$BRANCH"
 
 say "Host build (macOS) for fakefsify + self-test"
-[ -d host ] || meson setup host "$ISH" --buildtype=debugoptimized -Db_ndebug=false
+# Apple libc fortify aborts (__chk_fail_overflow) on benign overlapping/oversized copies inside iSH
+[ -d host ] || meson setup host "$ISH" --buildtype=debugoptimized -Db_ndebug=false -Dc_args=-D_FORTIFY_SOURCE=0
 ninja -C host ish tools/fakefsify a3012_selftest a3012_run
 
 say "Convert rootfs to fakefs"
@@ -110,7 +111,7 @@ cpu = 'aarch64'
 endian = 'little'
 
 [built-in options]
-c_args = ['-arch', 'arm64', '-isysroot', '$SDK', '-miphoneos-version-min=15.0']
+c_args = ['-arch', 'arm64', '-isysroot', '$SDK', '-miphoneos-version-min=15.0', '-D_FORTIFY_SOURCE=0']
 c_link_args = ['-arch', 'arm64', '-isysroot', '$SDK', '-miphoneos-version-min=15.0']
 
 [properties]
