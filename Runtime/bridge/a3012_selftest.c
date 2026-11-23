@@ -62,12 +62,16 @@ static int failures;
 #define CHECK(cond, msg, r) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL: %s\n--- output ---\n%s\n--------------\n", msg, (r)->out); } else { printf("ok: %s\n", msg); } } while (0)
 
 int main(int argc, char **argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);  // keep a trail in CI logs if the emulator crashes
+    setvbuf(stderr, NULL, _IONBF, 0);
     if (argc != 4) {
         fprintf(stderr, "usage: %s <fakefs-dir> <workspace-dir> <tmp-dir>\n", argv[0]);
         return 2;
     }
+    printf("stage: boot\n");
     int err = a3012_boot(argv[1], argv[3], on_fatal);
     if (err < 0) { fprintf(stderr, "boot failed: %d\n", err); return 1; }
+    printf("stage: mount\n");
     err = a3012_mount_host_dir(argv[2], "/workspace");
     if (err < 0) { fprintf(stderr, "mount failed: %d\n", err); return 1; }
 
@@ -117,5 +121,5 @@ int main(int argc, char **argv) {
     a3012_session_release(d.id);
 
     printf(failures ? "SELFTEST FAILED (%d)\n" : "SELFTEST PASSED\n", failures);
-    return failures ? 1 : 0;
+    _exit(failures ? 1 : 0);  // skip exit() teardown while emulator threads are alive
 }

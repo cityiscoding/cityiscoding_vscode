@@ -75,8 +75,24 @@ cp -R fakefs fakefs-test
 mkdir -p ws tmp
 echo host-file-content > ws/host.txt
 
+say "Emulator smoke test (stock ish CLI)"
+rm -rf fakefs-smoke && cp -R fakefs fakefs-smoke
+rc=0
+host/ish -f "$WORK/fakefs-smoke" /bin/sh -c 'uname -a; echo smoke-ok' || rc=$?
+[ "$rc" -eq 0 ] || echo "WARNING: stock ish CLI exited with $rc (host emulator issue, not the bridge)"
+
 say "Bridge self-test on the macOS host"
-host/a3012_selftest "$WORK/fakefs-test" "$WORK/ws" "$WORK/tmp"
+rc=0
+host/a3012_selftest "$WORK/fakefs-test" "$WORK/ws" "$WORK/tmp" || rc=$?
+if [ "$rc" -ne 0 ]; then
+  say "Self-test FAILED (exit $rc) - collecting diagnostics"
+  if command -v lldb >/dev/null 2>&1; then
+    rm -rf fakefs-test tmp && cp -R fakefs fakefs-test && mkdir -p tmp
+    lldb --batch -o "settings set auto-confirm true" -o run -o "bt all" \
+      -- host/a3012_selftest "$WORK/fakefs-test" "$WORK/ws" "$WORK/tmp" 2>&1 | head -250 || true
+  fi
+  exit 1
+fi
 
 if [ "${HOST_ONLY:-0}" = "1" ]; then say "HOST_ONLY: done"; exit 0; fi
 

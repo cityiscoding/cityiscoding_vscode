@@ -182,6 +182,7 @@ static void configure_dns(void) {
     char text[2048] = "";
 #ifdef __APPLE__
     struct __res_state res;
+    memset(&res, 0, sizeof(res));  // res_ninit() frees ext state found in a non-zeroed struct
     if (res_ninit(&res) == 0) {
         union res_sockaddr_union servers[8];
         int n = res_getservers(&res, servers, 8);
