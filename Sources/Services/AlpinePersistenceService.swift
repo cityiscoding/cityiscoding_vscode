@@ -55,6 +55,7 @@ public final class AlpinePersistenceService: ObservableObject {
     private var timer: Timer?
     private var observers: [NSObjectProtocol] = []
     private var lastLifecycleSave = Date.distantPast
+    private var inFlight = 0
 
     private init() {
         restoreSessions = (UserDefaults.standard.object(forKey: Self.restoreKey) as? Bool) ?? true
@@ -118,7 +119,10 @@ public final class AlpinePersistenceService: ObservableObject {
     /// Holds a background task while it works so it also finishes when the app is being suspended.
     @discardableResult
     public func saveNow(reason: String) async -> Bool {
-        if isSaving { return false }
+        // Periodic / resign saves wait their turn; background, memory-warning and manual saves always run, because
+        // iOS may freeze the process right after them.
+        if inFlight > 0, reason == "periodic" || reason == "resign" { return false }
+        inFlight += 1
         isSaving = true
         let app = UIApplication.shared
         var task: UIBackgroundTaskIdentifier = .invalid
@@ -134,7 +138,8 @@ public final class AlpinePersistenceService: ObservableObject {
         UserDefaults.standard.synchronize()
         lastSaved = Date()
         lastNote = outcome.note
-        isSaving = false
+        inFlight -= 1
+        isSaving = inFlight > 0
         if task != .invalid {
             app.endBackgroundTask(task)
             task = .invalid

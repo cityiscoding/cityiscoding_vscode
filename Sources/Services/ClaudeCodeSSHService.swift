@@ -85,6 +85,7 @@ public final class ClaudeCodeSSHService: ObservableObject {
         static let useAsAgent = "3012.claude.useAsAgent"
         static let agentChoiceMade = "3012.claude.agentChoiceMade"
         static let autoInstall = "3012.claude.autoInstall"
+        static let intent = "3012.claude.intent"
     }
 
     /// The AI agent panel sends its prompts to Claude Code (the user's Claude account) while this is on.
@@ -94,7 +95,25 @@ public final class ClaudeCodeSSHService: ObservableObject {
         didSet {
             UserDefaults.standard.set(useAsAgent, forKey: Keys.useAsAgent)
             agentChoiceMade = true
+            if useAsAgent { noteIntent() }
         }
+    }
+
+    /// Set once the user opened the Claude account screen, chose Claude as the agent, or has a signed-in Claude Code.
+    /// Automatic installs only happen after that, so an unrelated SSH host is never touched.
+    private var hasIntent: Bool = UserDefaults.standard.bool(forKey: "3012.claude.intent")
+
+    public func noteIntent() {
+        guard !hasIntent else { return }
+        hasIntent = true
+        UserDefaults.standard.set(true, forKey: Keys.intent)
+    }
+
+    /// Installs Claude Code on the host when it is missing, the user wants Claude (see `noteIntent`) and the
+    /// "install automatically" switch is on. Safe to call repeatedly.
+    public func installIfWanted(ssh: SSHWorkspaceService) async {
+        guard autoInstall, hasIntent, ssh.isConnected, !isInstalling, !isRunning else { return }
+        if case .notInstalled = status { await install(ssh: ssh) }
     }
 
     /// Install Claude Code on the SSH host by itself when it is missing (official installer, npm as a fallback).
@@ -118,17 +137,18 @@ public final class ClaudeCodeSSHService: ObservableObject {
     }
 
     private func statusDidChange() {
-        guard case .ready = status, !agentChoiceMade else { return }
+        guard case .ready = status else { return }
+        noteIntent()
+        guard !agentChoiceMade else { return }
         agentChoiceMade = true
         useAsAgent = true
     }
 
-    /// Called when the SSH connection comes up: reads the Claude Code status and installs it when it is missing.
+    /// Called when the SSH connection comes up: reads the Claude Code status and, when the user already showed
+    /// interest in Claude, installs it if it is missing.
     public func syncAfterConnect(ssh: SSHWorkspaceService) async {
         await refreshStatus(ssh: ssh)
-        if case .notInstalled = status, autoInstall, !isInstalling {
-            await install(ssh: ssh)
-        }
+        await installIfWanted(ssh: ssh)
     }
 
     /// Called when the SSH connection drops (the saved choice stays, the status goes back to "not connected").

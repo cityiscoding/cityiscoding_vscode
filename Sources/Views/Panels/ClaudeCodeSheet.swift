@@ -41,6 +41,7 @@ struct ClaudeCodeSheet: View {
             }
         }
         .task {
+            service.noteIntent()
             if service.workingDirectory == "~",
                let bound = sshService.remoteDirectoryBound(to: workspace.rootURL) {
                 service.workingDirectory = bound
@@ -48,6 +49,7 @@ struct ClaudeCodeSheet: View {
             if service.status == .unknown || service.status == .notConnected {
                 await service.refreshStatus(ssh: sshService)
             }
+            await service.installIfWanted(ssh: sshService)
             if case .ready = service.status { tab = 1 }
         }
         .onChange(of: service.loginPhase) { phase in
@@ -99,7 +101,7 @@ struct ClaudeCodeSheet: View {
                 if service.isReady {
                     Toggle(preferences.tr("Dùng làm Agent AI (khung chat bên phải)", "Use as the AI agent (right-hand chat)"), isOn: $service.useAsAgent)
                 }
-                Toggle(preferences.tr("Tự cài Claude Code khi kết nối SSH", "Install Claude Code automatically on SSH connect"), isOn: $service.autoInstall)
+                Toggle(preferences.tr("Tự cài Claude Code trên máy chủ khi cần", "Install Claude Code on the host automatically when needed"), isOn: $service.autoInstall)
             } header: {
                 Text(preferences.tr("Trạng thái", "Status"))
             } footer: {

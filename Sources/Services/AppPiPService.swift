@@ -31,6 +31,7 @@ public final class AppPiPService: NSObject, ObservableObject {
         didSet {
             UserDefaults.standard.set(requireJIT, forKey: Keys.requireJIT)
             applyAutoStart()
+            armIfNeeded()
         }
     }
     /// Without `.mixWithOthers` iOS treats 3012 as a real media app (more likely to allow PiP) but pauses other audio.
@@ -92,13 +93,14 @@ public final class AppPiPService: NSObject, ObservableObject {
                 guard let self else { return }
                 self.jitEnabledHint = enabled
                 self.applyAutoStart()
+                self.armIfNeeded()
             }
         }
     }
 
     private func didBecomeActive() {
         if isActive { controller?.stopPictureInPicture() }
-        guard autoEnabled else { return }
+        guard shouldAutoStart else { return }
         // Created a moment after launch: building the controller while the first screen is still loading can glitch.
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -107,7 +109,7 @@ public final class AppPiPService: NSObject, ObservableObject {
     }
 
     private func willResignActive() {
-        guard controller != nil else { return }
+        guard controller != nil, shouldAutoStart || isActive else { return }
         renderFrame()
         startFrameTimer(interval: 0.5)
     }
@@ -122,11 +124,15 @@ public final class AppPiPService: NSObject, ObservableObject {
 
     private func applyAutoStart() {
         controller?.canStartPictureInPictureAutomaticallyFromInline = shouldAutoStart
+        // Nothing to feed while neither an automatic start is wanted nor a window is open.
+        if !shouldAutoStart, !isActive { stopFrameTimer() }
     }
 
     /// Builds the controller and starts feeding frames so iOS considers PiP "possible" before the app is left.
+    /// Only while the automatic start is wanted (switch on, and JIT active when "only with JIT" is set), so users
+    /// who never use PiP pay nothing for it. The manual button builds everything on demand.
     private func armIfNeeded() {
-        guard autoEnabled, isSupported else { return }
+        guard shouldAutoStart, isSupported, UIApplication.shared.applicationState == .active else { return }
         guard ensureController() != nil else { return }
         startFrameTimer(interval: 1)
     }
