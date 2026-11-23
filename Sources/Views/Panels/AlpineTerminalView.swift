@@ -1,0 +1,341 @@
+import SwiftUI
+import UIKit
+import SwiftTerm
+
+/// One Alpine Linux terminal tab: a SwiftTerm view bound to a process in the emulated kernel.
+/// The session owns its TerminalView so scrollback survives tab switches.
+public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiable, TerminalViewDelegate {
+    public let id = UUID()
+    @Published public var title: String
+    @Published public private(set) var isRunning = false
+    public let terminalView: TerminalView
+    private var process: AlpineProcess?
+    private var ctrlSticky = false
+    private weak var ctrlButton: UIButton?
+    private var started = false
+
+    public init(title: String) {
+        self.title = title
+        self.terminalView = TerminalView(frame: .zero)
+        super.init()
+        terminalView.terminalDelegate = self
+        terminalView.translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    @MainActor
+    public func start(cwd: String) {
+        guard !started else { return }
+        started = true
+        let tv = terminalView
+        tv.feed(text: "\u{001B}[1;36mAlpine Linux\u{001B}[0m on 3012\r\n")
+        Task { @MainActor in
+            let service = AlpineRuntimeService.shared
+            let ok = await service.prepare { [weak tv] message in
+                tv?.feed(text: message + "\r\n")
+            }
+            guard ok else {
+                var detail = "Alpine chưa sẵn sàng."
+                if case .failed(let reason) = service.state { detail = reason }
+                tv.feed(text: "\u{001B}[31m\(detail)\u{001B}[0m\r\n")
+                self.started = false
+                return
+            }
+            let term = tv.getTerminal()
+            guard let p = service.startShell(cwd: cwd, cols: max(term.cols, 20), rows: max(term.rows, 5)) else {
+                tv.feed(text: "\u{001B}[31mKhông mở được shell Alpine.\u{001B}[0m\r\n")
+                self.started = false
+                return
+            }
+            self.process = p
+            self.isRunning = true
+            p.onOutput = { [weak tv] bytes in tv?.feed(byteArray: bytes[...]) }
+            p.onExit = { [weak self, weak tv] status in
+                self?.isRunning = false
+                self?.process = nil
+                self?.started = false
+                tv?.feed(text: "\r\n\u{001B}[33m[Tiến trình đã thoát (mã \(status >> 8)) — chạm để mở lại]\u{001B}[0m\r\n")
+            }
+        }
+    }
+
+    @MainActor
+    public func restart(cwd: String) {
+        guard !isRunning else { return }
+        start(cwd: cwd)
+    }
+
+    @MainActor
+    public func terminate() {
+        process?.signal(9)
+        process?.hangup()
+    }
+
+    public func applyTheme(background: UIColor, foreground: UIColor, caret: UIColor, fontSize: CGFloat) {
+        terminalView.nativeBackgroundColor = background
+        terminalView.nativeForegroundColor = foreground
+        terminalView.caretColor = caret
+        terminalView.font = UIFont.monospacedSystemFont(ofSize: max(11, min(fontSize - 1, 20)), weight: .regular)
+    }
+
+    // MARK: - Key bar (ESC / TAB / sticky CTRL / arrows / symbols)
+
+    public func makeKeyBar() -> UIView {
+        let bar = UIScrollView()
+        bar.backgroundColor = UIColor.black.withAlphaComponent(0.28)
+        bar.showsHorizontalScrollIndicator = false
+        let stack = UIStackView()
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.axis = .horizontal
+        stack.spacing = 5
+        stack.alignment = .center
+        bar.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: bar.contentLayoutGuide.leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: bar.contentLayoutGuide.trailingAnchor, constant: -8),
+            stack.topAnchor.constraint(equalTo: bar.contentLayoutGuide.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bar.contentLayoutGuide.bottomAnchor),
+            stack.heightAnchor.constraint(equalTo: bar.frameLayoutGuide.heightAnchor)
+        ])
+        let keys: [(String, [UInt8])] = [
+            ("ESC", [0x1B]), ("TAB", [0x09]), ("CTRL", []),
+            ("↑", [0x1B, 0x5B, 0x41]), ("↓", [0x1B, 0x5B, 0x42]), ("←", [0x1B, 0x5B, 0x44]), ("→", [0x1B, 0x5B, 0x43]),
+            ("^C", [0x03]), ("^D", [0x04]), ("^L", [0x0C]), ("^Z", [0x1A]),
+            ("-", Array("-".utf8)), ("/", Array("/".utf8)), ("|", Array("|".utf8)), ("~", Array("~".utf8)),
+            ("&&", Array(" && ".utf8)), (">", Array(" > ".utf8))
+        ]
+        for (label, seq) in keys {
+            var config = UIButton.Configuration.filled()
+            config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)
+            config.cornerStyle = .fixed
+            config.background.cornerRadius = 5
+            config.baseBackgroundColor = UIColor.white.withAlphaComponent(0.14)
+            config.baseForegroundColor = .white
+            config.title = label
+            config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+                var outgoing = incoming
+                outgoing.font = UIFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
+                return outgoing
+            }
+            let button = UIButton(configuration: config)
+            if label == "CTRL" {
+                ctrlButton = button
+                button.addAction(UIAction { [weak self] _ in self?.setCtrlSticky(!(self?.ctrlSticky ?? false)) }, for: .touchUpInside)
+            } else {
+                button.addAction(UIAction { [weak self] _ in self?.process?.write(seq) }, for: .touchUpInside)
+            }
+            stack.addArrangedSubview(button)
+        }
+        return bar
+    }
+
+    private func setCtrlSticky(_ on: Bool) {
+        ctrlSticky = on
+        ctrlButton?.configuration?.baseBackgroundColor = on
+            ? UIColor.systemOrange.withAlphaComponent(0.55)
+            : UIColor.white.withAlphaComponent(0.14)
+    }
+
+    // MARK: - TerminalViewDelegate
+
+    public func send(source: TerminalView, data: ArraySlice<UInt8>) {
+        var bytes = Array(data)
+        if ctrlSticky, bytes.count == 1 {
+            let b = bytes[0]
+            if b >= 0x40 && b <= 0x7E { bytes = [b & 0x1F] }
+            else if b >= 0x61 && b <= 0x7A { bytes = [b & 0x1F] }
+            setCtrlSticky(false)
+        }
+        if let p = process {
+            p.write(bytes)
+        } else if !isRunning, bytes.contains(13) {
+            let cwd = AlpineRuntimeService.shared.guestPath(for: nil)
+            Task { @MainActor in self.restart(cwd: cwd) }
+        }
+    }
+
+    public func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+        process?.resize(cols: newCols, rows: newRows)
+    }
+
+    public func setTerminalTitle(source: TerminalView, title: String) {}
+    public func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+    public func scrolled(source: TerminalView, position: Double) {}
+    public func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
+        if let url = URL(string: link) { UIApplication.shared.open(url) }
+    }
+    public func bell(source: TerminalView) {}
+    public func clipboardCopy(source: TerminalView, content: Data) {
+        if let str = String(data: content, encoding: .utf8) { UIPasteboard.general.string = str }
+    }
+    public func iTermContent(source: TerminalView, content: ArraySlice<UInt8>) {}
+    public func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+}
+
+/// Owns the list of Alpine terminal tabs (VS Code-style: new / switch / close).
+@MainActor
+public final class AlpineTerminalManager: ObservableObject {
+    public static let shared = AlpineTerminalManager()
+    @Published public private(set) var sessions: [AlpineTerminalSession] = []
+    /// nil = the built-in Workstation shell tab.
+    @Published public var selectedID: UUID?
+    private var counter = 0
+
+    private init() {}
+
+    @discardableResult
+    public func newSession(cwd: String) -> AlpineTerminalSession {
+        counter += 1
+        let session = AlpineTerminalSession(title: "Alpine \(counter)")
+        sessions.append(session)
+        selectedID = session.id
+        session.start(cwd: cwd)
+        return session
+    }
+
+    public func close(_ session: AlpineTerminalSession) {
+        session.terminate()
+        sessions.removeAll { $0.id == session.id }
+        if selectedID == session.id { selectedID = sessions.last?.id }
+    }
+}
+
+struct AlpineTerminalHost: UIViewRepresentable {
+    let session: AlpineTerminalSession
+    @ObservedObject var preferences: EditorPreferences
+
+    func makeUIView(context: Context) -> UIView {
+        let wrapper = UIView()
+        let keyBar = session.makeKeyBar()
+        keyBar.translatesAutoresizingMaskIntoConstraints = false
+        wrapper.addSubview(keyBar)
+        let tv = session.terminalView
+        tv.removeFromSuperview()
+        wrapper.addSubview(tv)
+        NSLayoutConstraint.activate([
+            keyBar.topAnchor.constraint(equalTo: wrapper.topAnchor),
+            keyBar.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
+            keyBar.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
+            keyBar.heightAnchor.constraint(equalToConstant: 32),
+            tv.topAnchor.constraint(equalTo: keyBar.bottomAnchor),
+            tv.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
+            tv.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
+            tv.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor)
+        ])
+        apply(to: wrapper)
+        return wrapper
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        apply(to: uiView)
+    }
+
+    private func apply(to wrapper: UIView) {
+        let palette = preferences.activePalette
+        let bg = UIColor(hexString: palette.editorBackground)
+        wrapper.backgroundColor = bg
+        session.applyTheme(
+            background: bg,
+            foreground: UIColor(hexString: palette.foreground),
+            caret: UIColor(hexString: palette.accent),
+            fontSize: preferences.fontSize
+        )
+    }
+}
+
+/// Terminal tab strip (Workstation + Alpine tabs) shown inside the bottom panel's Terminal tab.
+struct TerminalTabsHost<Legacy: View>: View {
+    @ObservedObject var manager = AlpineTerminalManager.shared
+    @ObservedObject var alpine = AlpineRuntimeService.shared
+    @ObservedObject var preferences: EditorPreferences
+    let workspaceRoot: URL
+    let legacy: Legacy
+
+    init(preferences: EditorPreferences, workspaceRoot: URL, @ViewBuilder legacy: () -> Legacy) {
+        self.preferences = preferences
+        self.workspaceRoot = workspaceRoot
+        self.legacy = legacy()
+    }
+
+    var body: some View {
+        let palette = preferences.activePalette
+        VStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    chip(title: "Workstation", icon: "terminal", selected: manager.selectedID == nil, palette: palette) {
+                        manager.selectedID = nil
+                    }
+                    ForEach(manager.sessions) { session in
+                        AlpineTabChip(session: session, selected: manager.selectedID == session.id, palette: palette,
+                                      onSelect: { manager.selectedID = session.id },
+                                      onClose: { manager.close(session) })
+                    }
+                    Button {
+                        manager.newSession(cwd: alpine.guestPath(for: workspaceRoot))
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 12, weight: .bold))
+                            .padding(6)
+                            .foregroundColor(Color(hex: palette.accent))
+                    }
+                    if alpine.state == .installing || alpine.state == .booting {
+                        ProgressView().scaleEffect(0.7)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+            }
+            .background(Color(hex: palette.headerBackground))
+            Divider().overlay(Color.white.opacity(0.08))
+            ZStack {
+                legacy
+                    .opacity(manager.selectedID == nil ? 1 : 0)
+                    .allowsHitTesting(manager.selectedID == nil)
+                if let session = manager.sessions.first(where: { $0.id == manager.selectedID }) {
+                    AlpineTerminalHost(session: session, preferences: preferences)
+                        .id(session.id)
+                }
+            }
+        }
+    }
+
+    private func chip(title: String, icon: String, selected: Bool, palette: IDEColorPalette, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon).font(.system(size: 10))
+                Text(title).font(.system(size: 11.5, weight: selected ? .bold : .medium))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(selected ? Color(hex: palette.currentLineBackground) : Color.clear)
+            .foregroundColor(selected ? Color(hex: palette.accent) : Color(hex: palette.gutterForeground))
+            .cornerRadius(5)
+        }
+    }
+}
+
+private struct AlpineTabChip: View {
+    @ObservedObject var session: AlpineTerminalSession
+    let selected: Bool
+    let palette: IDEColorPalette
+    let onSelect: () -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button(action: onSelect) {
+                HStack(spacing: 4) {
+                    Image(systemName: "shippingbox").font(.system(size: 10))
+                    Text(session.title).font(.system(size: 11.5, weight: selected ? .bold : .medium))
+                }
+            }
+            Button(action: onClose) {
+                Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(selected ? Color(hex: palette.currentLineBackground) : Color.clear)
+        .foregroundColor(selected ? Color(hex: palette.accent) : Color(hex: palette.gutterForeground))
+        .cornerRadius(5)
+    }
+}

@@ -1,0 +1,347 @@
+import Foundation
+import ZIPFoundation
+
+/// Result of a non-interactive command run inside Alpine (used by the coding agent and the code runner).
+public struct AlpineExecResult {
+    public let exitCode: Int32
+    public let output: String
+    public let timedOut: Bool
+    public let truncated: Bool
+}
+
+/// A process running in the emulated Alpine kernel on its own pseudo-terminal.
+/// All callbacks are delivered on the main thread.
+public final class AlpineProcess {
+    public internal(set) var handle: Int32 = 0
+    public var onOutput: (([UInt8]) -> Void)? {
+        didSet { flushPending() }
+    }
+    public var onExit: ((Int32) -> Void)?
+    public private(set) var isRunning = true
+    private var pending: [UInt8] = []
+    private var finished = false
+    private let ioQueue = DispatchQueue(label: "3012.alpine.io")
+
+    init() {}
+
+    // Called from emulator threads.
+    func scheduleDrain() {
+        DispatchQueue.main.async { [self] in drain() }
+    }
+
+    func handleExit(status: Int32) {
+        DispatchQueue.main.async { [self] in
+            guard !finished else { return }
+            finished = true
+            drain()
+            isRunning = false
+            a3012_session_release(handle)
+            onExit?(status)
+            Unmanaged.passUnretained(self).release() // balances passRetained in startProcess
+        }
+    }
+
+    private func drain() {
+        guard isRunning, handle > 0 else { return }
+        var buf = [UInt8](repeating: 0, count: 16 * 1024)
+        while true {
+            let n = a3012_session_read(handle, &buf, buf.count)
+            if n == 0 { break }
+            deliver(Array(buf[0..<n]))
+        }
+    }
+
+    private func deliver(_ bytes: [UInt8]) {
+        if let onOutput {
+            onOutput(bytes)
+        } else {
+            pending.append(contentsOf: bytes)
+        }
+    }
+
+    private func flushPending() {
+        guard onOutput != nil, !pending.isEmpty else { return }
+        let bytes = pending
+        pending.removeAll()
+        onOutput?(bytes)
+    }
+
+    public func write(_ bytes: [UInt8]) {
+        guard isRunning else { return }
+        let h = handle
+        ioQueue.async { a3012_session_write(h, bytes, bytes.count) }
+    }
+
+    public func resize(cols: Int, rows: Int) {
+        guard isRunning else { return }
+        let h = handle
+        ioQueue.async { a3012_session_resize(h, Int32(cols), Int32(rows)) }
+    }
+
+    /// Signals the whole process group (9 = SIGKILL, 2 = SIGINT, 15 = SIGTERM).
+    public func signal(_ sig: Int32) {
+        guard isRunning else { return }
+        let h = handle
+        ioQueue.async { a3012_session_signal(h, sig) }
+    }
+
+    public func hangup() {
+        guard isRunning else { return }
+        let h = handle
+        ioQueue.async { a3012_session_hangup(h) }
+    }
+}
+
+@MainActor
+public final class AlpineRuntimeService: ObservableObject {
+    public static let shared = AlpineRuntimeService()
+
+    public enum State: Equatable {
+        case notInstalled
+        case installing
+        case stopped
+        case booting
+        case ready
+        case failed(String)
+    }
+
+    @Published public private(set) var state: State = .notInstalled
+    @Published public private(set) var lastFatalMessage: String?
+
+    private var prepareTask: Task<Bool, Never>?
+
+    public var rootDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return base.appendingPathComponent("3012/alpine", isDirectory: true)
+    }
+
+    private var tmpDirectory: URL {
+        URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("alpine", isDirectory: true)
+    }
+
+    private var documentsDirectory: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    public var isBundledRootfsAvailable: Bool {
+        Bundle.main.url(forResource: "alpine-rootfs", withExtension: "zip") != nil
+    }
+
+    private init() {
+        if FileManager.default.fileExists(atPath: rootDirectory.appendingPathComponent("data").path) {
+            state = .stopped
+        }
+    }
+
+    // MARK: - Install & boot
+
+    /// Installs (first run) and boots the emulated kernel. Safe to call repeatedly.
+    public func prepare(progress: ((String) -> Void)? = nil) async -> Bool {
+        if state == .ready { return true }
+        if let task = prepareTask { return await task.value }
+        let task = Task { @MainActor () -> Bool in
+            defer { self.prepareTask = nil }
+            do {
+                try await self.installIfNeeded(progress: progress)
+                try await self.bootIfNeeded(progress: progress)
+                return true
+            } catch {
+                self.state = .failed(error.localizedDescription)
+                progress?("Alpine: \(error.localizedDescription)")
+                return false
+            }
+        }
+        prepareTask = task
+        return await task.value
+    }
+
+    private func installIfNeeded(progress: ((String) -> Void)?) async throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: rootDirectory.appendingPathComponent("data").path) { return }
+        guard let zip = Bundle.main.url(forResource: "alpine-rootfs", withExtension: "zip") else {
+            throw NSError(domain: "Alpine", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                "Bản build này không kèm rootfs Alpine (thiếu alpine-rootfs.zip)."])
+        }
+        state = .installing
+        progress?("Đang cài Alpine Linux (lần đầu)…")
+        let target = rootDirectory
+        let staging = target.deletingLastPathComponent().appendingPathComponent("alpine.installing", isDirectory: true)
+        try await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            try? fm.removeItem(at: staging)
+            try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+            try fm.unzipItem(at: zip, to: staging)
+            try? fm.removeItem(at: target)
+            try fm.moveItem(at: staging, to: target)
+        }.value
+        var url = target
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
+        state = .stopped
+    }
+
+    private func bootIfNeeded(progress: ((String) -> Void)?) async throws {
+        if state == .ready { return }
+        state = .booting
+        progress?("Đang khởi động nhân Alpine…")
+        let root = rootDirectory.path
+        let tmp = tmpDirectory
+        try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let workspace = documentsDirectory.appendingPathComponent("Workspace", isDirectory: true)
+        try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        let docs = documentsDirectory.path
+        let err: Int32 = await Task.detached(priority: .userInitiated) {
+            let fatal: a3012_fatal_fn = { message in
+                let text = message.map { String(cString: $0) } ?? "unknown"
+                DispatchQueue.main.async { AlpineRuntimeService.shared.lastFatalMessage = text }
+            }
+            var rc = a3012_boot(root, tmp.path, fatal)
+            if rc >= 0 { rc = a3012_mount_host_dir(workspace.path, "/workspace") }
+            if rc >= 0 { rc = a3012_mount_host_dir(docs, "/documents") }
+            return rc
+        }.value
+        guard err >= 0 else {
+            throw NSError(domain: "Alpine", code: Int(err), userInfo: [NSLocalizedDescriptionKey:
+                "Không khởi động được nhân Alpine (mã lỗi \(err))."])
+        }
+        state = .ready
+    }
+
+    // MARK: - Paths
+
+    /// Maps a host URL inside Documents to the path it has inside Alpine.
+    public func guestPath(for host: URL?) -> String {
+        guard let host else { return "/workspace" }
+        let h = host.standardizedFileURL.path
+        let ws = documentsDirectory.appendingPathComponent("Workspace").standardizedFileURL.path
+        let docs = documentsDirectory.standardizedFileURL.path
+        if h == ws { return "/workspace" }
+        if h.hasPrefix(ws + "/") { return "/workspace" + h.dropFirst(ws.count) }
+        if h == docs { return "/documents" }
+        if h.hasPrefix(docs + "/") { return "/documents" + h.dropFirst(docs.count) }
+        return "/workspace"
+    }
+
+    // MARK: - Processes
+
+    public static let defaultEnvironment: [String: String] = [
+        "TERM": "xterm-256color",
+        "HOME": "/root",
+        "USER": "root",
+        "LOGNAME": "root",
+        "SHELL": "/bin/sh",
+        "LANG": "C.UTF-8",
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    ]
+
+    public func startProcess(
+        program: String,
+        arguments: [String],
+        environment: [String: String] = [:],
+        cwd: String = "/workspace",
+        cols: Int = 80,
+        rows: Int = 24
+    ) -> AlpineProcess? {
+        guard state == .ready else { return nil }
+        var env = Self.defaultEnvironment
+        for (k, v) in environment { env[k] = v }
+        let argv = [program] + arguments
+        let envp = env.map { "\($0.key)=\($0.value)" }
+
+        let process = AlpineProcess()
+        // Retained for the lifetime of the session; balanced in AlpineProcess.handleExit.
+        let ctx = Unmanaged.passRetained(process).toOpaque()
+
+        let ready: a3012_ready_fn = { ctx in
+            guard let ctx else { return }
+            Unmanaged<AlpineProcess>.fromOpaque(ctx).takeUnretainedValue().scheduleDrain()
+        }
+        let done: a3012_done_fn = { ctx, status in
+            guard let ctx else { return }
+            Unmanaged<AlpineProcess>.fromOpaque(ctx).takeUnretainedValue().handleExit(status: status)
+        }
+
+        let id: Int32 = Self.withCStrings(argv) { argvPtr in
+            Self.withCStrings(envp) { envPtr in
+                a3012_session_start(program, argvPtr, envPtr, cwd, Int32(cols), Int32(rows), ready, done, ctx)
+            }
+        }
+        guard id > 0 else {
+            Unmanaged<AlpineProcess>.fromOpaque(ctx).release()
+            return nil
+        }
+        process.handle = id
+        return process
+    }
+
+    /// Opens an interactive login shell.
+    public func startShell(cwd: String = "/workspace", cols: Int = 80, rows: Int = 24) -> AlpineProcess? {
+        startProcess(program: "/bin/sh", arguments: ["-l"], cwd: cwd, cols: cols, rows: rows)
+    }
+
+    /// Runs `command` with /bin/sh -c and collects the output (stdout+stderr, ANSI-free terminal type).
+    public func exec(
+        _ command: String,
+        cwd: String = "/workspace",
+        timeout: TimeInterval = 120,
+        maxBytes: Int = 48 * 1024,
+        onOutput: (([UInt8]) -> Void)? = nil
+    ) async -> AlpineExecResult {
+        guard await prepare() else {
+            return AlpineExecResult(exitCode: -1, output: "Alpine runtime is not available.", timedOut: false, truncated: false)
+        }
+        return await withCheckedContinuation { (cont: CheckedContinuation<AlpineExecResult, Never>) in
+            guard let p = startProcess(
+                program: "/bin/sh",
+                arguments: ["-c", command],
+                environment: ["TERM": "dumb", "NO_COLOR": "1", "CI": "1"],
+                cwd: cwd,
+                cols: 200,
+                rows: 50
+            ) else {
+                cont.resume(returning: AlpineExecResult(exitCode: -1, output: "Could not start process.", timedOut: false, truncated: false))
+                return
+            }
+            var collected: [UInt8] = []
+            var truncated = false
+            var timedOut = false
+            var resumed = false
+            p.onOutput = { bytes in
+                onOutput?(bytes)
+                if collected.count < maxBytes {
+                    collected.append(contentsOf: bytes.prefix(maxBytes - collected.count))
+                } else {
+                    truncated = true
+                }
+            }
+            let timer = DispatchWorkItem { [weak p] in
+                timedOut = true
+                p?.signal(9)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: timer)
+            p.onExit = { status in
+                guard !resumed else { return }
+                resumed = true
+                timer.cancel()
+                let text = String(decoding: collected, as: UTF8.self).replacingOccurrences(of: "\r\n", with: "\n")
+                let code: Int32 = (status & 0x7f) != 0 ? 128 + (status & 0x7f) : (status >> 8)
+                cont.resume(returning: AlpineExecResult(exitCode: code, output: text, timedOut: timedOut, truncated: truncated))
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private static func withCStrings<R>(
+        _ strings: [String],
+        _ body: (UnsafePointer<UnsafePointer<CChar>?>) -> R
+    ) -> R {
+        var pointers: [UnsafePointer<CChar>?] = strings.map { UnsafePointer<CChar>(strdup($0)) }
+        pointers.append(nil)
+        defer {
+            for p in pointers { if let p { free(UnsafeMutablePointer(mutating: p)) } }
+        }
+        return pointers.withUnsafeBufferPointer { body($0.baseAddress!) }
+    }
+}

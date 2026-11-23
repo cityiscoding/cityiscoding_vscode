@@ -1,0 +1,5 @@
+#!/bin/sh
+# Everything already runs as root inside the sandbox: sudo just runs the command.
+while [ "${1#-}" != "$1" ] && [ $# -gt 0 ]; do shift; done
+[ $# -eq 0 ] && exec /bin/sh
+exec "$@"

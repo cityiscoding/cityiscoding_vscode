@@ -1,0 +1,39 @@
+name: Alpine runtime compat (iSH emulator)
+
+# Informational: which Alpine branch runs which tools on the emulator.
+on:
+  workflow_dispatch:
+  push:
+    branches: [ 'feature/alpine-terminal' ]
+    paths: [ 'Runtime/**', '.github/workflows/alpine-compat.yml' ]
+
+concurrency:
+  group: alpine-compat-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compat:
+    runs-on: macos-15
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: [ v3.19, v3.21, v3.23 ]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache emulator build
+        uses: actions/cache@v4
+        with:
+          path: Runtime/.work/${{ matrix.branch }}
+          key: compat-${{ matrix.branch }}-${{ hashFiles('Runtime/ish.lock', 'Runtime/alpine.lock', 'Runtime/bridge/**', 'Runtime/scripts/**', 'Runtime/overlay/**') }}
+      - name: Build emulator + rootfs + self-test (host only)
+        env:
+          ALPINE_BRANCH: ${{ matrix.branch }}
+          HOST_ONLY: '1'
+        run: Runtime/scripts/build-runtime.sh
+      - name: Real tools on the emulator
+        continue-on-error: true
+        run: |
+          W=Runtime/.work/${{ matrix.branch }}
+          python3 Runtime/scripts/compat.py "$W/host/ish" "$W/fakefs" "${{ matrix.branch }}" | tee compat.md
+          sed -n '/^### /,$p' compat.md >> "$GITHUB_STEP_SUMMARY"

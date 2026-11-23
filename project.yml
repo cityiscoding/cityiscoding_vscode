@@ -40,6 +40,9 @@ targets:
     deploymentTarget: "15.0"
     sources:
       - path: Sources
+      - path: Runtime/dist/alpine-rootfs.zip
+        optional: true
+        buildPhase: resources
     settings:
       base:
         PRODUCT_NAME: "3012"
@@ -48,6 +51,9 @@ targets:
         MARKETING_VERSION: "5.5.0"
         CURRENT_PROJECT_VERSION: "28"
         SWIFT_VERSION: "5.10"
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridge/App3012-Bridging-Header.h
+        LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)/Runtime/dist/ios"
+        OTHER_LDFLAGS: "$(inherited) -lish -lish_emu -lfakefs -la3012bridge -lsqlite3 -lresolv"
         TARGETED_DEVICE_FAMILY: "1,2"
         IPHONEOS_DEPLOYMENT_TARGET: "15.0"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

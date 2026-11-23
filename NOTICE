@@ -19,3 +19,11 @@ MANDATORY ATTRIBUTION & SOURCE DISCLOSURE NOTICE:
 
 You should have received a copy of the GNU Affero General Public License
 along with this program in the LICENSE file. If not, see <https://www.gnu.org/licenses/>.
+
+THIRD-PARTY COMPONENTS (Alpine Linux terminal):
+- iSH (https://github.com/ish-app/ish), GPLv3 with LICENSE.IOS additional terms: the usermode
+  x86 emulator and Linux kernel emulation layer are fetched at build time (pinned in
+  Runtime/ish.lock) and statically linked into the app. Corresponding source is public at that
+  commit; GPLv3 section 13 permits combining with this AGPLv3 work.
+- Alpine Linux minirootfs (https://alpinelinux.org), assorted open-source licenses (mainly MIT/GPL),
+  packaged into the app by Runtime/scripts/build-runtime.sh; packages installed later via apk keep their own licenses.

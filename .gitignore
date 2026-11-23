@@ -25,3 +25,7 @@ __pycache__/
 /task_plan.md
 /BLUEPRINT.md
 /AGENTS.md
+
+# Alpine runtime build outputs (rebuilt/cached by CI)
+/Runtime/.work/
+/Runtime/dist/

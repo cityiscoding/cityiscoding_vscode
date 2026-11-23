@@ -1,0 +1,22 @@
+#!/bin/sh
+# Minimal apt-compatible shim over apk (Alpine has no real apt).
+cmd="$1"; [ $# -gt 0 ] && shift
+n=$#; i=0
+while [ $i -lt $n ]; do
+  a="$1"; shift; i=$((i+1))
+  case "$a" in
+    -y|--yes|-q|-qq|--quiet|-f|--fix-broken|--no-install-recommends|--allow-unauthenticated) ;;
+    *) set -- "$@" "$a" ;;
+  esac
+done
+case "$cmd" in
+  update) exec apk update ;;
+  upgrade|full-upgrade|dist-upgrade) exec apk upgrade ;;
+  install) exec apk add "$@" ;;
+  remove|purge|autoremove) exec apk del "$@" ;;
+  search) exec apk search "$@" ;;
+  show|info) exec apk info -a "$@" ;;
+  list) exec apk list "$@" ;;
+  ""|help|-h|--help) echo "apt shim -> apk: update upgrade install remove search show list" ;;
+  *) echo "apt: '$cmd' is not supported (this is a shim over apk)" >&2; exit 1 ;;
+esac

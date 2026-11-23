@@ -407,18 +407,20 @@ public struct BottomConsolePreviewPanel: View {
             Group {
                 switch selectedTab {
                 case .terminal:
-                    SwiftTermTerminalContainer(
-                        sshService: sshService,
-                        runner: runner,
-                        daemonService: daemonService,
-                        workspace: workspace,
-                        preferences: preferences,
-                        aiService: aiService,
-                        gitService: gitService,
-                        xtoolService: xtoolService,
-                        theosService: theosService,
-                        onOpenSSHQuickSheet: onOpenSSHQuickSheet
-                    )
+                    TerminalTabsHost(preferences: preferences, workspaceRoot: workspace.rootURL) {
+                        SwiftTermTerminalContainer(
+                            sshService: sshService,
+                            runner: runner,
+                            daemonService: daemonService,
+                            workspace: workspace,
+                            preferences: preferences,
+                            aiService: aiService,
+                            gitService: gitService,
+                            xtoolService: xtoolService,
+                            theosService: theosService,
+                            onOpenSSHQuickSheet: onOpenSSHQuickSheet
+                        )
+                    }
                 case .problems:
                     problemsListView(palette: palette)
                 case .output:

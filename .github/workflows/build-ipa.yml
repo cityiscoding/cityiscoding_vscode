@@ -2,7 +2,7 @@ name: Build 3012 Unsigned IPA
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, 'feature/**' ]
     paths-ignore:
       - 'BuildServer/**'
       - '.github/workflows/build-server.yml'
@@ -37,12 +37,39 @@ jobs:
           sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
           xcodebuild -version
 
-      - name: Install XcodeGen
+      - name: Cache XcodeGen binary
+        id: xcodegen-cache
+        uses: actions/cache@v4
+        with:
+          path: .tools/xcodegen
+          key: xcodegen-2.43.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install XcodeGen (pinned binary, no brew)
         run: |
-          if ! command -v xcodegen &> /dev/null; then
-            brew install xcodegen
+          if [ ! -x .tools/xcodegen/bin/xcodegen ]; then
+            mkdir -p .tools && curl -fsSL -o .tools/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.43.0/xcodegen.zip
+            unzip -q .tools/xcodegen.zip -d .tools
           fi
-          xcodegen --version
+          echo "$PWD/.tools/xcodegen/bin" >> "$GITHUB_PATH"
+          .tools/xcodegen/bin/xcodegen --version
+
+      - name: Restore prebuilt Alpine runtime (iSH core + rootfs)
+        id: runtime-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: Runtime/dist
+          key: alpine-runtime-${{ hashFiles('Runtime/ish.lock', 'Runtime/alpine.lock', 'Runtime/bridge/**', 'Runtime/scripts/**', 'Runtime/overlay/**') }}
+
+      - name: Build Alpine runtime (only on cache miss)
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
+        run: Runtime/scripts/build-runtime.sh
+
+      - name: Save Alpine runtime cache (so later runs skip the build)
+        if: steps.runtime-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: Runtime/dist
+          key: ${{ steps.runtime-cache.outputs.cache-primary-key }}
 
       - name: Prepare Citadel Local Package for iOS 15.0+
         run: |
@@ -206,7 +233,7 @@ jobs:
           retention-days: 30
 
       - name: Publish 3012-Unsigned.ipa to GitHub Releases
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
