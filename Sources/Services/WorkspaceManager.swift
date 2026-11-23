@@ -172,10 +172,6 @@ public final class WorkspaceManager: ObservableObject {
         let folderName = forbidden.contains(clean) ? "Project_\(Int(Date().timeIntervalSince1970) % 10000)" : clean
         let target = documentsDirectory.appendingPathComponent(folderName, isDirectory: true)
         try? FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
-        let readme = target.appendingPathComponent("README.md")
-        if !FileManager.default.fileExists(atPath: readme.path) {
-            try? "# \(folderName)\n\nCreated in 3012 Mobile IDE.\n".write(to: readme, atomically: true, encoding: .utf8)
-        }
         switchWorkspaceFolder(to: target)
     }
 
@@ -189,7 +185,12 @@ public final class WorkspaceManager: ObservableObject {
             }
         }
         let nonArchiveFiles = flat.filter { !isArchiveOrBinaryExtension($0.pathExtension.lowercased()) }
-        if let first = nonArchiveFiles.first ?? flat.first {
+        // Opening a multi-MB file while the project is still loading is what made big projects hang.
+        let small = nonArchiveFiles.first { url in
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return size <= 256 * 1024
+        }
+        if let first = small {
             openFile(at: first)
         }
     }
@@ -217,142 +218,13 @@ public final class WorkspaceManager: ObservableObject {
         }
     }
 
+    /// Only makes sure the default workspace folder exists. No sample files are generated any more:
+    /// writing and then scanning them on every cold start made large/shared workspaces stutter.
     private func bootstrapDefaultWorkspaceIfNeeded(at root: URL) {
         let fm = FileManager.default
         if !fm.fileExists(atPath: root.path) {
             try? fm.createDirectory(at: root, withIntermediateDirectories: true)
         }
-        let existing = (try? fm.contentsOfDirectory(atPath: root.path)) ?? []
-        guard existing.isEmpty else { return }
-
-        let html = """
-        <!DOCTYPE html>
-        <html lang="vi">
-        <head>
-          <meta charset="UTF-8" />
-          <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-          <title>3012 Live Server</title>
-          <link rel="stylesheet" href="style.css" />
-        </head>
-        <body>
-          <div class="container">
-            <span class="badge">LIVE SERVER :5500</span>
-            <h1>3012 Mobile IDE</h1>
-            <p>Sửa code trong <b>3012</b> và mở <code>localhost:5500</code> trên <b>Safari</b> để xem tự động Hot-Reload!</p>
-            <button id="counterBtn">Bấm thử: 0</button>
-          </div>
-          <script src="app.js"></script>
-        </body>
-        </html>
-        """
-
-        let css = """
-        * { box-sizing: border-box; }
-        body {
-          margin: 0;
-          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-          background: radial-gradient(circle at top, #1e293b, #0f172a);
-          color: #f8fafc;
-          min-height: 100vh;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          padding: 20px;
-        }
-        .container {
-          background: rgba(30, 41, 59, 0.85);
-          border: 1px solid rgba(148, 163, 184, 0.25);
-          border-radius: 20px;
-          padding: 28px;
-          max-width: 440px;
-          text-align: center;
-          box-shadow: 0 20px 50px rgba(0, 0, 0, 0.4);
-        }
-        .badge {
-          background: #3b82f6;
-          color: white;
-          font-size: 11px;
-          font-weight: 700;
-          padding: 4px 10px;
-          border-radius: 999px;
-          letter-spacing: 0.08em;
-        }
-        button {
-          margin-top: 16px;
-          background: #10b981;
-          color: #052e16;
-          border: none;
-          padding: 12px 22px;
-          border-radius: 12px;
-          font-size: 15px;
-          font-weight: 700;
-          cursor: pointer;
-        }
-        """
-
-        let js = """
-        let count = 0;
-        const btn = document.getElementById("counterBtn");
-        if (btn) {
-          btn.addEventListener("click", () => {
-            count++;
-            btn.textContent = `Bấm thử: ${count}`;
-            console.log("Counter updated:", count);
-          });
-        }
-        """
-
-        let cpp = """
-        #include <iostream>
-        #include <vector>
-        #include <algorithm>
-
-        int main() {
-            std::vector<int> nums = {42, 7, 19, 88, 3};
-            std::sort(nums.begin(), nums.end());
-            std::cout << "3012 Zero-Config C++20 Sorted: ";
-            for (int n : nums) std::cout << n << " ";
-            std::cout << "\\n";
-            return 0;
-        }
-        """
-
-        let py = """
-        def fib(n: int):
-            a, b = 0, 1
-            res = []
-            for _ in range(n):
-                res.append(a)
-                a, b = b, a + b
-            return res
-
-        print("3012 Zero-Config Python:", fib(10))
-        """
-
-        let swiftSample = CodeLanguage.swift.starterTemplate
-        let readmeSample = """
-        # 3012 Mobile IDE Workspace
-
-        Chào mừng bạn đến với **3012** — AI-Native Mobile IDE trên iOS.
-
-        ## Kiến trúc thực thi nhanh
-        ```mermaid
-        flowchart LR
-            Editor["3012 Code Editor"] --> Live["Live Server :5500"]
-            Editor --> Runner["Zero-Config Runner / SSH VPS"]
-            Editor --> Agent["Coding Agent + Diff Review"]
-        ```
-
-        - Bấm biểu tượng **Preview** trên thanh công cụ khi mở file `.md` để xem trực tiếp tài liệu và sơ đồ Mermaid.
-        """
-
-        try? html.write(to: root.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
-        try? css.write(to: root.appendingPathComponent("style.css"), atomically: true, encoding: .utf8)
-        try? js.write(to: root.appendingPathComponent("app.js"), atomically: true, encoding: .utf8)
-        try? cpp.write(to: root.appendingPathComponent("main.cpp"), atomically: true, encoding: .utf8)
-        try? py.write(to: root.appendingPathComponent("script.py"), atomically: true, encoding: .utf8)
-        try? swiftSample.write(to: root.appendingPathComponent("Main.swift"), atomically: true, encoding: .utf8)
-        try? readmeSample.write(to: root.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
     }
 
     /// Directories that are listed but not scanned until the user expands them (huge and rarely edited).
@@ -537,7 +409,7 @@ public final class WorkspaceManager: ObservableObject {
            let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
             return (decoded, ghosts, fm.fileExists(atPath: partialMarker.path), false)
         }
-        let snap = diskTextSnapshot(root: root, limitFiles: 3000, limitBytes: 24 * 1024 * 1024)
+        let snap = diskTextSnapshot(root: root, limitFiles: 1500, limitBytes: 12 * 1024 * 1024)
         if let data = try? JSONEncoder().encode(snap.files) {
             try? data.write(to: metaDir.appendingPathComponent("baseline.json"), options: .atomic)
         }
@@ -585,7 +457,7 @@ public final class WorkspaceManager: ObservableObject {
         partial: Bool,
         openContents: [String: String]
     ) -> [String: WorkspaceFileDiffStatus] {
-        let disk = diskTextSnapshot(root: root, limitFiles: 3000, limitBytes: 24 * 1024 * 1024).files
+        let disk = diskTextSnapshot(root: root, limitFiles: 1500, limitBytes: 12 * 1024 * 1024).files
         var updated: [String: WorkspaceFileDiffStatus] = [:]
         for (rel, diskContent) in disk {
             // A truncated baseline cannot tell "new" from "not recorded": do not flag unknown files.

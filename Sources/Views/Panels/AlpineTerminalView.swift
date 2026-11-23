@@ -252,7 +252,9 @@ struct TerminalTabsHost<SSHView: View>: View {
     let sshConnected: Bool
     let onOpenSSH: () -> Void
     let sshView: SSHView
+    @ObservedObject var provisioner = AlpineProvisioner.shared
     @State private var showStorageSheet = false
+    @State private var showProvisionSheet = false
 
     init(preferences: EditorPreferences, workspaceRoot: URL, sshConnected: Bool, onOpenSSH: @escaping () -> Void = {}, @ViewBuilder sshView: () -> SSHView) {
         self.preferences = preferences
@@ -302,6 +304,11 @@ struct TerminalTabsHost<SSHView: View>: View {
                         }
                         Section(preferences.tr("Khác", "Other")) {
                             Button {
+                                showProvisionSheet = true
+                            } label: {
+                                Label(preferences.tr("Bộ công cụ lập trình…", "Programming toolchain…"), systemImage: "wrench.and.screwdriver")
+                            }
+                            Button {
                                 showStorageSheet = true
                             } label: {
                                 Label(preferences.tr("Nơi lưu dữ liệu Alpine…", "Alpine data location…"), systemImage: "externaldrive.badge.icloud")
@@ -323,6 +330,13 @@ struct TerminalTabsHost<SSHView: View>: View {
                         .font(.system(size: 12, weight: .bold))
                         .padding(6)
                         .foregroundColor(Color(hex: palette.accent))
+                    }
+                    if provisioner.isRunning {
+                        ProgressView().scaleEffect(0.7)
+                        Text(provisioner.statusText)
+                            .font(.system(size: 10.5))
+                            .foregroundColor(Color(hex: palette.gutterForeground))
+                            .lineLimit(1)
                     }
                     if alpine.state == .installing || alpine.state == .booting {
                         ProgressView().scaleEffect(0.7)
@@ -363,6 +377,9 @@ struct TerminalTabsHost<SSHView: View>: View {
         .onChange(of: alpine.isAvailable) { _ in ensureDefaultSession() }
         .sheet(isPresented: $showStorageSheet) {
             AlpineStorageSheet(preferences: preferences)
+        }
+        .sheet(isPresented: $showProvisionSheet) {
+            AlpineProvisionSheet(preferences: preferences)
         }
     }
 

@@ -1,0 +1,444 @@
+import Foundation
+import Network
+
+/// How much of the toolchain is kept installed in Alpine.
+public enum AlpineProvisionProfile: String, CaseIterable, Identifiable {
+    case minimal
+    case recommended
+    case full
+
+    public var id: String { rawValue }
+
+    public var rank: Int {
+        switch self {
+        case .minimal: return 0
+        case .recommended: return 1
+        case .full: return 2
+        }
+    }
+
+    public var viTitle: String {
+        switch self {
+        case .minimal: return "Gọn"
+        case .recommended: return "Cân bằng"
+        case .full: return "Đầy đủ"
+        }
+    }
+
+    public var enTitle: String {
+        switch self {
+        case .minimal: return "Lean"
+        case .recommended: return "Balanced"
+        case .full: return "Full"
+        }
+    }
+}
+
+/// A set of Alpine packages that give an AI coding agent one capability (a language, a build tool...).
+public struct AlpineToolGroup: Identifiable, Hashable {
+    public let id: String
+    public let viTitle: String
+    public let enTitle: String
+    public let packages: [String]
+    public let minProfile: AlpineProvisionProfile
+}
+
+/// Keeps the Alpine toolchain complete: after Alpine boots it checks which packages the coding agents rely on are
+/// missing and installs only those (nothing is touched when everything is already there).
+@MainActor
+public final class AlpineProvisioner: ObservableObject {
+    public static let shared = AlpineProvisioner()
+
+    public enum Phase: Equatable {
+        case idle
+        case waitingForWiFi
+        case checking
+        case installing(String)
+        case finished
+        case failed(String)
+    }
+
+    public enum GroupState: Equatable {
+        case pending
+        case installing
+        case ok
+        case partial([String])
+        case failed(String)
+    }
+
+    /// Ordered so the most useful tools arrive first; heavy toolchains come last.
+    public static let allGroups: [AlpineToolGroup] = [
+        AlpineToolGroup(id: "base", viTitle: "Công cụ nền (git, curl, ripgrep, jq, vim…)", enTitle: "Base tools (git, curl, ripgrep, jq, vim…)",
+                        packages: ["bash", "coreutils", "findutils", "grep", "sed", "gawk", "diffutils", "patch", "less", "tar", "gzip",
+                                   "bzip2", "xz", "zip", "unzip", "curl", "wget", "ca-certificates", "openssl", "git", "openssh-client",
+                                   "rsync", "jq", "ripgrep", "fd", "tree", "file", "nano", "vim", "sqlite", "make", "bind-tools", "tzdata"],
+                        minProfile: .minimal),
+        AlpineToolGroup(id: "python", viTitle: "Python 3 + pip + pytest", enTitle: "Python 3 + pip + pytest",
+                        packages: ["python3", "py3-pip", "python3-dev", "py3-setuptools", "py3-wheel", "py3-virtualenv",
+                                   "libffi-dev", "openssl-dev", "py3-pytest", "py3-requests", "py3-yaml"],
+                        minProfile: .minimal),
+        AlpineToolGroup(id: "cpp", viTitle: "C / C++ (gcc, clang, cmake, gdb)", enTitle: "C / C++ (gcc, clang, cmake, gdb)",
+                        packages: ["build-base", "linux-headers", "pkgconf", "cmake", "samurai", "autoconf", "automake", "libtool",
+                                   "bison", "flex", "gdb", "clang", "lld"],
+                        minProfile: .minimal),
+        AlpineToolGroup(id: "node", viTitle: "Node.js + npm + yarn", enTitle: "Node.js + npm + yarn",
+                        packages: ["nodejs", "npm", "yarn"],
+                        minProfile: .minimal),
+        AlpineToolGroup(id: "go", viTitle: "Go", enTitle: "Go",
+                        packages: ["go"],
+                        minProfile: .recommended),
+        AlpineToolGroup(id: "ruby", viTitle: "Ruby + Bundler", enTitle: "Ruby + Bundler",
+                        packages: ["ruby", "ruby-dev", "ruby-bundler"],
+                        minProfile: .recommended),
+        AlpineToolGroup(id: "php", viTitle: "PHP 8", enTitle: "PHP 8",
+                        packages: ["php83", "php83-phar", "php83-mbstring", "php83-openssl", "php83-curl", "php83-tokenizer",
+                                   "php83-xml", "php83-dom", "php83-iconv", "php83-ctype"],
+                        minProfile: .recommended),
+        AlpineToolGroup(id: "scripting", viTitle: "Lua + Perl", enTitle: "Lua + Perl",
+                        packages: ["lua5.4", "perl"],
+                        minProfile: .recommended),
+        AlpineToolGroup(id: "devtools", viTitle: "Linter / formatter (shellcheck, shfmt, clang-format, ruff…)", enTitle: "Linters / formatters (shellcheck, shfmt, clang-format, ruff…)",
+                        packages: ["shellcheck", "shfmt", "clang-extra-tools", "cppcheck", "ctags", "editorconfig", "ruff",
+                                   "py3-flake8", "py3-mypy", "typescript"],
+                        minProfile: .recommended),
+        AlpineToolGroup(id: "rust", viTitle: "Rust + Cargo", enTitle: "Rust + Cargo",
+                        packages: ["rust", "cargo"],
+                        minProfile: .full),
+        AlpineToolGroup(id: "java", viTitle: "Java (OpenJDK 17) + Maven", enTitle: "Java (OpenJDK 17) + Maven",
+                        packages: ["openjdk17-jdk", "maven"],
+                        minProfile: .full),
+        AlpineToolGroup(id: "more", viTitle: "Ngôn ngữ khác (OCaml, Elixir, Nim)", enTitle: "More languages (OCaml, Elixir, Nim)",
+                        packages: ["ocaml", "elixir", "nim"],
+                        minProfile: .full)
+    ]
+
+    private enum Keys {
+        static let auto = "3012.alpine.provision.auto"
+        static let profile = "3012.alpine.provision.profile"
+        static let wifiOnly = "3012.alpine.provision.wifiOnly"
+        static let unavailable = "3012.alpine.provision.unavailable"
+    }
+
+    @Published public var autoProvision: Bool {
+        didSet { UserDefaults.standard.set(autoProvision, forKey: Keys.auto) }
+    }
+    @Published public var profile: AlpineProvisionProfile {
+        didSet { UserDefaults.standard.set(profile.rawValue, forKey: Keys.profile) }
+    }
+    @Published public var wifiOnly: Bool {
+        didSet { UserDefaults.standard.set(wifiOnly, forKey: Keys.wifiOnly) }
+    }
+
+    @Published public private(set) var phase: Phase = .idle
+    @Published public private(set) var groupStates: [String: GroupState] = [:]
+    @Published public private(set) var progress: Double = 0
+    @Published public private(set) var currentItem: String = ""
+    @Published public private(set) var log: [String] = []
+    @Published public private(set) var isRunning = false
+    @Published public private(set) var unavailablePackages: [String] = []
+    @Published public private(set) var lastCheck: Date?
+
+    private let monitor = NWPathMonitor()
+    private var hasNetwork = true
+    private var isExpensive = false
+
+    private init() {
+        let defaults = UserDefaults.standard
+        autoProvision = (defaults.object(forKey: Keys.auto) as? Bool) ?? true
+        profile = AlpineProvisionProfile(rawValue: defaults.string(forKey: Keys.profile) ?? "") ?? .full
+        wifiOnly = (defaults.object(forKey: Keys.wifiOnly) as? Bool) ?? true
+        startNetworkMonitor()
+    }
+
+    public var activeGroups: [AlpineToolGroup] {
+        Self.allGroups.filter { $0.minProfile.rank <= profile.rank }
+    }
+
+    public var statusText: String {
+        switch phase {
+        case .idle: return ""
+        case .waitingForWiFi: return "Chờ Wi-Fi để cài bộ công cụ"
+        case .checking: return "Đang kiểm tra bộ công cụ…"
+        case .installing(let title): return title
+        case .finished: return "Bộ công cụ đã đầy đủ"
+        case .failed(let reason): return reason
+        }
+    }
+
+    // MARK: - Network
+
+    private func startNetworkMonitor() {
+        monitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = path.status == .satisfied
+            let expensive = path.isExpensive
+            Task { @MainActor in
+                guard let self else { return }
+                self.hasNetwork = satisfied
+                self.isExpensive = expensive
+                if satisfied, !(expensive && self.wifiOnly), self.phase == .waitingForWiFi {
+                    await self.run(force: false)
+                }
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "3012.provision.network"))
+    }
+
+    // MARK: - Entry points
+
+    /// Called after Alpine has booted: installs whatever is missing, silently does nothing when complete.
+    public func runIfNeeded() async {
+        guard autoProvision else { return }
+        await run(force: false)
+    }
+
+    /// Re-checks right now (also used by the "Install now" button).
+    public func run(force: Bool) async {
+        guard !isRunning else { return }
+        let alpine = AlpineRuntimeService.shared
+        guard alpine.state == .ready else { return }
+        if !force, !autoProvision { return }
+        if !force, phase == .finished, let last = lastCheck, Date().timeIntervalSince(last) < 6 * 3600 { return }
+
+        if wifiOnly && !force && (isExpensive || !hasNetwork) {
+            // Cheap local check first: if nothing is missing there is no reason to wait for Wi-Fi.
+            let missing = await missingByGroup(alpine: alpine)
+            if missing.values.allSatisfy({ $0.isEmpty }) {
+                phase = .finished
+                lastCheck = Date()
+                return
+            }
+            phase = .waitingForWiFi
+            return
+        }
+
+        isRunning = true
+        defer { isRunning = false }
+        phase = .checking
+        progress = 0
+        currentItem = ""
+
+        let missing = await missingByGroup(alpine: alpine)
+        let groups = activeGroups
+        let pending = groups.filter { !(missing[$0.id] ?? []).isEmpty }
+        for group in groups {
+            groupStates[group.id] = (missing[group.id] ?? []).isEmpty ? .ok : .pending
+        }
+        if pending.isEmpty {
+            await postSetup(alpine: alpine)
+            phase = .finished
+            lastCheck = Date()
+            progress = 1
+            return
+        }
+
+        if !hasNetwork {
+            phase = .failed("Không có mạng để cài gói Alpine")
+            return
+        }
+
+        var missingCount = 0
+        for group in pending { missingCount += (missing[group.id] ?? []).count }
+        appendLog("Thiếu \(missingCount) gói trong \(pending.count) nhóm — bắt đầu cài.")
+        var anyFailure: String?
+        var newlyUnavailable: [String] = []
+
+        for (index, group) in pending.enumerated() {
+            let packages = missing[group.id] ?? []
+            groupStates[group.id] = .installing
+            phase = .installing("Đang cài \(group.viTitle) (\(index + 1)/\(pending.count))")
+            progress = Double(index) / Double(pending.count)
+            let outcome = await install(packages, alpine: alpine, groupIndex: index, groupCount: pending.count)
+            newlyUnavailable += outcome.unavailable
+            if let error = outcome.error {
+                groupStates[group.id] = .failed(error)
+                anyFailure = error
+                appendLog("✗ \(group.id): \(error)")
+                if outcome.networkProblem { break }
+            } else if outcome.unavailable.isEmpty {
+                groupStates[group.id] = .ok
+                appendLog("✓ \(group.id)")
+            } else {
+                groupStates[group.id] = .partial(outcome.unavailable)
+                appendLog("✓ \(group.id) (bỏ qua: \(outcome.unavailable.joined(separator: ", ")))")
+            }
+        }
+
+        if !newlyUnavailable.isEmpty { rememberUnavailable(newlyUnavailable, alpine: alpine) }
+        await postSetup(alpine: alpine)
+        lastCheck = Date()
+        progress = 1
+        if let failure = anyFailure {
+            phase = .failed(failure)
+        } else {
+            phase = .finished
+        }
+        await alpine.refreshEnvironmentSummary(force: true)
+    }
+
+    /// Forgets which packages were reported "no such package" (use after upgrading Alpine) and re-checks.
+    public func resetAndRun() async {
+        UserDefaults.standard.removeObject(forKey: Keys.unavailable)
+        unavailablePackages = []
+        await run(force: true)
+    }
+
+    // MARK: - Steps
+
+    private func missingByGroup(alpine: AlpineRuntimeService) async -> [String: [String]] {
+        let release = await alpineRelease(alpine: alpine)
+        let skip = Set(loadUnavailable(release: release))
+        unavailablePackages = Array(skip).sorted()
+        let groups = activeGroups
+        let wanted = Array(Set(groups.flatMap { $0.packages })).filter { !skip.contains($0) }.sorted()
+        let installed = await installedSet(of: wanted, alpine: alpine)
+        var result: [String: [String]] = [:]
+        for group in groups {
+            result[group.id] = group.packages.filter { !skip.contains($0) && !installed.contains($0) }
+        }
+        return result
+    }
+
+    private func installedSet(of packages: [String], alpine: AlpineRuntimeService) async -> Set<String> {
+        var found = Set<String>()
+        var index = 0
+        let chunk = 60
+        while index < packages.count {
+            let slice = Array(packages[index..<min(index + chunk, packages.count)])
+            index += chunk
+            let r = await alpine.exec("apk info -e " + slice.joined(separator: " ") + " 2>/dev/null; true",
+                                      cwd: "/", timeout: 90, maxBytes: 16 * 1024)
+            for line in r.output.split(separator: "\n") {
+                let name = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty { found.insert(name) }
+            }
+        }
+        return found
+    }
+
+    private struct InstallOutcome {
+        var unavailable: [String] = []
+        var error: String?
+        var networkProblem = false
+    }
+
+    private func install(_ packages: [String], alpine: AlpineRuntimeService, groupIndex: Int, groupCount: Int) async -> InstallOutcome {
+        var remaining = packages
+        var outcome = InstallOutcome()
+        for _ in 0..<4 {
+            if remaining.isEmpty { break }
+            var tail = ""
+            let command = "apk add --no-cache --no-progress " + remaining.joined(separator: " ")
+            let result = await alpine.exec(command, cwd: "/", timeout: 3 * 3600, maxBytes: 4096) { [weak self] bytes in
+                let text = String(decoding: bytes, as: UTF8.self)
+                tail = String((tail + text).suffix(8000))
+                self?.consume(text, groupIndex: groupIndex, groupCount: groupCount)
+            }
+            if result.exitCode == 0 { return outcome }
+
+            let missing = Self.parseUnavailable(in: tail).filter { remaining.contains($0) }
+            if !missing.isEmpty {
+                outcome.unavailable += missing
+                remaining.removeAll { missing.contains($0) }
+                continue
+            }
+            let lowered = tail.lowercased()
+            if lowered.contains("network error") || lowered.contains("temporary error") || lowered.contains("could not resolve")
+                || lowered.contains("dns") || lowered.contains("operation timed out") {
+                outcome.error = "Mất kết nối mạng khi cài gói"
+                outcome.networkProblem = true
+            } else if result.timedOut {
+                outcome.error = "Cài gói quá lâu (quá giờ cho phép)"
+            } else {
+                outcome.error = Self.firstErrorLine(in: tail) ?? "apk add lỗi (mã \(result.exitCode))"
+            }
+            return outcome
+        }
+        return outcome
+    }
+
+    private func postSetup(alpine: AlpineRuntimeService) async {
+        let script = """
+        [ -e /usr/bin/php ] || { [ -e /usr/bin/php83 ] && ln -sf /usr/bin/php83 /usr/bin/php; }; \
+        [ -e /usr/bin/lua ] || { [ -e /usr/bin/lua5.4 ] && ln -sf /usr/bin/lua5.4 /usr/bin/lua; }; \
+        [ -e /etc/pip.conf ] || printf '[global]\\nbreak-system-packages = true\\n' > /etc/pip.conf; \
+        command -v git >/dev/null 2>&1 && { git config --global --get-all safe.directory >/dev/null 2>&1 || git config --global --add safe.directory '*'; }; \
+        true
+        """
+        _ = await alpine.exec(script, cwd: "/", timeout: 60, maxBytes: 2048)
+    }
+
+    private func alpineRelease(alpine: AlpineRuntimeService) async -> String {
+        let r = await alpine.exec("cat /etc/alpine-release 2>/dev/null", cwd: "/", timeout: 20, maxBytes: 256)
+        let value = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? "unknown" : value
+    }
+
+    // MARK: - Progress / log parsing
+
+    private func consume(_ text: String, groupIndex: Int, groupCount: Int) {
+        var lastStep: (Int, Int)?
+        // "\r\n" is a single Character in Swift, so split with Foundation's newline set.
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            if let step = Self.stepNumbers(in: line) { lastStep = step }
+            if line.hasPrefix("(") || line.hasPrefix("ERROR") || line.hasPrefix("WARNING") || line.hasPrefix("fetch") {
+                appendLog(line)
+                currentItem = line
+            }
+        }
+        if let (done, total) = lastStep, total > 0 {
+            let within = Double(done) / Double(total)
+            progress = (Double(groupIndex) + within) / Double(max(groupCount, 1))
+        }
+    }
+
+    private func appendLog(_ line: String) {
+        log.append(line)
+        if log.count > 200 { log.removeFirst(log.count - 200) }
+    }
+
+    /// "(12/87) Installing foo" -> (12, 87)
+    nonisolated static func stepNumbers(in line: String) -> (Int, Int)? {
+        guard line.hasPrefix("("), let close = line.firstIndex(of: ")") else { return nil }
+        let inner = line[line.index(after: line.startIndex)..<close]
+        let parts = inner.split(separator: "/")
+        guard parts.count == 2, let a = Int(parts[0]), let b = Int(parts[1]) else { return nil }
+        return (a, b)
+    }
+
+    /// "  foo (no such package):" lines of an apk error.
+    nonisolated static func parseUnavailable(in text: String) -> [String] {
+        var result: [String] = []
+        for line in text.components(separatedBy: .newlines) {
+            guard let range = line.range(of: " (no such package)") else { continue }
+            let name = line[line.startIndex..<range.lowerBound].trimmingCharacters(in: .whitespaces)
+            if !name.isEmpty { result.append(name) }
+        }
+        return result
+    }
+
+    nonisolated static func firstErrorLine(in text: String) -> String? {
+        text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { $0.hasPrefix("ERROR") }
+            .map { String($0.prefix(160)) }
+    }
+
+    // MARK: - Remembered "no such package" names (per Alpine release)
+
+    private func loadUnavailable(release: String) -> [String] {
+        let dict = UserDefaults.standard.dictionary(forKey: Keys.unavailable) as? [String: [String]]
+        return dict?[release] ?? []
+    }
+
+    private func rememberUnavailable(_ names: [String], alpine: AlpineRuntimeService) {
+        Task { @MainActor in
+            let release = await self.alpineRelease(alpine: alpine)
+            var dict = (UserDefaults.standard.dictionary(forKey: Keys.unavailable) as? [String: [String]]) ?? [:]
+            dict[release] = Array(Set((dict[release] ?? []) + names)).sorted()
+            UserDefaults.standard.set(dict, forKey: Keys.unavailable)
+            self.unavailablePackages = dict[release] ?? []
+        }
+    }
+}

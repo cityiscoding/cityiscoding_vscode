@@ -7,6 +7,7 @@ public struct AIProviderSettingsSheet: View {
     @ObservedObject var aiService: AIAgentService
     @Environment(\.dismiss) private var dismiss
     @State private var editingProfileID: UUID?
+    @State private var showCatalogSheet = false
 
     public init(aiService: AIAgentService) {
         self.aiService = aiService
@@ -34,6 +35,16 @@ public struct AIProviderSettingsSheet: View {
                     if !aiService.profiles.isEmpty {
                         Text("Chạm để chọn dùng • Chạm biểu tượng (i) để chỉnh sửa • Vuốt trái để xoá.")
                     }
+                }
+
+                Section {
+                    Button {
+                        showCatalogSheet = true
+                    } label: {
+                        Label("Cập nhật & danh mục model (Cursor)…", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                } footer: {
+                    Text("Bật tự động cập nhật hoặc cập nhật thủ công danh sách model, và tải danh mục model của Cursor.")
                 }
 
                 Section("Thêm nhà cung cấp — Online") {
@@ -64,6 +75,9 @@ public struct AIProviderSettingsSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Xong") { dismiss() }
                 }
+            }
+            .sheet(isPresented: $showCatalogSheet) {
+                ModelCatalogSheet(aiService: aiService)
             }
             .compatibleNavigationDestination(
                 isPresented: Binding(

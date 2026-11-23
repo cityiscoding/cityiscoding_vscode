@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// Chooses where the Alpine root filesystem is stored so installed packages survive re-signing the IPA.
@@ -16,6 +17,11 @@ struct AlpineStorageSheet: View {
                     Label(storage.displayPath, systemImage: "externaldrive")
                         .font(.system(size: 13, weight: .semibold))
                     if storage.isMigrating { ProgressView() }
+                    Button {
+                        openInFiles(storage.rootDirectory)
+                    } label: {
+                        Label(preferences.tr("Mở thư mục này trong Files", "Open this folder in Files"), systemImage: "folder")
+                    }
                     if !storage.message.isEmpty {
                         Text(storage.message).font(.system(size: 12)).foregroundColor(.secondary)
                     }
@@ -32,12 +38,20 @@ struct AlpineStorageSheet: View {
                 }
 
                 Section {
-                    option(.appSupport,
-                           title: preferences.tr("Bộ nhớ trong app (mặc định)", "Inside the app (default)"),
-                           detail: preferences.tr("Nhanh nhất, nhưng mất khi ký lại IPA với bundle ID khác.", "Fastest, but lost when the IPA is re-signed with another bundle ID."))
                     option(.documents,
-                           title: preferences.tr("Documents/Alpine (hiện trong Files)", "Documents/Alpine (visible in Files)"),
-                           detail: preferences.tr("Xem/sao lưu được trong Files › Trên iPhone này › 3012. Giữ nguyên khi cập nhật app cùng bundle ID.", "Browse/back up in Files › On My iPhone › 3012. Kept across updates with the same bundle ID."))
+                           title: preferences.tr("Documents/Alpine — hiện trong Files (mặc định)", "Documents/Alpine — visible in Files (default)"),
+                           detail: preferences.tr("Xem/sao lưu được trong Files › Trên iPhone này › 3012 › Alpine: data/root, data/home, data/usr, data/opt và workspace/. Giữ nguyên khi cập nhật app cùng bundle ID.", "Browse/back up in Files › On My iPhone › 3012 › Alpine: data/root, data/home, data/usr, data/opt and workspace/. Kept across updates with the same bundle ID."))
+                    if !storage.fileSharingEnabled {
+                        Label(preferences.tr(
+                            "Bản đã ký này chưa bật “Chia sẻ tệp” nên Files chưa thấy thư mục 3012. Hãy bật Chia sẻ tệp khi ký (ESign) hoặc dùng thư mục tự chọn bên dưới.",
+                            "This signed copy has no “File Sharing”, so Files cannot see the 3012 folder. Enable File Sharing when signing (ESign) or use a custom folder below."
+                        ), systemImage: "exclamationmark.triangle")
+                        .font(.system(size: 12))
+                        .foregroundColor(.orange)
+                    }
+                    option(.appSupport,
+                           title: preferences.tr("Bộ nhớ trong app (ẩn khỏi Files)", "Inside the app (hidden from Files)"),
+                           detail: preferences.tr("Không xem được trong Files và mất khi ký lại IPA với bundle ID khác.", "Not visible in Files and lost when the IPA is re-signed with another bundle ID."))
                     Button {
                         showFolderPicker = true
                     } label: {
@@ -77,6 +91,14 @@ struct AlpineStorageSheet: View {
         }
     }
 
+    /// `shareddocuments://` opens the Files app at an absolute path (needs File Sharing for the app container).
+    private func openInFiles(_ url: URL) {
+        let encoded = url.path.addingPathPercentEncoding()
+        if let link = URL(string: "shareddocuments://" + encoded) {
+            UIApplication.shared.open(link)
+        }
+    }
+
     @ViewBuilder
     private func option(_ location: AlpineStorageLocation, title: String, detail: String) -> some View {
         Button {
@@ -91,5 +113,11 @@ struct AlpineStorageSheet: View {
             }
         }
         .disabled(!alpine.canChangeStorage || storage.isMigrating)
+    }
+}
+
+private extension String {
+    func addingPathPercentEncoding() -> String {
+        addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? self
     }
 }

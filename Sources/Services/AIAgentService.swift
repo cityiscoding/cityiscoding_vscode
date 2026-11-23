@@ -341,8 +341,6 @@ public final class AIAgentService: ObservableObject {
     private static let profilesKey = "3012.ai.profiles.v2"
     private static let activeProfileKey = "3012.ai.activeProfileID"
     private static let customSkillsKey = "3012.ai.customSkills.v1"
-    /// How often the model catalogue is re-fetched to pick up newly released models.
-    private static let modelRefreshInterval: TimeInterval = 6 * 3600
 
     private static let defaultWelcomeMessage = AIChatMessage(
         role: .assistant,
@@ -701,10 +699,12 @@ public final class AIAgentService: ObservableObject {
 
     /// Called when the agent panel appears; re-fetches the catalogue if it is older than the refresh interval.
     public func refreshStaleModelsIfNeeded() async {
-        guard let profile = activeProfile,
+        let catalog = ModelCatalogService.shared
+        guard catalog.autoUpdate,
+              let profile = activeProfile,
               profile.format != .customPost,
               profile.format != .appleOnDevice else { return }
-        let isStale = profile.lastModelRefresh.map { Date().timeIntervalSince($0) > Self.modelRefreshInterval } ?? true
+        let isStale = profile.lastModelRefresh.map { Date().timeIntervalSince($0) > catalog.interval.seconds } ?? true
         if isStale {
             await refreshModels(for: profile.id)
         }

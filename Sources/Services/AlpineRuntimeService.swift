@@ -272,10 +272,22 @@ public final class AlpineRuntimeService: ObservableObject {
                 "Không khởi động được nhân Alpine (mã lỗi \(err))."])
         }
         state = .ready
-        Task { await self.refreshEnvironmentSummary(force: true) }
+        Task {
+            await self.refreshEnvironmentSummary(force: true)
+            // Let the user's own shell start first, then top up the programming toolchain in the background.
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            await AlpineProvisioner.shared.runIfNeeded()
+        }
     }
 
     // MARK: - Paths
+
+    /// The iOS folder that Alpine sees as /workspace.
+    public var workspaceHostDirectory: URL {
+        AlpineStorage.shared.usesSharedLayout
+            ? AlpineStorage.shared.projectsDirectory
+            : documentsDirectory.appendingPathComponent("Workspace", isDirectory: true)
+    }
 
     /// Maps a host URL inside Documents to the path it has inside Alpine.
     public func guestPath(for host: URL?) -> String {

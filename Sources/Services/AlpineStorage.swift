@@ -1,14 +1,69 @@
 import Foundation
 
 public enum AlpineStorageLocation: String, CaseIterable, Identifiable {
-    /// Application Support inside the app container (default; lost when the app is re-signed with another bundle id).
+    /// Application Support inside the app container: hidden from Files and lost when the app is re-signed with another bundle id.
+    /// Only kept for installs made by older builds until they are migrated automatically.
     case appSupport
-    /// Documents/Alpine — visible in Files › On My iPhone › 3012 (File Sharing is enabled).
+    /// Documents/Alpine — the default. Visible in Files › On My iPhone › 3012 when File Sharing is enabled while signing.
     case documents
     /// A folder chosen in Files; survives re-signing (ESign, AltStore, Sideloadly...) and can be shared by several signed copies.
     case custom
 
     public var id: String { rawValue }
+}
+
+/// UserDefaults keys shared by `AlpineStorage` and the launch-time bootstrap below.
+enum AlpineStorageKeys {
+    static let location = "3012.alpine.storage.location"
+    static let bookmark = "3012.alpine.storage.bookmark"
+    static let folderName = "3012.alpine.storage.folderName"
+    static let subfolder = "3012-Alpine"
+}
+
+/// Runs once at launch, before `WorkspaceManager` / `AlpineRuntimeService` exist (App.init), so nothing has to be
+/// re-pointed afterwards. Makes the shared Documents folder (visible in Files) the default home of Alpine and moves
+/// an install made by an older build out of the hidden app container with cheap same-volume renames.
+enum AlpineStorageBootstrap {
+    static func migrateIfNeeded() {
+        let defaults = UserDefaults.standard
+        guard defaults.string(forKey: AlpineStorageKeys.location) == nil else { return }
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("3012/alpine", isDirectory: true)
+        let shared = docs.appendingPathComponent("Alpine", isDirectory: true)
+
+        let hiddenInstalled = fm.fileExists(atPath: appSupport.appendingPathComponent("data").path)
+        let sharedInstalled = fm.fileExists(atPath: shared.appendingPathComponent("data").path)
+
+        if !hiddenInstalled {
+            defaults.set(AlpineStorageLocation.documents.rawValue, forKey: AlpineStorageKeys.location)
+            return
+        }
+        if sharedInstalled {
+            // Two installs: never guess which one the user wants, keep the one they already use.
+            defaults.set(AlpineStorageLocation.appSupport.rawValue, forKey: AlpineStorageKeys.location)
+            return
+        }
+        do {
+            try? fm.removeItem(at: shared)   // an empty shell from a previous failed attempt
+            try fm.moveItem(at: appSupport, to: shared)
+        } catch {
+            defaults.set(AlpineStorageLocation.appSupport.rawValue, forKey: AlpineStorageKeys.location)
+            return
+        }
+        // Projects used to be folders directly in Documents; they now live in Alpine's /workspace.
+        let projects = shared.appendingPathComponent("workspace", isDirectory: true)
+        try? fm.createDirectory(at: projects, withIntermediateDirectories: true)
+        let skip: Set<String> = ["Alpine", "Inbox", "_RemoteVPS"]
+        let items = (try? fm.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
+        for item in items where !skip.contains(item.lastPathComponent) {
+            let dest = projects.appendingPathComponent(item.lastPathComponent)
+            if fm.fileExists(atPath: dest.path) { continue }
+            try? fm.moveItem(at: item, to: dest)
+        }
+        defaults.set(AlpineStorageLocation.documents.rawValue, forKey: AlpineStorageKeys.location)
+    }
 }
 
 /// Decides where the Alpine root filesystem (`data/` + `meta.db`) lives, so installed packages survive
@@ -17,10 +72,10 @@ public enum AlpineStorageLocation: String, CaseIterable, Identifiable {
 public final class AlpineStorage: ObservableObject {
     public static let shared = AlpineStorage()
 
-    private static let locationKey = "3012.alpine.storage.location"
-    private static let bookmarkKey = "3012.alpine.storage.bookmark"
-    private static let folderNameKey = "3012.alpine.storage.folderName"
-    private static let subfolder = "3012-Alpine"
+    private static let locationKey = AlpineStorageKeys.location
+    private static let bookmarkKey = AlpineStorageKeys.bookmark
+    private static let folderNameKey = AlpineStorageKeys.folderName
+    private static let subfolder = AlpineStorageKeys.subfolder
 
     @Published public private(set) var location: AlpineStorageLocation
     @Published public private(set) var customFolderName: String?
@@ -31,8 +86,9 @@ public final class AlpineStorage: ObservableObject {
     private var resolvedCustomRoot: URL?
 
     private init() {
-        let raw = UserDefaults.standard.string(forKey: Self.locationKey) ?? AlpineStorageLocation.appSupport.rawValue
-        location = AlpineStorageLocation(rawValue: raw) ?? .appSupport
+        // `AlpineStorageBootstrap` already ran in App.init; without a saved choice the shared folder is the default.
+        let raw = UserDefaults.standard.string(forKey: Self.locationKey) ?? AlpineStorageLocation.documents.rawValue
+        location = AlpineStorageLocation(rawValue: raw) ?? .documents
         customFolderName = UserDefaults.standard.string(forKey: Self.folderNameKey)
         if location == .custom {
             if let root = Self.resolveBookmark(keepScope: { self.scopedFolder = $0 }) {
@@ -119,6 +175,11 @@ public final class AlpineStorage: ObservableObject {
             UserDefaults.standard.set(fresh, forKey: bookmarkKey)
         }
         return url.appendingPathComponent(subfolder, isDirectory: true)
+    }
+
+    /// False when the IPA was re-signed without "File Sharing": Documents then stays hidden in Files.
+    public var fileSharingEnabled: Bool {
+        (Bundle.main.object(forInfoDictionaryKey: "UIFileSharingEnabled") as? Bool) ?? false
     }
 
     // MARK: - Switching
@@ -242,13 +303,21 @@ public final class AlpineStorage: ObservableObject {
             try fm.createDirectory(at: new, withIntermediateDirectories: true)
             return false  // nothing installed yet: the next install goes straight to the new place
         }
-        let staging = new.deletingLastPathComponent().appendingPathComponent(new.lastPathComponent + ".moving", isDirectory: true)
-        try? fm.removeItem(at: staging)
-        try fm.copyItem(at: old, to: staging)
+        // Same volume (app container -> Documents): a rename is instant and needs no extra disk space.
         try? fm.removeItem(at: new)
-        try fm.moveItem(at: staging, to: new)
-        try? fm.removeItem(at: old)
-        return false
+        do {
+            try fm.moveItem(at: old, to: new)
+            return false
+        } catch {
+            // Different volume / provider: copy into a staging folder first so a half copy is never used.
+            let staging = new.deletingLastPathComponent().appendingPathComponent(new.lastPathComponent + ".moving", isDirectory: true)
+            try? fm.removeItem(at: staging)
+            try fm.copyItem(at: old, to: staging)
+            try? fm.removeItem(at: new)
+            try fm.moveItem(at: staging, to: new)
+            try? fm.removeItem(at: old)
+            return false
+        }
     }
 }
 

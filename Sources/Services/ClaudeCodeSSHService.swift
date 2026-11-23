@@ -1,0 +1,629 @@
+import Foundation
+
+/// One line of the Claude Code conversation shown in the app.
+public struct ClaudeCodeMessage: Identifiable, Equatable {
+    public enum Role: Equatable { case user, assistant, tool, system, error }
+    public let id = UUID()
+    public var role: Role
+    public var text: String
+}
+
+/// Uses the **official Claude Code CLI** on the user's own SSH host (VPS / PC) with their Claude account.
+///
+/// 3012 only relays the terminal: `claude auth login` runs on the host, the user opens the sign-in page, and pastes
+/// the code Claude shows into the app, which types it into the CLI. The app never sees or stores Claude credentials —
+/// they stay in the CLI's own config on the host. Prompts run with `claude -p --output-format stream-json`.
+/// (Claude Code is a native binary that cannot run inside the iSH/Alpine emulator, so this needs an SSH host.)
+@MainActor
+public final class ClaudeCodeSSHService: ObservableObject {
+    public static let shared = ClaudeCodeSSHService()
+
+    public enum Status: Equatable {
+        case unknown
+        case checking
+        case notConnected
+        case notInstalled
+        case needsLogin(version: String)
+        case ready(version: String, account: String)
+        case failed(String)
+    }
+
+    public enum LoginPhase: Equatable {
+        case idle
+        case starting
+        case waitingForCode
+        case verifying
+        case succeeded
+        case failed(String)
+    }
+
+    public enum PermissionMode: String, CaseIterable, Identifiable {
+        case plan
+        case acceptEdits
+        public var id: String { rawValue }
+        public var title: String {
+            switch self {
+            case .plan: return "Chỉ đọc & lập kế hoạch"
+            case .acceptEdits: return "Tự duyệt việc sửa file"
+            }
+        }
+    }
+
+    @Published public private(set) var status: Status = .unknown
+    @Published public private(set) var loginPhase: LoginPhase = .idle
+    @Published public private(set) var loginURL: URL?
+    @Published public private(set) var loginMessage = ""
+    @Published public private(set) var installLog = ""
+    @Published public private(set) var isInstalling = false
+    @Published public private(set) var messages: [ClaudeCodeMessage] = []
+    @Published public private(set) var isRunning = false
+    @Published public private(set) var runNote = ""
+    @Published public private(set) var canResumeWatching = false
+    @Published public private(set) var sessionID: String?
+    @Published public private(set) var changedRemoteFiles: [String] = []
+
+    /// Remote folder Claude works in ("~" = home of the SSH user).
+    @Published public var workingDirectory = "~"
+    /// Empty = the CLI's default model (aliases such as `sonnet`, `opus`, `haiku` or a full model id also work).
+    @Published public var model = "" {
+        didSet { UserDefaults.standard.set(model, forKey: Keys.model) }
+    }
+    @Published public var permissionMode: PermissionMode = .acceptEdits {
+        didSet { UserDefaults.standard.set(permissionMode.rawValue, forKey: Keys.mode) }
+    }
+    /// Lets Claude run shell commands on the host (tests, builds). Off by default.
+    @Published public var allowShell = false {
+        didSet { UserDefaults.standard.set(allowShell, forKey: Keys.shell) }
+    }
+
+    private enum Keys {
+        static let model = "3012.claude.ssh.model"
+        static let mode = "3012.claude.ssh.mode"
+        static let shell = "3012.claude.ssh.shell"
+    }
+
+    private var loginTask: Task<Void, Never>?
+    private var runTask: Task<Void, Never>?
+    private var currentRunID: String?
+    private var consumedLines = 0
+    private var sawResult = false
+
+    private init() {
+        let defaults = UserDefaults.standard
+        model = defaults.string(forKey: Keys.model) ?? ""
+        permissionMode = PermissionMode(rawValue: defaults.string(forKey: Keys.mode) ?? "") ?? .acceptEdits
+        allowShell = defaults.bool(forKey: Keys.shell)
+    }
+
+    // MARK: - Remote scripts
+
+    private enum Scripts {
+        /// PATH covers the native installer (~/.local/bin); $D is the scratch folder on the host.
+        static let prelude = "export PATH=\"$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH\"; D=\"$HOME/.3012-claude\"; mkdir -p \"$D\"\n"
+
+        /// Runs one prompt (read from $ID.prompt) detached from the SSH session and records its output in files.
+        static let run = #"""
+#!/bin/sh
+# usage: run.sh <id> <working dir> [extra claude arguments...]
+D="$HOME/.3012-claude"
+export PATH="$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH"
+ID="$1"
+WD="$2"
+shift 2
+: > "$D/$ID.exit"
+: > "$D/$ID.jsonl"
+: > "$D/$ID.err"
+if ! cd "$WD" 2>> "$D/$ID.err"; then
+  echo "Không vào được thư mục $WD" >> "$D/$ID.err"
+  echo 3 > "$D/$ID.exit"
+  exit 3
+fi
+claude -p --output-format stream-json --verbose "$@" < "$D/$ID.prompt" > "$D/$ID.jsonl" 2>> "$D/$ID.err"
+echo "$?" > "$D/$ID.exit"
+"""#
+
+        /// `claude auth login` needs a terminal: `script` provides a wide pty and a FIFO feeds the pasted code to it.
+        static let login = #"""
+#!/bin/sh
+D="$HOME/.3012-claude"
+export PATH="$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH"
+export COLUMNS=1000 LINES=50 TERM=xterm-256color
+cd "$HOME" || exit 1
+: > "$D/login.done"
+: > "$D/login.out"
+[ -p "$D/login.fifo" ] || mkfifo "$D/login.fifo" || exit 1
+sleep 900 > "$D/login.fifo" &
+HOLD=$!
+if [ "$(uname)" = Darwin ]; then
+  script -q /dev/null sh -c 'stty cols 1000 rows 50 2>/dev/null; claude auth login' < "$D/login.fifo" >> "$D/login.out" 2>&1
+else
+  script -qfc "stty cols 1000 rows 50 2>/dev/null; claude auth login" /dev/null < "$D/login.fifo" >> "$D/login.out" 2>&1
+fi
+echo "exit:$?" > "$D/login.done"
+kill "$HOLD" 2>/dev/null
+exit 0
+"""#
+
+        static func write(_ body: String, name: String) -> String {
+            let encoded = Data(body.utf8).base64EncodedString()
+            return "printf %s '\(encoded)' | base64 -d > \"$D/\(name)\"\n"
+        }
+    }
+
+    private func shellQuote(_ raw: String) -> String { SSHWorkspaceService.shellQuote(raw) }
+
+    // MARK: - Status / install
+
+    public func refreshStatus(ssh: SSHWorkspaceService) async {
+        guard ssh.isConnected else {
+            status = .notConnected
+            return
+        }
+        status = .checking
+        let script = Scripts.prelude + """
+        if command -v claude >/dev/null 2>&1; then
+          echo "__CC_VERSION__:$(claude --version 2>/dev/null | head -n 1)"
+          claude auth status 2>/dev/null
+          echo "__CC_AUTH_EXIT__:$?"
+        else
+          echo "__CC_MISSING__"
+        fi
+        """
+        let output = await ssh.executeCommandOnVPS(script)
+        status = Self.parseStatus(output)
+    }
+
+    nonisolated static func parseStatus(_ output: String) -> Status {
+        if output.contains("__CC_MISSING__") { return .notInstalled }
+        guard let versionRange = output.range(of: "__CC_VERSION__:") else {
+            let firstLine = output.components(separatedBy: .newlines).first { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? "Không rõ lỗi"
+            return .failed(firstLine)
+        }
+        let versionLine = output[versionRange.upperBound...].components(separatedBy: .newlines).first ?? ""
+        let version = versionLine.trimmingCharacters(in: .whitespaces)
+        var authExit: Int?
+        if let exitRange = output.range(of: "__CC_AUTH_EXIT__:", options: .backwards) {
+            let digits = output[exitRange.upperBound...].prefix { $0.isNumber }
+            authExit = Int(digits)
+        }
+        if let open = output.firstIndex(of: "{"), let close = output.lastIndex(of: "}"), open < close,
+           let data = String(output[open...close]).data(using: .utf8),
+           let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            let loggedIn = (object["loggedIn"] as? Bool) ?? (authExit == 0)
+            guard loggedIn else { return .needsLogin(version: version) }
+            var parts: [String] = []
+            if let plan = object["subscriptionType"] as? String, !plan.isEmpty { parts.append(plan) }
+            if let method = object["authMethod"] as? String, !method.isEmpty { parts.append(method) }
+            if let email = object["email"] as? String, !email.isEmpty { parts.append(email) }
+            return .ready(version: version, account: parts.joined(separator: " · "))
+        }
+        // Older CLI without JSON status: rely on the exit code.
+        return authExit == 0 ? .ready(version: version, account: "") : .needsLogin(version: version)
+    }
+
+    /// Official installer (https://claude.ai/install.sh); falls back to npm when the script is unavailable.
+    public func install(ssh: SSHWorkspaceService) async {
+        guard ssh.isConnected, !isInstalling else { return }
+        isInstalling = true
+        installLog = "Đang cài Claude Code trên máy chủ…\n"
+        defer { isInstalling = false }
+        let script = Scripts.prelude + """
+        (curl -fsSL https://claude.ai/install.sh | bash) 2>&1 | tail -n 25
+        if ! command -v claude >/dev/null 2>&1; then
+          echo "--- thử npm ---"
+          if command -v npm >/dev/null 2>&1; then
+            npm install -g @anthropic-ai/claude-code@latest 2>&1 | tail -n 15
+          else
+            echo "Máy chủ không có curl/npm khả dụng để cài."
+          fi
+        fi
+        """
+        installLog += await ssh.executeCommandOnVPS(script)
+        await refreshStatus(ssh: ssh)
+    }
+
+    public func logout(ssh: SSHWorkspaceService) async {
+        guard ssh.isConnected else { return }
+        _ = await ssh.executeCommandOnVPS(Scripts.prelude + "claude auth logout 2>&1 | tail -n 3")
+        await refreshStatus(ssh: ssh)
+    }
+
+    // MARK: - Login (paste the code from the Claude sign-in page)
+
+    public func beginLogin(ssh: SSHWorkspaceService) async {
+        guard ssh.isConnected else {
+            status = .notConnected
+            return
+        }
+        loginTask?.cancel()
+        loginPhase = .starting
+        loginURL = nil
+        loginMessage = ""
+        var script = Scripts.prelude
+        script += Scripts.write(Scripts.login, name: "login.sh")
+        script += """
+            : > "$D/login.out"
+            : > "$D/login.done"
+            S=""; command -v setsid >/dev/null 2>&1 && S=setsid
+            nohup $S sh "$D/login.sh" </dev/null >/dev/null 2>&1 &
+            echo $! > "$D/login.pid"
+            echo started
+            """
+        let output = await ssh.executeCommandOnVPS(script)
+        guard output.contains("started") else {
+            loginPhase = .failed("Không khởi động được đăng nhập trên máy chủ: \(output.prefix(200))")
+            return
+        }
+        loginTask = Task { await self.pollLogin(ssh: ssh) }
+    }
+
+    private func pollLogin(ssh: SSHWorkspaceService) async {
+        var iterations = 0
+        while !Task.isCancelled, iterations < 400 {
+            iterations += 1
+            let command = Scripts.prelude + "tail -c 8000 \"$D/login.out\" 2>/dev/null\nprintf '\\n__CC_LOGIN_DONE__:%s\\n' \"$(cat \"$D/login.done\" 2>/dev/null)\"\n"
+            let output = await ssh.executeCommandOnVPS(command)
+            let doneMarker = "__CC_LOGIN_DONE__:"
+            let text = Self.stripANSI(output)
+            let processEnded = text.range(of: doneMarker, options: .backwards).map { range in
+                !text[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            } ?? false
+
+            if let url = Self.findLoginURL(in: text), loginURL != url {
+                loginURL = url
+            }
+            if loginURL != nil, loginPhase == .starting {
+                loginPhase = .waitingForCode
+            } else if loginPhase == .starting, iterations >= 15 {
+                // No sign-in link after ~20 s: let the user see what the CLI printed instead of waiting forever.
+                let visible = text.components(separatedBy: "__CC_LOGIN_DONE__:").first ?? text
+                let tail = visible.trimmingCharacters(in: .whitespacesAndNewlines).suffix(300)
+                loginMessage = "Chưa thấy liên kết đăng nhập từ Claude Code. Máy chủ báo: " + (tail.isEmpty ? "(không có nội dung)" : String(tail))
+                loginPhase = .waitingForCode
+            }
+            if text.contains("Login successful") {
+                loginPhase = .verifying
+                // The CLI waits for Enter after "Login successful".
+                _ = await ssh.executeCommandOnVPS(Scripts.prelude + "if [ -p \"$D/login.fifo\" ] && [ ! -s \"$D/login.done\" ]; then printf '\\n' | timeout 5 tee \"$D/login.fifo\" >/dev/null; fi; echo ok")
+                await refreshStatus(ssh: ssh)
+                if case .ready = status {
+                    loginPhase = .succeeded
+                } else {
+                    loginPhase = .failed("Claude báo đăng nhập thành công nhưng không xác nhận được trạng thái.")
+                }
+                return
+            }
+            let lowered = text.lowercased()
+            if lowered.contains("invalid code") || lowered.contains("invalid authorization") || lowered.contains("code expired") {
+                loginMessage = "Mã không hợp lệ hoặc đã hết hạn. Mở lại trang đăng nhập và thử mã mới."
+            }
+            if processEnded {
+                // The CLI exited without reporting success.
+                await refreshStatus(ssh: ssh)
+                if case .ready = status {
+                    loginPhase = .succeeded
+                } else {
+                    loginPhase = .failed(loginMessage.isEmpty ? "Tiến trình đăng nhập đã kết thúc. Thử lại." : loginMessage)
+                }
+                return
+            }
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+        }
+        if !Task.isCancelled {
+            loginPhase = .failed("Hết thời gian chờ đăng nhập (10 phút).")
+        }
+    }
+
+    /// Types the code from the Claude sign-in page into the waiting CLI.
+    public func submitLoginCode(_ raw: String, ssh: SSHWorkspaceService) async {
+        let code = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty, code.count < 2048,
+              !code.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else {
+            loginMessage = "Mã không hợp lệ."
+            return
+        }
+        guard loginPhase == .waitingForCode || loginPhase == .starting else { return }
+        loginMessage = ""
+        let encoded = Data(code.utf8).base64EncodedString()
+        let script = Scripts.prelude + """
+        T=""; command -v timeout >/dev/null 2>&1 && T="timeout 5"
+        if [ -p "$D/login.fifo" ] && [ ! -s "$D/login.done" ]; then
+          ( printf %s '\(encoded)' | base64 -d; printf '\\n' ) | $T tee "$D/login.fifo" >/dev/null && echo sent || echo failed
+        else
+          echo ended
+        fi
+        """
+        let result = await ssh.executeCommandOnVPS(script)
+        if result.contains("sent") {
+            loginPhase = .verifying
+        } else if result.contains("ended") {
+            loginPhase = .failed("Phiên đăng nhập trên máy chủ đã kết thúc. Bấm Đăng nhập để bắt đầu lại.")
+        } else {
+            loginMessage = "Không gửi được mã tới máy chủ. Thử lại."
+        }
+    }
+
+    public func cancelLogin(ssh: SSHWorkspaceService) async {
+        loginTask?.cancel()
+        loginTask = nil
+        loginPhase = .idle
+        loginURL = nil
+        loginMessage = ""
+        guard ssh.isConnected else { return }
+        _ = await ssh.executeCommandOnVPS(Scripts.prelude + "P=$(cat \"$D/login.pid\" 2>/dev/null); if [ -n \"$P\" ]; then kill -TERM -- \"-$P\" 2>/dev/null; kill -TERM \"$P\" 2>/dev/null; fi; : > \"$D/login.done\"; echo ok")
+    }
+
+    // MARK: - Running prompts
+
+    public func newConversation() {
+        guard !isRunning else { return }
+        messages = []
+        sessionID = nil
+        changedRemoteFiles = []
+        runNote = ""
+        canResumeWatching = false
+    }
+
+    public func send(_ prompt: String, ssh: SSHWorkspaceService) async {
+        let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !isRunning else { return }
+        guard ssh.isConnected else {
+            runNote = "Chưa kết nối SSH."
+            return
+        }
+        guard case .ready = status else {
+            runNote = "Cần cài Claude Code và đăng nhập trước (tab Tài khoản)."
+            return
+        }
+        let capped = text.count > 120_000 ? String(text.prefix(120_000)) + "\n\n[…đã cắt bớt vì quá dài]" : text
+        isRunning = true
+        canResumeWatching = false
+        runNote = ""
+        sawResult = false
+        consumedLines = 0
+        changedRemoteFiles = []
+        messages.append(ClaudeCodeMessage(role: .user, text: text))
+
+        let id = "r" + String(UUID().uuidString.prefix(8)).lowercased()
+        currentRunID = id
+        var args = ["--permission-mode", permissionMode.rawValue]
+        if allowShell { args += ["--allowedTools", "Bash"] }
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedModel.isEmpty { args += ["--model", trimmedModel] }
+        if let sessionID { args += ["--resume", sessionID] }
+        let argString = args.map { shellQuote($0) }.joined(separator: " ")
+
+        let promptB64 = Data(capped.utf8).base64EncodedString()
+        var launch = Scripts.prelude
+        launch += Scripts.write(Scripts.run, name: "run.sh")
+        launch += "printf %s '\(promptB64)' | base64 -d > \"$D/\(id).prompt\"\n"
+        launch += "WD=\(remoteDirectoryExpression())\n"
+        launch += """
+            S=""; command -v setsid >/dev/null 2>&1 && S=setsid
+            nohup $S sh "$D/run.sh" \(id) "$WD" \(argString) </dev/null >/dev/null 2>&1 &
+            echo $! > "$D/\(id).pid"
+            echo started
+            """
+        let output = await ssh.executeCommandOnVPS(launch)
+        guard output.contains("started") else {
+            messages.append(ClaudeCodeMessage(role: .error, text: "Không khởi chạy được Claude Code trên máy chủ: \(output.prefix(300))"))
+            isRunning = false
+            currentRunID = nil
+            return
+        }
+        runTask = Task { await self.watch(runID: id, ssh: ssh) }
+    }
+
+    /// Picks the output of a run that was still going when the connection dropped.
+    public func resumeWatching(ssh: SSHWorkspaceService) {
+        guard canResumeWatching, !isRunning, let id = currentRunID, ssh.isConnected else { return }
+        canResumeWatching = false
+        isRunning = true
+        runNote = ""
+        runTask = Task { await self.watch(runID: id, ssh: ssh) }
+    }
+
+    public func stop(ssh: SSHWorkspaceService) async {
+        guard let id = currentRunID, ssh.isConnected else { return }
+        _ = await ssh.executeCommandOnVPS(Scripts.prelude + "P=$(cat \"$D/\(id).pid\" 2>/dev/null); if [ -n \"$P\" ]; then kill -TERM -- \"-$P\" 2>/dev/null; kill -TERM \"$P\" 2>/dev/null; fi; echo 143 > \"$D/\(id).exit\"; echo ok")
+        runNote = "Đã gửi lệnh dừng."
+    }
+
+    /// "~", "~/dir" and absolute paths as a shell word.
+    private func remoteDirectoryExpression() -> String {
+        let trimmed = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "~" { return "\"$HOME\"" }
+        if trimmed.hasPrefix("~/") { return "\"$HOME\"" + shellQuote("/" + String(trimmed.dropFirst(2))) }
+        return shellQuote(trimmed)
+    }
+
+    private func watch(runID: String, ssh: SSHWorkspaceService) async {
+        var misses = 0
+        let deadline = Date().addingTimeInterval(60 * 60)
+        while !Task.isCancelled, Date() < deadline {
+            // The exit code is read first, so a finished run is always read to its last line.
+            var command = Scripts.prelude
+            command += "ID=\(runID)\n"
+            command += "E=\"$(cat \"$D/$ID.exit\" 2>/dev/null)\"\n"
+            command += "sed -n '\(consumedLines + 1),$p' \"$D/$ID.jsonl\" 2>/dev/null\n"
+            command += "printf '\\n__3012_CC_EXIT__:%s\\n' \"$E\"\n"
+            let output = await ssh.executeCommandOnVPS(command)
+            let parsed = Self.splitPoll(output)
+            if parsed.transportError {
+                misses += 1
+                if misses >= 6 {
+                    runNote = "Mất kết nối tới máy chủ. Claude có thể vẫn đang chạy ở đó — kết nối lại rồi bấm “Tiếp tục theo dõi”."
+                    canResumeWatching = true
+                    isRunning = false
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                continue
+            }
+            misses = 0
+            let finished = parsed.exitCode != nil
+            var handled = 0
+            for line in parsed.lines {
+                if ingest(line) {
+                    handled += 1
+                } else if finished {
+                    append(.system, String(line.prefix(400)))
+                    handled += 1
+                } else {
+                    break // most likely a half-written line: read it again next time
+                }
+            }
+            consumedLines += handled
+            if finished, handled == parsed.lines.count {
+                await finishRun(id: runID, exitCode: parsed.exitCode ?? 0, ssh: ssh)
+                return
+            }
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+        }
+        if !Task.isCancelled {
+            runNote = "Hết thời gian theo dõi (60 phút). Claude có thể vẫn đang chạy trên máy chủ."
+            isRunning = false
+        }
+    }
+
+    private func finishRun(id: String, exitCode: Int, ssh: SSHWorkspaceService) async {
+        if exitCode != 0 && !sawResult {
+            let errorText = await ssh.executeCommandOnVPS(Scripts.prelude + "tail -c 1500 \"$D/\(id).err\" 2>/dev/null")
+            let cleaned = errorText.trimmingCharacters(in: .whitespacesAndNewlines)
+            append(.error, cleaned.isEmpty ? "Claude Code kết thúc với mã \(exitCode)." : cleaned)
+        }
+        _ = await ssh.executeCommandOnVPS(Scripts.prelude + "rm -f \"$D/\(id).prompt\" \"$D/\(id).jsonl\" \"$D/\(id).err\" \"$D/\(id).exit\" \"$D/\(id).pid\"; echo ok")
+        isRunning = false
+        currentRunID = nil
+        if !changedRemoteFiles.isEmpty {
+            runNote = "Claude đã sửa \(changedRemoteFiles.count) file trên máy chủ."
+        }
+    }
+
+    nonisolated static func splitPoll(_ output: String) -> (lines: [String], exitCode: Int?, transportError: Bool) {
+        let marker = "__3012_CC_EXIT__:"
+        guard let range = output.range(of: marker, options: .backwards) else {
+            return ([], nil, true)
+        }
+        let body = output[..<range.lowerBound]
+        let digits = output[range.upperBound...].prefix { $0.isNumber || $0 == "-" }
+        let lines = body.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        return (lines, digits.isEmpty ? nil : Int(digits), false)
+    }
+
+    // MARK: - stream-json
+
+    private func append(_ role: ClaudeCodeMessage.Role, _ text: String) {
+        messages.append(ClaudeCodeMessage(role: role, text: text))
+        if messages.count > 400 { messages.removeFirst(messages.count - 400) }
+    }
+
+    /// Returns false when the line is not (yet) a complete JSON object.
+    private func ingest(_ line: String) -> Bool {
+        guard let data = line.data(using: .utf8),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let type = object["type"] as? String else { return false }
+        switch type {
+        case "system":
+            if (object["subtype"] as? String) == "init" {
+                if let id = object["session_id"] as? String { sessionID = id }
+                let model = (object["model"] as? String) ?? ""
+                append(.system, model.isEmpty ? "Phiên Claude Code bắt đầu." : "Phiên Claude Code bắt đầu (\(model)).")
+            }
+        case "assistant":
+            if let message = object["message"] as? [String: Any],
+               let blocks = message["content"] as? [[String: Any]] {
+                for block in blocks {
+                    switch block["type"] as? String {
+                    case "text":
+                        if let text = block["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            append(.assistant, text)
+                        }
+                    case "tool_use":
+                        let name = (block["name"] as? String) ?? "tool"
+                        let input = (block["input"] as? [String: Any]) ?? [:]
+                        append(.tool, Self.describeTool(name: name, input: input))
+                        if ["Edit", "Write", "MultiEdit", "NotebookEdit"].contains(name),
+                           let path = (input["file_path"] as? String) ?? (input["notebook_path"] as? String),
+                           !changedRemoteFiles.contains(path) {
+                            changedRemoteFiles.append(path)
+                        }
+                    default:
+                        break
+                    }
+                }
+            }
+        case "result":
+            sawResult = true
+            if let id = object["session_id"] as? String { sessionID = id }
+            let isError = (object["is_error"] as? Bool) ?? false
+            let result = (object["result"] as? String) ?? ""
+            if isError {
+                append(.error, result.isEmpty ? "Claude Code báo lỗi." : result)
+            } else if !result.isEmpty, messages.last(where: { $0.role == .assistant })?.text != result {
+                append(.assistant, result)
+            }
+            var note: [String] = []
+            if let ms = object["duration_ms"] as? Double { note.append(String(format: "%.1fs", ms / 1000)) }
+            if let cost = object["total_cost_usd"] as? Double, cost > 0 { note.append(String(format: "$%.4f", cost)) }
+            if !note.isEmpty { runNote = note.joined(separator: " · ") }
+        default:
+            break
+        }
+        return true
+    }
+
+    nonisolated static func describeTool(name: String, input: [String: Any]) -> String {
+        func short(_ value: Any?, limit: Int = 140) -> String {
+            let text = (value as? String) ?? ""
+            return text.count > limit ? String(text.prefix(limit)) + "…" : text
+        }
+        switch name {
+        case "Edit", "MultiEdit", "Write", "Read", "NotebookEdit":
+            return "🔧 \(name): " + short(input["file_path"] ?? input["notebook_path"])
+        case "Bash":
+            return "🔧 Bash: " + short(input["command"])
+        case "Glob", "Grep":
+            return "🔧 \(name): " + short(input["pattern"])
+        case "WebFetch":
+            return "🔧 WebFetch: " + short(input["url"])
+        case "WebSearch":
+            return "🔧 WebSearch: " + short(input["query"])
+        default:
+            return "🔧 \(name)"
+        }
+    }
+
+    // MARK: - Terminal output helpers
+
+    /// Removes colour/cursor sequences and OSC hyperlinks, and carriage returns, from pty output.
+    nonisolated static func stripANSI(_ text: String) -> String {
+        var result = text
+        let patterns = [
+            "\u{1B}\\][^\u{07}\u{1B}]*(?:\u{07}|\u{1B}\\\\)",
+            "\u{1B}\\[[0-?]*[ -/]*[@-~]",
+            "\u{1B}[()][0-9A-Za-z]",
+            "\u{1B}[=>]"
+        ]
+        for pattern in patterns {
+            result = result.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+        }
+        return result.replacingOccurrences(of: "\r", with: "")
+    }
+
+    /// The sign-in page the CLI prints (claude.ai / claude.com / anthropic.com OAuth link).
+    nonisolated static func findLoginURL(in text: String) -> URL? {
+        guard let regex = try? NSRegularExpression(pattern: #"https://[^\s"'<>]+"#) else { return nil }
+        let ns = text as NSString
+        var best: URL?
+        for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+            let raw = ns.substring(with: match.range)
+            guard let url = URL(string: raw), let host = url.host?.lowercased() else { continue }
+            let trustedHost = ["claude.ai", "claude.com", "anthropic.com"].contains { host == $0 || host.hasSuffix("." + $0) }
+            if trustedHost && (raw.contains("oauth") || raw.contains("authorize")) { best = url }
+        }
+        return best
+    }
+}

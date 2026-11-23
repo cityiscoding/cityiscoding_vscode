@@ -12,6 +12,7 @@ public struct ExtensionsManagerSheet: View {
 
     @State private var showImporter = false
     @State private var pendingRemoval: InstalledExtension?
+    @State private var knownPanelCount = 0
 
     public init(manager: ExtensionManagerService, store: ExtensionStoreService, preferences: EditorPreferences, workspace: WorkspaceManager) {
         self.manager = manager
@@ -44,8 +45,8 @@ public struct ExtensionsManagerSheet: View {
                     }
                 } footer: {
                     Text(preferences.tr(
-                        "Theme và snippet được áp dụng trực tiếp. Mã extension (main) chạy bằng Node.js trong terminal Alpine với API vscode thu gọn: lệnh, thông báo, output, đọc/ghi file workspace. Webview, language server và debugger chưa được hỗ trợ.",
-                        "Themes and snippets apply natively. Extension code (main) runs on Node.js inside the Alpine terminal with a reduced vscode API: commands, messages, output, workspace file read/write. Webviews, language servers and debuggers are not supported."
+                        "Theme và snippet được áp dụng trực tiếp. Mã extension (main) chạy bằng Node.js trong terminal Alpine với API vscode thu gọn: lệnh, thông báo, output, đọc/ghi file workspace và webview. Khi extension mở một webview (như trên VS Code), giao diện của nó hiện thành một tab trên thanh tab ngang. Language server và debugger chưa được hỗ trợ.",
+                        "Themes and snippets apply natively. Extension code (main) runs on Node.js inside the Alpine terminal with a reduced vscode API: commands, messages, output, workspace file read/write and webviews. When an extension opens a webview (as in VS Code) its UI appears as a tab in the horizontal tab bar. Language servers and debuggers are not supported."
                     ))
                 }
 
@@ -78,6 +79,12 @@ public struct ExtensionsManagerSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(preferences.tr("Xong", "Done")) { dismiss() }
                 }
+            }
+            .onAppear { knownPanelCount = manager.webviewPanels.count }
+            // An extension opened a webview tab: close this sheet so the new tab is visible.
+            .onChange(of: manager.webviewPanels.count) { count in
+                if count > knownPanelCount { dismiss() }
+                knownPanelCount = count
             }
         }
         .fileImporter(isPresented: $showImporter, allowedContentTypes: Self.vsixTypes, allowsMultipleSelection: true) { result in
@@ -126,8 +133,44 @@ public struct ExtensionsManagerSheet: View {
                 chip("\(ext.commands.count) lệnh", icon: "command", show: ext.commands.count > 0)
                 chip("\(ext.languageCount) ngôn ngữ", icon: "chevron.left.forwardslash.chevron.right", show: ext.languageCount > 0)
                 chip("Node host", icon: "shippingbox", show: ext.hasMain)
+                chip("\(ext.webviewViews?.count ?? 0) webview", icon: "macwindow", show: (ext.webviewViews?.count ?? 0) > 0)
             }
             HStack(spacing: 10) {
+                if ext.hasMain {
+                    if manager.isHostRunning(ext.id) {
+                        Button {
+                            manager.stopHost(extensionID: ext.id)
+                        } label: {
+                            Label(preferences.tr("Dừng", "Stop"), systemImage: "stop.circle")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .buttonStyle(.borderless)
+                    } else {
+                        Button {
+                            let file = workspace.activeTab?.fileURL
+                            Task { await manager.activate(ext, activeFile: file, workspaceRoot: workspace.rootURL) }
+                        } label: {
+                            Label(preferences.tr("Kích hoạt", "Activate"), systemImage: "bolt")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(!ext.enabled || !alpine.isAvailable || manager.runningCommandID != nil)
+                    }
+                }
+                if ext.hasMain, let views = ext.webviewViews, !views.isEmpty {
+                    Menu {
+                        ForEach(views) { view in
+                            Button(view.name) {
+                                let file = workspace.activeTab?.fileURL
+                                Task { await manager.openView(view, of: ext, activeFile: file, workspaceRoot: workspace.rootURL) }
+                            }
+                        }
+                    } label: {
+                        Label(preferences.tr("Mở giao diện", "Open view"), systemImage: "macwindow")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .disabled(!ext.enabled || !alpine.isAvailable || manager.runningCommandID != nil)
+                }
                 if ext.hasMain && !ext.commands.isEmpty {
                     Menu {
                         ForEach(ext.commands) { command in
@@ -150,6 +193,23 @@ public struct ExtensionsManagerSheet: View {
                         .font(.system(size: 12))
                 }
                 .buttonStyle(.borderless)
+            }
+            if ext.hasMain {
+                Toggle(isOn: Binding(
+                    get: { manager.isAutostart(ext.id) },
+                    set: { manager.setAutostart($0, id: ext.id) }
+                )) {
+                    Text(preferences.tr("Tự kích hoạt khi mở app", "Activate when the app starts"))
+                        .font(.system(size: 12))
+                }
+                if ext.activatesOnStartup {
+                    Text(preferences.tr(
+                        "Trên VS Code extension này tự chạy ngay khi khởi động. Bật công tắc trên để làm tương tự (khởi động Node trong Alpine nên có thể tốn pin).",
+                        "VS Code activates this extension at startup. Turn the switch on to do the same (it starts Node in Alpine, which can cost battery)."
+                    ))
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                }
             }
         }
         .padding(.vertical, 4)

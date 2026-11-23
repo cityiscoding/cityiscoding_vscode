@@ -9,6 +9,8 @@ public struct AIAgentSidePanel: View {
     var intelligence: CodeIntelligenceService?
     var gitService: GitService?
     var onClose: () -> Void
+    /// Opens the "Claude Code (Claude account)" sheet; the menu entry is hidden when nil.
+    var onOpenClaudeAccount: (() -> Void)?
 
     @State private var promptInput: String = ""
     @State private var pendingImages: [AIAttachmentImage] = []
@@ -26,6 +28,7 @@ public struct AIAgentSidePanel: View {
         preferences: EditorPreferences,
         intelligence: CodeIntelligenceService? = nil,
         gitService: GitService? = nil,
+        onOpenClaudeAccount: (() -> Void)? = nil,
         onClose: @escaping () -> Void
     ) {
         self.aiService = aiService
@@ -34,6 +37,7 @@ public struct AIAgentSidePanel: View {
         self.preferences = preferences
         self.intelligence = intelligence
         self.gitService = gitService
+        self.onOpenClaudeAccount = onOpenClaudeAccount
         self.onClose = onClose
     }
 
@@ -97,6 +101,13 @@ public struct AIAgentSidePanel: View {
                             Task { await aiService.refreshModels(for: active.id) }
                         } label: {
                             Label(preferences.tr("Kiểm tra model mới nhất", "Check Latest Models"), systemImage: "arrow.clockwise")
+                        }
+                    }
+                    if let openClaudeAccount = onOpenClaudeAccount {
+                        Button {
+                            openClaudeAccount()
+                        } label: {
+                            Label(preferences.tr("Claude Code (tài khoản Claude)...", "Claude Code (Claude account)..."), systemImage: "person.badge.key")
                         }
                     }
                     Button {

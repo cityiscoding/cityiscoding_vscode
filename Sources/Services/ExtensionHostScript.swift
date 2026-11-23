@@ -2,13 +2,14 @@ import Foundation
 
 /// Node.js host that runs a VS Code extension inside the Alpine terminal.
 /// iOS cannot spawn a Node extension host, so 3012 runs the extension's `main` module under Alpine's `node`
-/// with a small implementation of the `vscode` API. The script talks to the app through `@@3012 {json}` lines.
+/// with a small implementation of the `vscode` API. The script talks to the app through `@@3012 {json}` lines on stdout
+/// and receives messages from the app (webview messages, close, stop) as JSON files in an inbox directory.
 enum ExtensionHostScript {
-    static let version = 3
+    static let version = 4
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 3
+// 3012 extension host (shim of the VS Code API). Version: 4
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -152,6 +153,103 @@ if (activeFile && fs.existsSync(activeFile)) {
   };
 }
 
+// ---- Webview panels (shown by the app as tabs) ----
+const panels = new Map();
+const viewProviders = new Map();
+let panelSeq = 0;
+let stopRequested = false;
+const startedAt = Date.now();
+
+class WebviewUri extends Uri {
+  constructor(p) { super('vscode-resource', p); this.authority = 'local'; }
+  toString() { return 'vscode-resource://local' + encodeURI(this.path); }
+  toJSON() { return { scheme: this.scheme, authority: this.authority, path: this.path, fsPath: this.path }; }
+}
+function webviewUri(u) {
+  const p = typeof u === 'string' ? u : (u.fsPath || u.path);
+  return new WebviewUri(p);
+}
+function createPanel(viewType, title, options) {
+  const id = 'p' + (++panelSeq);
+  const recv = new EventEmitter();
+  const disp = new EventEmitter();
+  const vs = new EventEmitter();
+  let html = '';
+  let titleValue = title || viewType;
+  let disposed = false;
+  const webview = {
+    options: (options && options.webviewOptions) || {},
+    get html() { return html; },
+    set html(v) { html = String(v === undefined || v === null ? '' : v); if (!disposed) emit('webviewHtml', { panel: id, html: html }); },
+    onDidReceiveMessage: recv.event,
+    postMessage(m) { if (!disposed) emit('webviewPost', { panel: id, data: m === undefined ? null : m }); return Promise.resolve(!disposed); },
+    asWebviewUri: webviewUri,
+    cspSource: 'vscode-resource:'
+  };
+  const panel = {
+    viewType: viewType, webview: webview, options: options || {}, viewColumn: 1, visible: true, active: true,
+    get title() { return titleValue; },
+    set title(v) { titleValue = String(v); if (!disposed) emit('webviewTitle', { panel: id, title: titleValue }); },
+    iconPath: undefined,
+    onDidDispose: disp.event, onDidChangeViewState: vs.event,
+    reveal() { if (!disposed) emit('webviewReveal', { panel: id }); },
+    dispose() { if (disposed) return; disposed = true; panels.delete(id); emit('webviewDispose', { panel: id }); disp.fire(); }
+  };
+  panel._closedByApp = function () { if (disposed) return; disposed = true; panels.delete(id); disp.fire(); };
+  panels.set(id, { panel: panel, recv: recv, vs: vs });
+  emit('webviewCreate', { panel: id, viewType: viewType, title: titleValue });
+  return panel;
+}
+
+const inboxDir = args.inbox || null;
+function handleAppMessage(msg) {
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.type === 'stop') { stopRequested = true; return; }
+  const rec = msg.panel ? panels.get(msg.panel) : null;
+  if (msg.type === 'message') { if (rec) rec.recv.fire(msg.data); return; }
+  if (msg.type === 'closed') { if (rec) rec.panel._closedByApp(); return; }
+  if (msg.type === 'visible') { if (rec) { rec.panel.visible = !!msg.visible; rec.panel.active = !!msg.visible; rec.vs.fire({ webviewPanel: rec.panel }); } return; }
+  if (msg.type === 'openView') {
+    openWebviewView(String(msg.view)).catch(e => emit('error', { message: String((e && e.message) || e) }));
+    return;
+  }
+  if (msg.type === 'command') {
+    const fn = commands.get(msg.id);
+    if (!fn) { emit('warn', { message: 'Command not available in 3012 host: ' + msg.id }); return; }
+    try { Promise.resolve(fn.apply(null, msg.args || [])).catch(e => emit('error', { message: String((e && e.message) || e) })); }
+    catch (e) { emit('error', { message: String((e && e.message) || e) }); }
+  }
+}
+function pollInbox() {
+  if (!inboxDir) return;
+  let names = [];
+  try { names = fs.readdirSync(inboxDir).filter(n => n.endsWith('.json')).sort(); } catch (e) { return; }
+  for (const n of names) {
+    const f = path.join(inboxDir, n);
+    let msg = null;
+    try { msg = JSON.parse(fs.readFileSync(f, 'utf8')); } catch (e) {}
+    try { fs.unlinkSync(f); } catch (e) {}
+    handleAppMessage(msg);
+  }
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// Opens a contributed webview view (registerWebviewViewProvider) as a tab.
+async function openWebviewView(viewType) {
+  const provider = viewProviders.get(viewType);
+  if (!provider || typeof provider.resolveWebviewView !== 'function') {
+    emit('error', { message: 'View "' + viewType + '" was not registered after activation.' });
+    return;
+  }
+  const panel = createPanel(viewType, viewType, {});
+  const view = {
+    viewType: viewType, webview: panel.webview, description: undefined, visible: true,
+    get title() { return panel.title; }, set title(v) { panel.title = v; },
+    show() { panel.reveal(); }, onDidDispose: panel.onDidDispose, onDidChangeVisibility: panel.onDidChangeViewState
+  };
+  await provider.resolveWebviewView(view, { state: undefined }, { isCancellationRequested: false, onCancellationRequested: () => new Disposable() });
+}
+
 const never = () => new Disposable();
 const noopEvent = () => never();
 const vscode = {
@@ -200,11 +298,12 @@ const vscode = {
     setStatusBarMessage(t) { emit('note', { message: String(t) }); return new Disposable(); },
     withProgress(o, task) { return Promise.resolve(task({ report() {} }, { isCancellationRequested: false, onCancellationRequested: noopEvent })); },
     createTerminal() { return { sendText(t) { emit('terminal', { text: String(t) }); }, show() {}, hide() {}, dispose() {} }; },
-    createWebviewPanel() { emit('warn', { message: 'Webview panels are not supported in the 3012 host' }); return { webview: { html: '', onDidReceiveMessage: noopEvent, postMessage() { return Promise.resolve(false); }, asWebviewUri(u) { return u; } }, reveal() {}, dispose() {}, onDidDispose: noopEvent }; },
+    createWebviewPanel(viewType, title, showOptions, options) { return createPanel(String(viewType), typeof title === 'string' ? title : String(title), options); },
     createTextEditorDecorationType() { return { dispose() {} }; },
     registerTreeDataProvider() { return new Disposable(); },
     createTreeView() { return { dispose() {}, reveal() { return Promise.resolve(); } }; },
-    registerWebviewViewProvider() { return new Disposable(); },
+    registerWebviewViewProvider(viewType, provider) { viewProviders.set(String(viewType), provider); emit('webviewViewRegistered', { viewType: String(viewType) }); return new Disposable(() => viewProviders.delete(String(viewType))); },
+    registerCustomEditorProvider() { return new Disposable(); }, registerWebviewPanelSerializer() { return new Disposable(); }, registerUriHandler() { return new Disposable(); },
     onDidChangeActiveTextEditor: noopEvent, onDidChangeTextEditorSelection: noopEvent, onDidChangeVisibleTextEditors: noopEvent,
     onDidOpenTerminal: noopEvent, onDidCloseTerminal: noopEvent, onDidChangeWindowState: noopEvent,
     state: { focused: true }
@@ -286,6 +385,20 @@ const vscode = {
   l10n: { t(m) { return typeof m === 'string' ? m : m.message; } }
 };
 
+// Unknown register*/on*/create*/watch* members become harmless no-ops so more extensions can activate.
+function lenient(obj) {
+  return new Proxy(obj, {
+    get(target, prop) {
+      if (prop in target) return target[prop];
+      if (typeof prop === 'string' && /^(register|on|create|watch)[A-Z]/.test(prop)) return () => new Disposable();
+      return undefined;
+    }
+  });
+}
+vscode.window = lenient(vscode.window);
+vscode.workspace = lenient(vscode.workspace);
+vscode.languages = lenient(vscode.languages);
+
 const origLoad = Module._load;
 Module._load = function (request, parent, isMain) {
   if (request === 'vscode') return vscode;
@@ -326,9 +439,14 @@ async function main() {
     secrets: { get() { return Promise.resolve(undefined); }, store() { return Promise.resolve(); }, delete() { return Promise.resolve(); } }
   };
 
+  const watchdog = setInterval(() => {
+    if (panels.size === 0 && Date.now() - startedAt > 300000) { emit('error', { message: 'Timeout (300s)' }); process.exit(124); }
+  }, 5000);
+  if (watchdog.unref) watchdog.unref();
+
   const mod = require(entryPath);
   if (typeof mod.activate === 'function') await mod.activate(context);
-  emit('activated', { id: id, commands: Array.from(commands.keys()) });
+  emit('activated', { id: id, commands: Array.from(commands.keys()), views: Array.from(viewProviders.keys()) });
 
   if (args.list) return 0;
   if (args.command) {
@@ -337,7 +455,17 @@ async function main() {
     const result = await fn();
     if (result !== undefined) emit('result', { value: typeof result === 'string' ? result : JSON.stringify(result) });
   }
-  await new Promise(r => setTimeout(r, 300));
+  if (args.view) await openWebviewView(String(args.view));
+  await sleep(300);
+  // Extensions often open their panel a moment after activation.
+  const lingerMs = Math.max(0, Number(args.linger || 0)) * 1000;
+  const lingerStart = Date.now();
+  while (panels.size === 0 && Date.now() - lingerStart < lingerMs) { pollInbox(); await sleep(200); }
+  // While a webview tab is open the host stays alive to deliver messages in both directions.
+  if (panels.size > 0) {
+    emit('idle', { panels: panels.size });
+    while (!stopRequested && panels.size > 0) { pollInbox(); await sleep(200); }
+  }
   if (typeof mod.deactivate === 'function') { try { await mod.deactivate(); } catch (e) {} }
   context.subscriptions.forEach(s => { try { s && s.dispose && s.dispose(); } catch (e) {} });
   return 0;

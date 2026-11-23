@@ -13,6 +13,7 @@ public enum MarkdownDisplayMode: String, CaseIterable, Identifiable {
 @main
 struct App3012Main: App {
     init() {
+        AlpineStorageBootstrap.migrateIfNeeded()
         FilePickerFix.install()
         Task { @MainActor in JITStatusService.shared.start() }
     }
@@ -95,6 +96,7 @@ public struct MainIDEWorkspaceView: View {
     @State private var showDaemonManagerSheet: Bool = false
     @State private var showPCSyncSheet: Bool = false
     @State private var showExtensionsSheet: Bool = false
+    @State private var showClaudeCodeSheet: Bool = false
     @State private var showLiveShareSheet: Bool = false
     @State private var showPowerToolsSheet: Bool = false
     @State private var showOpenFolderHubSheet: Bool = false
@@ -153,12 +155,12 @@ public struct MainIDEWorkspaceView: View {
                             topHeaderBar(palette: palette, containerWidth: geo.size.width)
 
                             // 2. Dedicated VS Code File Tab Bar Row (Newest on Left -> Older pushed Right)
-                            if !workspace.openTabs.isEmpty {
+                            if !workspace.openTabs.isEmpty || !extensionManager.webviewPanels.isEmpty {
                                 openFilesTabStrip(palette: palette)
                             }
 
                             // 3. Slim 27pt Breadcrumb, Diagnostics, Quick Toggles & Markdown/Timeline Strip
-                            if let activeTab = workspace.activeTab {
+                            if extensionManager.activeWebviewPanel == nil, let activeTab = workspace.activeTab {
                                 editorSubToolbar(activeTab: activeTab, palette: palette)
                                 if showInlineFindBar {
                                     inlineFindReplaceBar(activeTab: activeTab, palette: palette)
@@ -169,7 +171,10 @@ public struct MainIDEWorkspaceView: View {
                         // 4. Central Workspace Area (Editor / Markdown Preview + Optional Side-by-Side Agent)
                         HStack(spacing: 0) {
                             VStack(spacing: 0) {
-                                if let activeTab = workspace.activeTab {
+                                if let webviewPanel = extensionManager.activeWebviewPanel {
+                                    // UI of a VS Code extension (webview tab)
+                                    ExtensionWebviewTabView(panel: webviewPanel, palette: palette)
+                                } else if let activeTab = workspace.activeTab {
                                     centralEditorAndPreviewArea(activeTab: activeTab, palette: palette, isWide: isWideLayout)
                                 } else {
                                     emptyEditorPlaceholder(palette: palette)
@@ -335,6 +340,7 @@ public struct MainIDEWorkspaceView: View {
                                 preferences: preferences,
                                 intelligence: intelligence,
                                 gitService: gitService,
+                                onOpenClaudeAccount: { showClaudeCodeSheet = true },
                                 onClose: {
                                     withAnimation(.easeInOut(duration: 0.2)) {
                                         showRightAIPanel = false
@@ -417,6 +423,8 @@ public struct MainIDEWorkspaceView: View {
             refreshIntelligenceForActiveTab()
         }
         .onChange(of: workspace.activeTabID) { _ in
+            // Selecting/opening a file leaves the extension's webview tab.
+            extensionManager.activeWebviewPanelID = nil
             flushPendingSaveSideEffects()
             intelligence.clearCompletions()
             if workspace.activeTab?.language != .markdown {
@@ -481,11 +489,24 @@ public struct MainIDEWorkspaceView: View {
         .sheet(isPresented: $showExtensionsSheet) {
             ExtensionsManagerSheet(manager: extensionManager, store: extStore, preferences: preferences, workspace: workspace)
         }
+        .sheet(isPresented: $showClaudeCodeSheet) {
+            ClaudeCodeSheet(sshService: sshService, workspace: workspace, preferences: preferences)
+        }
         .onAppear {
             extensionManager.onFilesChanged = {
                 workspace.reloadTree()
                 workspace.reloadOpenTabsFromDisk()
             }
+        }
+        .task {
+            // Pick up newly released models in the background shortly after launch (Settings > model update).
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            await ModelCatalogService.shared.autoUpdateIfNeeded(aiService: aiService)
+        }
+        .task {
+            // Extensions the user marked "activate when the app starts" (their webview tabs open like in VS Code).
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            await extensionManager.autostartMarkedExtensions(activeFile: workspace.activeTab?.fileURL, workspaceRoot: workspace.rootURL)
         }
         .onReceive(NotificationCenter.default.publisher(for: .alpineStorageRelocated)) { note in
             if let old = note.userInfo?["oldProjects"] as? URL { workspace.relocateAfterStorageChange(oldProjects: old) }
@@ -847,6 +868,7 @@ public struct MainIDEWorkspaceView: View {
             preferences: preferences,
             intelligence: intelligence,
             gitService: gitService,
+            onOpenClaudeAccount: { showClaudeCodeSheet = true },
             onClose: {
                 withAnimation(.easeInOut(duration: 0.2)) {
                     showRightAIPanel = false
@@ -1965,7 +1987,7 @@ public struct MainIDEWorkspaceView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
                         ForEach(workspace.openTabs) { tab in
-                            let isSelected = (workspace.activeTabID == tab.id)
+                            let isSelected = (workspace.activeTabID == tab.id && extensionManager.activeWebviewPanelID == nil)
                             let isRemoteSFTP = (sshService.remotePathBound(to: tab.fileURL) != nil)
                             let tabDiffStatus = workspace.diffStatus(for: tab.fileURL)
                             let tabStatusColor: Color = {
@@ -2034,6 +2056,7 @@ public struct MainIDEWorkspaceView: View {
                             .opacity(isSelected ? 1.0 : 0.76)
                             .id(tab.id)
                             .onTapGesture {
+                                extensionManager.activeWebviewPanelID = nil
                                 workspace.activeTabID = tab.id
                             }
                             .contextMenu {
@@ -2082,9 +2105,28 @@ public struct MainIDEWorkspaceView: View {
                                 }
                             }
                         }
+
+                        // Tabs opened by VS Code extensions (webview panels)
+                        ForEach(extensionManager.webviewPanels) { panel in
+                            ExtensionWebviewTabChip(
+                                panel: panel,
+                                isSelected: extensionManager.activeWebviewPanelID == panel.id,
+                                palette: palette,
+                                onSelect: { extensionManager.activeWebviewPanelID = panel.id },
+                                onClose: { extensionManager.closeWebviewPanel(id: panel.id) }
+                            )
+                            .id(panel.id)
+                        }
                     }
                 }
                 .onChange(of: workspace.activeTabID) { newID in
+                    if let newID {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            scrollProxy.scrollTo(newID, anchor: .center)
+                        }
+                    }
+                }
+                .onChange(of: extensionManager.activeWebviewPanelID) { newID in
                     if let newID {
                         withAnimation(.easeInOut(duration: 0.18)) {
                             scrollProxy.scrollTo(newID, anchor: .center)
