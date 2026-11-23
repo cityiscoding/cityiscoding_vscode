@@ -43,7 +43,9 @@ if ! grep -q a3012bridge "$ISH/meson.build"; then
 # --- 3012 additions ---
 libish_bridge = static_library('a3012bridge', ['bridge/a3012_bridge.c'], include_directories: includes)
 if not meson.is_cross_build()
-    executable('a3012_selftest', ['bridge/a3012_selftest.c'], link_with: [libish_bridge], dependencies: ish, include_directories: includes)
+    resolv = cc.find_library('resolv', required: false)
+    executable('a3012_selftest', ['bridge/a3012_selftest.c'], link_with: [libish_bridge], dependencies: [ish, resolv], include_directories: includes)
+    executable('a3012_run', ['bridge/a3012_run.c'], link_with: [libish_bridge], dependencies: [ish, resolv], include_directories: includes)
 endif
 EOF
 fi
@@ -64,7 +66,7 @@ python3 "$RT/scripts/make_rootfs.py" "$TAR" rootfs.tar.gz "$RT/overlay" "$BRANCH
 
 say "Host build (macOS) for fakefsify + self-test"
 [ -d host ] || meson setup host "$ISH" --buildtype=debugoptimized -Db_ndebug=false
-ninja -C host ish tools/fakefsify a3012_selftest
+ninja -C host ish tools/fakefsify a3012_selftest a3012_run
 
 say "Convert rootfs to fakefs"
 rm -rf fakefs fakefs-test ws tmp

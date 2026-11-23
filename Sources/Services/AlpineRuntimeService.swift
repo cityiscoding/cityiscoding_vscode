@@ -316,18 +316,27 @@ public final class AlpineRuntimeService: ObservableObject {
                     truncated = true
                 }
             }
+            func finish(_ code: Int32) {
+                guard !resumed else { return }
+                resumed = true
+                let text = String(decoding: collected, as: UTF8.self).replacingOccurrences(of: "\r\n", with: "\n")
+                cont.resume(returning: AlpineExecResult(exitCode: code, output: text, timedOut: timedOut, truncated: truncated))
+            }
             let timer = DispatchWorkItem { [weak p] in
                 timedOut = true
                 p?.signal(9)
             }
+            // Hard stop: if SIGKILL does not end the process (emulator hang), give up after a grace period.
+            let hardStop = DispatchWorkItem { [weak p] in
+                p?.hangup()
+                finish(124)
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: timer)
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout + 8, execute: hardStop)
             p.onExit = { status in
-                guard !resumed else { return }
-                resumed = true
                 timer.cancel()
-                let text = String(decoding: collected, as: UTF8.self).replacingOccurrences(of: "\r\n", with: "\n")
-                let code: Int32 = (status & 0x7f) != 0 ? 128 + (status & 0x7f) : (status >> 8)
-                cont.resume(returning: AlpineExecResult(exitCode: code, output: text, timedOut: timedOut, truncated: truncated))
+                hardStop.cancel()
+                finish((status & 0x7f) != 0 ? 128 + (status & 0x7f) : (status >> 8))
             }
         }
     }
