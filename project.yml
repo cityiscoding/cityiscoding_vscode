@@ -119,10 +119,7 @@ targets:
             CFBundleURLSchemes:
               - 3012sync
         LSApplicationQueriesSchemes:
-          - stikjit
-          - sidestore
-          - altstore
-          - feather
+          - stikdebug
         UIBackgroundModes:
           - audio
           - location

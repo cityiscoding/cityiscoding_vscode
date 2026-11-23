@@ -124,7 +124,7 @@ public struct LocalDaemonManagerSheet: View {
                         Text(jit.detail.isEmpty ? "…" : jit.detail).font(.system(size: 12.5))
                     }
                     Toggle(preferences.tr("Tự động yêu cầu bật JIT khi mở app", "Auto-request JIT on launch"), isOn: $jit.autoEnable)
-                    Button(preferences.tr("Bật JIT ngay (StikDebug/SideStore)", "Enable JIT now (StikDebug/SideStore)")) {
+                    Button(preferences.tr("Bật JIT bằng StikDebug", "Enable JIT with StikDebug")) {
                         if !jit.requestEnable() { jit.refresh() }
                     }
                     .disabled(jit.isEnabled)

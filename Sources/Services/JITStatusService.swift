@@ -45,13 +45,18 @@ public final class JITStatusService: ObservableObject {
 
     private var bundleID: String { Bundle.main.bundleIdentifier ?? "com.dev.app3012" }
 
-    private var enablerCandidates: [(name: String, url: String)] {
-        let id = bundleID
-        return [
-            ("StikDebug", "stikjit://enable-jit?bundle-id=\(id)"),
-            ("SideStore", "sidestore://enable-jit?bundle-id=\(id)"),
-            ("AltStore", "altstore://enable-jit?bundle-id=\(id)")
+    /// Official StikDebug request (StikJIT INTEGRATION.md): stikdebug://enable-jit?bundle-id=<id>&pid=<pid>.
+    /// On TXM/SPTM devices (iOS 26+, A15+) StikDebug additionally needs a script matching the app's JIT allocator;
+    /// 3012 does not ship a custom JIT allocator, so only the debugger attach is requested.
+    private var stikDebugURL: URL? {
+        var c = URLComponents()
+        c.scheme = "stikdebug"
+        c.host = "enable-jit"
+        c.queryItems = [
+            URLQueryItem(name: "bundle-id", value: bundleID),
+            URLQueryItem(name: "pid", value: String(getpid()))
         ]
+        return c.url
     }
 
     /// Opens the first installed enabler (at most 2 automatic attempts per launch, so it never loops).
@@ -62,38 +67,18 @@ public final class JITStatusService: ObservableObject {
 
     @discardableResult
     public func requestEnable() -> Bool {
-        for c in enablerCandidates {
-            guard let url = URL(string: c.url), UIApplication.shared.canOpenURL(url) else { continue }
-            attempts += 1
-            enabler = c.name
-            UIApplication.shared.open(url)
-            return true
+        guard let url = stikDebugURL, UIApplication.shared.canOpenURL(url) else {
+            enabler = ""
+            return false
         }
-        enabler = ""
-        return false
-    }
-
-    public func refresh() {
-        var flags: UInt32 = 0
-        typealias CsopsFn = @convention(c) (pid_t, UInt32, UnsafeMutableRawPointer?, Int) -> Int32
-        var debugged = false
-        if let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "csops") {
-            let csops = unsafeBitCast(sym, to: CsopsFn.self)
-            if csops(getpid(), 0, &flags, MemoryLayout<UInt32>.size) == 0 {
-                debugged = flags & Self.csDebugged != 0
-            }
+        attempts += 1
+        enabler = "StikDebug"
+        UIApplication.shared.open(url)
+        // StikDebug attaches while 3012 is in the background; re-check shortly after returning.
+        for delay in [2.0, 5.0, 10.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.refresh() }
         }
-        let probe = Self.probeMapJIT()
-        if debugged {
-            state = .debugged
-            detail = "JIT đang bật (có debugger/JIT enabler gắn vào)."
-        } else if probe {
-            state = .entitled
-            detail = "JIT khả dụng nhờ entitlement (TrollStore)."
-        } else {
-            state = .unavailable
-            detail = "JIT chưa bật. Cần StikDebug/SideStore/AltStore (hoặc TrollStore) để cấp JIT — app sẽ tự yêu cầu khi có."
-        }
+        return true
     }
 
     /// Tries to map RWX memory the way a JIT does.
