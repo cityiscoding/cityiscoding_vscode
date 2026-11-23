@@ -47,11 +47,16 @@ jobs:
       - name: Install XcodeGen (pinned binary, no brew)
         run: |
           if [ ! -x .tools/xcodegen/bin/xcodegen ]; then
-            mkdir -p .tools && curl -fsSL -o .tools/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.43.0/xcodegen.zip
-            unzip -q .tools/xcodegen.zip -d .tools
+            mkdir -p .tools
+            if curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o .tools/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.43.0/xcodegen.zip; then
+              unzip -q .tools/xcodegen.zip -d .tools
+            else
+              echo "XcodeGen download failed, falling back to Homebrew"
+              brew install xcodegen
+            fi
           fi
-          echo "$PWD/.tools/xcodegen/bin" >> "$GITHUB_PATH"
-          .tools/xcodegen/bin/xcodegen --version
+          if [ -x .tools/xcodegen/bin/xcodegen ]; then echo "$PWD/.tools/xcodegen/bin" >> "$GITHUB_PATH"; fi
+          xcodegen --version || .tools/xcodegen/bin/xcodegen --version
 
       - name: Restore prebuilt Alpine runtime (iSH core + rootfs)
         id: runtime-cache
