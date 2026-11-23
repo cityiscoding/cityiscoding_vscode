@@ -96,6 +96,10 @@ struct ClaudeCodeSheet: View {
                         }
                     }
                 }
+                if service.isReady {
+                    Toggle(preferences.tr("Dùng làm Agent AI (khung chat bên phải)", "Use as the AI agent (right-hand chat)"), isOn: $service.useAsAgent)
+                }
+                Toggle(preferences.tr("Tự cài Claude Code khi kết nối SSH", "Install Claude Code automatically on SSH connect"), isOn: $service.autoInstall)
             } header: {
                 Text(preferences.tr("Trạng thái", "Status"))
             } footer: {

@@ -272,7 +272,10 @@ public final class AlpineRuntimeService: ObservableObject {
                 "Không khởi động được nhân Alpine (mã lỗi \(err))."])
         }
         state = .ready
+        // Flush to disk when iOS is about to suspend / kill the app (UTM-style) and keep the terminal tabs saved.
+        AlpinePersistenceService.shared.start()
         Task {
+            await AlpineShims.installIfNeeded()
             await self.refreshEnvironmentSummary(force: true)
             // Let the user's own shell start first, then top up the programming toolchain in the background.
             try? await Task.sleep(nanoseconds: 4_000_000_000)
@@ -281,6 +284,27 @@ public final class AlpineRuntimeService: ObservableObject {
     }
 
     // MARK: - Paths
+
+    /// Returns `guest` when that directory still exists, so a restored terminal tab never starts in a deleted folder.
+    /// /workspace and /documents are host folders; everything else is a plain folder under `<Alpine folder>/data`.
+    func existingGuestDirectory(_ guest: String) -> String? {
+        guard guest.hasPrefix("/"), !guest.contains("..") else { return nil }
+        let host: String
+        if guest == "/workspace" || guest.hasPrefix("/workspace/") {
+            host = workspaceHostDirectory.path + String(guest.dropFirst("/workspace".count))
+        } else if guest == "/documents" || guest.hasPrefix("/documents/") {
+            host = documentsDirectory.path + String(guest.dropFirst("/documents".count))
+        } else if guest == "/" {
+            return guest
+        } else if guest.hasPrefix("/proc") || guest.hasPrefix("/dev") {
+            return nil
+        } else {
+            host = rootDirectory.appendingPathComponent("data").path + guest
+        }
+        var isDirectory: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: host, isDirectory: &isDirectory)
+        return exists && isDirectory.boolValue ? guest : nil
+    }
 
     /// The iOS folder that Alpine sees as /workspace.
     public var workspaceHostDirectory: URL {

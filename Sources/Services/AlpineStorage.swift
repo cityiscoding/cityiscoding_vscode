@@ -128,7 +128,9 @@ public final class AlpineStorage: ObservableObject {
 
         data/       The Alpine filesystem: /usr, /etc, /root (home of root), /home (users), /opt, /var ...
                     Safe to browse and back up. Edit files here only when 3012 is closed.
-        meta.db     File permissions/ownership for data/. Keep it together with data/.
+        meta.db     File permissions/ownership for data/ (SQLite). Keep it together with data/ — and with
+                    meta.db-wal / meta.db-shm when they exist (3012 folds them into meta.db every time it goes
+                    to the background, so copying while the app is closed is safe).
         workspace/  Alpine's /workspace: every project lives here (one sub-folder per project).
 
         To reuse this Alpine after re-signing the IPA (ESign, AltStore, Sideloadly...):

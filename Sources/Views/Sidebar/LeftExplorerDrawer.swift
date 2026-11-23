@@ -411,7 +411,7 @@ public struct LeftExplorerDrawer: View {
                             Circle()
                                 .fill(liveServer.isRunning ? Color.green : Color.gray)
                                 .frame(width: 6, height: 6)
-                            Text(liveServer.isRunning ? "Live :\(liveServer.port)" : "Go Live")
+                            Text(verbatim: liveServer.isRunning ? "Live :" + String(liveServer.port) : "Go Live")
                                 .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                         }
                         .padding(.horizontal, 7)

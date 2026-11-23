@@ -49,7 +49,9 @@ public final class ClaudeCodeSSHService: ObservableObject {
         }
     }
 
-    @Published public private(set) var status: Status = .unknown
+    @Published public private(set) var status: Status = .unknown {
+        didSet { statusDidChange() }
+    }
     @Published public private(set) var loginPhase: LoginPhase = .idle
     @Published public private(set) var loginURL: URL?
     @Published public private(set) var loginMessage = ""
@@ -80,6 +82,59 @@ public final class ClaudeCodeSSHService: ObservableObject {
         static let model = "3012.claude.ssh.model"
         static let mode = "3012.claude.ssh.mode"
         static let shell = "3012.claude.ssh.shell"
+        static let useAsAgent = "3012.claude.useAsAgent"
+        static let agentChoiceMade = "3012.claude.agentChoiceMade"
+        static let autoInstall = "3012.claude.autoInstall"
+    }
+
+    /// The AI agent panel sends its prompts to Claude Code (the user's Claude account) while this is on.
+    /// It is switched on by itself the first time a signed-in Claude Code is detected — signing in "saves" the
+    /// account into the agent. Only the choice is stored; the credentials stay on the user's host.
+    @Published public var useAsAgent: Bool = UserDefaults.standard.bool(forKey: "3012.claude.useAsAgent") {
+        didSet {
+            UserDefaults.standard.set(useAsAgent, forKey: Keys.useAsAgent)
+            agentChoiceMade = true
+        }
+    }
+
+    /// Install Claude Code on the SSH host by itself when it is missing (official installer, npm as a fallback).
+    @Published public var autoInstall: Bool = (UserDefaults.standard.object(forKey: "3012.claude.autoInstall") as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(autoInstall, forKey: Keys.autoInstall) }
+    }
+
+    private var agentChoiceMade: Bool = UserDefaults.standard.bool(forKey: "3012.claude.agentChoiceMade") {
+        didSet { UserDefaults.standard.set(agentChoiceMade, forKey: Keys.agentChoiceMade) }
+    }
+
+    public var isReady: Bool {
+        if case .ready = status { return true }
+        return false
+    }
+
+    /// Short "plan · method · email" text of the signed-in account ("" when unknown).
+    public var accountLabel: String {
+        if case .ready(_, let account) = status { return account }
+        return ""
+    }
+
+    private func statusDidChange() {
+        guard case .ready = status, !agentChoiceMade else { return }
+        agentChoiceMade = true
+        useAsAgent = true
+    }
+
+    /// Called when the SSH connection comes up: reads the Claude Code status and installs it when it is missing.
+    public func syncAfterConnect(ssh: SSHWorkspaceService) async {
+        await refreshStatus(ssh: ssh)
+        if case .notInstalled = status, autoInstall, !isInstalling {
+            await install(ssh: ssh)
+        }
+    }
+
+    /// Called when the SSH connection drops (the saved choice stays, the status goes back to "not connected").
+    public func connectionLost() {
+        guard !isRunning else { return }
+        status = .notConnected
     }
 
     private var loginTask: Task<Void, Never>?

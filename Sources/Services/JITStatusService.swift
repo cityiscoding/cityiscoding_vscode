@@ -27,6 +27,33 @@ public final class JITStatusService: ObservableObject {
     private var attempts = 0
     private var observing = false
 
+    /// Shown once as a banner when JIT is found active (at launch, or as soon as StikDebug attaches).
+    public struct Banner: Equatable, Identifiable {
+        public let id = UUID()
+        public let state: State
+    }
+    @Published public private(set) var banner: Banner?
+    private var announced = false
+
+    public func dismissBanner() { banner = nil }
+
+    private func announceIfNeeded() {
+        guard isEnabled else {
+            announced = false
+            banner = nil
+            return
+        }
+        guard !announced else { return }
+        announced = true
+        let shown = Banner(state: state)
+        banner = shown
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 7_000_000_000)
+            if self.banner?.id == shown.id { self.banner = nil }
+        }
+    }
+
     /// Call once at launch: detects JIT now, on every return to foreground, and requests it when missing.
     public func start() {
         refresh()
@@ -105,6 +132,7 @@ public final class JITStatusService: ObservableObject {
                 detail = "JIT chưa bật. Cần StikDebug (hoặc SideStore/AltStore/TrollStore) để cấp JIT — app sẽ tự yêu cầu khi có."
             }
         }
+        announceIfNeeded()
     }
 
     /// Tries to map RWX memory the way a JIT does.

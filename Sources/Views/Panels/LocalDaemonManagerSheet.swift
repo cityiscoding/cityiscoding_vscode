@@ -3,6 +3,7 @@ import UIKit
 
 public struct LocalDaemonManagerSheet: View {
     @ObservedObject private var jit = JITStatusService.shared
+    @ObservedObject private var pip = AppPiPService.shared
     @ObservedObject var daemonService: LocalDaemonService
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject var preferences: EditorPreferences
@@ -138,6 +139,43 @@ public struct LocalDaemonManagerSheet: View {
                     ))
                 }
                 .onAppear { jit.refresh() }
+
+                Section {
+                    if pip.isSupported {
+                        Toggle(preferences.tr("Tự động thu nhỏ thành PiP khi rời app", "Auto Picture-in-Picture when leaving the app"), isOn: $pip.autoEnabled)
+                        Toggle(preferences.tr("Chỉ khi JIT đang bật", "Only while JIT is on"), isOn: $pip.requireJIT)
+                            .disabled(!pip.autoEnabled)
+                        Toggle(preferences.tr("Ưu tiên PiP (có thể tạm dừng nhạc đang phát)", "Prioritise PiP (may pause other audio)"), isOn: $pip.preferPiP)
+                        Button {
+                            pip.toggleNow()
+                        } label: {
+                            Label(pip.isActive
+                                  ? preferences.tr("Tắt PiP", "Stop PiP")
+                                  : preferences.tr("Bật PiP ngay (thử)", "Start PiP now (test)"),
+                                  systemImage: pip.isActive ? "pip.exit" : "pip.enter")
+                        }
+                        HStack(spacing: 6) {
+                            Image(systemName: pip.isReady ? "checkmark.circle.fill" : "clock")
+                                .foregroundColor(pip.isReady ? .green : .secondary)
+                            Text(pip.statusText.isEmpty
+                                 ? (pip.isReady ? preferences.tr("PiP sẵn sàng", "PiP is ready") : preferences.tr("PiP chưa khởi tạo", "PiP not initialised yet"))
+                                 : pip.statusText)
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                        }
+                    } else {
+                        Text(preferences.tr("Thiết bị / iOS này không hỗ trợ Picture-in-Picture.", "This device / iOS does not support Picture-in-Picture."))
+                            .font(.system(size: 12.5))
+                            .foregroundColor(.secondary)
+                    }
+                } header: {
+                    Text("Picture in Picture")
+                } footer: {
+                    Text(preferences.tr(
+                        "PiP hiển thị cửa sổ nổi với phần đuôi output của terminal Alpine đang mở (kèm trạng thái JIT và số tiến trình), giống PiP của YouTube; chạm vào cửa sổ để quay lại app. iOS chỉ cho PiP với video nên 3012 tự vẽ khung hình. Tính năng THỬ NGHIỆM: việc tự bật khi rời app do iOS quyết định và chưa được kiểm chứng trên máy thật; nếu không tự bật, hãy bật PiP bằng nút trên trước khi thoát app, hoặc thử bật “Ưu tiên PiP”.",
+                        "PiP shows a floating window with the tail of the open Alpine terminal's output (plus JIT state and process count), like YouTube's PiP; tap the window to return. iOS only allows PiP for video, so 3012 draws the frames itself. EXPERIMENTAL: whether it starts by itself when you leave the app is up to iOS and was not verified on a real device; if it does not start, use the button above before leaving the app, or try “Prioritise PiP”."
+                    ))
+                }
 
                 // MARK: - 3. 1-Tap Telegram Bot & Active Script Runner
                 Section {

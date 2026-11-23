@@ -15,7 +15,10 @@ struct App3012Main: App {
     init() {
         AlpineStorageBootstrap.migrateIfNeeded()
         FilePickerFix.install()
-        Task { @MainActor in JITStatusService.shared.start() }
+        Task { @MainActor in
+            JITStatusService.shared.start()
+            AppPiPService.shared.start()
+        }
     }
 
     @StateObject private var preferences = EditorPreferences()
@@ -55,6 +58,7 @@ struct App3012Main: App {
             )
             .preferredColorScheme(preferences.activePalette.isDark ? .dark : .light)
             .environment(\.locale, Locale(identifier: preferences.appLanguage.localeIdentifier))
+            .overlay(alignment: .top) { JITBannerOverlay(preferences: preferences) }
         }
     }
 }
@@ -340,6 +344,7 @@ public struct MainIDEWorkspaceView: View {
                                 preferences: preferences,
                                 intelligence: intelligence,
                                 gitService: gitService,
+                                sshService: sshService,
                                 onOpenClaudeAccount: { showClaudeCodeSheet = true },
                                 onClose: {
                                     withAnimation(.easeInOut(duration: 0.2)) {
@@ -392,6 +397,14 @@ public struct MainIDEWorkspaceView: View {
             )
             intelligence.reindexWorkspaceFiles(workspace.flattenFiles(in: workspace.fileTree))
             refreshIntelligenceForActiveTab()
+        }
+        .onChange(of: sshService.isConnected) { connected in
+            // Claude Code runs on the SSH host: read its status (and install it when missing) as soon as we connect.
+            if connected {
+                Task { await ClaudeCodeSSHService.shared.syncAfterConnect(ssh: sshService) }
+            } else {
+                ClaudeCodeSSHService.shared.connectionLost()
+            }
         }
         .onChange(of: scenePhase) { newPhase in
             switch newPhase {
@@ -868,6 +881,7 @@ public struct MainIDEWorkspaceView: View {
             preferences: preferences,
             intelligence: intelligence,
             gitService: gitService,
+            sshService: sshService,
             onOpenClaudeAccount: { showClaudeCodeSheet = true },
             onClose: {
                 withAnimation(.easeInOut(duration: 0.2)) {

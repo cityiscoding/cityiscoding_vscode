@@ -8,6 +8,7 @@ public struct ExtensionsManagerSheet: View {
     @ObservedObject var preferences: EditorPreferences
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject private var alpine = AlpineRuntimeService.shared
+    @ObservedObject private var node = AlpineNodeCompat.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var showImporter = false
@@ -47,6 +48,38 @@ public struct ExtensionsManagerSheet: View {
                     Text(preferences.tr(
                         "Theme và snippet được áp dụng trực tiếp. Mã extension (main) chạy bằng Node.js trong terminal Alpine với API vscode thu gọn: lệnh, thông báo, output, đọc/ghi file workspace và webview. Khi extension mở một webview (như trên VS Code), giao diện của nó hiện thành một tab trên thanh tab ngang. Language server và debugger chưa được hỗ trợ.",
                         "Themes and snippets apply natively. Extension code (main) runs on Node.js inside the Alpine terminal with a reduced vscode API: commands, messages, output, workspace file read/write and webviews. When an extension opens a webview (as in VS Code) its UI appears as a tab in the horizontal tab bar. Language servers and debuggers are not supported."
+                    ))
+                }
+
+                Section {
+                    HStack(spacing: 8) {
+                        if node.isWorking {
+                            ProgressView()
+                        } else {
+                            Image(systemName: node.isReady ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                                .foregroundColor(node.isReady ? .green : .orange)
+                        }
+                        Text(node.summary.isEmpty
+                             ? preferences.tr("Node.js chưa được kiểm tra", "Node.js has not been checked yet")
+                             : node.summary)
+                            .font(.system(size: 12.5))
+                            .foregroundColor(Color(hex: palette.foreground))
+                    }
+                    Button {
+                        Task { _ = await node.ensureNode(force: true, userInitiated: true) }
+                    } label: {
+                        Label(node.isReady
+                              ? preferences.tr("Kiểm tra lại Node.js", "Re-check Node.js")
+                              : preferences.tr("Cài / sửa Node.js cho iSH", "Install / repair Node.js for iSH"),
+                              systemImage: "wrench.and.screwdriver")
+                    }
+                    .disabled(node.isWorking || !alpine.isAvailable)
+                } header: {
+                    Text(preferences.tr("Node.js trong Alpine", "Node.js in Alpine"))
+                } footer: {
+                    Text(preferences.tr(
+                        "Node 20.15 của Alpine 3.19 bị lỗi “Illegal instruction” (mã 132) trên trình giả lập iSH nên extension không chạy được. 3012 tự cài bản Node 20.8.1 + ICU 73 từ kho Alpine 3.18 (cần Wi-Fi, ~40 MB) rồi chạy extension host bằng bản đó.",
+                        "Node 20.15 from Alpine 3.19 crashes with “Illegal instruction” (code 132) on the iSH emulator, so extensions could not start. 3012 installs Node 20.8.1 + ICU 73 from the Alpine 3.18 repositories (needs Wi-Fi, ~40 MB) and runs the extension host with it."
                     ))
                 }
 

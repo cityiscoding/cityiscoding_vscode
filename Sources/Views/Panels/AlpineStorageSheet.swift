@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 struct AlpineStorageSheet: View {
     @ObservedObject var storage = AlpineStorage.shared
     @ObservedObject var alpine = AlpineRuntimeService.shared
+    @ObservedObject var persistence = AlpinePersistenceService.shared
     @ObservedObject var preferences: EditorPreferences
     @Environment(\.dismiss) private var dismiss
     @State private var showFolderPicker = false
@@ -35,6 +36,43 @@ struct AlpineStorageSheet: View {
                     }
                 } header: {
                     Text(preferences.tr("Vị trí hiện tại", "Current location"))
+                }
+
+                Section {
+                    if let usage = persistence.usage {
+                        valueRow(preferences.tr("Dữ liệu Alpine trên ổ đĩa", "Alpine data on disk"),
+                                 bytes(usage.dataBytes) + (usage.partial ? "+" : ""))
+                        valueRow(preferences.tr("Siêu dữ liệu meta.db (+ nhật ký)", "meta.db metadata (+ log)"),
+                                 bytes(usage.metaBytes + usage.walBytes))
+                        if let free = usage.volumeFree, let total = usage.volumeTotal {
+                            valueRow(preferences.tr("Bộ nhớ trống của máy", "Free device storage"), bytes(free) + " / " + bytes(total))
+                        }
+                    } else if persistence.isMeasuring {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text(preferences.tr("Đang đo dung lượng…", "Measuring…")).font(.system(size: 13)).foregroundColor(.secondary)
+                        }
+                    }
+                    valueRow(preferences.tr("Lần lưu gần nhất", "Last saved"), lastSavedText)
+                    Button {
+                        Task {
+                            _ = await persistence.saveNow(reason: "manual")
+                            await persistence.refreshUsage()
+                        }
+                    } label: {
+                        Label(preferences.tr("Lưu ngay xuống ổ đĩa", "Save to disk now"), systemImage: "externaldrive.badge.checkmark")
+                    }
+                    .disabled(persistence.isSaving || alpine.state != .ready)
+                    Toggle(isOn: $persistence.restoreSessions) {
+                        Text(preferences.tr("Khôi phục tab terminal khi mở lại app", "Restore terminal tabs when the app reopens"))
+                    }
+                } header: {
+                    Text(preferences.tr("Dữ liệu nằm ở đâu?", "Where does the data live?"))
+                } footer: {
+                    Text(preferences.tr(
+                        "Mọi tệp trong Alpine (/root, /home, /usr, /opt, /tmp…) được ghi thẳng vào thư mục data/ trên ổ đĩa, không nằm trong RAM. Lệnh free chỉ cho biết RAM của máy (iOS luôn dùng gần hết RAM), còn df -h / mới là dung lượng ổ đĩa. Chỉ tiến trình đang chạy nằm trong RAM và sẽ dừng khi iOS đóng app; vì vậy 3012 lưu các tab, thư mục và nội dung terminal để mở lại, đồng thời ép ghi xuống ổ đĩa mỗi khi app xuống nền (giống cách UTM lưu trạng thái máy ảo).",
+                        "Every file inside Alpine (/root, /home, /usr, /opt, /tmp…) is written straight into the data/ folder on disk, never held in RAM. The free command only reports the device's RAM (iOS keeps it nearly full), while df -h / shows the disk. Only running processes live in RAM and they stop when iOS closes the app, so 3012 saves your tabs, folders and terminal output to reopen them, and forces a write to disk whenever the app goes to the background (like UTM does for a VM)."
+                    ))
                 }
 
                 Section {
@@ -85,9 +123,27 @@ struct AlpineStorageSheet: View {
                 }
             }
         }
+        .task { await persistence.refreshUsage() }
         .fileImporter(isPresented: $showFolderPicker, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
             guard case .success(let urls) = result, let folder = urls.first else { return }
             Task { _ = await storage.switchLocation(to: .custom, folder: folder) }
+        }
+    }
+
+    private var lastSavedText: String {
+        guard let date = persistence.lastSaved else { return "—" }
+        return RelativeDateTimeFormatter().localizedString(for: date, relativeTo: Date())
+    }
+
+    private func bytes(_ value: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: value, countStyle: .file)
+    }
+
+    private func valueRow(_ title: String, _ value: String) -> some View {
+        HStack {
+            Text(title).font(.system(size: 13))
+            Spacer()
+            Text(value).font(.system(size: 13, design: .monospaced)).foregroundColor(.secondary)
         }
     }
 

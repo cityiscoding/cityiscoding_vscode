@@ -14,6 +14,17 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
     private var ctrlSticky = false
     private weak var ctrlButton: UIButton?
     private var started = false
+    /// Last folder the shell reported (OSC 7 from the prompt); saved so the tab re-opens in the same place.
+    public private(set) var lastKnownCwd: String = "/workspace"
+    /// Output of the previous run, replayed (dimmed) when the tab is restored after the app was closed.
+    var restoredTranscript: String?
+    var restoredAt: Date?
+
+    private static let stampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "dd/MM HH:mm"
+        return formatter
+    }()
 
     public init(title: String) {
         self.title = title
@@ -27,7 +38,14 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
     public func start(cwd: String) {
         guard !started else { return }
         started = true
+        lastKnownCwd = cwd
         let tv = terminalView
+        if let old = restoredTranscript, !old.isEmpty {
+            let stamp = restoredAt.map { Self.stampFormatter.string(from: $0) } ?? ""
+            let body = old.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: "\r\n")
+            tv.feed(text: "\u{001B}[2m" + body + "\r\n── " + stamp + " · phiên trước / previous session ──\u{001B}[0m\r\n")
+        }
+        restoredTranscript = nil
         tv.feed(text: "\u{001B}[1;36mAlpine Linux\u{001B}[0m on 3012\r\n")
         Task { @MainActor in
             let service = AlpineRuntimeService.shared
@@ -69,6 +87,29 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
     public func terminate() {
         process?.signal(9)
         process?.hangup()
+    }
+
+    /// Text of the shell's scrollback (normal buffer, so a full-screen editor does not hide it), newest last.
+    public func transcriptTail(maxLines: Int = 300, maxChars: Int = 60_000) -> String {
+        let data = terminalView.getTerminal().getBufferAsData(kind: .normal, encoding: .utf8)
+        var lines = String(decoding: data, as: UTF8.self).components(separatedBy: "\n")
+        while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty { lines.removeLast() }
+        if lines.count > maxLines { lines = Array(lines.suffix(maxLines)) }
+        var text = lines.joined(separator: "\n")
+        if text.count > maxChars { text = String(text.suffix(maxChars)) }
+        return text
+    }
+
+    /// `file://localhost/workspace/My%20Proj` (or a bare path) -> `/workspace/My Proj`.
+    static func path(fromOSC7 value: String) -> String? {
+        var text = value
+        if text.hasPrefix("file://") {
+            text.removeFirst("file://".count)
+            guard let slash = text.firstIndex(of: "/") else { return nil }
+            text = String(text[slash...])
+        }
+        guard text.hasPrefix("/") else { return nil }
+        return text.removingPercentEncoding ?? text
     }
 
     public func applyTheme(background: UIColor, foreground: UIColor, caret: UIColor, fontSize: CGFloat) {
@@ -159,7 +200,10 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
     }
 
     public func setTerminalTitle(source: TerminalView, title: String) {}
-    public func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+    public func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
+        guard let directory, !directory.isEmpty, let path = Self.path(fromOSC7: directory) else { return }
+        lastKnownCwd = path
+    }
     public func scrolled(source: TerminalView, position: Double) {}
     public func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
         if let url = URL(string: link) { UIApplication.shared.open(url) }
@@ -180,6 +224,8 @@ public final class AlpineTerminalManager: ObservableObject {
     /// nil = the built-in Workstation shell tab.
     @Published public var selectedID: UUID?
     private var counter = 0
+    /// Nothing is written to disk before the saved tabs of the previous run had their chance to be restored.
+    private var hydrated = false
 
     private init() {}
 
@@ -190,6 +236,8 @@ public final class AlpineTerminalManager: ObservableObject {
         sessions.append(session)
         selectedID = session.id
         session.start(cwd: cwd)
+        hydrated = true
+        persistSessions()
         return session
     }
 
@@ -197,6 +245,40 @@ public final class AlpineTerminalManager: ObservableObject {
         session.terminate()
         sessions.removeAll { $0.id == session.id }
         if selectedID == session.id { selectedID = sessions.last?.id }
+        persistSessions()
+    }
+
+    /// UTM-style "resume": re-opens the tabs of the previous run in the same folders with their previous output on
+    /// screen. Processes cannot survive the app being closed (they live in RAM), so fresh shells are started.
+    @discardableResult
+    public func restoreSavedSessions(fallbackCwd: String) -> Bool {
+        defer { hydrated = true }
+        guard sessions.isEmpty, AlpinePersistenceService.shared.restoreSessions,
+              let state = AlpineTerminalStateStore.load(), !state.sessions.isEmpty else { return false }
+        let alpine = AlpineRuntimeService.shared
+        var chosen: AlpineTerminalSession?
+        for (index, saved) in state.sessions.prefix(6).enumerated() {
+            let session = AlpineTerminalSession(title: saved.title)
+            session.restoredTranscript = saved.transcript.isEmpty ? nil : saved.transcript
+            session.restoredAt = state.savedAt
+            sessions.append(session)
+            if index == state.selected { chosen = session }
+            let number = Int(saved.title.split(separator: " ").last ?? "") ?? 0
+            counter = max(counter, number, sessions.count)
+            session.start(cwd: alpine.existingGuestDirectory(saved.cwd) ?? fallbackCwd)
+        }
+        selectedID = (chosen ?? sessions.last)?.id
+        persistSessions()
+        return true
+    }
+
+    /// Writes the tab list (folder + scrollback) to disk; called on open/close and by `AlpinePersistenceService`.
+    public func persistSessions() {
+        guard hydrated, AlpinePersistenceService.shared.restoreSessions else { return }
+        let slice = sessions.prefix(6)
+        let items = slice.map { SavedTerminalSession(title: $0.title, cwd: $0.lastKnownCwd, transcript: $0.transcriptTail()) }
+        let selected = slice.firstIndex(where: { $0.id == selectedID })
+        AlpineTerminalStateStore.save(SavedTerminalState(savedAt: Date(), selected: selected, sessions: items))
     }
 }
 
@@ -387,7 +469,10 @@ struct TerminalTabsHost<SSHView: View>: View {
     private func ensureDefaultSession() {
         guard !sshConnected || manager.sessions.isEmpty else { return }
         if manager.sessions.isEmpty {
-            if alpine.isAvailable { manager.newSession(cwd: alpine.guestPath(for: workspaceRoot)) }
+            if alpine.isAvailable {
+                let cwd = alpine.guestPath(for: workspaceRoot)
+                if !manager.restoreSavedSessions(fallbackCwd: cwd) { manager.newSession(cwd: cwd) }
+            }
         } else if manager.selectedID == nil || !manager.sessions.contains(where: { $0.id == manager.selectedID }) {
             if !sshConnected { manager.selectedID = manager.sessions.last?.id }
         }

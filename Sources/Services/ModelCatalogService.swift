@@ -123,6 +123,7 @@ public final class ModelCatalogService: ObservableObject {
             ("https://api.cursor.com/v1/models", false)
         ]
         var lastError = "không rõ lỗi"
+        var lastStatus: Int?
         for attempt in attempts {
             guard let url = URL(string: attempt.url) else { continue }
             var request = URLRequest(url: url)
@@ -138,7 +139,9 @@ public final class ModelCatalogService: ObservableObject {
                 let (data, response) = try await URLSession.shared.data(for: request)
                 guard let http = response as? HTTPURLResponse else { continue }
                 guard (200..<300).contains(http.statusCode) else {
+                    lastStatus = http.statusCode
                     lastError = "HTTP \(http.statusCode)"
+                    if let detail = Self.errorDetail(data) { lastError += " — " + detail }
                     continue
                 }
                 let models = Self.parseModels(data)
@@ -158,8 +161,40 @@ public final class ModelCatalogService: ObservableObject {
                 lastError = error.localizedDescription
             }
         }
-        message = "Không tải được danh mục Cursor: \(lastError)"
+        message = Self.cursorFailureMessage(status: lastStatus, detail: lastError)
         return false
+    }
+
+    /// Plain-language explanation of why the Cursor catalogue could not be downloaded.
+    nonisolated static func cursorFailureMessage(status: Int?, detail: String) -> String {
+        switch status {
+        case 401:
+            return "Cursor từ chối API key (401). Hãy dán lại đủ key, không thừa khoảng trắng hoặc ký tự lạ. (\(detail))"
+        case 403:
+            return "Cursor trả 403: key này không có quyền dùng API danh mục model (Cloud Agents API) hoặc gói tài khoản chưa hỗ trợ. Tạo key mới ở cursor.com/dashboard › Integrations, hoặc bỏ qua — danh mục Cursor chỉ là danh sách ID tham khảo, không ảnh hưởng việc chat với các model khác. (\(detail))"
+        case 404:
+            return "Cursor không có endpoint danh mục model này (404) — Cursor có thể đã đổi API. (\(detail))"
+        case 429:
+            return "Cursor giới hạn tần suất (429). Thử lại sau ít phút. (\(detail))"
+        default:
+            return "Không tải được danh mục Cursor: \(detail)"
+        }
+    }
+
+    /// Short error text from `{"error": "…"}`, `{"error": {"message": "…"}}` or `{"message": "…"}` (never the key).
+    nonisolated static func errorDetail(_ data: Data) -> String? {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        var text: String?
+        if let error = json["error"] as? String {
+            text = error
+        } else if let error = json["error"] as? [String: Any] {
+            text = (error["message"] as? String) ?? (error["code"] as? String)
+        } else {
+            text = json["message"] as? String
+        }
+        guard let text, !text.isEmpty else { return nil }
+        let cleaned = String(text.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
+        return String(cleaned.prefix(140))
     }
 
     /// Accepts `{"models": ["a","b"]}`, `{"models": [{"id": ...}]}`, `{"data": [...]}` or a bare array.

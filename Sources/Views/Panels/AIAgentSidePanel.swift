@@ -8,9 +8,13 @@ public struct AIAgentSidePanel: View {
     @ObservedObject var preferences: EditorPreferences
     var intelligence: CodeIntelligenceService?
     var gitService: GitService?
+    /// Needed to talk to Claude Code on the user's SSH host when the Claude account is the active agent.
+    var sshService: SSHWorkspaceService?
     var onClose: () -> Void
     /// Opens the "Claude Code (Claude account)" sheet; the menu entry is hidden when nil.
     var onOpenClaudeAccount: (() -> Void)?
+
+    @ObservedObject private var claude = ClaudeCodeSSHService.shared
 
     @State private var promptInput: String = ""
     @State private var pendingImages: [AIAttachmentImage] = []
@@ -28,6 +32,7 @@ public struct AIAgentSidePanel: View {
         preferences: EditorPreferences,
         intelligence: CodeIntelligenceService? = nil,
         gitService: GitService? = nil,
+        sshService: SSHWorkspaceService? = nil,
         onOpenClaudeAccount: (() -> Void)? = nil,
         onClose: @escaping () -> Void
     ) {
@@ -37,6 +42,7 @@ public struct AIAgentSidePanel: View {
         self.preferences = preferences
         self.intelligence = intelligence
         self.gitService = gitService
+        self.sshService = sshService
         self.onOpenClaudeAccount = onOpenClaudeAccount
         self.onClose = onClose
     }
@@ -61,6 +67,11 @@ public struct AIAgentSidePanel: View {
         return nil
     }
 
+    /// True while prompts go to Claude Code on the user's SSH host (signed-in Claude account) instead of an API provider.
+    private var claudeActive: Bool {
+        claude.useAsAgent && claude.isReady && sshService != nil
+    }
+
     private var canSend: Bool {
         !promptInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty
     }
@@ -81,13 +92,28 @@ public struct AIAgentSidePanel: View {
 
                 // Provider & Model Menu
                 Menu {
+                    if claude.isReady, sshService != nil {
+                        Section(preferences.tr("Tài khoản Claude", "Claude account")) {
+                            Button {
+                                claude.useAsAgent = true
+                            } label: {
+                                let title = "Claude Code" + (claude.accountLabel.isEmpty ? "" : " · " + claude.accountLabel)
+                                if claudeActive {
+                                    Label(title, systemImage: "checkmark")
+                                } else {
+                                    Label(title, systemImage: "person.badge.key")
+                                }
+                            }
+                        }
+                    }
                     if !aiService.profiles.isEmpty {
                         Section(preferences.tr("Nhà cung cấp", "Providers")) {
                             ForEach(aiService.profiles) { profile in
                                 Button {
+                                    claude.useAsAgent = false
                                     aiService.setActiveProfile(profile.id)
                                 } label: {
-                                    if aiService.activeProfile?.id == profile.id {
+                                    if aiService.activeProfile?.id == profile.id && !claudeActive {
                                         Label(profile.name, systemImage: "checkmark")
                                     } else {
                                         Text(profile.name)
@@ -121,7 +147,7 @@ public struct AIAgentSidePanel: View {
                             Image(systemName: "wifi.slash")
                                 .font(.system(size: 8.5, weight: .bold))
                         }
-                        Text(aiService.modelName)
+                        Text(claudeActive ? "Claude · " + preferences.tr("tài khoản", "account") : aiService.modelName)
                             .font(.system(size: 10, weight: .medium, design: .monospaced))
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -186,7 +212,7 @@ public struct AIAgentSidePanel: View {
                 Spacer(minLength: 4)
 
                 Button {
-                    aiService.clearConversation()
+                    if claudeActive { claude.newConversation() } else { aiService.clearConversation() }
                 } label: {
                     Image(systemName: "trash")
                         .font(.system(size: 12))
@@ -290,20 +316,24 @@ public struct AIAgentSidePanel: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(aiService.messages) { msg in
-                            messageBubble(msg, palette: palette)
-                                .id(msg.id)
-                        }
-                        if aiService.isThinking && !(aiService.messages.last?.isStreaming ?? false) {
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                    .scaleEffect(0.8)
-                                Text(preferences.tr("Đang chuẩn bị model...", "Preparing model..."))
-                                    .font(.system(size: 11))
-                                    .foregroundColor(Color(hex: palette.gutterForeground))
+                        if claudeActive {
+                            claudeConversation(palette: palette)
+                        } else {
+                            ForEach(aiService.messages) { msg in
+                                messageBubble(msg, palette: palette)
+                                    .id(msg.id)
                             }
-                            .padding(.horizontal, 10)
-                            .id("thinking-indicator")
+                            if aiService.isThinking && !(aiService.messages.last?.isStreaming ?? false) {
+                                HStack(spacing: 8) {
+                                    ProgressView()
+                                        .scaleEffect(0.8)
+                                    Text(preferences.tr("Đang chuẩn bị model...", "Preparing model..."))
+                                        .font(.system(size: 11))
+                                        .foregroundColor(Color(hex: palette.gutterForeground))
+                                }
+                                .padding(.horizontal, 10)
+                                .id("thinking-indicator")
+                            }
                         }
                     }
                     .padding(10)
@@ -317,6 +347,12 @@ public struct AIAgentSidePanel: View {
                     if let lastID = aiService.messages.last?.id {
                         proxy.scrollTo(lastID, anchor: .bottom)
                     }
+                }
+                .onChange(of: claude.messages.count) { _ in
+                    if claudeActive { withAnimation { proxy.scrollTo("claude-end", anchor: .bottom) } }
+                }
+                .onChange(of: claude.messages.last?.text) { _ in
+                    if claudeActive { proxy.scrollTo("claude-end", anchor: .bottom) }
                 }
             }
 
@@ -444,9 +480,9 @@ public struct AIAgentSidePanel: View {
                 .foregroundColor(Color(hex: palette.foreground))
                 .cornerRadius(8)
 
-                if aiService.isThinking {
+                if aiService.isThinking || (claudeActive && claude.isRunning) {
                     Button {
-                        aiService.stopGenerating()
+                        stopCurrent()
                     } label: {
                         Image(systemName: "stop.circle.fill")
                             .font(.system(size: 26))
@@ -489,6 +525,76 @@ public struct AIAgentSidePanel: View {
         .sheet(isPresented: $showSkillCreatorSheet) {
             skillCreatorSheet
         }
+    }
+
+    // MARK: - Claude account conversation
+
+    @ViewBuilder
+    private func claudeConversation(palette: IDEColorPalette) -> some View {
+        if claude.messages.isEmpty {
+            VStack(alignment: .leading, spacing: 5) {
+                Label(preferences.tr("Đang dùng tài khoản Claude", "Using your Claude account"), systemImage: "person.badge.key")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(Color(hex: palette.accent))
+                Text(preferences.tr(
+                    "Prompt chạy bằng Claude Code chính thức trên máy chủ SSH của bạn, trong thư mục \(claude.workingDirectory). Claude tự đọc/sửa file ở đó; mở Claude Code (menu model) để đổi thư mục, quyền và đồng bộ về máy.",
+                    "Prompts run with the official Claude Code on your SSH host, in the folder \(claude.workingDirectory). Claude reads/edits files there; open Claude Code (model menu) to change the folder, permissions and sync back."
+                ))
+                .font(.system(size: 11.5))
+                .foregroundColor(Color(hex: palette.gutterForeground))
+            }
+            .padding(10)
+        }
+        ForEach(claude.messages) { message in
+            claudeBubble(message, palette: palette)
+                .id(message.id)
+        }
+        if claude.isRunning {
+            HStack(spacing: 8) {
+                ProgressView().scaleEffect(0.8)
+                Text(claude.runNote.isEmpty ? preferences.tr("Claude đang làm việc…", "Claude is working…") : claude.runNote)
+                    .font(.system(size: 11))
+                    .foregroundColor(Color(hex: palette.gutterForeground))
+            }
+            .padding(.horizontal, 10)
+        } else if !claude.runNote.isEmpty {
+            Text(claude.runNote)
+                .font(.system(size: 11))
+                .foregroundColor(.orange)
+                .padding(.horizontal, 10)
+        }
+        if !claude.changedRemoteFiles.isEmpty {
+            Text(preferences.tr("Claude đã sửa \(claude.changedRemoteFiles.count) file trên máy chủ.", "Claude changed \(claude.changedRemoteFiles.count) file(s) on the host."))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(.green)
+                .padding(.horizontal, 10)
+        }
+        Color.clear.frame(height: 1).id("claude-end")
+    }
+
+    private func claudeBubble(_ message: ClaudeCodeMessage, palette: IDEColorPalette) -> some View {
+        let title: String
+        let tint: Color
+        switch message.role {
+        case .user: title = preferences.tr("Bạn", "You"); tint = Color(hex: palette.accent)
+        case .assistant: title = "Claude"; tint = .orange
+        case .tool: title = preferences.tr("Công cụ", "Tool"); tint = .cyan
+        case .system: title = preferences.tr("Hệ thống", "System"); tint = Color(hex: palette.gutterForeground)
+        case .error: title = preferences.tr("Lỗi", "Error"); tint = .red
+        }
+        return VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.system(size: 9.5, weight: .bold))
+                .foregroundColor(tint)
+            Text(message.text)
+                .font(.system(size: 12.5, design: message.role == .tool ? .monospaced : .default))
+                .foregroundColor(Color(hex: palette.foreground))
+                .textSelection(.enabled)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(hex: palette.currentLineBackground).opacity(message.role == .user ? 0.9 : 0.5))
+        .cornerRadius(8)
     }
 
     // MARK: - Trigger Popover View
@@ -999,7 +1105,44 @@ public struct AIAgentSidePanel: View {
         .cornerRadius(8)
     }
 
+    private func stopCurrent() {
+        if claudeActive, let ssh = sshService {
+            Task { await claude.stop(ssh: ssh) }
+        } else {
+            aiService.stopGenerating()
+        }
+    }
+
+    /// `/fix`, `/ui`… are local skills; Claude Code would treat them as its own slash commands, so expand them first.
+    private func expandSkills(in text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else { return trimmed }
+        let command = trimmed.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true).first.map(String.init) ?? ""
+        guard let skill = aiService.allSkills.first(where: { $0.slashCommand == command.lowercased() }) else { return trimmed }
+        let rest = String(trimmed.dropFirst(command.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return rest.isEmpty ? skill.instruction : skill.instruction + "\n\n" + rest
+    }
+
+    /// Adds the editor context (open file, selection) in front of the prompt for Claude Code.
+    private func claudePrompt(_ text: String) -> String {
+        var parts: [String] = []
+        if let active = workspace.activeTab {
+            parts.append("File đang mở trong editor: " + workspace.relativePath(for: active.fileURL))
+        }
+        if let snippet = workspace.selectedSnippetInActiveTab() {
+            parts.append("Đoạn đang chọn:\n```\n" + snippet + "\n```")
+        }
+        parts.append(expandSkills(in: text))
+        return parts.joined(separator: "\n\n")
+    }
+
     private func submitPrompt(_ text: String, images: [AIAttachmentImage] = []) {
+        if claudeActive, let ssh = sshService {
+            attachmentNotice = images.isEmpty ? nil : preferences.tr("Claude Code (tài khoản) chưa nhận ảnh đính kèm.", "Claude Code (account) does not take image attachments yet.")
+            let prompt = claudePrompt(text)
+            Task { await claude.send(prompt, ssh: ssh) }
+            return
+        }
         let activePath = workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) }
         let activeCode = workspace.activeTab?.content
         let snippet = workspace.selectedSnippetInActiveTab()

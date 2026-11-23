@@ -122,6 +122,8 @@ public final class ExtensionManagerService: ObservableObject {
     @Published public var message: String = ""
     @Published public private(set) var isBusy = false
     @Published public private(set) var runningCommandID: String?
+    /// Progress text while the host is being prepared (checking / repairing Node.js in Alpine).
+    @Published public private(set) var hostStatus: String = ""
     @Published public private(set) var hostLog: [String] = []
 
     /// Tabs opened by extensions (vscode.window.createWebviewPanel / webview views), shown in the editor tab bar.
@@ -345,9 +347,10 @@ public final class ExtensionManagerService: ObservableObject {
     }
 
     /// Activates the extension the way VS Code does (runs `activate()`); any tab it opens appears in the tab bar.
-    public func activate(_ ext: InstalledExtension, activeFile: URL?, workspaceRoot: URL, linger: Int = 6) async {
+    /// `interactive == false` (automatic start at launch) never downloads anything: it only runs when Node already works.
+    public func activate(_ ext: InstalledExtension, activeFile: URL?, workspaceRoot: URL, linger: Int = 6, interactive: Bool = true) async {
         guard runningCommandID == nil else { return }
-        await startHost(ext: ext, command: nil, viewID: nil, activeFile: activeFile, workspaceRoot: workspaceRoot, linger: linger)
+        await startHost(ext: ext, command: nil, viewID: nil, activeFile: activeFile, workspaceRoot: workspaceRoot, linger: linger, interactive: interactive)
     }
 
     /// Opens a contributed webview view (a sidebar/panel webview in VS Code) as a tab.
@@ -364,7 +367,8 @@ public final class ExtensionManagerService: ObservableObject {
         viewID: String?,
         activeFile: URL?,
         workspaceRoot: URL,
-        linger: Int
+        linger: Int,
+        interactive: Bool = true
     ) async {
         let alpine = AlpineRuntimeService.shared
         guard alpine.isAvailable else {
@@ -395,6 +399,24 @@ public final class ExtensionManagerService: ObservableObject {
             return
         }
 
+        // Alpine 3.19's Node dies with SIGILL (exit 132) in iSH: make sure a working build is installed first.
+        runningCommandID = command?.id ?? viewID ?? "activate"
+        hostStatus = "Đang kiểm tra Node.js trong Alpine…"
+        log("· Kiểm tra Node.js trong Alpine…")
+        let nodeOK = await AlpineNodeCompat.shared.ensureNode(userInitiated: interactive, allowInstall: interactive)
+        hostStatus = ""
+        guard nodeOK else {
+            if sessions.isEmpty { runningCommandID = nil }
+            let reason = AlpineNodeCompat.shared.summary
+            if interactive {
+                message = "Node.js không chạy được trong Alpine: \(reason)"
+                log("✖︎ Node.js: \(reason)")
+            } else {
+                log("· Bỏ qua tự kích hoạt: Node.js chưa sẵn sàng (\(reason)). Mở Extensions → Kích hoạt để app tự sửa.")
+            }
+            return
+        }
+
         ensureHostScript()
         let fm = FileManager.default
         let sessionID = String(UUID().uuidString.prefix(8)).lowercased()
@@ -403,8 +425,7 @@ public final class ExtensionManagerService: ObservableObject {
         let session = ExtensionHostSession(id: sessionID, extensionID: ext.id, inbox: inbox)
 
         let ws = alpine.guestPath(for: workspaceRoot)
-        var shell = "command -v node >/dev/null 2>&1 || { echo 'Đang cài nodejs…' >&2; apk add --no-cache nodejs >&2; }; "
-        shell += "exec node \(ExtensionPaths.guestMount)/.host/host.js --ext \(ExtensionPaths.guestMount)/\(ext.directoryName)"
+        var shell = "exec node \(ExtensionPaths.guestMount)/.host/host.js --ext \(ExtensionPaths.guestMount)/\(ext.directoryName)"
         shell += " --workspace \(SSHWorkspaceService.shellQuote(ws))"
         shell += " --inbox \(ExtensionPaths.guestMount)/.inbox/\(sessionID)"
         if let command { shell += " --command \(SSHWorkspaceService.shellQuote(command.id))" }
@@ -551,7 +572,13 @@ public final class ExtensionManagerService: ObservableObject {
         try? FileManager.default.removeItem(at: session.inbox)
         let code = (status & 0x7f) != 0 ? 128 + (status & 0x7f) : (status >> 8)
         if !session.sawDone && !session.stopRequested {
-            log("✖︎ Host kết thúc bất thường (exit \(code)). node/emulator có thể không hỗ trợ extension này.")
+            if code == 132 || code == 139 {
+                // SIGILL / SIGSEGV: the emulator killed node. Test it again (and repair) on the next start.
+                AlpineNodeCompat.shared.invalidate()
+                log("✖︎ Node bị emulator dừng đột ngột (exit \(code)). Đã đánh dấu để kiểm tra lại Node.js — bấm Kích hoạt lần nữa để app tự sửa.")
+            } else {
+                log("✖︎ Host kết thúc bất thường (exit \(code)). node/emulator có thể không hỗ trợ extension này.")
+            }
         }
         if session.filesChanged { onFilesChanged?() }
     }
@@ -626,7 +653,7 @@ public final class ExtensionManagerService: ObservableObject {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 waited += 1
             }
-            await activate(ext, activeFile: activeFile, workspaceRoot: workspaceRoot, linger: 10)
+            await activate(ext, activeFile: activeFile, workspaceRoot: workspaceRoot, linger: 10, interactive: false)
         }
     }
 

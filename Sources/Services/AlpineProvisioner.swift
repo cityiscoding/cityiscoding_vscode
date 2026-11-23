@@ -81,8 +81,10 @@ public final class AlpineProvisioner: ObservableObject {
                         packages: ["build-base", "linux-headers", "pkgconf", "cmake", "samurai", "autoconf", "automake", "libtool",
                                    "bison", "flex", "gdb", "clang", "lld"],
                         minProfile: .minimal),
+        // The `node` binary itself is handled by AlpineNodeCompat (Alpine 3.19's build crashes with SIGILL in iSH);
+        // only the tools that sit on top of it are listed here.
         AlpineToolGroup(id: "node", viTitle: "Node.js + npm + yarn", enTitle: "Node.js + npm + yarn",
-                        packages: ["nodejs", "npm", "yarn"],
+                        packages: ["npm", "yarn"],
                         minProfile: .minimal),
         AlpineToolGroup(id: "go", viTitle: "Go", enTitle: "Go",
                         packages: ["go"],
@@ -199,10 +201,17 @@ public final class AlpineProvisioner: ObservableObject {
         if !force, !autoProvision { return }
         if !force, phase == .finished, let last = lastCheck, Date().timeIntervalSince(last) < 6 * 3600 { return }
 
+        let nodeActive = activeGroups.contains { $0.id == "node" }
+
         if wifiOnly && !force && (isExpensive || !hasNetwork) {
-            // Cheap local check first: if nothing is missing there is no reason to wait for Wi-Fi.
-            let missing = await missingByGroup(alpine: alpine)
-            if missing.values.allSatisfy({ $0.isEmpty }) {
+            // Cheap local checks first: if nothing is missing there is no reason to wait for Wi-Fi.
+            var nodeNeedsWork = false
+            if nodeActive {
+                await AlpineNodeCompat.shared.ensureNode(allowInstall: false)
+                nodeNeedsWork = AlpineNodeCompat.shared.needsRepair
+            }
+            let missing = await missingByGroup(alpine: alpine, nodeReady: AlpineNodeCompat.shared.isReady)
+            if !nodeNeedsWork && missing.values.allSatisfy({ $0.isEmpty }) {
                 phase = .finished
                 lastCheck = Date()
                 return
@@ -217,15 +226,27 @@ public final class AlpineProvisioner: ObservableObject {
         progress = 0
         currentItem = ""
 
-        let missing = await missingByGroup(alpine: alpine)
+        // `node` must run before npm/yarn are touched; the crashing Alpine 3.19 build is replaced here.
+        var nodeReady = true
+        if nodeActive {
+            phase = .installing("Đang kiểm tra Node.js…")
+            nodeReady = await AlpineNodeCompat.shared.ensureNode(force: force)
+            if !nodeReady { appendLog("✗ node: " + AlpineNodeCompat.shared.summary) }
+            phase = .checking
+        }
+
+        let missing = await missingByGroup(alpine: alpine, nodeReady: nodeReady)
         let groups = activeGroups
         let pending = groups.filter { !(missing[$0.id] ?? []).isEmpty }
         for group in groups {
             groupStates[group.id] = (missing[group.id] ?? []).isEmpty ? .ok : .pending
         }
+        if nodeActive && !nodeReady {
+            groupStates["node"] = .failed(AlpineNodeCompat.shared.summary)
+        }
         if pending.isEmpty {
             await postSetup(alpine: alpine)
-            phase = .finished
+            phase = nodeReady ? .finished : .failed(AlpineNodeCompat.shared.summary)
             lastCheck = Date()
             progress = 1
             return
@@ -267,6 +288,7 @@ public final class AlpineProvisioner: ObservableObject {
         await postSetup(alpine: alpine)
         lastCheck = Date()
         progress = 1
+        if anyFailure == nil && !nodeReady { anyFailure = AlpineNodeCompat.shared.summary }
         if let failure = anyFailure {
             phase = .failed(failure)
         } else {
@@ -284,7 +306,10 @@ public final class AlpineProvisioner: ObservableObject {
 
     // MARK: - Steps
 
-    private func missingByGroup(alpine: AlpineRuntimeService) async -> [String: [String]] {
+    /// Packages that pull in `nodejs` as a dependency.
+    private static let nodeDependentPackages: Set<String> = ["npm", "yarn", "typescript"]
+
+    private func missingByGroup(alpine: AlpineRuntimeService, nodeReady: Bool) async -> [String: [String]] {
         let release = await alpineRelease(alpine: alpine)
         let skip = Set(loadUnavailable(release: release))
         unavailablePackages = Array(skip).sorted()
@@ -295,7 +320,22 @@ public final class AlpineProvisioner: ObservableObject {
         for group in groups {
             result[group.id] = group.packages.filter { !skip.contains($0) && !installed.contains($0) }
         }
+        if !nodeReady {
+            // Installing these would drag Alpine's crashing `nodejs` back in; wait until Node itself runs.
+            result["node"] = []
+            result["devtools"] = (result["devtools"] ?? []).filter { !Self.nodeDependentPackages.contains($0) }
+        }
         return result
+    }
+
+    /// The toolchain changed behind the provisioner's back (Node repair): look again soon.
+    public func invalidate() {
+        lastCheck = nil
+        if phase == .finished { phase = .idle }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            await self.runIfNeeded()
+        }
     }
 
     private func installedSet(of packages: [String], alpine: AlpineRuntimeService) async -> Set<String> {
