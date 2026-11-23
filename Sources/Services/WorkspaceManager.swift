@@ -517,6 +517,7 @@ public final class WorkspaceManager: ObservableObject {
                 self.baselinePartial = meta.partial
                 self.fileTree = tree
                 self.fileStatuses = statuses
+                self.statusGeneration &+= 1
                 self.isLoadingWorkspace = false
                 if openEntryFile { self.openPreferredEntryFile() }
             }
@@ -1775,6 +1776,7 @@ public final class WorkspaceManager: ObservableObject {
 
     /// Recomputes diff decorations on a background queue (reads files); the latest request wins.
     public func recomputeAllFileStatuses() {
+        guard !isLoadingWorkspace else { return }
         statusGeneration &+= 1
         let generation = statusGeneration
         let root = rootURL
