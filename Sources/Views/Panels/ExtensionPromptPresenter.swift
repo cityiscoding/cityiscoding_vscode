@@ -212,8 +212,9 @@ struct ExtensionQuickPickView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(Locale.preferredLanguages.first?.hasPrefix("vi") == true ? "Hủy" : "Cancel") { onDone(nil) }
                 }
-                if canPickMany {
-                    ToolbarItem(placement: .confirmationAction) {
+                // `if` around a ToolbarItem needs iOS 16; the condition goes inside the item instead.
+                ToolbarItem(placement: .confirmationAction) {
+                    if canPickMany {
                         Button("OK") { onDone(selection.sorted()) }
                     }
                 }

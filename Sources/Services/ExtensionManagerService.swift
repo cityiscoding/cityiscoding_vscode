@@ -847,7 +847,7 @@ public final class ExtensionManagerService: ObservableObject {
                 "items": ["Mở / Open"]
             ]
             let answer = await ExtensionPromptPresenter.present(request, extensionName: name)
-            if (answer as? Int) == 0 { UIApplication.shared.open(url) }
+            if (answer as? Int) == 0 { UIApplication.shared.open(url, options: [:], completionHandler: nil) }
         }
     }
 
