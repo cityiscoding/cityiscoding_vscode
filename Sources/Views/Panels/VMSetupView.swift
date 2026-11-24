@@ -83,8 +83,19 @@ struct VMSetupView: View {
                     isoIsDownloaded = false
                 }
             }
-            .onAppear { jit.refresh() }
+            .onAppear {
+                jit.refresh()
+                if isoURL == nil, let cached = vms.cachedAlpineISO() {
+                    isoURL = cached
+                    downloadNote = preferences.tr("Dùng lại ISO đã tải trước đó.", "Reusing the ISO downloaded earlier.")
+                }
+            }
         }
+    }
+
+    /// Anything already running: a second tap must not create or start a second VM.
+    private var isBusy: Bool {
+        preparing || downloading || setup.phase.isWorking || vms.startInFlight || vms.runState.isActive
     }
 
     private var isFailed: Bool {
@@ -173,18 +184,31 @@ struct VMSetupView: View {
             Label(jit.isEnabled ? preferences.tr("JIT đang bật", "JIT is on") : preferences.tr("JIT đang tắt", "JIT is off"),
                   systemImage: jit.isEnabled ? "bolt.fill" : "bolt.slash")
                 .foregroundColor(jit.isEnabled ? .green : .orange)
-            if !jit.isEnabled {
-                Button(preferences.tr("Bật JIT bằng StikDebug", "Enable JIT with StikDebug")) {
+            if jit.usesScript {
+                Label(preferences.tr("iOS 26 (TXM): 3012 tự mở StikDebug kèm script JIT riêng mỗi lần khởi động máy ảo, rồi StikDebug tự tách ra.",
+                                     "iOS 26 (TXM): 3012 opens StikDebug with its own JIT script for every VM start; StikDebug detaches afterwards."),
+                      systemImage: "info.circle")
+                    .font(.system(size: 12)).foregroundColor(.secondary)
+            }
+            if !jit.isEnabled || (jit.usesScript && !jit.debuggerAttached) {
+                Button(preferences.tr("Bật JIT bằng StikDebug ngay", "Enable JIT with StikDebug now")) {
                     jit.requestForVirtualMachine()
                 }
+                .disabled(isBusy)
+            }
+            if !jit.detail.isEmpty {
                 Text(jit.detail).font(.system(size: 12)).foregroundColor(.secondary)
+            }
+            if ProcessInfo.processInfo.operatingSystemVersion.majorVersion < 26 {
+                Toggle(preferences.tr("Luôn gửi script JIT cho StikDebug", "Always send the JIT script to StikDebug"), isOn: $jit.forceScript)
+                    .font(.system(size: 13))
             }
         } header: {
             Text("JIT")
         } footer: {
             Text(preferences.tr(
-                "QEMU dịch mã máy ảo bằng JIT. Không có JIT (StikDebug, SideStore, AltStore hoặc TrollStore) máy ảo không chạy được.",
-                "QEMU translates guest code with JIT. Without JIT (StikDebug, SideStore, AltStore or TrollStore) the VM cannot run."
+                "QEMU dịch mã máy ảo bằng JIT. Không có JIT (StikDebug, SideStore, AltStore hoặc TrollStore) máy ảo không chạy được. Bấm Cài đặt sẽ tự yêu cầu JIT nếu cần. Hãy để 3012 tự mở StikDebug, đừng bật JIT cho 3012 bằng script khác.",
+                "QEMU translates guest code with JIT. Without JIT (StikDebug, SideStore, AltStore or TrollStore) the VM cannot run. Install asks for JIT when needed. Let 3012 open StikDebug itself rather than enabling JIT for it with another script."
             ))
         }
     }
@@ -197,7 +221,7 @@ struct VMSetupView: View {
             } label: {
                 Label(preferences.tr("Khởi động từ ổ đĩa", "Boot from disk"), systemImage: "play.fill")
             }
-            .disabled(!jit.isEnabled)
+            .disabled(isBusy)
         }
     }
 
@@ -212,7 +236,10 @@ struct VMSetupView: View {
                         .font(.system(size: 15, weight: .semibold))
                 }
             }
-            .disabled(preparing || (isoURL == nil && existingPrimary?.hasInstaller != true) || !jit.isEnabled || existingPrimary?.installed == true)
+            .disabled(isBusy || (isoURL == nil && existingPrimary?.hasInstaller != true) || existingPrimary?.installed == true)
+            if !vms.busyMessage.isEmpty {
+                HStack { ProgressView(); Text(vms.busyMessage).font(.system(size: 12)).foregroundColor(.secondary) }
+            }
             if !vms.lastError.isEmpty {
                 Text(vms.lastError).font(.system(size: 12)).foregroundColor(.orange)
             }
@@ -232,13 +259,19 @@ struct VMSetupView: View {
                 default:
                     ProgressView()
                 }
-                Text(setup.step).font(.system(size: 13))
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(setup.step).font(.system(size: 13))
+                    if setup.phase.isWorking, !vms.busyMessage.isEmpty {
+                        Text(vms.busyMessage).font(.system(size: 12)).foregroundColor(.secondary)
+                    }
+                }
             }
             if setup.phase.isWorking {
                 Button(preferences.tr("Huỷ", "Cancel"), role: .destructive) { setup.cancel() }
             }
-            if case .failed = setup.phase, let vm = existingPrimary, !vm.installed {
-                Button(preferences.tr("Thử lại", "Retry")) { setup.install(vm) }
+            if case .failed = setup.phase, existingPrimary?.installed != true {
+                Button(preferences.tr("Thử lại", "Retry")) { Task { await startInstall() } }
+                    .disabled(isBusy)
             }
         } header: {
             Text(preferences.tr("Tiến trình", "Progress"))
@@ -248,30 +281,48 @@ struct VMSetupView: View {
     // MARK: - Actions
 
     private func downloadAlpine() async {
+        guard !downloading else { return }
         downloading = true
         defer { downloading = false }
         do {
             let url = try await vms.downloadAlpineISO { note in downloadNote = note }
             isoURL = url
             isoIsDownloaded = true
-            downloadNote = preferences.tr("Đã tải và kiểm tra SHA-256.", "Downloaded and SHA-256 verified.")
+            if !downloadNote.contains("Dùng lại") && !downloadNote.contains("đã tải") {
+                downloadNote = preferences.tr("Đã tải và kiểm tra SHA-256.", "Downloaded and SHA-256 verified.")
+            }
         } catch {
             downloadNote = error.localizedDescription
         }
     }
 
     private func startInstall() async {
+        guard !isBusy else { return }
         preparing = true
         defer { preparing = false }
-        var vm = existingPrimary
-        if vm == nil || (vm?.installed == false && isoURL != nil) {
-            if let old = vm { vms.delete(old) }
-            guard let created = await vms.create(name: "Alpine", architecture: .aarch64, memoryMB: memoryMB, cpuCount: cpuCount,
-                                                 diskSizeGB: diskGB, iso: isoURL, moveISO: isoIsDownloaded) else { return }
-            vm = created
-            vms.primaryID = created.id
+        vms.lastError = ""
+        if QEMUEngine.shared.requiresRelaunch {
+            vms.lastError = preferences.tr("QEMU đã dừng đột ngột trong phiên này. Hãy đóng hẳn 3012 rồi mở lại để cài tiếp.",
+                                           "QEMU stopped abruptly in this session. Close 3012 completely and reopen it to continue.")
+            return
         }
-        guard let vm else { return }
+        let vm: VirtualMachineConfig
+        if let existing = existingPrimary {
+            guard !existing.installed else { return }
+            // Same VM again (failed / cancelled attempt): fresh disk + chosen ISO, no duplicate "Alpine 2".
+            guard let reused = await vms.prepareForReinstall(existing, memoryMB: memoryMB, cpuCount: cpuCount,
+                                                             diskSizeGB: diskGB, iso: isoURL) else { return }
+            vm = reused
+        } else {
+            guard let isoURL else {
+                vms.lastError = preferences.tr("Hãy tải Alpine hoặc chọn file ISO trước.", "Download Alpine or choose an ISO first.")
+                return
+            }
+            guard let created = await vms.create(name: "Alpine", architecture: .aarch64, memoryMB: memoryMB, cpuCount: cpuCount,
+                                                 diskSizeGB: diskGB, iso: isoURL) else { return }
+            vms.primaryID = created.id
+            vm = created
+        }
         setup.install(vm)
     }
 }

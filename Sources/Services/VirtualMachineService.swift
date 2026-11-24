@@ -106,6 +106,7 @@ public final class VirtualMachineService: ObservableObject {
     private var qmp: UnixSocketStream?
     private var qmpBuffer = ""
     private var startedProcessCount = false
+    @Published public private(set) var startInFlight = false
 
     private static let primaryKey = "3012.vm.primary"
 
@@ -241,12 +242,15 @@ public final class VirtualMachineService: ObservableObject {
         var vm = VirtualMachineConfig(id: UUID(), name: Self.safeName(name), architecture: architecture,
                                       memoryMB: memoryMB, cpuCount: cpuCount, diskSizeGB: diskSizeGB,
                                       hasInstaller: false, installerName: nil, createdAt: Date())
-        let bundle = bundleURL(for: vm)
         let fm = FileManager.default
-        guard !fm.fileExists(atPath: bundle.path) else {
-            lastError = "Đã có máy ảo tên “\(vm.name)”."
-            return nil
+        // A leftover folder (an earlier failed attempt) must not block a new setup: pick the next free name.
+        var suffix = 2
+        let baseName = vm.name
+        while fm.fileExists(atPath: bundleURL(for: vm).path) {
+            vm.name = "\(baseName) \(suffix)"
+            suffix += 1
         }
+        let bundle = bundleURL(for: vm)
         do {
             try fm.createDirectory(at: bundle, withIntermediateDirectories: true)
             busyMessage = "Đang tạo ổ đĩa \(diskSizeGB) GB…"
@@ -289,6 +293,65 @@ public final class VirtualMachineService: ObservableObject {
         }
     }
 
+    /// Re-runs the first-run setup on an existing VM that is not installed yet (an earlier attempt failed or was
+    /// cancelled) instead of creating a second one: new settings, a fresh empty disk and the chosen ISO.
+    public func prepareForReinstall(_ vm: VirtualMachineConfig, memoryMB: Int, cpuCount: Int, diskSizeGB: Int,
+                                    iso: URL?) async -> VirtualMachineConfig? {
+        lastError = ""
+        guard !runState.isActive else {
+            lastError = "Hãy tắt máy ảo trước khi cài lại."
+            return nil
+        }
+        var updated = vm
+        updated.memoryMB = memoryMB
+        updated.cpuCount = cpuCount
+        updated.diskSizeGB = diskSizeGB
+        updated.installed = false
+        let disk = diskURL(for: vm)
+        let installer = installerURL(for: vm)
+        let bytes = UInt64(max(1, diskSizeGB)) * 1_073_741_824
+        do {
+            busyMessage = "Đang làm mới ổ đĩa \(diskSizeGB) GB…"
+            let replaceISO: URL? = {
+                guard let iso else { return nil }
+                return iso.standardizedFileURL.path == installer.standardizedFileURL.path ? nil : iso
+            }()
+            try await Task.detached(priority: .userInitiated) {
+                let fm = FileManager.default
+                try? fm.removeItem(at: disk)
+                guard fm.createFile(atPath: disk.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+                let handle = try FileHandle(forWritingTo: disk)
+                defer { try? handle.close() }
+                try handle.truncate(atOffset: bytes)
+                if let source = replaceISO {
+                    let scoped = source.startAccessingSecurityScopedResource()
+                    defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+                    try? fm.removeItem(at: installer)
+                    try fm.copyItem(at: source, to: installer)
+                }
+            }.value
+            if let iso, replaceISO != nil {
+                updated.hasInstaller = true
+                updated.installerName = iso.lastPathComponent
+            }
+            // A fresh NVRAM too, so a boot entry from the failed attempt cannot win over the ISO.
+            try? FileManager.default.removeItem(at: efiVarsURL(for: vm))
+            prepareEFIVars(for: updated)
+            guard updated.hasInstaller, FileManager.default.fileExists(atPath: installer.path) else {
+                busyMessage = ""
+                lastError = "Chưa có ISO cho máy ảo. Hãy tải Alpine hoặc chọn file ISO."
+                return nil
+            }
+            try save(updated)
+            busyMessage = ""
+            return updated
+        } catch {
+            busyMessage = ""
+            lastError = "Không chuẩn bị được máy ảo: \(error.localizedDescription)"
+            return nil
+        }
+    }
+
     private func prepareEFIVars(for vm: VirtualMachineConfig) {
         let target = efiVarsURL(for: vm)
         guard !FileManager.default.fileExists(atPath: target.path),
@@ -325,41 +388,105 @@ public final class VirtualMachineService: ObservableObject {
 
     // MARK: - Alpine ISO download
 
-    /// Downloads the current Alpine "virt" ISO for aarch64 from the official CDN and checks its SHA-256 against
-    /// `latest-releases.yaml`. Returns the local file (in tmp) on success.
+    /// Verified Alpine ISOs are kept here (Files → 3012 → VMs → ISO) and reused instead of downloading again.
+    public var isoCacheDirectory: URL { rootDirectory.appendingPathComponent("ISO", isDirectory: true) }
+
+    /// The newest verified Alpine virt ISO already downloaded, if any.
+    public func cachedAlpineISO() -> URL? {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: isoCacheDirectory.path) else { return nil }
+        let isos = names.filter { $0.hasPrefix("alpine-virt-") && $0.hasSuffix("-aarch64.iso") }
+            .filter { fm.fileExists(atPath: isoCacheDirectory.appendingPathComponent($0 + ".sha256").path) }
+            .sorted { $0.compare($1, options: .numeric) == .orderedAscending }
+        return isos.last.map { isoCacheDirectory.appendingPathComponent($0) }
+    }
+
+    nonisolated private static func sha256(of url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk = handle.readData(ofLength: 4 * 1024 * 1024)
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Whether `file` in the cache is the verified copy of `sha` (sidecar written after a successful check, plus the
+    /// size it had then; a mismatch falls back to hashing the file again).
+    private func cachedCopyMatches(_ file: URL, sha: String) async -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: file.path) else { return false }
+        let sidecar = file.appendingPathExtension("sha256")
+        let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
+        if let saved = try? String(contentsOf: sidecar, encoding: .utf8) {
+            let parts = saved.split(separator: " ").map(String.init)
+            if parts.count == 2, parts[0] == sha.lowercased(), Int(parts[1]) == size { return true }
+        }
+        let digest = try? await Task.detached(priority: .userInitiated) { try Self.sha256(of: file) }.value
+        guard digest == sha.lowercased() else { return false }
+        try? "\(sha.lowercased()) \(size)".write(to: sidecar, atomically: true, encoding: .utf8)
+        return true
+    }
+
+    /// Returns the current Alpine "virt" ISO for aarch64: the verified copy already downloaded when it is still the
+    /// latest release, otherwise a fresh download from the official CDN checked against `latest-releases.yaml`.
+    /// Offline, the newest verified copy is used. The file stays in `isoCacheDirectory`.
     public func downloadAlpineISO(progress: @escaping (String) -> Void) async throws -> URL {
         let base = URL(string: "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/")!
+        let fm = FileManager.default
+        try? fm.createDirectory(at: isoCacheDirectory, withIntermediateDirectories: true)
         progress("Đang lấy danh sách bản phát hành Alpine…")
-        let (yamlData, _) = try await URLSession.shared.data(from: base.appendingPathComponent("latest-releases.yaml"))
-        let yaml = String(decoding: yamlData, as: UTF8.self)
-        guard let entry = Self.parseAlpineRelease(yaml, flavor: "alpine-virt") else {
-            throw NSError(domain: "VM", code: 10, userInfo: [NSLocalizedDescriptionKey: "Không đọc được latest-releases.yaml của Alpine."])
+        let entry: (file: String, sha256: String)
+        do {
+            var request = URLRequest(url: base.appendingPathComponent("latest-releases.yaml"))
+            request.timeoutInterval = 20
+            let (yamlData, _) = try await URLSession.shared.data(for: request)
+            guard let parsed = Self.parseAlpineRelease(String(decoding: yamlData, as: UTF8.self), flavor: "alpine-virt") else {
+                throw NSError(domain: "VM", code: 10, userInfo: [NSLocalizedDescriptionKey: "Không đọc được latest-releases.yaml của Alpine."])
+            }
+            entry = parsed
+        } catch {
+            if let cached = cachedAlpineISO() {
+                progress("Không kết nối được máy chủ Alpine — dùng bản đã tải \(cached.lastPathComponent).")
+                return cached
+            }
+            throw error
+        }
+        let target = isoCacheDirectory.appendingPathComponent(entry.file)
+        if fm.fileExists(atPath: target.path) {
+            progress("Đã có \(entry.file), đang kiểm tra…")
+            if await cachedCopyMatches(target, sha: entry.sha256) {
+                progress("Dùng lại \(entry.file) đã tải trước đó (SHA-256 khớp).")
+                return target
+            }
+            try? fm.removeItem(at: target)
+            try? fm.removeItem(at: target.appendingPathExtension("sha256"))
         }
         progress("Đang tải \(entry.file)…")
-        let target = FileManager.default.temporaryDirectory.appendingPathComponent(entry.file)
-        try? FileManager.default.removeItem(at: target)
         let delegate = DownloadProgress { fraction in
             progress(String(format: "Đang tải %@… %.0f%%", entry.file, fraction * 100))
         }
         let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         let downloaded = try await delegate.download(base.appendingPathComponent(entry.file), session: session)
-        try FileManager.default.moveItem(at: downloaded, to: target)
+        let partial = isoCacheDirectory.appendingPathComponent(entry.file + ".part")
+        try? fm.removeItem(at: partial)
+        try fm.moveItem(at: downloaded, to: partial)
         progress("Đang kiểm tra SHA-256…")
-        let digest = try await Task.detached(priority: .userInitiated) { () -> String in
-            let handle = try FileHandle(forReadingFrom: target)
-            defer { try? handle.close() }
-            var hasher = SHA256()
-            while true {
-                let chunk = handle.readData(ofLength: 4 * 1024 * 1024)
-                if chunk.isEmpty { break }
-                hasher.update(data: chunk)
-            }
-            return hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        }.value
+        let digest = try await Task.detached(priority: .userInitiated) { try Self.sha256(of: partial) }.value
         guard digest == entry.sha256.lowercased() else {
-            try? FileManager.default.removeItem(at: target)
+            try? fm.removeItem(at: partial)
             throw NSError(domain: "VM", code: 11, userInfo: [NSLocalizedDescriptionKey: "ISO tải về sai SHA-256, đã xoá."])
+        }
+        try fm.moveItem(at: partial, to: target)
+        let size = (try? target.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
+        try? "\(digest) \(size)".write(to: target.appendingPathExtension("sha256"), atomically: true, encoding: .utf8)
+        // Keep only the newest release.
+        for name in (try? fm.contentsOfDirectory(atPath: isoCacheDirectory.path)) ?? []
+        where name.hasPrefix("alpine-virt-") && !name.hasPrefix(entry.file) {
+            try? fm.removeItem(at: isoCacheDirectory.appendingPathComponent(name))
         }
         return target
     }
@@ -416,7 +543,9 @@ public final class VirtualMachineService: ObservableObject {
         let disk = Self.escape(diskURL(for: vm).path)
         var args: [String] = ["qemu-system-\(vm.architecture.rawValue)", "-name", "3012"]
         if let data = QEMUEngine.dataDirectory { args += ["-L", data.path] }
-        var accel = "tcg,thread=multi,tb-size=\(Self.translationCacheMB)"
+        // TXM: StikDebug prepares the whole RX alias of the code buffer page by page; keep it moderate.
+        let tbSize = JITStatusService.shared.usesScript && jitFromDebugger ? min(128, Self.translationCacheMB) : Self.translationCacheMB
+        var accel = "tcg,thread=multi,tb-size=\(tbSize)"
         // Debugger-granted JIT has no MAP_JIT RWX pages: QEMU maps the code buffer twice (RW + RX), as UTM does.
         if jitFromDebugger { accel += ",split-wx=on" }
         switch vm.architecture {
@@ -467,33 +596,70 @@ public final class VirtualMachineService: ObservableObject {
 
     // MARK: - Run
 
-    /// Starts `vm` in this process. Throws when the engine is missing, JIT is off or another VM runs.
-    public func start(_ vm: VirtualMachineConfig, bootInstaller: Bool) throws {
+    /// Starts `vm` in this process. Throws when the engine is missing, JIT cannot be made ready, a file is missing or
+    /// another VM runs. Safe against double taps: a second call while one is starting throws instead of racing.
+    public func start(_ vm: VirtualMachineConfig, bootInstaller: Bool) async throws {
+        func failure(_ code: Int, _ message: String) -> NSError {
+            NSError(domain: "VM", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+        }
         guard !runState.isActive else {
             if runningID == vm.id { return }
-            throw NSError(domain: "VM", code: 1, userInfo: [NSLocalizedDescriptionKey: "Một máy ảo khác đang chạy."])
+            throw failure(1, "Một máy ảo khác đang chạy.")
         }
+        guard !startInFlight else { throw failure(1, "Máy ảo đang được khởi động.") }
         guard engineSupports(vm.architecture) else {
-            throw NSError(domain: "VM", code: 2, userInfo: [NSLocalizedDescriptionKey:
-                "Bản build này không kèm engine QEMU cho \(vm.architecture.title)."])
+            throw failure(2, "Bản build này không kèm engine QEMU cho \(vm.architecture.title).")
         }
+        if QEMUEngine.shared.requiresRelaunch {
+            throw failure(4, "QEMU đã dừng đột ngột trong phiên này. Hãy đóng hẳn 3012 (vuốt khỏi đa nhiệm) rồi mở lại.")
+        }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: diskURL(for: vm).path) else {
+            throw failure(5, "Thiếu ổ đĩa disk.img của “\(vm.name)”.")
+        }
+        if bootInstaller, vm.hasInstaller, !fm.fileExists(atPath: installerURL(for: vm).path) {
+            throw failure(6, "Thiếu file ISO của “\(vm.name)”. Hãy chọn lại ISO.")
+        }
+        startInFlight = true
+        defer { startInFlight = false }
+        lastError = ""
+        busyMessage = "Đang chuẩn bị JIT…"
         let jit = JITStatusService.shared
-        jit.refresh()
-        guard jit.isEnabled else {
-            jit.requestForVirtualMachine()
-            throw NSError(domain: "VM", code: 3, userInfo: [NSLocalizedDescriptionKey:
-                "Máy ảo cần JIT (StikDebug, SideStore, AltStore hoặc TrollStore). Bật JIT cho 3012 rồi thử lại."])
+        if let problem = await jit.prepareForQEMU(status: { [weak self] note in self?.busyMessage = note }) {
+            busyMessage = ""
+            throw failure(3, problem)
         }
+        if Task.isCancelled {
+            busyMessage = ""
+            throw CancellationError()
+        }
+        guard !runState.isActive else {
+            busyMessage = ""
+            if runningID == vm.id { return }
+            throw failure(1, "Một máy ảo khác đang chạy.")
+        }
+        busyMessage = "Đang nạp engine QEMU…"
+        let arch = vm.architecture.rawValue
+        let shares: Bool
+        do {
+            shares = try await Task.detached(priority: .userInitiated) { () -> Bool in
+                try QEMUEngine.shared.preload(arch: arch)
+                return QEMUEngine.shared.supportsVirtFS(arch: arch)
+            }.value
+        } catch {
+            busyMessage = ""
+            throw error
+        }
+        busyMessage = ""
         for kind in ["s", "q"] { unlink(socketPath(kind: kind)) }
         consoleBuffer.removeAll()
         consoleTail = ""
-        lastError = ""
-        let args = qemuArguments(vm, bootInstaller: bootInstaller, jitFromDebugger: jit.state == .debugged,
-                                 shares: QEMUEngine.shared.supportsVirtFS(arch: vm.architecture.rawValue))
+        jit.refresh()
+        let args = qemuArguments(vm, bootInstaller: bootInstaller, jitFromDebugger: jit.state == .debugged, shares: shares)
         runState = .starting
         runningID = vm.id
         do {
-            try QEMUEngine.shared.start(arch: vm.architecture.rawValue, arguments: args) { [weak self] report in
+            try QEMUEngine.shared.start(arch: arch, arguments: args) { [weak self] report in
                 self?.engineDidExit(report)
             }
         } catch {

@@ -230,15 +230,20 @@ private struct VirtualMachineDetail: View {
                     }
                 } else {
                     Button {
-                        do {
-                            try service.start(vm, bootInstaller: !vm.installed)
-                        } catch {
-                            service.lastError = error.localizedDescription
+                        Task {
+                            do {
+                                try await service.start(vm, bootInstaller: !vm.installed)
+                            } catch {
+                                service.lastError = error.localizedDescription
+                            }
                         }
                     } label: {
                         Label(preferences.tr("Khởi động", "Start"), systemImage: "play.fill")
                     }
-                    .disabled(!service.engineSupports(vm.architecture) || service.runState.isActive)
+                    .disabled(!service.engineSupports(vm.architecture) || service.runState.isActive || service.startInFlight)
+                    if !service.busyMessage.isEmpty {
+                        Text(service.busyMessage).font(.system(size: 12)).foregroundColor(.secondary)
+                    }
                 }
                 if !service.lastError.isEmpty {
                     Text(service.lastError).font(.system(size: 12)).foregroundColor(.orange)

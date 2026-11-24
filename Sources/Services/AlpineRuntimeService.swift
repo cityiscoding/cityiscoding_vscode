@@ -232,10 +232,14 @@ public final class AlpineRuntimeService: ObservableObject {
         }
         if state == .ready, vms.isPrimaryRunning, VMGuestSSH.shared.isConnected { return true }
         state = .booting
+        // The setup screen (or another caller) may be starting it right now: wait for that instead of racing it.
+        while vms.startInFlight {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
         if !vms.runState.isActive {
             progress?("Đang khởi động máy ảo \(vm.name)…")
             do {
-                try vms.start(vm, bootInstaller: false)
+                try await vms.start(vm, bootInstaller: false)
             } catch {
                 state = .failed(error.localizedDescription)
                 progress?(error.localizedDescription)

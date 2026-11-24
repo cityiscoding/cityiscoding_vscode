@@ -73,9 +73,39 @@ public final class JITStatusService: ObservableObject {
 
     private var bundleID: String { Bundle.main.bundleIdentifier ?? "com.dev.app3012" }
 
-    /// Official StikDebug request (StikJIT INTEGRATION.md): stikdebug://enable-jit?bundle-id=<id>&pid=<pid>.
-    /// On TXM/SPTM devices (iOS 26+, A15+) StikDebug additionally needs a script matching the app's JIT allocator;
-    /// 3012 does not ship a custom JIT allocator, so only the debugger attach is requested.
+    /// iOS 26+ on chips with TXM/SPTM (A15 / M2 and newer) only gives JIT when every executable region is prepared
+    /// through the debug connection, which needs a script in StikDebug. Sending the script where TXM is absent is
+    /// harmless (the region is prepared anyway, then the script detaches), so "unknown" counts as present, as the
+    /// StikJIT guide asks. `forceScript` covers older iOS builds that already enforce it.
+    public static var txmLikely: Bool {
+        guard ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26 else { return false }
+        var size = 0
+        sysctlbyname("hw.machine", nil, &size, nil, 0)
+        var machine = [CChar](repeating: 0, count: max(1, size))
+        sysctlbyname("hw.machine", &machine, &size, nil, 0)
+        let model = String(cString: machine)
+        for prefix in ["iPhone", "iPad"] where model.hasPrefix(prefix) {
+            let major = Int(model.dropFirst(prefix.count).prefix { $0.isNumber }) ?? 99
+            // iPhone14,x = A15; iPad13,x = M1 / A14 (no TXM), iPad14,x+ = A15 mini / M2 and newer.
+            return major >= 14
+        }
+        return true
+    }
+
+    @Published public var forceScript: Bool = UserDefaults.standard.bool(forKey: "3012.jit.forceScript") {
+        didSet { UserDefaults.standard.set(forceScript, forKey: "3012.jit.forceScript") }
+    }
+
+    /// 3012 sends its own JIT script with the StikDebug request.
+    public var usesScript: Bool { forceScript || Self.txmLikely }
+
+    /// The debugger currently attached was asked for by 3012 with its script (this process).
+    private var scriptRequestedAt: Date?
+    private var lastRequestAt: Date?
+    private var scriptAttachSeen = false
+
+    /// Official StikDebug request (StikJIT INTEGRATION.md): stikdebug://enable-jit?bundle-id=<id>&pid=<pid>, plus
+    /// `script-data` (base64 of `StikDebugJITScript`) where TXM/SPTM needs the region-preparation protocol.
     private var stikDebugURL: URL? {
         var c = URLComponents()
         c.scheme = "stikdebug"
@@ -84,12 +114,86 @@ public final class JITStatusService: ObservableObject {
             URLQueryItem(name: "bundle-id", value: bundleID),
             URLQueryItem(name: "pid", value: String(getpid()))
         ]
+        if usesScript {
+            c.queryItems?.append(URLQueryItem(name: "script-data", value: StikDebugJITScript.base64))
+        }
         return c.url
+    }
+
+    public var stikDebugInstalled: Bool {
+        guard let url = URL(string: "stikdebug://") else { return false }
+        return UIApplication.shared.canOpenURL(url)
+    }
+
+    /// Makes JIT usable for one QEMU start. Returns nil when QEMU may start, or what is wrong.
+    ///
+    /// - TXM (script mode): QEMU executes `brk #0x69` only while a debugger is attached, and the script detaches after
+    ///   that one region, so every start needs a fresh attach by StikDebug running 3012's script.
+    /// - Otherwise: JIT must be on (CS_DEBUGGED or the entitlement) and no debugger may still be attached: QEMU's
+    ///   `brk` would stop the whole app under a debugger that has no script (Xcode, a plain attach).
+    public func prepareForQEMU(status: @escaping (String) -> Void) async -> String? {
+        refresh()
+        if state == .entitled { return nil }
+        if usesScript {
+            if debuggerAttached {
+                // Attached after 3012's own request (its script stays until QEMU's code buffer is prepared).
+                if scriptRequestedAt != nil || scriptAttachSeen {
+                    scriptAttachSeen = true
+                    scriptRequestedAt = nil
+                    return nil
+                }
+                return "Một debugger đang gắn vào 3012 nhưng không phải do 3012 yêu cầu (script của nó không chuẩn bị được vùng JIT cho QEMU, app sẽ treo). Hãy đóng hẳn 3012, mở lại rồi bấm Cài đặt / Khởi động để 3012 tự mở StikDebug kèm script."
+            }
+            scriptAttachSeen = false
+            let pending = scriptRequestedAt.map { Date().timeIntervalSince($0) < 60 } ?? false
+            if !pending {
+                status("Đang mở StikDebug để bật JIT (kèm script iOS 26 của 3012)…")
+                guard requestEnable() else {
+                    return "Không thấy StikDebug. Trên iOS 26 cần StikDebug (mã nguồn mở) để bật JIT cho máy ảo."
+                }
+            }
+            status("Chờ StikDebug gắn vào 3012… (quay lại 3012 sau khi StikDebug báo xong)")
+            if await waitUntil(seconds: 180, { self.debuggerAttached }) {
+                scriptAttachSeen = true
+                scriptRequestedAt = nil
+                return nil
+            }
+            scriptRequestedAt = nil
+            return "StikDebug chưa gắn vào 3012 sau 3 phút. Kiểm tra StikDebug (file pairing, VPN/LocalDevVPN) rồi thử lại."
+        }
+        if !isEnabled {
+            status("Đang mở StikDebug để bật JIT…")
+            guard requestEnable() else {
+                return "JIT đang tắt và không thấy StikDebug. Bật JIT cho 3012 bằng StikDebug / SideStore / AltStore hoặc cài bằng TrollStore."
+            }
+            guard await waitUntil(seconds: 180, { self.refresh(); return self.isEnabled }) else {
+                return "JIT vẫn chưa bật sau 3 phút."
+            }
+        }
+        if debuggerAttached {
+            status("Chờ debugger tách khỏi 3012…")
+            guard await waitUntil(seconds: 20, { !self.debuggerAttached }) else {
+                return "Một debugger vẫn đang gắn vào 3012. QEMU sẽ dừng cả app ở lệnh chuẩn bị JIT; hãy tách debugger (hoặc bật “Luôn gửi script JIT”) rồi thử lại."
+            }
+        }
+        return nil
+    }
+
+    private func waitUntil(seconds: Double, _ condition: @escaping () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if Task.isCancelled { return false }
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        return condition()
     }
 
     /// Opens the first installed enabler (at most 2 automatic attempts per launch, so it never loops).
     public func autoRequestIfNeeded() {
         // Only the QEMU terminal VM benefits from JIT; without it, never bring a debugger in for nothing.
+        // Returning from StikDebug before it finished attaching must not open it a second time.
+        if let last = lastRequestAt, Date().timeIntervalSince(last) < 60 { return }
         guard autoEnable, !isEnabled, attempts < 2,
               AlpineRuntimeService.shared.usesVM, VirtualMachineService.shared.primary != nil else { return }
         requestEnable()
@@ -98,13 +202,15 @@ public final class JITStatusService: ObservableObject {
     /// Asked by the VM screens right before a start; not limited by the automatic-attempt counter.
     public func requestForVirtualMachine() {
         refresh()
-        guard !isEnabled else { return }
+        // TXM: each QEMU start needs StikDebug attached with the script, even when CS_DEBUGGED is already set.
+        if usesScript ? debuggerAttached : isEnabled { return }
         if !requestEnable() {
             detail = "Không thấy StikDebug. Hãy bật JIT cho 3012 bằng StikDebug / SideStore / AltStore hoặc cài bằng TrollStore."
         }
     }
 
-    /// A debugger (StikDebug on iOS 26 / TXM stays attached to serve JIT requests) is attached right now.
+    /// A debugger is attached right now (P_TRACED). With 3012's script, StikDebug stays attached only until QEMU's
+    /// code buffer is prepared.
     public var debuggerAttached: Bool {
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.stride
@@ -121,6 +227,8 @@ public final class JITStatusService: ObservableObject {
         }
         attempts += 1
         enabler = "StikDebug"
+        if usesScript { scriptRequestedAt = Date() }
+        lastRequestAt = Date()
         UIApplication.shared.open(url)
         // StikDebug attaches while 3012 is in the background; re-check shortly after returning.
         for delay in [2.0, 5.0, 10.0] {
@@ -141,14 +249,16 @@ public final class JITStatusService: ObservableObject {
         }
         if debugged {
             state = .debugged
-            detail = "JIT đang bật (có debugger/JIT enabler gắn vào)."
+            detail = usesScript
+                ? "JIT đang bật. iOS 26 (TXM): mỗi lần khởi động máy ảo, 3012 mở StikDebug kèm script để chuẩn bị vùng JIT."
+                : "JIT đang bật (có debugger/JIT enabler gắn vào)."
         } else if Self.probeMapJIT() {
             state = .entitled
             detail = "JIT khả dụng nhờ entitlement (TrollStore)."
         } else {
             state = .unavailable
-            if ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26 {
-                detail = "JIT chưa bật. iOS 26+ (TXM) cần StikDebug kèm giao thức JIT trong app — 3012 chưa hỗ trợ phần này, JIT có thể không bật dù StikDebug đã gắn vào."
+            if usesScript {
+                detail = "JIT chưa bật. Trên iOS 26 (TXM), 3012 tự mở StikDebug kèm script JIT của mình mỗi lần khởi động máy ảo."
             } else {
                 detail = "JIT chưa bật. Cần StikDebug (hoặc SideStore/AltStore/TrollStore) để cấp JIT — app sẽ tự yêu cầu khi có."
             }

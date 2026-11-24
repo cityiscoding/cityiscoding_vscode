@@ -111,6 +111,23 @@ final class QEMUEngine {
         return names.contains { name in dlsym(h, name) != nil }
     }
 
+    /// Loads the framework and its ~25 dependencies (dyld, signature checks, constructors) ahead of `start`, from a
+    /// background thread, so the UI never stalls on it.
+    func preload(arch: String) throws {
+        guard let binary = Self.frameworkBinary(arch: arch) else { throw EngineError.missing(arch) }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !requiresRelaunch else {
+            throw EngineError.load("QEMU vừa dừng đột ngột trong phiên này; hãy đóng hẳn 3012 rồi mở lại để chạy máy ảo.")
+        }
+        if handle == nil {
+            guard let h = dlopen(binary, RTLD_LOCAL | RTLD_NOW) else {
+                throw EngineError.load(dlerror().map { String(cString: $0) } ?? "dlopen")
+            }
+            handle = h
+        }
+    }
+
     /// Starts QEMU with `arguments` (argv[0] included). `completion` runs on the main thread when QEMU ends.
     func start(arch: String, arguments: [String], environment: [String] = [],
                completion: @escaping (ExitReport) -> Void) throws {

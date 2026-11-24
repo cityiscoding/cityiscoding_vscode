@@ -33,20 +33,31 @@ public final class VMGuestSetup: ObservableObject {
     @Published public private(set) var step = ""
 
     private var listener: UUID?
+    /// The last ~64 KB of console text, and how many UTF-8 bytes were dropped before it. Marks are absolute byte
+    /// positions, so they stay valid after trimming (a long setup-alpine log used to make every later wait blind).
     private var transcript = ""
+    private var dropped = 0
     private var task: Task<Void, Never>?
 
     private init() {}
+
+    private var position: Int { dropped + transcript.utf8.count }
 
     // MARK: - Console "expect"
 
     private func startListening() {
         transcript = ""
+        dropped = 0
         if let listener { VirtualMachineService.shared.removeConsoleListener(listener) }
         listener = VirtualMachineService.shared.addConsoleListener { [weak self] bytes in
             guard let self else { return }
             let text = ClaudeCodeSSHService.stripANSI(String(decoding: bytes, as: UTF8.self))
-            self.transcript = String((self.transcript + text).suffix(64 * 1024))
+            self.transcript += text
+            if self.transcript.utf8.count > 64 * 1024 {
+                let kept = String(self.transcript.suffix(48 * 1024))
+                self.dropped += self.transcript.utf8.count - kept.utf8.count
+                self.transcript = kept
+            }
         }
     }
 
@@ -55,14 +66,21 @@ public final class VMGuestSetup: ObservableObject {
         listener = nil
     }
 
-    /// Waits until one of `needles` appears in the console output after the current position.
+    private func text(since mark: Int) -> String {
+        let utf8 = transcript.utf8
+        let local = max(0, mark - dropped)
+        guard local < utf8.count else { return "" }
+        return String(decoding: Array(utf8.dropFirst(local)), as: UTF8.self)
+    }
+
+    /// Waits until one of `needles` appears in the console output after `mark` (default: now).
     private func waitFor(_ needles: [String], timeout: TimeInterval, from mark: Int? = nil) async -> String? {
-        let start = mark ?? transcript.count
+        let start = mark ?? position
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if Task.isCancelled { return nil }
             if !VirtualMachineService.shared.runState.isActive { return nil }
-            let fresh = transcript.count > start ? String(transcript.suffix(transcript.count - start)) : ""
+            let fresh = text(since: start)
             if let hit = needles.first(where: { fresh.contains($0) }) { return hit }
             try? await Task.sleep(nanoseconds: 300_000_000)
         }
@@ -74,7 +92,7 @@ public final class VMGuestSetup: ObservableObject {
     }
 
     /// Sends a file through the serial console as base64 (short lines, so the tty line limit is never reached).
-    private func upload(_ content: String, to path: String) async {
+    private func upload(_ content: String, to path: String) async -> Bool {
         let encoded = Data(content.utf8).base64EncodedString(options: [.lineLength76Characters, .endLineWithLineFeed])
         type("cat > /tmp/3012.b64 <<'3012EOF'\n")
         for chunk in encoded.split(separator: "\n") {
@@ -82,7 +100,7 @@ public final class VMGuestSetup: ObservableObject {
             try? await Task.sleep(nanoseconds: 8_000_000)
         }
         type("3012EOF\nbase64 -d /tmp/3012.b64 > \(path) && echo 3012-UP\"\"LOADED\n")
-        _ = await waitFor(["3012-UPLOADED"], timeout: 60)
+        return await waitFor(["3012-UPLOADED"], timeout: 90) != nil
     }
 
     // MARK: - Install
@@ -119,18 +137,19 @@ public final class VMGuestSetup: ObservableObject {
         phase = .booting
         step = "Đang boot ISO (lần đầu có thể mất vài phút)…"
         do {
-            try vms.start(vm, bootInstaller: true)
+            try await vms.start(vm, bootInstaller: true)
         } catch {
-            fail(error.localizedDescription)
+            if !Task.isCancelled { fail(error.localizedDescription) }
             return
         }
+        if Task.isCancelled { return }
         guard await waitFor(["login:"], timeout: 25 * 60) != nil else {
             fail(vms.runState.isActive ? "Không thấy dấu nhắc đăng nhập trên console sau 25 phút." : "Máy ảo đã dừng khi đang boot ISO.")
             return
         }
         phase = .loggingIn
         step = "Đăng nhập root trên console…"
-        let mark = transcript.count
+        let mark = position
         type("root\n")
         guard await waitFor(["# "], timeout: 120, from: mark) != nil else {
             fail("Không đăng nhập được root trên ISO.")
@@ -141,8 +160,11 @@ public final class VMGuestSetup: ObservableObject {
 
         phase = .installing
         step = "Đang cài Alpine vào ổ đĩa (setup-alpine, tải gói từ mạng)…"
-        await upload(Self.installScript(publicKey: VMGuestSSH.shared.publicKeyLine), to: "/tmp/3012-install.sh")
-        let runMark = transcript.count
+        guard await upload(Self.installScript(publicKey: VMGuestSSH.shared.publicKeyLine), to: "/tmp/3012-install.sh") else {
+            fail(vms.runState.isActive ? "Không chép được script cài đặt qua console (xem console)." : "Máy ảo đã dừng khi đang cài.")
+            return
+        }
+        let runMark = position
         type("sh /tmp/3012-install.sh; echo 3012-DO\"\"NE-$?\n")
         guard let done = await waitFor(["3012-DONE-0", "3012-DONE-"], timeout: 60 * 60, from: runMark) else {
             fail("Cài đặt chưa xong sau 60 phút (xem console).")
@@ -178,7 +200,7 @@ public final class VMGuestSetup: ObservableObject {
         step = "Đang khởi động từ ổ đĩa và chờ SSH…"
         if !vms.runState.isActive {
             do {
-                try vms.start(vm, bootInstaller: false)
+                try await vms.start(vm, bootInstaller: false)
             } catch {
                 if QEMUEngine.shared.requiresRelaunch {
                     phase = .needsRelaunch

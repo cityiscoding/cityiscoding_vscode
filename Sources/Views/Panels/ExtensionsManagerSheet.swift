@@ -9,6 +9,7 @@ public struct ExtensionsManagerSheet: View {
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject private var alpine = AlpineRuntimeService.shared
     @ObservedObject private var node = AlpineNodeCompat.shared
+    @ObservedObject private var market = ExtensionMarketplaceService.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var showImporter = false
@@ -32,6 +33,39 @@ public struct ExtensionsManagerSheet: View {
         CompatibleNavigationContainer {
             List {
                 Section {
+                    NavigationLink(destination: ExtensionMarketplaceView(manager: manager, store: store, preferences: preferences)) {
+                        Label(preferences.tr("Tìm và cài extension (Open VSX)", "Find and install extensions (Open VSX)"), systemImage: "magnifyingglass")
+                            .font(.system(size: 14, weight: .semibold))
+                    }
+                    Button {
+                        Task { await market.checkUpdates(manager.installed) }
+                    } label: {
+                        HStack {
+                            Label(market.updates.isEmpty
+                                  ? preferences.tr("Kiểm tra cập nhật", "Check for updates")
+                                  : preferences.tr("Có \(market.updates.count) bản cập nhật", "\(market.updates.count) updates available"),
+                                  systemImage: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 13, weight: .semibold))
+                            if market.checkingUpdates { ProgressView() }
+                        }
+                    }
+                    .disabled(market.checkingUpdates || manager.installed.isEmpty)
+                    if !market.updates.isEmpty {
+                        Button {
+                            Task {
+                                for ext in manager.installed where market.updates[ext.id] != nil {
+                                    await market.install(namespace: ext.publisher, name: ext.name, manager: manager, store: store, preferences: preferences)
+                                }
+                            }
+                        } label: {
+                            Label(preferences.tr("Cập nhật tất cả", "Update all"), systemImage: "arrow.down.circle.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .disabled(market.installingID != nil || manager.isBusy)
+                    }
+                    if !market.message.isEmpty {
+                        Text(market.message).font(.system(size: 12)).foregroundColor(Color(hex: palette.gutterForeground))
+                    }
                     Button {
                         showImporter = true
                     } label: {
@@ -86,17 +120,22 @@ public struct ExtensionsManagerSheet: View {
                     } label: {
                         Label(node.isReady
                               ? preferences.tr("Kiểm tra lại Node.js", "Re-check Node.js")
-                              : preferences.tr("Cài / sửa Node.js cho iSH", "Install / repair Node.js for iSH"),
+                              : (alpine.usesVM
+                                 ? preferences.tr("Cài Node.js trong máy ảo", "Install Node.js in the VM")
+                                 : preferences.tr("Cài / sửa Node.js cho iSH", "Install / repair Node.js for iSH")),
                               systemImage: "wrench.and.screwdriver")
                     }
                     .disabled(node.isWorking || !alpine.isAvailable)
                 } header: {
-                    Text(preferences.tr("Node.js trong Alpine", "Node.js in Alpine"))
+                    Text(alpine.usesVM ? preferences.tr("Node.js trong máy ảo", "Node.js in the VM") : preferences.tr("Node.js trong Alpine", "Node.js in Alpine"))
                 } footer: {
-                    Text(preferences.tr(
-                        "Node 20.15 của Alpine 3.19 bị lỗi “Illegal instruction” (mã 132) trên trình giả lập iSH nên extension không chạy được. 3012 tự cài bản Node 20.8.1 + ICU 73 từ kho Alpine 3.18 (cần Wi-Fi, ~40 MB) rồi chạy extension host bằng bản đó.",
-                        "Node 20.15 from Alpine 3.19 crashes with “Illegal instruction” (code 132) on the iSH emulator, so extensions could not start. 3012 installs Node 20.8.1 + ICU 73 from the Alpine 3.18 repositories (needs Wi-Fi, ~40 MB) and runs the extension host with it."
-                    ))
+                    Text(alpine.usesVM
+                         ? preferences.tr(
+                            "Extension host chạy bằng Node.js chuẩn của Alpine (apk add nodejs npm) trong máy ảo terminal, trên CPU arm64 thật được giả lập đầy đủ, nên extension cần Node mới (và gói native linux-arm64 / alpine-arm64) chạy như trên PC.",
+                            "The extension host runs on Alpine's own Node.js (apk add nodejs npm) inside the terminal VM, a fully emulated arm64 CPU, so extensions that need a recent Node (and native linux-arm64 / alpine-arm64 packages) run as on a PC.")
+                         : preferences.tr(
+                            "Node 20.15 của Alpine 3.19 bị lỗi “Illegal instruction” (mã 132) trên trình giả lập iSH nên extension không chạy được. 3012 tự cài bản Node 20.8.1 + ICU 73 từ kho Alpine 3.18 (cần Wi-Fi, ~40 MB) rồi chạy extension host bằng bản đó.",
+                            "Node 20.15 from Alpine 3.19 crashes with “Illegal instruction” (code 132) on the iSH emulator, so extensions could not start. 3012 installs Node 20.8.1 + ICU 73 from the Alpine 3.18 repositories (needs Wi-Fi, ~40 MB) and runs the extension host with it."))
                 }
 
                 if !manager.modelProviders.isEmpty || manager.installed.contains(where: { !($0.modelVendors ?? []).isEmpty }) {
@@ -105,7 +144,7 @@ public struct ExtensionsManagerSheet: View {
 
                 Section(preferences.tr("Đã cài (\(manager.installed.count))", "Installed (\(manager.installed.count))")) {
                     if manager.installed.isEmpty {
-                        Text(preferences.tr("Chưa có extension nào. Nhập tệp .vsix hoặc cài từ Open VSX ở thanh bên.", "Nothing installed yet. Import a .vsix or install from Open VSX in the sidebar."))
+                        Text(preferences.tr("Chưa có extension nào. Bấm “Tìm và cài extension” hoặc nhập tệp .vsix.", "Nothing installed yet. Use “Find and install extensions” or import a .vsix."))
                             .font(.system(size: 12))
                             .foregroundColor(.secondary)
                     }
@@ -177,6 +216,16 @@ public struct ExtensionsManagerSheet: View {
                     Text("\(ext.publisher) · v\(ext.version)")
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
+                    if let newer = market.updates[ext.id] {
+                        Button {
+                            Task { await market.install(namespace: ext.publisher, name: ext.name, manager: manager, store: store, preferences: preferences) }
+                        } label: {
+                            Label(preferences.tr("Cập nhật lên v\(newer)", "Update to v\(newer)"), systemImage: "arrow.down.circle.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(market.installingID != nil || manager.isBusy)
+                    }
                 }
                 Spacer()
                 Toggle("", isOn: Binding(
