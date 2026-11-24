@@ -267,6 +267,13 @@ export COLUMNS=1000 LINES=50 TERM=xterm-256color
 cd "$HOME" || exit 1
 : > "$D/login.done"
 : > "$D/login.out"
+echo "3012: chuẩn bị claude auth login…" >> "$D/login.out"
+if ! command -v script >/dev/null 2>&1 && [ -f /etc/alpine-release ]; then
+  echo "3012: cài 'script' (util-linux-misc)…" >> "$D/login.out"
+  apk --wait 120 add --no-cache util-linux-misc >> "$D/login.out" 2>&1
+fi
+command -v claude >/dev/null 2>&1 || { echo "3012: không tìm thấy lệnh claude" >> "$D/login.out"; echo "exit:127" > "$D/login.done"; exit 0; }
+echo "3012: đang khởi động Claude Code (máy ảo giả lập CPU, lần đầu có thể mất 30–90 giây)…" >> "$D/login.out"
 [ -p "$D/login.fifo" ] || mkfifo "$D/login.fifo" || exit 1
 sleep 900 > "$D/login.fifo" &
 HOLD=$!
@@ -551,17 +558,31 @@ exit 0
                 !text[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             } ?? false
 
+            // A dropped SSH channel (no marker) is not the end of the login: it keeps running detached.
+            guard text.contains(doneMarker) else {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                continue
+            }
             if let url = Self.findLoginURL(in: text), loginURL != url {
                 loginURL = url
             }
+            let visible = (text.components(separatedBy: doneMarker).first ?? text)
             if loginURL != nil, loginPhase == .starting {
                 loginPhase = .waitingForCode
-            } else if loginPhase == .starting, iterations >= 15 {
-                // No sign-in link after ~20 s: let the user see what the CLI printed instead of waiting forever.
-                let visible = text.components(separatedBy: "__CC_LOGIN_DONE__:").first ?? text
-                let tail = visible.trimmingCharacters(in: .whitespacesAndNewlines).suffix(300)
-                loginMessage = "Chưa thấy liên kết đăng nhập từ Claude Code. Máy chủ báo: " + (tail.isEmpty ? "(không có nội dung)" : String(tail))
-                loginPhase = .waitingForCode
+                loginMessage = ""
+            } else if loginPhase == .starting {
+                // Live progress instead of a silent spinner: the last line the CLI (or 3012's script) printed.
+                let lastLine = visible.components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .last { !$0.isEmpty } ?? ""
+                let seconds = Int(Double(iterations) * 1.5)
+                loginMessage = (lastLine.isEmpty ? "Đang chờ Claude Code…" : String(lastLine.prefix(200))) + " (\(seconds) s)"
+                if iterations >= 80 {
+                    // ~2 minutes without a sign-in link: show what the CLI printed and stop pretending to wait.
+                    let tail = visible.trimmingCharacters(in: .whitespacesAndNewlines).suffix(400)
+                    loginPhase = .failed("Claude Code chưa đưa ra liên kết đăng nhập sau 2 phút. Máy ảo báo: " + (tail.isEmpty ? "(không có nội dung)" : String(tail)) + "\nThử: mở terminal, gõ claude rồi /login.")
+                    return
+                }
             }
             if text.contains("Login successful") {
                 loginPhase = .verifying

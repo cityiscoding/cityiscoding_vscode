@@ -70,7 +70,10 @@ public final class CopilotCLIService: ObservableObject {
         models = UserDefaults.standard.stringArray(forKey: Self.modelsKey) ?? []
     }
 
-    nonisolated static let prelude = "export PATH=\"$HOME/.local/bin:/usr/local/bin:$PATH\"; D=\"$HOME/.3012-copilot\"; mkdir -p \"$D\"; chmod 700 \"$D\"\n"
+    /// The standalone binary is installed and upgraded by the app (button "Cài / cập nhật"); the CLI's own
+    /// auto-update is off because on Alpine it drops packages into ~/.cache/copilot/pkg that fail to load
+    /// (github/copilot-cli#3696, and the Node-API errors seen with the npm package on Alpine).
+    nonisolated static let prelude = "export PATH=\"/usr/local/bin:$HOME/.local/bin:$PATH\"; export COPILOT_AUTO_UPDATE=false; D=\"$HOME/.3012-copilot\"; mkdir -p \"$D\"; chmod 700 \"$D\"\n"
 
     /// The account token when the CLI accepts its kind: fine-grained PAT, OAuth app token or GitHub App user token.
     public var accountTokenKind: String? {
@@ -117,19 +120,35 @@ public final class CopilotCLIService: ObservableObject {
         guard await vmReady() else { return }
         status = .checking
         let result = await VMGuestSSH.shared.run(Self.prelude + """
+        T=""; command -v timeout >/dev/null 2>&1 && T="timeout 40"
         if command -v copilot >/dev/null 2>&1; then
-          printf 'version:%s\\n' "$(copilot --version 2>/dev/null | head -n 1)"
-          copilot --help 2>/dev/null | tr '\\n' ' ' | grep -o -- '--model[^)]*)' | head -n 1
+          printf 'path:%s\\n' "$(readlink -f "$(command -v copilot)")"
+          printf 'version:%s\\n' "$($T copilot --version 2>&1 | head -n 1)"
+          $T copilot --help 2>/dev/null | tr '\\n' ' ' | grep -o -- '--model[^)]*)' | head -n 1
         else
           echo missing
         fi
-        """, timeout: 60)
+        """, timeout: 120)
         let output = result.output
+        if result.code != 0, output.hasPrefix("[SSH]") || output.isEmpty {
+            status = .failed("Không đọc được trạng thái Copilot CLI (kết nối máy ảo bị ngắt). Thử lại.")
+            return
+        }
         if output.contains("missing") && !output.contains("version:") {
             status = .notInstalled
             return
         }
+        // The npm build runs on Alpine's Node and fails with Node-API errors: replace it with the standalone binary.
+        if output.contains("node_modules") || output.contains("has not been loaded") || output.contains("cliUserArgs") {
+            installLog = "Bản Copilot CLI hiện có là gói npm, không chạy được trên Node của Alpine (lỗi Node-API). Bấm “Cài Copilot CLI chính thức” để thay bằng bản chạy độc lập linuxmusl-arm64.\n"
+            status = .notInstalled
+            return
+        }
         let version = output.components(separatedBy: "\n").first { $0.hasPrefix("version:") }.map { String($0.dropFirst(8)) } ?? ""
+        if version.lowercased().contains("error") || version.lowercased().contains("not found") {
+            status = .failed("copilot --version lỗi: " + String(version.prefix(200)))
+            return
+        }
         status = .installed(version: version.trimmingCharacters(in: .whitespaces))
         let found = Self.parseModelChoices(output)
         if !found.isEmpty {
@@ -151,23 +170,43 @@ public final class CopilotCLIService: ObservableObject {
         return regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range(at: 1)) }
     }
 
-    /// Node ≥ 22 from Alpine plus the official npm package.
+    /// The official standalone binary from github/copilot-cli releases (what install.sh does), picked for the VM's
+    /// libc: `copilot-linuxmusl-arm64.tar.gz` on Alpine. Checked against the release's SHA256SUMS.txt. It does not
+    /// need Node; an old npm install is removed so it cannot shadow the binary.
     public func install() async {
         guard !isInstalling, await vmReady() else { return }
         isInstalling = true
         defer { isInstalling = false }
-        installLog = "Đang cài GitHub Copilot CLI (gói npm chính thức @github/copilot) trong máy ảo…\n"
+        installLog = "Đang cài GitHub Copilot CLI (bản chạy độc lập chính thức từ github/copilot-cli) trong máy ảo…\n"
         let result = await VMGuestSSH.shared.run(Self.prelude + """
-        apk add --no-cache nodejs npm git ripgrep util-linux-misc 2>&1 | tail -n 4
-        major=$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)
-        if [ "${major:-0}" -lt 22 ]; then
-          echo "Node $(node --version 2>/dev/null) quá cũ: Copilot CLI cần Node 22 trở lên (Alpine 3.21+)."
-          exit 3
+        # apk may be busy (toolchain provisioning): wait for its lock instead of failing.
+        n=0
+        until apk --wait 300 add --no-cache curl tar git ripgrep util-linux-misc >/tmp/3012-apk.log 2>&1; do
+          n=$((n+1)); [ $n -ge 3 ] && { tail -n 4 /tmp/3012-apk.log; break; }; sleep 10
+        done
+        case "$(uname -m)" in aarch64|arm64) ARCH=arm64 ;; x86_64|amd64) ARCH=x64 ;; *) echo "Kiến trúc không hỗ trợ: $(uname -m)"; exit 4 ;; esac
+        PLAT=linux
+        if [ -f /etc/alpine-release ] || ldd --version 2>&1 | grep -qi musl; then PLAT=linuxmusl; fi
+        NAME="copilot-$PLAT-$ARCH.tar.gz"
+        BASE="https://github.com/github/copilot-cli/releases/latest/download"
+        TMP=$(mktemp -d)
+        echo "Tải $NAME…"
+        curl -fL --retry 3 -s -o "$TMP/$NAME" "$BASE/$NAME" || { echo "Không tải được $BASE/$NAME"; rm -rf "$TMP"; exit 5; }
+        if curl -fsL --retry 3 -o "$TMP/SHA256SUMS.txt" "$BASE/SHA256SUMS.txt"; then
+          (cd "$TMP" && awk -v n="$NAME" '$2==n || $2=="*"n' SHA256SUMS.txt | grep -q . && awk -v n="$NAME" '$2==n || $2=="*"n' SHA256SUMS.txt | sed 's/ \\*/  /' | sha256sum -c -) >/dev/null 2>&1 || { echo "Sai SHA256 của $NAME, huỷ cài."; rm -rf "$TMP"; exit 6; }
+          echo "SHA256 khớp."
         fi
-        npm install -g @github/copilot@latest 2>&1 | tail -n 12
-        command -v copilot >/dev/null 2>&1 && copilot --version
-        """, timeout: 20 * 60)
-        installLog += result.output
+        tar -tzf "$TMP/$NAME" >/dev/null 2>&1 || { echo "Tệp tải về hỏng."; rm -rf "$TMP"; exit 7; }
+        npm uninstall -g @github/copilot >/dev/null 2>&1
+        rm -f /usr/local/bin/copilot
+        rm -rf "$HOME/.cache/copilot/pkg"
+        mkdir -p /usr/local/bin
+        tar -xz -C /usr/local/bin -f "$TMP/$NAME" && chmod +x /usr/local/bin/copilot
+        rm -rf "$TMP"
+        T=""; command -v timeout >/dev/null 2>&1 && T="timeout 60"
+        $T /usr/local/bin/copilot --version 2>&1 | head -n 3
+        """, timeout: 30 * 60)
+        installLog += ClaudeCodeSSHService.stripANSI(result.output)
         await refreshStatus()
     }
 
@@ -198,10 +237,23 @@ public final class CopilotCLIService: ObservableObject {
 
     private func pollLogin() async {
         var rounds = 0
+        var sshFailures = 0
         while !Task.isCancelled, rounds < 400 {
             rounds += 1
             let result = await VMGuestSSH.shared.run(Self.prelude + "tail -c 6000 \"$D/login.out\"; printf '\\n__DONE__:%s' \"$(cat \"$D/login.done\" 2>/dev/null)\"", timeout: 30)
             let text = ClaudeCodeSSHService.stripANSI(result.output)
+            // A dropped SSH channel is not the end of `copilot login` (it keeps running detached in the VM).
+            guard text.contains("__DONE__:") else {
+                sshFailures += 1
+                if sshFailures >= 20 {
+                    loginMessage = "Mất kết nối tới máy ảo khi chờ đăng nhập: " + String(text.prefix(200))
+                    loggingIn = false
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                continue
+            }
+            sshFailures = 0
             if loginURL == nil, let url = Self.findDeviceURL(in: text) {
                 loginURL = url
                 UIApplication.shared.open(url, options: [:], completionHandler: nil)
@@ -257,7 +309,7 @@ public final class CopilotCLIService: ObservableObject {
         }
         let b64 = Data(GitHubAccountService.shared.activeToken.utf8).base64EncodedString()
         _ = await VMGuestSSH.shared.run(Self.prelude + "umask 077; printf %s '\(b64)' | base64 -d > \"$D/token\"", timeout: 20)
-        return "[ -s \"$D/token\" ] && export COPILOT_GITHUB_TOKEN=\"$(cat \"$D/token\")\"\n"
+        return "[ -s \"$D/token\" ] && export COPILOT_GITHUB_TOKEN=\"$(cat \"$D/token\")\" GH_TOKEN=\"$(cat \"$D/token\")\"\n"
     }
 
     /// One answer from `copilot -p` (no tool permissions: the reply comes back as text, file edits as the app's

@@ -234,7 +234,9 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
         case .folder:
             // Important on iOS 15-26: use the convenience initializer without `asCopy:` for `.folder`
             picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder])
-            picker.allowsMultipleSelection = false
+            // LiveContainer's file-picker fix: on re-signed installs "Open" stays disabled in single-folder mode,
+            // so the folder is ticked in selection mode; callers take the first URL.
+            picker.allowsMultipleSelection = true
             isCopyMode = false
         case .singleFile:
             picker = UIDocumentPickerViewController(

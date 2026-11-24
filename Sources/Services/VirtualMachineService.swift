@@ -140,6 +140,9 @@ public final class VirtualMachineService: ObservableObject {
 
     private static let storageBookmarkKey = "3012.vm.storageBookmark"
     private static let storageNameKey = "3012.vm.storageName"
+    /// A folder inside the app's own Documents is remembered by its relative path (no bookmark needed; bookmark
+    /// creation is what fails on many re-signed installs).
+    private static let storageRelativeKey = "3012.vm.storageRelativePath"
     private static let linuxHomesKey = "3012.vm.linuxHomesShared"
     /// A folder picked in Files (security-scoped, kept open while the app runs); nil = the app's own folder.
     private var scopedStorage: URL?
@@ -173,6 +176,12 @@ public final class VirtualMachineService: ObservableObject {
     }
 
     private func resolveStorage() {
+        if let relative = UserDefaults.standard.string(forKey: Self.storageRelativeKey), !relative.isEmpty {
+            let url = Self.appDocuments.appendingPathComponent(relative, isDirectory: true)
+            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            scopedStorage = url
+            return
+        }
         guard let data = UserDefaults.standard.data(forKey: Self.storageBookmarkKey) else { return }
         var stale = false
         guard let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
@@ -194,11 +203,27 @@ public final class VirtualMachineService: ObservableObject {
             return
         }
         let oldFolder = storageFolder
-        if let picked {
-            guard let bookmark = try? picked.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) else {
-                storageNote = "Không lưu được quyền truy cập thư mục này. Hãy chọn một thư mục trong Trên iPhone hoặc iCloud Drive."
+        let documentsPath = Self.appDocuments.resolvingSymlinksInPath().standardizedFileURL.path
+        let pickedPath = picked?.resolvingSymlinksInPath().standardizedFileURL.path ?? ""
+        if picked != nil, pickedPath == documentsPath {
+            // The app's own folder = the default location.
+            return await setStorageFolder(nil, moveExisting: moveExisting)
+        }
+        if let picked, pickedPath.hasPrefix(documentsPath + "/") {
+            let relative = String(pickedPath.dropFirst(documentsPath.count + 1))
+            UserDefaults.standard.set(relative, forKey: Self.storageRelativeKey)
+            UserDefaults.standard.removeObject(forKey: Self.storageBookmarkKey)
+            UserDefaults.standard.set(picked.lastPathComponent, forKey: Self.storageNameKey)
+            scopedStorage?.stopAccessingSecurityScopedResource()
+            scopedStorage = Self.appDocuments.appendingPathComponent(relative, isDirectory: true)
+        } else if let picked {
+            _ = picked.startAccessingSecurityScopedResource()
+            guard let bookmark = (try? picked.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil))
+                    ?? (try? picked.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)) else {
+                storageNote = "Không lưu được quyền truy cập thư mục này (bản cài ký lại thường bị). Hãy chọn một thư mục bên trong Tệp › Trên iPhone › \(AppBrand.name)."
                 return
             }
+            UserDefaults.standard.removeObject(forKey: Self.storageRelativeKey)
             UserDefaults.standard.set(bookmark, forKey: Self.storageBookmarkKey)
             UserDefaults.standard.set(picked.lastPathComponent, forKey: Self.storageNameKey)
             _ = picked.startAccessingSecurityScopedResource()
@@ -206,6 +231,7 @@ public final class VirtualMachineService: ObservableObject {
             scopedStorage = picked
         } else {
             UserDefaults.standard.removeObject(forKey: Self.storageBookmarkKey)
+            UserDefaults.standard.removeObject(forKey: Self.storageRelativeKey)
             UserDefaults.standard.removeObject(forKey: Self.storageNameKey)
             scopedStorage?.stopAccessingSecurityScopedResource()
             scopedStorage = nil

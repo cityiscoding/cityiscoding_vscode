@@ -13,6 +13,7 @@ struct ClaudeSubscriptionQuickSection: View {
     @State private var note = ""
     @State private var working = false
     @State private var openedURL: URL?
+    @State private var openedInApp = false
     @State private var showAdvanced = false
 
     private var host: any ClaudeShellHost { VMGuestSSH.shared }
@@ -45,7 +46,7 @@ struct ClaudeSubscriptionQuickSection: View {
             // Like the terminal flow: the sign-in page opens by itself.
             guard let url, url != openedURL else { return }
             openedURL = url
-            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            ClaudeLoginOpener.open(url) { inApp in openedInApp = inApp }
         }
         .onChange(of: claude.loginPhase) { phase in
             if phase == .succeeded { note = "Đăng nhập thành công." }
@@ -73,16 +74,19 @@ struct ClaudeSubscriptionQuickSection: View {
             }
         case .starting:
             HStack { ProgressView(); Text("Claude Code đang tạo liên kết đăng nhập…").font(.footnote) }
+            if !claude.loginMessage.isEmpty {
+                Text(claude.loginMessage).font(.system(size: 11, design: .monospaced)).foregroundColor(.secondary).lineLimit(3)
+            }
             cancelButton
         case .waitingForCode, .verifying:
             if let url = claude.loginURL {
                 Button {
-                    UIApplication.shared.open(url, options: [:], completionHandler: nil)
+                    ClaudeLoginOpener.open(url) { inApp in openedInApp = inApp }
                 } label: {
-                    Label("Mở lại trang đăng nhập Claude", systemImage: "safari")
+                    Label(openedInApp ? "Mở lại trong app Claude" : "Mở lại trang đăng nhập Claude", systemImage: openedInApp ? "app.badge" : "safari")
                 }
             }
-            Text("Đăng nhập trên trang Claude, bấm Authorize, sao chép mã hiện ra rồi quay lại đây.")
+            Text((openedInApp ? "Đã mở app Claude." : "Đã mở trang đăng nhập Claude.") + " Đăng nhập, bấm Authorize, sao chép mã hiện ra rồi quay lại đây và bấm Dán.")
                 .font(.footnote)
                 .foregroundColor(.secondary)
             if #available(iOS 16.0, *) {
@@ -193,7 +197,7 @@ struct CopilotCLISection: View {
         } header: {
             Text("GitHub Copilot (Grok, GPT, Claude, Gemini…)")
         } footer: {
-            Text("Chạy Copilot CLI chính thức (@github/copilot, cần Node ≥ 22) trong máy ảo terminal. Model khả dụng tuỳ gói bạn mua; danh sách lấy từ chính CLI. Chưa kiểm chứng đầy đủ trên Alpine/arm64.")
+            Text("Chạy bản Copilot CLI độc lập chính thức (github/copilot-cli, bản linuxmusl-arm64, không cần Node) trong máy ảo terminal. Model khả dụng tuỳ gói bạn mua; danh sách lấy từ chính CLI. Chưa kiểm chứng đầy đủ trên Alpine/arm64.")
         }
         .task {
             if vmSSH.connected, copilot.status == .unknown { await copilot.refreshStatus() }
@@ -207,6 +211,10 @@ struct CopilotCLISection: View {
             Label("Copilot CLI \(version)" + (copilot.canAnswer ? " · sẵn sàng" : " · chưa đăng nhập"),
                   systemImage: copilot.canAnswer ? "checkmark.seal.fill" : "exclamationmark.circle")
                 .foregroundColor(copilot.canAnswer ? .green : .orange)
+            Button(copilot.isInstalling ? "Đang cập nhật…" : "Cập nhật Copilot CLI (bản mới nhất)") {
+                Task { await copilot.install() }
+            }
+            .disabled(copilot.isInstalling || !vmSSH.connected)
         case .notInstalled:
             Button(copilot.isInstalling ? "Đang cài Copilot CLI…" : "Cài Copilot CLI chính thức") {
                 Task { await copilot.install() }
@@ -218,6 +226,12 @@ struct CopilotCLISection: View {
             Text("Máy ảo terminal chưa sẵn sàng.").foregroundColor(.secondary)
         case .failed(let message):
             Text(message).font(.footnote).foregroundColor(.orange)
+            Button("Kiểm tra lại") { Task { await copilot.refreshStatus() } }
+                .disabled(!vmSSH.connected)
+            Button(copilot.isInstalling ? "Đang cài Copilot CLI…" : "Cài lại Copilot CLI chính thức") {
+                Task { await copilot.install() }
+            }
+            .disabled(copilot.isInstalling || !vmSSH.connected)
         case .unknown:
             Button("Kiểm tra Copilot CLI") { Task { await copilot.refreshStatus() } }
                 .disabled(!vmSSH.connected)
@@ -278,6 +292,23 @@ struct AgentKnowledgeSection: View {
             Text("Skill & bản đồ dự án")
         } footer: {
             Text("Mỗi yêu cầu chỉ gửi mục lục skill + tối đa 3 skill khớp nhất, và các file liên quan nhất trong bản đồ dự án, nên tiết kiệm token hơn gửi cả cây thư mục. Skill dùng chung đặt ở Tệp › Cityiscoding › Skills.")
+        }
+    }
+}
+
+/// Opens Claude's sign-in link in the Claude app when the app is installed and accepts that link (universal link),
+/// otherwise right away in Safari. Measured 2026-11-24 from claude.ai's apple-app-site-association: the Claude iOS
+/// app (com.anthropic.claude) does not claim `/oauth/authorize?…` links (queries are excluded), so today this falls
+/// back to Safari; if Anthropic adds the path, the app opens without any change here.
+enum ClaudeLoginOpener {
+    @MainActor
+    static func open(_ url: URL, completion: ((Bool) -> Void)? = nil) {
+        UIApplication.shared.open(url, options: [.universalLinksOnly: true]) { openedInApp in
+            if openedInApp {
+                completion?(true)
+            } else {
+                UIApplication.shared.open(url, options: [:]) { _ in completion?(false) }
+            }
         }
     }
 }

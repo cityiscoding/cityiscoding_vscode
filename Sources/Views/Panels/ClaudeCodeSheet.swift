@@ -302,7 +302,7 @@ struct ClaudeCodeSheet: View {
             case .waitingForCode:
                 if let url = service.loginURL {
                     Button {
-                        UIApplication.shared.open(url)
+                        ClaudeLoginOpener.open(url)
                     } label: {
                         Label(preferences.tr("1. Mở trang đăng nhập Claude", "1. Open the Claude sign-in page"), systemImage: "safari")
                     }
@@ -580,7 +580,7 @@ struct ClaudeVMLoginHost: View {
                         switch service.loginPhase {
                         case .waitingForCode:
                             if let url = service.loginURL {
-                                Button("1. Mở trang đăng nhập") { UIApplication.shared.open(url, options: [:], completionHandler: nil) }
+                                Button("1. Mở trang đăng nhập") { ClaudeLoginOpener.open(url) }
                             }
                             TextField("2. Dán mã xác thực", text: $code)
                                 .autocorrectionDisabled().textInputAutocapitalization(.never)
