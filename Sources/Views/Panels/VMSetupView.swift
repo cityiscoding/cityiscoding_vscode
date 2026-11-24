@@ -185,13 +185,23 @@ struct VMSetupView: View {
                   systemImage: jit.isEnabled ? "bolt.fill" : "bolt.slash")
                 .foregroundColor(jit.isEnabled ? .green : .orange)
             if jit.usesScript {
-                Label(preferences.tr("iOS 26 (TXM): 3012 tự mở StikDebug kèm script JIT riêng mỗi lần khởi động máy ảo, rồi StikDebug tự tách ra.",
-                                     "iOS 26 (TXM): 3012 opens StikDebug with its own JIT script for every VM start; StikDebug detaches afterwards."),
+                Label(preferences.tr("iOS 26 (TXM): 3012 tự mở StikDebug / StosDebug kèm script JIT riêng mỗi lần khởi động máy ảo, rồi debugger tự tách ra. Nếu bạn mở 3012 từ StikDebug / StosDebug, 3012 dùng luôn script đang gắn.",
+                                     "iOS 26 (TXM): 3012 opens StikDebug / StosDebug with its own JIT script for every VM start; the debugger detaches afterwards. If you launched 3012 from StikDebug / StosDebug, 3012 uses the script already attached."),
                       systemImage: "info.circle")
                     .font(.system(size: 12)).foregroundColor(.secondary)
             }
+            Picker(preferences.tr("Trình bật JIT", "JIT enabler"), selection: $jit.preferredEnabler) {
+                ForEach(JITStatusService.Enabler.allCases) { option in
+                    Text(option.title).tag(option)
+                }
+            }
+            .font(.system(size: 13))
+            if jit.activeEnabler == nil {
+                Text(preferences.tr("Chưa thấy StikDebug hay StosDebug trên máy.", "Neither StikDebug nor StosDebug is installed."))
+                    .font(.system(size: 12)).foregroundColor(.orange)
+            }
             if !jit.isEnabled || (jit.usesScript && !jit.debuggerAttached) {
-                Button(preferences.tr("Bật JIT bằng StikDebug ngay", "Enable JIT with StikDebug now")) {
+                Button(preferences.tr("Bật JIT bằng \(jit.activeEnabler?.title ?? "StikDebug") ngay", "Enable JIT with \(jit.activeEnabler?.title ?? "StikDebug") now")) {
                     jit.requestForVirtualMachine()
                 }
                 .disabled(isBusy)
@@ -207,8 +217,8 @@ struct VMSetupView: View {
             Text("JIT")
         } footer: {
             Text(preferences.tr(
-                "QEMU dịch mã máy ảo bằng JIT. Không có JIT (StikDebug, SideStore, AltStore hoặc TrollStore) máy ảo không chạy được. Bấm Cài đặt sẽ tự yêu cầu JIT nếu cần. Hãy để 3012 tự mở StikDebug, đừng bật JIT cho 3012 bằng script khác.",
-                "QEMU translates guest code with JIT. Without JIT (StikDebug, SideStore, AltStore or TrollStore) the VM cannot run. Install asks for JIT when needed. Let 3012 open StikDebug itself rather than enabling JIT for it with another script."
+                "QEMU dịch mã máy ảo bằng JIT. Không có JIT (StikDebug, StosDebug, SideStore, AltStore hoặc TrollStore) máy ảo không chạy được. Bấm Cài đặt sẽ tự yêu cầu JIT nếu cần.",
+                "QEMU translates guest code with JIT. Without JIT (StikDebug, StosDebug, SideStore, AltStore or TrollStore) the VM cannot run. Install asks for JIT when needed."
             ))
         }
     }

@@ -106,25 +106,71 @@ public final class JITStatusService: ObservableObject {
     /// universal.js (attached by StikDebug on its own) accepted 3012's handler during this attach.
     private var adoptedScript = false
 
-    /// Official StikDebug request (StikJIT INTEGRATION.md): stikdebug://enable-jit?bundle-id=<id>&pid=<pid>, plus
-    /// `script-data` (base64 of `StikDebugJITScript`) where TXM/SPTM needs the region-preparation protocol.
-    private var stikDebugURL: URL? {
-        var c = URLComponents()
-        c.scheme = "stikdebug"
-        c.host = "enable-jit"
-        c.queryItems = [
-            URLQueryItem(name: "bundle-id", value: bundleID),
-            URLQueryItem(name: "pid", value: String(getpid()))
-        ]
-        if usesScript {
-            c.queryItems?.append(URLQueryItem(name: "script-data", value: StikDebugJITScript.base64))
+    /// JIT enablers 3012 can ask (both open source, both run 3012's script on TXM devices).
+    public enum Enabler: String, CaseIterable, Identifiable {
+        case automatic, stikDebug, stosDebug
+        public var id: String { rawValue }
+        public var title: String {
+            switch self {
+            case .automatic: return "Tự động"
+            case .stikDebug: return "StikDebug"
+            case .stosDebug: return "StosDebug"
+            }
         }
-        return c.url
     }
 
-    public var stikDebugInstalled: Bool {
-        guard let url = URL(string: "stikdebug://") else { return false }
+    @Published public var preferredEnabler: Enabler =
+        Enabler(rawValue: UserDefaults.standard.string(forKey: "3012.jit.enabler") ?? "") ?? .automatic {
+        didSet { UserDefaults.standard.set(preferredEnabler.rawValue, forKey: "3012.jit.enabler") }
+    }
+
+    /// Query value safe inside a URL query: base64 `+`, `/` and `=` must not be read back as a space or a separator.
+    private static func encode(_ value: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
+    private static func url(scheme: String, host: String, query: [(String, String)]) -> URL? {
+        let q = query.map { "\($0.0)=\(encode($0.1))" }.joined(separator: "&")
+        return URL(string: "\(scheme)://\(host)?\(q)")
+    }
+
+    /// StikDebug (StikJIT INTEGRATION.md): stikdebug://enable-jit?bundle-id=<id>&pid=<pid>[&script-data=<base64>].
+    private var stikDebugURL: URL? {
+        var query = [("bundle-id", bundleID), ("pid", String(getpid()))]
+        if usesScript { query.append(("script-data", StikDebugJITScript.base64)) }
+        return Self.url(scheme: "stikdebug", host: "enable-jit", query: query)
+    }
+
+    /// StosDebug (stossy11/StosDebug, URLScheme.swift `EnableJIT`):
+    /// stosdebug://enableJIT?bundleId=<id>&appName=<name>&pid=<pid>&relaunchApp=false[&script=<base64>].
+    /// `relaunchApp=false` keeps this process (StosDebug would otherwise relaunch 3012); StosDebug runs the script
+    /// only where it detects TXM, like StikDebug.
+    private var stosDebugURL: URL? {
+        var query = [("bundleId", bundleID), ("appName", "3012"), ("pid", String(getpid())), ("relaunchApp", "false")]
+        if usesScript { query.append(("script", StikDebugJITScript.base64)) }
+        return Self.url(scheme: "stosdebug", host: "enableJIT", query: query)
+    }
+
+    private static func installed(_ scheme: String) -> Bool {
+        guard let url = URL(string: "\(scheme)://") else { return false }
         return UIApplication.shared.canOpenURL(url)
+    }
+
+    public var stikDebugInstalled: Bool { Self.installed("stikdebug") }
+    public var stosDebugInstalled: Bool { Self.installed("stosdebug") }
+
+    /// The enabler a request goes to: the chosen one when installed, otherwise whichever is installed.
+    public var activeEnabler: Enabler? {
+        switch preferredEnabler {
+        case .stikDebug where stikDebugInstalled: return .stikDebug
+        case .stosDebug where stosDebugInstalled: return .stosDebug
+        default:
+            if stikDebugInstalled { return .stikDebug }
+            if stosDebugInstalled { return .stosDebug }
+            return nil
+        }
     }
 
     /// Makes JIT usable for one QEMU start. Returns nil when QEMU may start, or what is wrong.
@@ -145,7 +191,7 @@ public final class JITStatusService: ObservableObject {
                     return nil
                 }
                 // StikDebug launched 3012 itself (usually with universal.js): hand it 3012's brk #0x69 handler.
-                status("StikDebug đang gắn sẵn: đang trao cho script của nó cách chuẩn bị vùng JIT của QEMU…")
+                status("Debugger (StikDebug / StosDebug) đang gắn sẵn: đang trao cho script của nó cách chuẩn bị vùng JIT của QEMU…")
                 var adopted = adoptedScript
                 if !adopted { adopted = await StikDebugJITScript.adoptAttachedScript() }
                 if adopted {
@@ -153,30 +199,30 @@ public final class JITStatusService: ObservableObject {
                     scriptAttachSeen = true
                     return nil
                 }
-                return "Một debugger đang gắn vào 3012 nhưng script của nó không nhận lệnh JIT của 3012 (chỉ universal.js của StikDebug và script của 3012 làm được). Hãy đóng hẳn 3012, mở lại rồi bấm Cài đặt / Khởi động để 3012 tự mở StikDebug kèm script."
+                return "Một debugger đang gắn vào 3012 nhưng script của nó không nhận lệnh JIT của 3012 (chỉ universal.js của StikDebug / StosDebug và script của 3012 làm được). Hãy đóng hẳn 3012, mở lại rồi bấm Cài đặt / Khởi động để 3012 tự mở StikDebug / StosDebug kèm script."
             }
             scriptAttachSeen = false
             adoptedScript = false
             let pending = scriptRequestedAt.map { Date().timeIntervalSince($0) < 60 } ?? false
             if !pending {
-                status("Đang mở StikDebug để bật JIT (kèm script iOS 26 của 3012)…")
+                status("Đang mở \(activeEnabler?.title ?? "StikDebug") để bật JIT (kèm script iOS 26 của 3012)…")
                 guard requestEnable() else {
-                    return "Không thấy StikDebug. Trên iOS 26 cần StikDebug (mã nguồn mở) để bật JIT cho máy ảo."
+                    return "Không thấy StikDebug hay StosDebug. Trên iOS 26 cần một trong hai (mã nguồn mở) để bật JIT cho máy ảo."
                 }
             }
-            status("Chờ StikDebug gắn vào 3012… (quay lại 3012 sau khi StikDebug báo xong)")
+            status("Chờ \(enabler.isEmpty ? "StikDebug" : enabler) gắn vào 3012… (quay lại 3012 sau khi nó báo xong)")
             if await waitUntil(seconds: 180, { self.debuggerAttached }) {
                 scriptAttachSeen = true
                 scriptRequestedAt = nil
                 return nil
             }
             scriptRequestedAt = nil
-            return "StikDebug chưa gắn vào 3012 sau 3 phút. Kiểm tra StikDebug (file pairing, VPN/LocalDevVPN) rồi thử lại."
+            return "\(enabler.isEmpty ? "StikDebug" : enabler) chưa gắn vào 3012 sau 3 phút. Kiểm tra file pairing, VPN (LocalDevVPN) rồi thử lại."
         }
         if !isEnabled {
-            status("Đang mở StikDebug để bật JIT…")
+            status("Đang mở \(activeEnabler?.title ?? "StikDebug") để bật JIT…")
             guard requestEnable() else {
-                return "JIT đang tắt và không thấy StikDebug. Bật JIT cho 3012 bằng StikDebug / SideStore / AltStore hoặc cài bằng TrollStore."
+                return "JIT đang tắt và không thấy StikDebug / StosDebug. Bật JIT cho 3012 bằng StikDebug, StosDebug, SideStore, AltStore hoặc cài bằng TrollStore."
             }
             guard await waitUntil(seconds: 180, { self.refresh(); return self.isEnabled }) else {
                 return "JIT vẫn chưa bật sau 3 phút."
@@ -217,7 +263,7 @@ public final class JITStatusService: ObservableObject {
         // TXM: each QEMU start needs StikDebug attached with the script, even when CS_DEBUGGED is already set.
         if usesScript ? debuggerAttached : isEnabled { return }
         if !requestEnable() {
-            detail = "Không thấy StikDebug. Hãy bật JIT cho 3012 bằng StikDebug / SideStore / AltStore hoặc cài bằng TrollStore."
+            detail = "Không thấy StikDebug / StosDebug. Hãy bật JIT cho 3012 bằng StikDebug, StosDebug, SideStore, AltStore hoặc cài bằng TrollStore."
         }
     }
 
@@ -233,12 +279,13 @@ public final class JITStatusService: ObservableObject {
 
     @discardableResult
     public func requestEnable() -> Bool {
-        guard let url = stikDebugURL, UIApplication.shared.canOpenURL(url) else {
+        let target = activeEnabler
+        guard let target, let url = (target == .stosDebug ? stosDebugURL : stikDebugURL) else {
             enabler = ""
             return false
         }
         attempts += 1
-        enabler = "StikDebug"
+        enabler = target.title
         if usesScript { scriptRequestedAt = Date() }
         lastRequestAt = Date()
         UIApplication.shared.open(url)
@@ -262,7 +309,7 @@ public final class JITStatusService: ObservableObject {
         if debugged {
             state = .debugged
             detail = usesScript
-                ? "JIT đang bật. iOS 26 (TXM): mỗi lần khởi động máy ảo, 3012 mở StikDebug kèm script để chuẩn bị vùng JIT."
+                ? "JIT đang bật. iOS 26 (TXM): mỗi lần khởi động máy ảo, 3012 mở StikDebug / StosDebug kèm script để chuẩn bị vùng JIT (hoặc dùng script đang gắn sẵn)."
                 : "JIT đang bật (có debugger/JIT enabler gắn vào)."
         } else if Self.probeMapJIT() {
             state = .entitled
@@ -270,7 +317,7 @@ public final class JITStatusService: ObservableObject {
         } else {
             state = .unavailable
             if usesScript {
-                detail = "JIT chưa bật. Trên iOS 26 (TXM), 3012 tự mở StikDebug kèm script JIT của mình mỗi lần khởi động máy ảo."
+                detail = "JIT chưa bật. Trên iOS 26 (TXM), 3012 tự mở StikDebug / StosDebug kèm script JIT của mình mỗi lần khởi động máy ảo."
             } else {
                 detail = "JIT chưa bật. Cần StikDebug (hoặc SideStore/AltStore/TrollStore) để cấp JIT — app sẽ tự yêu cầu khi có."
             }

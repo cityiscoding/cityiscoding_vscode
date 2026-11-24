@@ -120,6 +120,7 @@ targets:
               - 3012sync
         LSApplicationQueriesSchemes:
           - stikdebug
+          - stosdebug
         UIBackgroundModes:
           - audio
           - location
