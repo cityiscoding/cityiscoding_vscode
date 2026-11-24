@@ -213,9 +213,11 @@ public struct MainIDEWorkspaceView: View {
                             }
                         }
 
-                        // VS Code activity bar at the bottom on iPhone (hidden while the terminal has the keyboard)
-                        if !isFullScreenZenMode && horizontalSizeClass != .regular && !terminalTakesOver && terminalFocus.keyboardHeight < 1 {
-                            activityBar(vertical: false, palette: palette)
+                        // VS Code activity bar at the bottom on iPhone. While typing in the terminal it stays visible as a slim
+                        // icon row right above the keyboard (the layout already ends at the keyboard); it only steps aside
+                        // while the editor has the keyboard.
+                        if !isFullScreenZenMode && horizontalSizeClass != .regular && (terminalTakesOver || terminalFocus.keyboardHeight < 1) {
+                            activityBar(vertical: false, palette: palette, compact: terminalTakesOver)
                         }
                     }
                     .background(Color(hex: palette.editorBackground))
@@ -695,6 +697,14 @@ public struct MainIDEWorkspaceView: View {
             .onDisappear {
                 liveServer.updateRootDirectory(workspace.rootURL)
             }
+        }
+        // Agent commands that only work interactively (e.g. Claude Code's /agents) run in a new terminal tab.
+        .onReceive(NotificationCenter.default.publisher(for: .cityiscodingRunInTerminal)) { note in
+            guard let command = note.userInfo?["command"] as? String else { return }
+            let cwd = (note.userInfo?["cwd"] as? String) ?? AlpineRuntimeService.shared.guestPath(for: workspace.rootURL)
+            bottomTab = .terminal
+            withAnimation { showBottomPanel = true }
+            AlpineTerminalManager.shared.runInNewTab(command, cwd: cwd)
         }
         .sheet(isPresented: $showSSHQuickSheet) {
             SSHQuickTerminalSheet(
@@ -1754,9 +1764,10 @@ public struct MainIDEWorkspaceView: View {
     // MARK: - Top Header Bar (Workspace + Quick Undo/Redo/Copy/Paste + Run + Agent)
     // MARK: - Activity bar (VS Code)
 
-    private func activityBar(vertical: Bool, palette: IDEColorPalette) -> some View {
+    private func activityBar(vertical: Bool, palette: IDEColorPalette, compact: Bool = false) -> some View {
         IDEActivityBar(
             vertical: vertical,
+            compact: compact,
             palette: palette,
             preferences: preferences,
             isActive: { item in
@@ -3268,7 +3279,7 @@ public struct MainIDEWorkspaceView: View {
             (preferences.tr("Đóng/mở Coding Agent Panel (Cmd+I)", "Toggle Coding Agent Panel (Cmd+I)"), "cpu", {
                 withAnimation { showRightAIPanel.toggle() }
             }),
-            (preferences.tr("Ngôn ngữ Giao diện & Thông tin Tác giả (\(IDEAuthorInfo.telegramHandle))", "Interface Language & Author Info (\(IDEAuthorInfo.telegramHandle))"), "globe", {
+            (preferences.tr("Ngôn ngữ Giao diện & Tác giả (\(IDEAuthorInfo.authorName))", "Interface Language & Author (\(IDEAuthorInfo.authorName))"), "globe", {
                 showSettingsSheet = true
             }),
             (preferences.tr("Mở Cài đặt, Theme & Font chữ", "Open Themes, Fonts & IDE Settings"), "slider.horizontal.3", {

@@ -13,6 +13,8 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
     private var process: AlpineProcess?
     private var ctrlSticky = false
     private weak var ctrlButton: UIButton?
+    /// Wraps plain URLs in OSC 8 hyperlinks so they are underlined inline and tappable (copy / open).
+    private let linkDecorator = TerminalLinkDecorator()
     private var started = false
     /// Last folder the shell reported (OSC 7 from the prompt); saved so the tab re-opens in the same place.
     public private(set) var lastKnownCwd: String = "/workspace"
@@ -43,6 +45,9 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
         // input accessory view it floated over the last rows on iOS 26 (the keyboard layout guide no longer counts
         // it). An empty accessory also removes SwiftTerm's own key row.
         terminalView.inputAccessoryView = UIView(frame: .zero)
+        // Links: always underlined (the decorator marks plain URLs as explicit links); a tap offers copy / open.
+        terminalView.linkHighlightMode = .always
+        terminalView.linkReporting = .implicit
     }
 
     @MainActor
@@ -80,7 +85,15 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
             }
             self.process = p
             self.isRunning = true
-            p.onOutput = { [weak tv] bytes in tv?.feed(byteArray: bytes[...]) }
+            p.onOutput = { [weak self, weak tv] bytes in
+                guard let tv else { return }
+                guard let self else { tv.feed(byteArray: bytes[...]); return }
+                let alternate = tv.getTerminal().isCurrentBufferAlternate
+                let out = self.linkDecorator.process(bytes, alternateScreen: alternate) { [weak tv] rest in
+                    tv?.feed(byteArray: rest[...])
+                }
+                if !out.isEmpty { tv.feed(byteArray: out[...]) }
+            }
             p.onExit = { [weak self, weak tv] status in
                 guard let self else { return }
                 self.isRunning = false
@@ -105,6 +118,22 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
                     }
                 }
             }
+        }
+    }
+
+    /// Types a command line once the shell is up (used to open interactive CLI screens, e.g. `claude "/agents"`).
+    public func typeWhenReady(_ line: String, attempts: Int = 120) {
+        if let process, isRunning {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                process.write(Array((line + "\r").utf8))
+            }
+            return
+        }
+        guard attempts > 0 else { return }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            self.typeWhenReady(line, attempts: attempts - 1)
         }
     }
 
@@ -159,6 +188,29 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
         terminalView.nativeForegroundColor = foreground
         terminalView.caretColor = caret
         terminalView.font = UIFont.monospacedSystemFont(ofSize: max(11, min(fontSize - 1, 20)), weight: .regular)
+        var white: CGFloat = 0
+        background.getWhite(&white, alpha: nil)
+        let dark = white < 0.5
+        if dark != ansiPaletteIsDark {
+            ansiPaletteIsDark = dark
+            terminalView.installColors(Self.ansiPalette(dark: dark))
+        }
+    }
+
+    private var ansiPaletteIsDark: Bool?
+
+    /// Cityiscoding's 16 ANSI colours (VS Code terminal hues, tuned to the brand blue / violet / mint).
+    static func ansiPalette(dark: Bool) -> [SwiftTerm.Color] {
+        let hexes = dark
+            ? ["#1B1F2A", "#F05A67", "#3DD68C", "#E5C76B", "#4C9AFF", "#B07CFF", "#38C7E1", "#D5DAE3",
+               "#5B6478", "#FF7A85", "#5EEAA8", "#F5D98A", "#7AB6FF", "#C9A2FF", "#6EE7F0", "#FFFFFF"]
+            : ["#1F2430", "#C62D3A", "#1B8A4F", "#9A6B00", "#1F6FEB", "#8A3FD1", "#0E7F9B", "#5B6478",
+               "#8A93A6", "#E0434F", "#23A35F", "#B88300", "#3D8BFF", "#A35BEA", "#1497B8", "#1F2430"]
+        return hexes.map { hex in
+            let value = UInt32(hex.dropFirst(), radix: 16) ?? 0
+            func channel(_ shift: UInt32) -> UInt16 { UInt16((value >> shift) & 0xFF) * 257 }
+            return SwiftTerm.Color(red: channel(16), green: channel(8), blue: channel(0))
+        }
     }
 
     // MARK: - Key bar (ESC / TAB / sticky CTRL / arrows / symbols)
@@ -262,7 +314,7 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
     }
     public func scrolled(source: TerminalView, position: Double) {}
     public func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
-        if let url = URL(string: link) { UIApplication.shared.open(url) }
+        TerminalLinkActions.present(link, from: source)
     }
     public func bell(source: TerminalView) {}
     public func clipboardCopy(source: TerminalView, content: Data) {
@@ -294,6 +346,14 @@ public final class AlpineTerminalManager: ObservableObject {
         session.start(cwd: cwd)
         hydrated = true
         persistSessions()
+        return session
+    }
+
+    /// A new tab in `cwd` that runs `command` (the bottom panel is opened by the observer of `.cityiscodingRunInTerminal`).
+    @discardableResult
+    public func runInNewTab(_ command: String, cwd: String) -> AlpineTerminalSession {
+        let session = newSession(cwd: cwd)
+        session.typeWhenReady(command)
         return session
     }
 

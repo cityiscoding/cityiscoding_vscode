@@ -140,72 +140,43 @@ public struct SettingsAndThemesSheet: View {
                     ))
                 }
 
-                // MARK: - 2. Author & Developer Info
+                // MARK: - 2. Author (one link: "Github Cityiscoding" → the owner's Facebook page)
                 Section {
-                    authorInfoRow(
-                        label: preferences.tr("Tác giả", "Author", zh: "作者", ja: "作者", ko: "작성자", ru: "Автор", es: "Autor"),
-                        value: IDEAuthorInfo.fullName
-                    )
-                    authorInfoRow(
-                        label: "Telegram",
-                        value: IDEAuthorInfo.telegramHandle,
-                        monospaced: true
-                    )
+                    Button {
+                        UIApplication.shared.open(IDEAuthorInfo.authorURL)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Label(IDEAuthorInfo.authorName, systemImage: "person.crop.circle.fill")
+                                .font(.body.weight(.semibold))
+                            Text(IDEAuthorInfo.authorURL.absoluteString)
+                                .font(.system(size: 12, design: .monospaced))
+                                .underline()
+                                .foregroundColor(.accentColor)
+                                .lineLimit(1)
+                        }
+                    }
+                    .contextMenu {
+                        Button {
+                            UIPasteboard.general.string = IDEAuthorInfo.authorURL.absoluteString
+                            copiedTelegram = true
+                        } label: {
+                            Label(preferences.tr("Sao chép liên kết", "Copy link"), systemImage: "doc.on.doc")
+                        }
+                    }
                     authorInfoRow(
                         label: preferences.tr("Giấy phép", "License", zh: "许可证", ja: "ライセンス", ko: "라이선스", ru: "Лицензия", es: "Licencia"),
                         value: "\(IDEAuthorInfo.licenseName) (Open Source)"
                     )
-
-                    Button {
-                        UIApplication.shared.open(IDEAuthorInfo.telegramURL)
-                    } label: {
-                        Label(
-                            preferences.tr(
-                                "Liên hệ qua Telegram (\(IDEAuthorInfo.telegramHandle))",
-                                "Contact via Telegram (\(IDEAuthorInfo.telegramHandle))",
-                                zh: "通过 Telegram 联系 (\(IDEAuthorInfo.telegramHandle))",
-                                ja: "Telegram で連絡 (\(IDEAuthorInfo.telegramHandle))",
-                                ko: "Telegram으로 연락 (\(IDEAuthorInfo.telegramHandle))",
-                                ru: "Связаться в Telegram (\(IDEAuthorInfo.telegramHandle))",
-                                es: "Contactar por Telegram (\(IDEAuthorInfo.telegramHandle))"
-                            ),
-                            systemImage: "paperplane.fill"
-                        )
-                        .font(.body.weight(.semibold))
-                    }
-
-                    Button {
-                        UIPasteboard.general.string = IDEAuthorInfo.telegramHandle
-                        copiedTelegram = true
-                    } label: {
-                        Label(
-                            copiedTelegram
-                                ? preferences.tr("Đã sao chép \(IDEAuthorInfo.telegramHandle)!", "Copied \(IDEAuthorInfo.telegramHandle)!", zh: "已复制 \(IDEAuthorInfo.telegramHandle)！", ja: "\(IDEAuthorInfo.telegramHandle) をコピーしました！", ko: "\(IDEAuthorInfo.telegramHandle) 복사됨!", ru: "Скопировано: \(IDEAuthorInfo.telegramHandle)!", es: "¡Copiado \(IDEAuthorInfo.telegramHandle)!")
-                                : preferences.tr("Sao chép Telegram (\(IDEAuthorInfo.telegramHandle))", "Copy Telegram Handle (\(IDEAuthorInfo.telegramHandle))", zh: "复制 Telegram (\(IDEAuthorInfo.telegramHandle))", ja: "Telegram ID をコピー (\(IDEAuthorInfo.telegramHandle))", ko: "Telegram 아이디 복사 (\(IDEAuthorInfo.telegramHandle))", ru: "Копировать Telegram (\(IDEAuthorInfo.telegramHandle))", es: "Copiar Telegram (\(IDEAuthorInfo.telegramHandle))"),
-                            systemImage: copiedTelegram ? "checkmark.circle.fill" : "doc.on.doc"
-                        )
-                    }
-
                     Button {
                         UIApplication.shared.open(IDEAuthorInfo.githubRepoURL)
                     } label: {
-                        Label(
-                            preferences.tr(
-                                "Mã nguồn GitHub (userlethekhoi/3012)",
-                                "GitHub Repository (userlethekhoi/3012)",
-                                zh: "GitHub 开源仓库 (userlethekhoi/3012)",
-                                ja: "GitHub リポジトリ (userlethekhoi/3012)",
-                                ko: "GitHub 저장소 (userlethekhoi/3012)",
-                                ru: "Репозиторий GitHub (userlethekhoi/3012)",
-                                es: "Repositorio GitHub (userlethekhoi/3012)"
-                            ),
-                            systemImage: "chevron.left.forwardslash.chevron.right"
-                        )
+                        Label(preferences.tr("Mã nguồn (\(IDEAuthorInfo.repoSlug))", "Source code (\(IDEAuthorInfo.repoSlug))"),
+                              systemImage: "chevron.left.forwardslash.chevron.right")
                     }
                 } header: {
                     Text(preferences.tr(
-                        "Thông Tin Tác Giả & Nhà Phát Triển",
-                        "Author & Developer",
+                        "Tác giả",
+                        "Author",
                         zh: "作者与开发者信息",
                         ja: "作者・開発者情報",
                         ko: "작성자 및 개발자 정보",

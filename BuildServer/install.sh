@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 3012 Theos Build & Sync Relay Server — one-command installer / fast updater for Ubuntu 22.04 / 24.04 (x86_64).
 #
-#   curl -fsSL https://raw.githubusercontent.com/userlethekhoi/3012/main/BuildServer/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/cityiscoding/cityiscoding_vscode/main/BuildServer/install.sh | sudo bash
 #
 # Flags / Env:
 #   --rebuild-image / FORCE_REBUILD=1 : rebuild 3012-theos-builder Docker image from scratch
@@ -16,7 +16,7 @@ for arg in "$@"; do
     esac
 done
 
-REPO_URL="${REPO_URL:-https://github.com/userlethekhoi/3012.git}"
+REPO_URL="${REPO_URL:-https://github.com/cityiscoding/cityiscoding_vscode.git}"
 BRANCH="${BRANCH:-main}"
 INSTALL_DIR=/opt/3012-build
 DATA_DIR=/var/lib/3012-build
@@ -162,6 +162,6 @@ cat <<EOF
    - Trạng thái : systemctl status $SERVICE
    - Log        : journalctl -u $SERVICE -f
    - Rebuild Docker (khi cần cập nhật SDK mới):
-       curl -fsSL https://raw.githubusercontent.com/userlethekhoi/3012/main/BuildServer/install.sh | sudo bash -s -- --rebuild-image
+       curl -fsSL https://raw.githubusercontent.com/cityiscoding/cityiscoding_vscode/main/BuildServer/install.sh | sudo bash -s -- --rebuild-image
 ────────────────────────────────────────────────────────────
 EOF

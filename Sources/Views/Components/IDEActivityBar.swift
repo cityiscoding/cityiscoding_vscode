@@ -35,6 +35,8 @@ public enum IDEActivityItem: String, CaseIterable, Identifiable {
 
 struct IDEActivityBar: View {
     let vertical: Bool
+    /// Icons only and lower (while the terminal has the keyboard).
+    var compact: Bool = false
     let palette: IDEColorPalette
     @ObservedObject var preferences: EditorPreferences
     let isActive: (IDEActivityItem) -> Bool
@@ -106,13 +108,15 @@ struct IDEActivityBar: View {
                         Circle().fill(Color(hex: palette.accent)).frame(width: 6, height: 6).offset(x: 5, y: -1)
                     }
                 }
-                Text(item.title(preferences))
-                    .font(.system(size: 9.5, weight: active ? .semibold : .regular))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                if !compact {
+                    Text(item.title(preferences))
+                        .font(.system(size: 9.5, weight: active ? .semibold : .regular))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
             }
             .foregroundColor(active ? Color(hex: palette.accent) : Color(hex: palette.gutterForeground))
-            .frame(maxWidth: .infinity, minHeight: 44)
+            .frame(maxWidth: .infinity, minHeight: compact ? 34 : 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

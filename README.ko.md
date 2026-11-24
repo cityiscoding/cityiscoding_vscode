@@ -1,8 +1,9 @@
 <div align="center">
   <p>
-    <img src="Resources/Brand/3012-banner.svg" width="680" alt="3012 — Native Code Editor &amp; Remote Workstation for iOS" />
+    <img src="Resources/Brand/3012-banner.svg" width="680" alt="Cityiscoding — Native Code Editor &amp; Remote Workstation for iOS" />
   </p>
   <p><strong>iOS 및 iPadOS용 네이티브 코드 에디터, 원격 개발 워크스테이션 &amp; AI 코딩 IDE</strong></p>
+  <p>작성자: <a href="https://web.facebook.com/cityiscoding1"><strong>Github Cityiscoding</strong></a></p>
 
   <p>
     <a href="README.md">Tiếng Việt</a> |
@@ -15,14 +16,14 @@
   </p>
 
   <p>
-    <a href="https://github.com/userlethekhoi/3012/actions/workflows/build-ipa.yml">
-      <img src="https://img.shields.io/github/actions/workflow/status/userlethekhoi/3012/build-ipa.yml?branch=main&style=flat-square&label=CI%20Build" alt="CI Build Status" />
+    <a href="https://github.com/cityiscoding/cityiscoding_vscode/actions/workflows/build-ipa.yml">
+      <img src="https://img.shields.io/github/actions/workflow/status/cityiscoding/cityiscoding_vscode/build-ipa.yml?branch=main&style=flat-square&label=CI%20Build" alt="CI Build Status" />
     </a>
-    <a href="https://github.com/userlethekhoi/3012/releases/latest">
-      <img src="https://img.shields.io/github/v/release/userlethekhoi/3012?style=flat-square&label=Latest%20Release&color=2563eb" alt="Latest Release" />
+    <a href="https://github.com/cityiscoding/cityiscoding_vscode/releases/latest">
+      <img src="https://img.shields.io/github/v/release/cityiscoding/cityiscoding_vscode?style=flat-square&label=Latest%20Release&color=2563eb" alt="Latest Release" />
     </a>
-    <a href="https://github.com/userlethekhoi/3012/releases/latest/download/Cityiscoding-Unsigned.ipa">
-      <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
+    <a href="https://github.com/cityiscoding/cityiscoding_vscode/releases/latest/download/Cityiscoding-Unsigned.ipa">
+      <img src="https://img.shields.io/badge/Download-Cityiscoding--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Swift-5.10-f05138?style=flat-square" alt="Swift 5.10" />
@@ -46,8 +47,8 @@
 
 `main` 브랜치에 푸시할 때마다 GitHub Actions(`macos-15` / Xcode 16+)가 자동으로 빌드하여 **Releases**에 **`Cityiscoding-Unsigned.ipa`**를 배포합니다(iOS 15/16+ **TrollStore** 및 `.p12` 사이드로딩 도구와 즉시 호환되는 Ad-hoc 서명 포함).
 
-- **최신 버전 직접 다운로드:** [**Cityiscoding-Unsigned.ipa (Latest Release)**](https://github.com/userlethekhoi/3012/releases/latest/download/Cityiscoding-Unsigned.ipa)
-- **전체 릴리스 및 SHA-256 체크섬:** [GitHub Releases](https://github.com/userlethekhoi/3012/releases)
+- **최신 버전 직접 다운로드:** [**Cityiscoding-Unsigned.ipa (Latest Release)**](https://github.com/cityiscoding/cityiscoding_vscode/releases/latest/download/Cityiscoding-Unsigned.ipa)
+- **전체 릴리스 및 SHA-256 체크섬:** [GitHub Releases](https://github.com/cityiscoding/cityiscoding_vscode/releases)
 
 ### 설치 방법 (TrollStore / `.p12` / 사이드로드)
 
@@ -169,7 +170,7 @@ flowchart TB
 대상 설정 및 SPM 종속성은 **XcodeGen**용 [`project.yml`](project.yml)에서 관리됩니다.
 
 ```bash
-git clone https://github.com/userlethekhoi/3012.git
+git clone https://github.com/cityiscoding/cityiscoding_vscode.git
 cd 3012
 xcodegen generate
 xcodebuild -resolvePackageDependencies -project App3012.xcodeproj -scheme App3012

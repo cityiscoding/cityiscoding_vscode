@@ -328,11 +328,55 @@ public final class VMGuestSetup: ObservableObject {
         fi
       ) </dev/null >/dev/null 2>&1 &
     fi
-    mkdir -p /etc/profile.d /usr/local/sbin /root/.3012-claude
+    # The guest's /root and /home as folders on the iPhone (Files › … › Linux › <VM>) when the app shares them
+    # (tags lroot / lhome). /dev, /proc, /sys, /run and /tmp are kernel/RAM filesystems; /usr, /etc, /var stay in
+    # disk.img (Linux ownership, permissions and device files cannot live on an iOS folder).
+    tags=$(cat /sys/bus/virtio/drivers/9pnet_virtio/*/mount_tag 2>/dev/null | tr '\000' '\n')
+    if printf '%s\n' "$tags" | grep -qx lroot; then
+      # The app's SSH key must not depend on /root: files on the share are not owned by root (sshd StrictModes).
+      mkdir -p /etc/ssh/authorized_keys
+      if [ -s /root/.ssh/authorized_keys ]; then cat /root/.ssh/authorized_keys >> /etc/ssh/authorized_keys/root; fi
+      if [ -s /etc/ssh/authorized_keys/root ]; then
+        sort -u /etc/ssh/authorized_keys/root -o /etc/ssh/authorized_keys/root
+        chmod 755 /etc/ssh/authorized_keys; chmod 644 /etc/ssh/authorized_keys/root
+        if ! grep -q '^AuthorizedKeysFile .*/etc/ssh/authorized_keys/%u' /etc/ssh/sshd_config; then
+          sed -i '/^AuthorizedKeysFile/d' /etc/ssh/sshd_config
+          sed -i '1i AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/authorized_keys/%u' /etc/ssh/sshd_config
+          rc-service sshd reload >/dev/null 2>&1
+        fi
+      fi
+    fi
+    for pair in lroot:/root lhome:/home; do
+      tag=${pair%%:*}; dir=${pair#*:}
+      printf '%s\n' "$tags" | grep -qx "$tag" || continue
+      if [ "$tag" = lroot ] && [ ! -s /etc/ssh/authorized_keys/root ]; then continue; fi
+      mountpoint -q "$dir" && continue
+      tmp=/mnt/3012-$tag; mkdir -p "$tmp"
+      mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=none "$tag" "$tmp" 2>/dev/null || continue
+      # First time: copy what the disk already has (dotfiles, logins, projects), not caches.
+      if [ ! -e "$tmp/.cityiscoding-linux" ]; then
+        for f in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+          [ -e "$f" ] || [ -L "$f" ] || continue
+          case "${f##*/}" in .npm|.cache|.3012-claude|.vscode-server) continue ;; esac
+          [ -e "$tmp/${f##*/}" ] || cp -a "$f" "$tmp/" 2>/dev/null
+        done
+        echo "Thư mục $dir của máy ảo Linux (Cityiscoding). Sửa ở đây = sửa trong máy ảo." > "$tmp/.cityiscoding-linux"
+      fi
+      umount "$tmp"
+      mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=none "$tag" "$dir" 2>/dev/null
+      grep -q "^$tag " /etc/fstab || echo "$tag $dir 9p trans=virtio,version=9p2000.L,msize=262144,cache=none,nofail 0 0" >> /etc/fstab
+    done
+    # Files on the shares belong to the iPhone user, not root: let git work there.
+    if command -v git >/dev/null 2>&1 && ! git config --system --get-all safe.directory 2>/dev/null | grep -qx '\*'; then
+      git config --system --add safe.directory '*'
+    fi
+    mkdir -p /etc/profile.d /usr/local/sbin /root/.3012-claude /var/cache/npm /var/cache/pip /var/cache/xdg
     cat > /etc/profile.d/3012.sh <<'EOF'
     # 3012: terminal tabs open in the folder the app asked for.
     if [ -n "${A3012_CWD:-}" ] && [ -d "$A3012_CWD" ]; then cd "$A3012_CWD"; elif [ -d /workspace ]; then cd /workspace; fi
     export USE_BUILTIN_RIPGREP=0
+    # Caches stay on the VM disk (fast) even when /root is a folder on the iPhone.
+    export npm_config_cache=/var/cache/npm PIP_CACHE_DIR=/var/cache/pip XDG_CACHE_HOME=/var/cache/xdg
     # Terminal tabs live in tmux sessions named by the app: their processes survive a dropped SSH connection,
     # the app going to the background and closing/reopening the tab view; closing the tab ends the session.
     if [ -n "${A3012_TMUX:-}" ] && [ -z "${TMUX:-}" ] && [ -t 0 ] && command -v tmux >/dev/null 2>&1; then
@@ -390,6 +434,6 @@ public final class VMGuestSetup: ObservableObject {
     """#
 
     public static func refreshGuestHooks() async {
-        _ = await VMGuestSSH.shared.run(guestHooks, timeout: 60)
+        _ = await VMGuestSSH.shared.run(guestHooks, timeout: 180)
     }
 }

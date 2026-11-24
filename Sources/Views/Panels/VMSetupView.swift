@@ -47,6 +47,7 @@ struct VMSetupView: View {
                         isoSection
                         configSection
                     }
+                    storageSection
                     jitSection
                     startSection
                 }
@@ -180,6 +181,45 @@ struct VMSetupView: View {
             Text(preferences.tr(
                 "Mặc định được chọn theo máy này (\(ByteCountFormatter.string(fromByteCount: Int64(ProcessInfo.processInfo.physicalMemory), countStyle: .memory)) RAM, \(ProcessInfo.processInfo.activeProcessorCount) nhân). Máy ảo dùng CPU Cortex-A72 giả lập với TCG đa luồng — nhanh nhất cho iPhone.",
                 "Defaults are picked for this device (\(ByteCountFormatter.string(fromByteCount: Int64(ProcessInfo.processInfo.physicalMemory), countStyle: .memory)) RAM, \(ProcessInfo.processInfo.activeProcessorCount) cores). The VM uses an emulated Cortex-A72 with multi-threaded TCG — the fastest setup on iPhone."
+            ))
+        }
+    }
+
+    /// Where the VM (disk image, ISO cache) and the guest's /root and /home are kept. Files opens in the app's own
+    /// "Cityiscoding" folder; any folder of Files can be chosen (On My iPhone, iCloud Drive, a USB drive…).
+    private var storageSection: some View {
+        Section {
+            Label(vms.storageDisplayName, systemImage: vms.usesCustomStorage ? "folder.badge.gearshape" : "folder")
+                .font(.system(size: 13, weight: .semibold))
+            Button {
+                NativeDocumentPickerPresenter.shared.presentResourcePicker(mode: .folder, startDirectory: VirtualMachineService.appDocuments) { resources in
+                    guard let folder = resources.first?.url else { return }
+                    Task { await vms.setStorageFolder(folder, moveExisting: true) }
+                }
+            } label: {
+                Label(preferences.tr("Chọn thư mục khác…", "Choose another folder…"), systemImage: "folder.badge.plus")
+            }
+            .disabled(vms.runState.isActive || vms.relocating)
+            if vms.usesCustomStorage {
+                Button {
+                    Task { await vms.setStorageFolder(nil, moveExisting: true) }
+                } label: {
+                    Label(preferences.tr("Dùng thư mục của app (mặc định)", "Use the app's folder (default)"), systemImage: "arrow.uturn.backward")
+                }
+                .disabled(vms.runState.isActive || vms.relocating)
+            }
+            Toggle(preferences.tr("Lưu /root và /home ra thư mục chia sẻ", "Keep /root and /home in the shared folder"), isOn: $vms.linuxHomesShared)
+                .disabled(vms.runState.isActive)
+            if vms.relocating { ProgressView() }
+            if !vms.storageNote.isEmpty {
+                Text(vms.storageNote).font(.system(size: 12)).foregroundColor(.secondary)
+            }
+        } header: {
+            Text(preferences.tr("Thư mục lưu máy ảo", "VM storage folder"))
+        } footer: {
+            Text(preferences.tr(
+                "Mặc định: Tệp › Trên iPhone › \(AppBrand.name) (VMs = ổ đĩa, ISO; Linux/<tên máy> = /root và /home của Linux, thêm/sửa/xoá được ngay trong app Tệp). /workspace là thư mục dự án. /dev, /proc, /sys, /run, /tmp là hệ thống ảo của nhân Linux, chỉ có trong RAM; /usr, /etc, /var (gói đã cài) nằm trong disk.img vì cần quyền sở hữu và file thiết bị của Linux.",
+                "Default: Files › On My iPhone › \(AppBrand.name) (VMs = disk, ISO; Linux/<VM name> = Linux's /root and /home, editable right in the Files app). /workspace is the projects folder. /dev, /proc, /sys, /run, /tmp are kernel/RAM filesystems; /usr, /etc, /var (installed packages) stay in disk.img because they need Linux ownership and device files."
             ))
         }
     }

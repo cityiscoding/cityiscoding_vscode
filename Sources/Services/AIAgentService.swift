@@ -324,6 +324,8 @@ public struct AIChatSession: Identifiable, Codable, Equatable {
     public let createdAt: Date
     public var updatedAt: Date
     public var messages: [AIChatMessage]
+    /// `/compact` summary of the turns that were folded away (read by every model, and by `@chat:` from other chats).
+    public var summary: String?
 
     public init(id: UUID = UUID(), title: String, messages: [AIChatMessage]) {
         self.id = id
@@ -375,6 +377,19 @@ public final class AIAgentService: ObservableObject {
     public var editApplier: ((String, String) -> Void)?
     /// Set by the side panel: guest path (inside Alpine) of the project root.
     public var commandWorkingDirectory: (() -> String)?
+    /// Set by the side panel: the project folder on the device (memory, skills, project map).
+    public var projectRootProvider: (() -> URL?)?
+    /// `/plan`: the model proposes a plan and edits nothing until the user turns it off.
+    @Published public var planMode = false
+    /// `/effort`, `/think`, `/verbosity` per provider profile (applied in the provider's own wire format).
+    @Published public private(set) var requestOptions: [String: AIRequestOptions] = {
+        guard let data = UserDefaults.standard.data(forKey: "3012.ai.requestOptions"),
+              let decoded = try? JSONDecoder().decode([String: AIRequestOptions].self, from: data) else { return [:] }
+        return decoded
+    }()
+    /// Size of the last request (characters of system prompt + history), for `/context` and `/cost`.
+    @Published public private(set) var lastRequestChars: (system: Int, history: Int) = (0, 0)
+    @Published public private(set) var sessionCharsSent = 0
     private static let maxCommandRounds = 5
     private var commandRounds = 0
     private var lastRun: (profileID: UUID, apiKey: String, context: PromptContext, reader: (String) -> String?)?
@@ -461,6 +476,38 @@ public final class AIAgentService: ObservableObject {
         persistProfiles()
         // A fresh sign-in is the user's choice of agent.
         activeProfileID = profile.id
+        return profile.id
+    }
+
+    /// GitHub's models through the official Copilot CLI (created after a GitHub sign-in; Grok listed first).
+    @discardableResult
+    public func upsertCopilotProfile(models ids: [String]) -> UUID {
+        let base = "copilot-cli://vm"
+        let models = ids.map { AIModelInfo(id: $0, displayName: $0) }
+        let plan = CopilotCLIService.shared.plan.title
+        if let index = profiles.firstIndex(where: { $0.format == .copilotCLI }) {
+            var profile = profiles[index]
+            profile.name = "GitHub Copilot · " + plan
+            if !models.isEmpty {
+                profile.cachedModels = models
+                if profile.fixedModelID.isEmpty || !ids.contains(profile.fixedModelID) { profile.fixedModelID = ids[0] }
+            }
+            profile.lastModelRefresh = Date()
+            profiles[index] = profile
+            persistProfiles()
+            return profile.id
+        }
+        let preset = AIProviderPreset(id: "github-copilot-cli", name: "GitHub Copilot", format: .copilotCLI, baseURL: base,
+                                      requiresAPIKey: false, isLocal: false, symbol: "chevron.left.forwardslash.chevron.right",
+                                      defaultModelFilter: "", note: "GitHub Copilot CLI")
+        var profile = AIProviderProfile(preset: preset)
+        profile.name = "GitHub Copilot · " + plan
+        profile.selectionMode = .fixed
+        profile.fixedModelID = ids.first ?? ""
+        profile.cachedModels = models
+        profile.lastModelRefresh = Date()
+        profiles.append(profile)
+        persistProfiles()
         return profile.id
     }
 
@@ -807,12 +854,145 @@ public final class AIAgentService: ObservableObject {
         guard catalog.autoUpdate,
               let profile = activeProfile,
               profile.format != .customPost,
-              profile.format != .appleOnDevice,
-              profile.format != .vscodeExtension,
-              profile.format != .claudeCode else { return }
+              !profile.format.isAgentHosted else { return }
         let isStale = profile.lastModelRefresh.map { Date().timeIntervalSince($0) > catalog.interval.seconds } ?? true
         if isStale {
             await refreshModels(for: profile.id)
+        }
+    }
+
+    // MARK: - Provider options & plan mode
+
+    public func options(for profileID: UUID?) -> AIRequestOptions {
+        guard let profileID else { return AIRequestOptions() }
+        return requestOptions[profileID.uuidString] ?? AIRequestOptions()
+    }
+
+    /// `value` nil or "auto" clears the option.
+    public func setOption(_ option: String, value: String?) {
+        guard let profile = activeProfile else { return }
+        var current = options(for: profile.id)
+        let clean = (value == nil || value == "auto" || value == "default") ? nil : value
+        switch option {
+        case "effort": current.effort = clean
+        case "thinking": current.thinking = clean
+        case "verbosity": current.verbosity = clean
+        default: return
+        }
+        requestOptions[profile.id.uuidString] = current
+        if let data = try? JSONEncoder().encode(requestOptions) {
+            UserDefaults.standard.set(data, forKey: "3012.ai.requestOptions")
+        }
+    }
+
+    /// Switches the active profile to a model it lists (or any ID typed by the user).
+    public func setModel(_ id: String) {
+        guard let profile = activeProfile, let index = profiles.firstIndex(where: { $0.id == profile.id }) else { return }
+        profiles[index].selectionMode = .fixed
+        profiles[index].fixedModelID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        persistProfiles()
+    }
+
+    /// Adds an informational line to the chat (not sent to models).
+    public func postNote(_ text: String) {
+        messages.append(AIChatMessage(role: .system, text: text))
+    }
+
+    public var activeSessionSlug: String {
+        sessions.first { $0.id == activeSessionID }.map { AgentMemoryStore.slug($0.title) } ?? ""
+    }
+
+    /// Markdown of the current chat (for /export).
+    public func exportMarkdown() -> String {
+        messages.filter { $0.role != .system }.map { message in
+            (message.role == .user ? "### Bạn\n\n" : "### Agent" + (message.modelLabel.map { " (\($0))" } ?? "") + "\n\n") + message.text
+        }.joined(separator: "\n\n")
+    }
+
+    // MARK: - One-shot model calls (/compact, /learn)
+
+    /// A single non-streamed answer from the active provider (no tools, no editor context).
+    public func oneShot(system: String, prompt: String) async throws -> String {
+        guard let profile = activeProfile.map({ hydratedProfile($0) }) else {
+            throw AIProviderError.unavailable("Chưa chọn nhà cung cấp AI.")
+        }
+        let key = apiKey(for: profile)
+        var output = ""
+        let stream = AIProviderClient.streamChat(
+            format: profile.format, baseURL: profile.baseURL, apiKey: key, model: profile.resolvedModelID,
+            systemPrompt: system, history: [AIChatTurn(role: .user, text: prompt, attachments: [])],
+            temperature: nil, maxOutputTokens: max(2048, min(profile.maxOutputTokens, 8192)),
+            customConfig: profile.customPostConfig)
+        for try await chunk in stream { output += chunk }
+        return output.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// `/compact`: a model summary of the chat replaces the old turns (kept as the session summary, so the next
+    /// model, or another chat through `@chat:`, still knows what happened).
+    public func compactConversation(focus: String) async {
+        guard !isThinking else { return }
+        let real = messages.filter { $0.role != .system && !$0.isStreaming }
+        guard real.count > 2 else {
+            postNote("Chưa có gì để tóm tắt.")
+            return
+        }
+        isThinking = true
+        defer { isThinking = false }
+        let transcript = real.map { m in
+            (m.role == .user ? "User: " : "Assistant: ") + Self.compactFileEditBlocks(in: m.text)
+        }.joined(separator: "\n\n")
+        let log = AgentMemoryStore.workLog(messages)
+        let previous = sessions.first { $0.id == activeSessionID }?.summary ?? ""
+        let prompt = """
+        Summarize this coding conversation so another model can continue it without the transcript.
+        Keep: the user's goals and decisions, files and functions touched, what was done (see work log), what failed, open TODOs, important commands/paths. Be concise (max ~250 words), bullet points, same language as the user.
+        \(focus.isEmpty ? "" : "Focus on: \(focus)\n")\(previous.isEmpty ? "" : "Earlier summary:\n\(previous)\n")
+        Work log:
+        \(log.isEmpty ? "(none)" : log)
+
+        Conversation:
+        \(String(transcript.suffix(40_000)))
+        """
+        do {
+            let summary = try await oneShot(system: "You write compact, faithful summaries of coding sessions.", prompt: prompt)
+            guard !summary.isEmpty else { return }
+            if let index = sessions.firstIndex(where: { $0.id == activeSessionID }) {
+                sessions[index].summary = summary
+            }
+            let keep = Array(messages.filter { $0.role != .system }.suffix(2))
+            messages = [AIChatMessage(role: .system, text: "Đã tóm tắt phiên (/compact). Mọi model sẽ đọc bản tóm tắt này:\n" + summary)] + keep
+            persistSessions()
+        } catch {
+            postNote("Không tóm tắt được: \(error.localizedDescription)")
+        }
+    }
+
+    /// `/learn`: the active model distils one reusable SKILL.md from this chat (AutoSkill-style add / merge / discard).
+    public func learnSkill(focus: String, global: Bool, transcript override: String? = nil) async -> String {
+        guard let root = projectRootProvider?() else { return "Chưa mở dự án." }
+        let library = AgentSkillLibrary.shared
+        await library.reload(projectRoot: root, force: true)
+        let transcript = override ?? (messages.filter { $0.role != .system }.map { m in
+            (m.role == .user ? "User: " : "Assistant: ") + Self.compactFileEditBlocks(in: m.text)
+        }.joined(separator: "\n\n") + "\n\nWork log:\n" + AgentMemoryStore.workLog(messages))
+        isThinking = true
+        defer { isThinking = false }
+        do {
+            var markdown = try await oneShot(system: "You turn finished coding conversations into reusable SKILL.md skills.",
+                                             prompt: library.learnPrompt(conversation: transcript, focus: focus))
+            if markdown.hasPrefix("```") {
+                markdown = markdown.components(separatedBy: "\n").dropFirst().filter { !$0.hasPrefix("```") }.joined(separator: "\n")
+            }
+            if markdown.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().hasPrefix("DISCARD") {
+                return "Model đánh giá phiên này chưa có gì đáng thành skill."
+            }
+            guard markdown.contains("name:"), let skill = try library.save(markdown: markdown, projectRoot: root, global: global) else {
+                return "Model không trả về SKILL.md hợp lệ."
+            }
+            await library.reload(projectRoot: root, force: true)
+            return "Đã lưu skill /\(skill.name) → \(skill.path.path.replacingOccurrences(of: root.path + "/", with: ""))"
+        } catch {
+            return "Không học được skill: \(error.localizedDescription)"
         }
     }
 
@@ -939,8 +1119,9 @@ public final class AIAgentService: ObservableObject {
         }
 
         // Resolve @mentions & /skills cleanly before invoking provider
-        let activeSkillInstructions = resolveActiveSkills(in: userText)
+        var activeSkillInstructions = resolveActiveSkills(in: userText)
         let mentionedFilesBlock = resolveMentionedFiles(in: userText, activeFilePath: activeFilePath, existingFileReader: existingFileReader)
+        let extra = await buildSharedContext(userText: userText, skillInstructions: &activeSkillInstructions)
 
         commandRounds = 0
         let context = PromptContext(
@@ -952,7 +1133,8 @@ public final class AIAgentService: ObservableObject {
             diagnosticsSummary: diagnosticsSummary,
             gitDiffSummary: gitDiffSummary,
             mentionedFilesBlock: mentionedFilesBlock,
-            activeSkillInstructions: activeSkillInstructions
+            activeSkillInstructions: activeSkillInstructions,
+            extraSections: extra
         )
         await launchGeneration(profileID: profile.id, apiKey: key, context: context, reader: existingFileReader)
     }
@@ -1008,7 +1190,7 @@ public final class AIAgentService: ObservableObject {
         let matches = regex.matches(in: prompt, range: NSRange(location: 0, length: ns.length))
         var seen: Set<String> = []
         var sections: [String] = []
-        let reserved: Set<String> = ["active", "selection", "problems", "terminal", "git"]
+        let reserved: Set<String> = ["active", "selection", "problems", "terminal", "git", "chat"]
 
         for m in matches where sections.count < 5 {
             let rawToken = ns.substring(with: m.range(at: 1))
@@ -1348,6 +1530,67 @@ public final class AIAgentService: ObservableObject {
         let gitDiffSummary: String
         let mentionedFilesBlock: String
         let activeSkillInstructions: String
+        /// Project instructions & memory, session log / summary, @chat sessions, skills, project map, plan mode.
+        var extraSections: [String] = []
+    }
+
+    /// Context every model gets, whatever it is and whenever it joined the chat (see `AgentMemoryStore`).
+    private func buildSharedContext(userText: String, skillInstructions: inout String) async -> [String] {
+        var sections: [String] = []
+        let root = projectRootProvider?()
+        if let root {
+            let instructions = AgentMemoryStore.readProjectInstructions(root: root)
+            if !instructions.isEmpty { sections.append("Project instructions:\n" + instructions) }
+            let memory = AgentMemoryStore.readProjectMemory(root: root)
+            if !memory.isEmpty { sections.append("Project memory (.cityiscoding/agent-memory.md — durable notes; add with /remember):\n" + memory) }
+        }
+        // This chat: summary of folded turns or a digest of the turns outside the history window, and the work log.
+        let session = sessions.first { $0.id == activeSessionID }
+        if let summary = session?.summary, !summary.isEmpty {
+            sections.append("Summary of earlier turns in this chat (/compact):\n" + summary)
+        } else {
+            let digest = AgentMemoryStore.olderTurnsDigest(messages, keepRecent: 12)
+            if !digest.isEmpty { sections.append("Earlier in this chat (condensed; the latest turns follow verbatim):\n" + digest) }
+        }
+        let log = AgentMemoryStore.workLog(messages)
+        if !log.isEmpty {
+            sections.append("Work log of this chat (done by any model; current state of the files reflects ✔ lines):\n" + log)
+        }
+        let claudeLog = AgentMemoryStore.claudeDigest(ClaudeCodeSSHService.vm.messages)
+        if !claudeLog.isEmpty {
+            sections.append("Claude Code (terminal VM) did this in its own session, the files already contain its edits:\n" + claudeLog)
+        }
+        for other in AgentMemoryStore.mentionedSessions(in: userText, sessions: sessions, excluding: activeSessionID) {
+            sections.append("Referenced chat @chat:\(AgentMemoryStore.slug(other.title)):\n" + AgentMemoryStore.sessionDigest(other))
+        }
+        if let root {
+            let library = AgentSkillLibrary.shared
+            await library.reload(projectRoot: root)
+            // A project custom command typed as /name args → its template.
+            let trimmed = userText.trimmingCharacters(in: .whitespacesAndNewlines)
+            var explicit: [LibrarySkill] = []
+            if trimmed.hasPrefix("/") {
+                let parts = trimmed.split(separator: " ", maxSplits: 1).map(String.init)
+                if let command = library.skill(named: parts[0]) {
+                    if command.isCommand {
+                        let expanded = AgentSkillLibrary.expand(command: command, arguments: parts.count > 1 ? parts[1] : "")
+                        skillInstructions += (skillInstructions.isEmpty ? "" : "\n") + "Custom command \(command.slash) (\(command.source)):\n" + expanded
+                    } else {
+                        explicit.append(command)
+                    }
+                }
+            }
+            let skillSection = library.promptSection(for: userText, explicit: explicit)
+            if !skillSection.isEmpty { sections.append(skillSection) }
+            let map = ProjectMapService.shared
+            await map.ensureFresh(root: root)
+            let mapSection = map.promptSection(for: userText)
+            if !mapSection.isEmpty { sections.append(mapSection) }
+        }
+        if planMode {
+            sections.append("PLAN MODE (/plan is on): do NOT output <file_edit> or <run_command> blocks. Investigate with what you were given, then reply with a numbered implementation plan (files, functions, steps, risks) and ask the user to turn /plan off to apply it.")
+        }
+        return sections
     }
 
     private func runGeneration(
@@ -1384,6 +1627,9 @@ public final class AIAgentService: ObservableObject {
             ? buildCompactSystemPrompt(context)
             : buildSystemPrompt(context)
         let history = buildHistory()
+        let historyChars = history.reduce(0) { $0 + $1.text.count }
+        lastRequestChars = (systemPrompt.count, historyChars)
+        sessionCharsSent += systemPrompt.count + historyChars
 
         let displayModel = model.isEmpty ? "custom-post" : model
         let placeholder = AIChatMessage(role: .assistant, text: "", isStreaming: true, modelLabel: displayModel)
@@ -1399,7 +1645,8 @@ public final class AIAgentService: ObservableObject {
             history: history,
             temperature: profile.useCustomTemperature ? profile.temperature : nil,
             maxOutputTokens: profile.maxOutputTokens,
-            customConfig: profile.customPostConfig
+            customConfig: profile.customPostConfig,
+            options: options(for: profile.id)
         )
 
         var accumulated = ""
@@ -1529,7 +1776,7 @@ public final class AIAgentService: ObservableObject {
     private func buildSystemPrompt(_ ctx: PromptContext) -> String {
         var sections: [String] = [
             """
-            You are the built-in Coding Agent inside '3012', a native iOS / iPadOS code editor (similar to Cursor, VS Code Copilot and Antigravity).
+            You are the built-in Coding Agent inside 'Cityiscoding', a native iOS / iPadOS code editor (similar to Cursor, VS Code Copilot and Antigravity).
             Reply in the user's language. Keep explanations concise and mobile-friendly.
             Whenever you create a new file or modify an existing file in the user's project, you MUST output the COMPLETE updated file content wrapped in this exact XML block:
             <file_edit path="relative/path/to/file.ext">
@@ -1545,6 +1792,7 @@ public final class AIAgentService: ObservableObject {
         if !ctx.activeSkillInstructions.isEmpty {
             sections.append("Active Slash Skills:\n\(ctx.activeSkillInstructions)")
         }
+        sections += ctx.extraSections
         sections.append("Workspace files:\n\(ctx.workspaceTree)")
         sections.append("Active file: \(ctx.activeFilePath ?? "None")")
         if let snippet = ctx.selectedSnippet, !snippet.isEmpty {

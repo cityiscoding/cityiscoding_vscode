@@ -116,6 +116,7 @@ public final class VirtualMachineService: ObservableObject {
     private static let primaryKey = "3012.vm.primary"
 
     private init() {
+        resolveStorage()
         reload()
         // Guest page cache → disk image before iOS may suspend or end the app (the guest also flushes every ~1 s).
         for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willTerminateNotification] {
@@ -135,8 +136,107 @@ public final class VirtualMachineService: ObservableObject {
 
     // MARK: - Paths
 
-    public var rootDirectory: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("VMs", isDirectory: true)
+    // MARK: - Storage folder (where VMs and the guest's /root and /home live)
+
+    private static let storageBookmarkKey = "3012.vm.storageBookmark"
+    private static let storageNameKey = "3012.vm.storageName"
+    private static let linuxHomesKey = "3012.vm.linuxHomesShared"
+    /// A folder picked in Files (security-scoped, kept open while the app runs); nil = the app's own folder.
+    private var scopedStorage: URL?
+    @Published public private(set) var storageNote = ""
+    @Published public private(set) var relocating = false
+
+    /// The app's own folder in Files ("On My iPhone › Cityiscoding").
+    public static var appDocuments: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
+
+    /// Folder that holds `VMs/` (disk images, ISO cache) and `Linux/<VM>/` (the guest's /root and /home).
+    public var storageFolder: URL { scopedStorage ?? Self.appDocuments }
+    public var usesCustomStorage: Bool { scopedStorage != nil }
+    public var storageDisplayName: String {
+        if let scopedStorage {
+            return (UserDefaults.standard.string(forKey: Self.storageNameKey) ?? scopedStorage.lastPathComponent)
+        }
+        return "Tệp › Trên iPhone › " + AppBrand.name
+    }
+
+    public var rootDirectory: URL { storageFolder.appendingPathComponent("VMs", isDirectory: true) }
+
+    /// The guest's /root and /home are folders on the iPhone (Files › … › Linux › <VM name>) instead of living
+    /// only inside disk.img. On by default.
+    @Published public var linuxHomesShared: Bool = UserDefaults.standard.object(forKey: "3012.vm.linuxHomesShared") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(linuxHomesShared, forKey: Self.linuxHomesKey) }
+    }
+
+    public func linuxFilesDirectory(for vm: VirtualMachineConfig) -> URL {
+        storageFolder.appendingPathComponent("Linux", isDirectory: true)
+            .appendingPathComponent(Self.safeName(vm.name), isDirectory: true)
+    }
+
+    private func resolveStorage() {
+        guard let data = UserDefaults.standard.data(forKey: Self.storageBookmarkKey) else { return }
+        var stale = false
+        guard let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
+            storageNote = "Không mở lại được thư mục lưu máy ảo đã chọn; đang dùng thư mục của app."
+            return
+        }
+        _ = url.startAccessingSecurityScopedResource()
+        if stale, let fresh = try? url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+            UserDefaults.standard.set(fresh, forKey: Self.storageBookmarkKey)
+        }
+        scopedStorage = url
+    }
+
+    /// Picks where VMs live: a folder from Files (nil = the app's own folder). Only while no VM runs; existing VMs and
+    /// Linux folders are moved along when `moveExisting` (a copy when the folders are on different volumes).
+    public func setStorageFolder(_ picked: URL?, moveExisting: Bool) async {
+        guard !runState.isActive, !relocating else {
+            storageNote = "Hãy tắt máy ảo trước khi đổi thư mục lưu."
+            return
+        }
+        let oldFolder = storageFolder
+        if let picked {
+            guard let bookmark = try? picked.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) else {
+                storageNote = "Không lưu được quyền truy cập thư mục này. Hãy chọn một thư mục trong Trên iPhone hoặc iCloud Drive."
+                return
+            }
+            UserDefaults.standard.set(bookmark, forKey: Self.storageBookmarkKey)
+            UserDefaults.standard.set(picked.lastPathComponent, forKey: Self.storageNameKey)
+            _ = picked.startAccessingSecurityScopedResource()
+            if let previous = scopedStorage, previous != picked { previous.stopAccessingSecurityScopedResource() }
+            scopedStorage = picked
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.storageBookmarkKey)
+            UserDefaults.standard.removeObject(forKey: Self.storageNameKey)
+            scopedStorage?.stopAccessingSecurityScopedResource()
+            scopedStorage = nil
+        }
+        let newFolder = storageFolder
+        guard moveExisting, oldFolder.standardizedFileURL != newFolder.standardizedFileURL else {
+            storageNote = "Máy ảo mới sẽ được lưu ở: \(storageDisplayName)."
+            reload()
+            return
+        }
+        relocating = true
+        storageNote = "Đang chuyển máy ảo sang thư mục mới…"
+        let moved = await Task.detached(priority: .userInitiated) { () -> String in
+            let fm = FileManager.default
+            var problems: [String] = []
+            for name in ["VMs", "Linux"] {
+                let from = oldFolder.appendingPathComponent(name, isDirectory: true)
+                guard let items = try? fm.contentsOfDirectory(at: from, includingPropertiesForKeys: nil) else { continue }
+                let to = newFolder.appendingPathComponent(name, isDirectory: true)
+                try? fm.createDirectory(at: to, withIntermediateDirectories: true)
+                for item in items {
+                    let target = to.appendingPathComponent(item.lastPathComponent)
+                    if fm.fileExists(atPath: target.path) { problems.append(item.lastPathComponent + " (đã có ở thư mục mới)"); continue }
+                    do { try fm.moveItem(at: item, to: target) } catch { problems.append(item.lastPathComponent + ": " + error.localizedDescription) }
+                }
+            }
+            return problems.joined(separator: "; ")
+        }.value
+        relocating = false
+        reload()
+        storageNote = moved.isEmpty ? "Đã chuyển máy ảo sang: \(storageDisplayName)." : "Đã chuyển, trừ: \(moved)"
     }
 
     public func bundleURL(for vm: VirtualMachineConfig) -> URL {
@@ -554,6 +654,20 @@ public final class VirtualMachineService: ObservableObject {
                 ("ext3012", ExtensionPaths.root)]
     }
 
+    /// The common shares plus this VM's /root and /home (`lroot`, `lhome`) when those live on the iPhone.
+    public func sharedFolders(for vm: VirtualMachineConfig) -> [(tag: String, url: URL)] {
+        var list = sharedFolders
+        if linuxHomesShared {
+            let base = linuxFilesDirectory(for: vm)
+            for (tag, sub) in [("lroot", "root"), ("lhome", "home")] {
+                let dir = base.appendingPathComponent(sub, isDirectory: true)
+                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                list.append((tag, dir))
+            }
+        }
+        return list
+    }
+
     /// The arguments for QEMU (headless: serial console → terminal, QMP for control, SSH forwarded to localhost).
     /// Tuned for TCG on iPhone: aarch64 guest on the arm64 host, a Cortex-A72 CPU model (no pointer-auth / SVE
     /// emulation, which are slow in TCG), multi-threaded TCG, virtio everywhere, and a write-back disk cache whose
@@ -596,7 +710,7 @@ public final class VirtualMachineService: ObservableObject {
         args += ["-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:\(vm.sshPort)-:22",
                  "-device", "virtio-net-pci,netdev=net0,romfile="]
         if shares {
-            for (index, share) in sharedFolders.enumerated() {
+            for (index, share) in sharedFolders(for: vm).enumerated() {
                 args += ["-fsdev", "local,id=fs\(index),path=\(Self.escape(share.url.path)),security_model=none",
                          "-device", "virtio-9p-pci,fsdev=fs\(index),mount_tag=\(share.tag)"]
             }

@@ -1,0 +1,316 @@
+import Foundation
+
+/// Small BM25 ranker shared by the skill library and the project map (no embeddings: works offline, costs no tokens).
+enum AgentTextRanker {
+    static func tokens(_ text: String) -> [String] {
+        var out: [String] = []
+        var current = ""
+        for scalar in text.lowercased().unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar) {
+                current.unicodeScalars.append(scalar)
+            } else {
+                if current.count >= 2 { out.append(current) }
+                current = ""
+            }
+        }
+        if current.count >= 2 { out.append(current) }
+        // camelCase / snake_case parts help match "userProfile" against "user profile".
+        return out
+    }
+
+    static func splitIdentifiers(_ text: String) -> String {
+        var result = ""
+        var previousLower = false
+        for ch in text {
+            if ch.isUppercase && previousLower { result.append(" ") }
+            result.append(ch == "_" || ch == "-" || ch == "." || ch == "/" ? " " : ch)
+            previousLower = ch.isLowercase || ch.isNumber
+        }
+        return result
+    }
+
+    static let stopWords: Set<String> = [
+        "the", "and", "for", "with", "this", "that", "from", "into", "you", "your", "are", "was", "will", "can", "use",
+        "của", "và", "cho", "các", "những", "này", "một", "là", "có", "không", "được", "trong", "với", "để", "khi",
+        "hãy", "giúp", "tôi", "mình", "bạn", "thì", "nào", "như", "làm", "sửa", "file"
+    ]
+
+    /// BM25 scores of `documents` (already tokenised) for `query`.
+    static func bm25(query: [String], documents: [[String]], k1: Double = 1.2, b: Double = 0.75) -> [Double] {
+        let terms = Set(query.filter { !stopWords.contains($0) })
+        guard !terms.isEmpty, !documents.isEmpty else { return Array(repeating: 0, count: documents.count) }
+        let n = Double(documents.count)
+        let avg = max(1, Double(documents.reduce(0) { $0 + $1.count }) / n)
+        var df: [String: Double] = [:]
+        let counts: [[String: Int]] = documents.map { doc in
+            var c: [String: Int] = [:]
+            for t in doc where terms.contains(t) { c[t, default: 0] += 1 }
+            for t in c.keys { df[t, default: 0] += 1 }
+            return c
+        }
+        return documents.indices.map { i in
+            let len = Double(documents[i].count)
+            var score = 0.0
+            for (t, f) in counts[i] {
+                let idf = log(1 + (n - (df[t] ?? 0) + 0.5) / ((df[t] ?? 0) + 0.5))
+                let tf = Double(f)
+                score += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * len / avg))
+            }
+            return score
+        }
+    }
+}
+
+/// A reusable skill in the open SKILL.md format (Claude Code / Agent Skills, autoskills, AutoSkill):
+/// a folder with `SKILL.md` = YAML front matter (`name`, `description`) + Markdown instructions.
+public struct LibrarySkill: Identifiable, Hashable {
+    public let id: String
+    public let name: String
+    public let description: String
+    public let body: String
+    public let source: String
+    public let path: URL
+    /// `disable-model-invocation: true` → only used when the user types it.
+    public let modelInvocable: Bool
+    /// A Claude-style custom command (`.claude/commands/*.md`): the body is a prompt template with `$ARGUMENTS`.
+    public let isCommand: Bool
+
+    public var slash: String { "/" + name }
+}
+
+/// Skills every model can use (AutoSkill-style): found in the project and the user's skill folders, the relevant ones
+/// are picked for each request by BM25 and only those are put into the prompt (an index of names costs a few tokens,
+/// full instructions only for the top matches). `/learn` writes a new skill from a finished conversation;
+/// `/autoskills` installs a curated set for the project's stack (`npx autoskills`) in the terminal VM.
+@MainActor
+public final class AgentSkillLibrary: ObservableObject {
+    public static let shared = AgentSkillLibrary()
+
+    @Published public private(set) var skills: [LibrarySkill] = []
+    @Published public private(set) var note = ""
+    @Published public var autoUse: Bool = UserDefaults.standard.object(forKey: "3012.skills.autoUse") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoUse, forKey: "3012.skills.autoUse") }
+    }
+    private var loadedRoot: URL?
+    private var loadedAt = Date.distantPast
+    private var tokenCache: [String: [String]] = [:]
+
+    private init() {}
+
+    /// Global skills, visible in Files (On My iPhone › Cityiscoding › Skills) and in the VM at /documents/Skills.
+    nonisolated public static var globalSkillsFolder: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Skills", isDirectory: true)
+    }
+
+    nonisolated static func folders(projectRoot: URL, vmHome: URL?) -> [(URL, String, Bool)] {
+        var list: [(URL, String, Bool)] = [
+            (projectRoot.appendingPathComponent(".claude/skills"), "project", false),
+            (projectRoot.appendingPathComponent(".cityiscoding/skills"), "project", false),
+            (projectRoot.appendingPathComponent(".agents/skills"), "project", false),
+            (projectRoot.appendingPathComponent(".claude/commands"), "project command", true),
+            (globalSkillsFolder, "global", false)
+        ]
+        if let vmHome {
+            list.append((vmHome.appendingPathComponent(".claude/skills"), "~/.claude", false))
+            list.append((vmHome.appendingPathComponent(".claude/commands"), "~/.claude command", true))
+        }
+        return list
+    }
+
+    /// Re-reads the skill folders (cheap; at most every 15 s unless forced).
+    public func reload(projectRoot: URL, force: Bool = false) async {
+        guard force || loadedRoot != projectRoot || Date().timeIntervalSince(loadedAt) > 15 else { return }
+        loadedRoot = projectRoot
+        loadedAt = Date()
+        let vmHome = VirtualMachineService.shared.primary.map { VirtualMachineService.shared.linuxFilesDirectory(for: $0).appendingPathComponent("root") }
+        let found = await Task.detached(priority: .utility) { () -> [LibrarySkill] in
+            var result: [LibrarySkill] = []
+            var seen: Set<String> = []
+            for (folder, source, commands) in Self.folders(projectRoot: projectRoot, vmHome: vmHome) {
+                for skill in Self.scan(folder: folder, source: source, commands: commands) where !seen.contains(skill.name) {
+                    seen.insert(skill.name)
+                    result.append(skill)
+                }
+            }
+            return result
+        }.value
+        skills = found
+        tokenCache = [:]
+    }
+
+    nonisolated static func scan(folder: URL, source: String, commands: Bool) -> [LibrarySkill] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: folder.path) else { return [] }
+        var files: [(URL, String)] = []
+        if commands {
+            // .claude/commands/x.md → /x, sub/y.md → /sub:y
+            let enumerator = fm.enumerator(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+            while let url = enumerator?.nextObject() as? URL, files.count < 200 {
+                guard url.pathExtension.lowercased() == "md" else { continue }
+                let rel = url.path.replacingOccurrences(of: folder.path + "/", with: "")
+                let name = String(rel.dropLast(3)).replacingOccurrences(of: "/", with: ":")
+                files.append((url, name))
+            }
+        } else {
+            for dir in (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [] {
+                let file = dir.appendingPathComponent("SKILL.md")
+                if fm.fileExists(atPath: file.path) { files.append((file, dir.lastPathComponent)) }
+            }
+        }
+        return files.prefix(200).compactMap { entry in
+            let (url, fallback) = entry
+            guard let data = try? Data(contentsOf: url, options: .mappedIfSafe), data.count < 512 * 1024,
+                  let text = String(data: data, encoding: .utf8) else { return nil }
+            let (meta, body) = parseFrontMatter(text)
+            let name = (meta["name"] ?? fallback).trimmingCharacters(in: .whitespaces).lowercased()
+                .replacingOccurrences(of: " ", with: "-")
+            guard !name.isEmpty else { return nil }
+            let firstLine = body.split(separator: "\n").first { !$0.trimmingCharacters(in: .whitespaces).isEmpty && !$0.hasPrefix("#") }
+            let description = meta["description"] ?? firstLine.map(String.init) ?? ""
+            return LibrarySkill(id: url.path, name: name, description: String(description.prefix(400)),
+                                body: String(body.prefix(16_000)), source: source, path: url,
+                                modelInvocable: (meta["disable-model-invocation"] ?? "false").lowercased() != "true",
+                                isCommand: commands)
+        }
+    }
+
+    /// Minimal YAML front matter: `key: value` lines between `---` fences (quotes stripped).
+    nonisolated static func parseFrontMatter(_ text: String) -> ([String: String], String) {
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        guard normalized.hasPrefix("---\n"), let end = normalized.range(of: "\n---", range: normalized.index(normalized.startIndex, offsetBy: 4)..<normalized.endIndex) else {
+            return ([:], normalized)
+        }
+        let header = normalized[normalized.index(normalized.startIndex, offsetBy: 4)..<end.lowerBound]
+        var meta: [String: String] = [:]
+        for line in header.split(separator: "\n") {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            var value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if value.count >= 2, let first = value.first, first == "\"" || first == "'", value.last == first {
+                value = String(value.dropFirst().dropLast())
+            }
+            if !key.isEmpty { meta[key] = value }
+        }
+        var bodyStart = end.upperBound
+        if let newline = normalized[bodyStart...].firstIndex(of: "\n") { bodyStart = normalized.index(after: newline) }
+        return (meta, String(normalized[bodyStart...]))
+    }
+
+    // MARK: - Retrieval
+
+    public func skill(named slash: String) -> LibrarySkill? {
+        let name = slash.hasPrefix("/") ? String(slash.dropFirst()) : slash
+        return skills.first { $0.name == name.lowercased() }
+    }
+
+    /// Top matches for a request (only skills the model may pick itself).
+    public func relevant(for prompt: String, limit: Int = 2) -> [LibrarySkill] {
+        let candidates = skills.filter { $0.modelInvocable && !$0.isCommand }
+        guard autoUse, !candidates.isEmpty else { return [] }
+        let query = AgentTextRanker.tokens(prompt)
+        let docs = candidates.map { skill -> [String] in
+            if let cached = tokenCache[skill.id] { return cached }
+            let text = [String](repeating: AgentTextRanker.splitIdentifiers(skill.name), count: 3).joined(separator: " ")
+                + " " + skill.description + " " + skill.description + " " + String(skill.body.prefix(1500))
+            let tokens = AgentTextRanker.tokens(text)
+            tokenCache[skill.id] = tokens
+            return tokens
+        }
+        let scores = AgentTextRanker.bm25(query: query, documents: docs)
+        return zip(candidates, scores).filter { $0.1 >= 2.2 }.sorted { $0.1 > $1.1 }.prefix(limit).map { $0.0 }
+    }
+
+    /// Prompt section: a one-line index of every skill + the full text of the ones that match (or were typed).
+    public func promptSection(for prompt: String, explicit: [LibrarySkill]) -> String {
+        guard !skills.isEmpty else { return "" }
+        let picked = (explicit + relevant(for: prompt)).reduce(into: [LibrarySkill]()) { list, skill in
+            if !list.contains(where: { $0.id == skill.id }) { list.append(skill) }
+        }
+        var parts: [String] = []
+        let index = skills.prefix(40).map { "- /\($0.name): \($0.description.prefix(110))" }.joined(separator: "\n")
+        parts.append("Skill library (SKILL.md, \(skills.count)). Follow a skill's steps instead of improvising when it fits the task; the user can call one with /name:\n" + index)
+        for skill in picked.prefix(3) {
+            var body = skill.body
+            if body.count > 5000 { body = String(body.prefix(5000)) + "\n…" }
+            parts.append("=== Skill /\(skill.name) (\(skill.source), \(skill.path.lastPathComponent)) ===\n\(body)")
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
+    /// A custom command typed by the user (`/name args`): its template with `$ARGUMENTS`, `$1`… filled in.
+    public static func expand(command: LibrarySkill, arguments: String) -> String {
+        var text = command.body
+        let args = arguments.split(separator: " ").map(String.init)
+        text = text.replacingOccurrences(of: "$ARGUMENTS", with: arguments)
+        for (i, arg) in args.enumerated().reversed() { text = text.replacingOccurrences(of: "$\(i + 1)", with: arg) }
+        return text
+    }
+
+    // MARK: - Writing skills (/learn)
+
+    /// Saves (or merges into) `<folder>/<name>/SKILL.md`. An existing skill keeps a `.bak` of its previous text.
+    @discardableResult
+    public func save(markdown: String, projectRoot: URL, global: Bool) throws -> LibrarySkill? {
+        let (meta, _) = Self.parseFrontMatter(markdown)
+        let raw = (meta["name"] ?? "skill-\(Int(Date().timeIntervalSince1970))").lowercased()
+        let name = String(raw.map { $0.isLetter || $0.isNumber ? $0 : "-" }).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        guard !name.isEmpty else { return nil }
+        let base = global ? Self.globalSkillsFolder : projectRoot.appendingPathComponent(".cityiscoding/skills")
+        let folder = base.appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("SKILL.md")
+        if FileManager.default.fileExists(atPath: file.path) {
+            let backup = folder.appendingPathComponent("SKILL.md.bak")
+            try? FileManager.default.removeItem(at: backup)
+            try? FileManager.default.copyItem(at: file, to: backup)
+        }
+        try markdown.write(to: file, atomically: true, encoding: .utf8)
+        loadedAt = .distantPast
+        return Self.scan(folder: base, source: global ? "global" : "project", commands: false).first { $0.name == name }
+    }
+
+    /// Prompt asking the current model to distil one reusable skill from the conversation (AutoSkill's extract step:
+    /// add / merge / discard, in the SKILL.md format).
+    public func learnPrompt(conversation: String, focus: String) -> String {
+        let existing = skills.prefix(40).map { "- \($0.name): \($0.description.prefix(100))" }.joined(separator: "\n")
+        return """
+        Extract ONE reusable skill from the conversation below, so any coding model can repeat this kind of task later without rediscovering it.
+        \(focus.isEmpty ? "" : "Focus: \(focus)\n")Existing skills (if the new one overlaps, MERGE: reuse that exact name and write the improved full skill):
+        \(existing.isEmpty ? "(none)" : existing)
+
+        Reply with ONLY a SKILL.md document, no code fences:
+        ---
+        name: short-kebab-case-name
+        description: one sentence saying when to use it (this is what retrieval matches)
+        ---
+        # Title
+        ## When to use
+        ## Steps
+        (numbered, concrete: files, commands, checks; no project-specific secrets)
+        ## Pitfalls
+
+        If nothing in the conversation is reusable, reply exactly DISCARD.
+
+        Conversation:
+        \(conversation.suffix(24_000))
+        """
+    }
+
+    // MARK: - autoskills (curated skills for the detected stack, run in the terminal VM)
+
+    public func runAutoskills(projectGuestPath: String) async -> String {
+        guard await AlpineRuntimeService.shared.prepare(), VMGuestSSH.shared.isConnected else {
+            return "Máy ảo terminal chưa sẵn sàng."
+        }
+        note = "Đang chạy npx autoskills…"
+        let quoted = SSHWorkspaceService.shellQuote(projectGuestPath)
+        let result = await VMGuestSSH.shared.run("""
+        command -v npx >/dev/null 2>&1 || apk add --no-cache nodejs npm >/dev/null 2>&1
+        cd \(quoted) || exit 2
+        npx --yes autoskills -y --agent claude-code 2>&1 | tail -n 40
+        """, timeout: 15 * 60)
+        note = result.code == 0 ? "autoskills xong." : "autoskills lỗi (mã \(result.code))."
+        loadedAt = .distantPast
+        return ClaudeCodeSSHService.stripANSI(result.output)
+    }
+}

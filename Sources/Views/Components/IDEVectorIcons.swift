@@ -167,165 +167,73 @@ public struct IDEPillButton<LabelContent: View>: View {
     }
 }
 
-/// Bespoke 120Hz vector brand mark (`30` / `12` with Programmer's Slashed Zero & Active Gutter Rail)
-/// matching the iOS Home Screen AppIcon on an exact 1024-unit architectural grid.
+/// Cityiscoding brand mark (same drawing as the Home Screen icon, 1024-unit grid): a blue → violet "C" whose
+/// opening holds a terminal cursor, around a small skyline of code bars.
 public struct IDECodeMarkVector: View {
     public var size: CGFloat = 22
-    public var primaryColor: Color = Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255) // #10B981 Terminal Emerald
-    public var slashColor: Color = Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255)
-    public var secondaryColor: Color = Color(red: 241 / 255, green: 245 / 255, blue: 249 / 255) // #F1F5F9 Titanium Chalk
     public var showTileBackground: Bool = true
 
-    public init(
-        size: CGFloat = 22,
-        primaryColor: Color = Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255),
-        slashColor: Color = Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255),
-        secondaryColor: Color = Color(red: 241 / 255, green: 245 / 255, blue: 249 / 255),
-        showTileBackground: Bool = true
-    ) {
+    public init(size: CGFloat = 22, showTileBackground: Bool = true) {
         self.size = size
-        self.primaryColor = primaryColor
-        self.slashColor = slashColor
-        self.secondaryColor = secondaryColor
         self.showTileBackground = showTileBackground
     }
+
+    static let cTop = Color(red: 0x4F / 255, green: 0xA3 / 255, blue: 0xFF / 255)
+    static let cBottom = Color(red: 0x9C / 255, green: 0x6B / 255, blue: 0xFF / 255)
+    static let mint = Color(red: 0x38 / 255, green: 0xE1 / 255, blue: 0xC6 / 255)
+    static let ink = Color(red: 0xF3 / 255, green: 0xF6 / 255, blue: 0xFF / 255)
 
     public var body: some View {
         Canvas { context, canvasSize in
             let side = min(canvasSize.width, canvasSize.height)
             let u = side / 1024.0
             let tileRect = CGRect(x: 0, y: 0, width: side, height: side)
-            let pt = { (x: CGFloat, y: CGFloat) in CGPoint(x: x * u, y: y * u) }
+            let rect = { (x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat) in CGRect(x: x * u, y: y * u, width: w * u, height: h * u) }
 
-            var drawCtx = context
             if showTileBackground {
                 let squircle = RoundedRectangle(cornerRadius: 228 * u, style: .continuous).path(in: tileRect)
-                drawCtx.clip(to: squircle)
-
-                let bgTop = Color(red: 20 / 255, green: 26 / 255, blue: 34 / 255) // #141A22 Anodized Carbon
-                let bgBot = Color(red: 10 / 255, green: 13 / 255, blue: 18 / 255) // #0A0D12 Deep Obsidian
-                drawCtx.fill(
-                    squircle,
-                    with: .linearGradient(
-                        Gradient(colors: [bgTop, bgBot]),
-                        startPoint: CGPoint(x: side * 0.5, y: 0),
-                        endPoint: CGPoint(x: side * 0.5, y: side)
-                    )
-                )
-
-                // Subtle 128-unit blueprint grid & registration ticks at medium/large display sizes
-                if size >= 36 {
-                    var gridPath = Path()
-                    let steps: [CGFloat] = [128, 256, 384, 512, 640, 768, 896]
-                    for g in steps {
-                        gridPath.move(to: pt(g, 0))
-                        gridPath.addLine(to: pt(g, 1024))
-                        gridPath.move(to: pt(0, g))
-                        gridPath.addLine(to: pt(1024, g))
-                    }
-                    drawCtx.stroke(
-                        gridPath,
-                        with: .color(Color(red: 26 / 255, green: 34 / 255, blue: 45 / 255)),
-                        lineWidth: max(0.5, 2 * u)
-                    )
-
-                    var ticks = Path()
-                    ticks.move(to: pt(828, 148))
-                    ticks.addLine(to: pt(868, 148))
-                    ticks.addLine(to: pt(868, 188))
-                    ticks.move(to: pt(828, 876))
-                    ticks.addLine(to: pt(868, 876))
-                    ticks.addLine(to: pt(868, 836))
-                    drawCtx.stroke(
-                        ticks,
-                        with: .color(Color(red: 42 / 255, green: 54 / 255, blue: 70 / 255)),
-                        style: StrokeStyle(lineWidth: max(0.75, 6 * u), lineCap: .square)
-                    )
-                }
+                context.fill(squircle, with: .linearGradient(
+                    Gradient(colors: [Color(red: 0x0C / 255, green: 0x12 / 255, blue: 0x22 / 255),
+                                      Color(red: 0x1D / 255, green: 0x15 / 255, blue: 0x46 / 255)]),
+                    startPoint: .zero, endPoint: CGPoint(x: side, y: side)))
+                context.fill(squircle, with: .radialGradient(
+                    Gradient(colors: [Color(red: 0x3D / 255, green: 0x6B / 255, blue: 1).opacity(0.32), .clear]),
+                    center: CGPoint(x: side / 2, y: side / 2), startRadius: 0, endRadius: side * 0.42))
             }
 
-            // 1. Left Active Editor Gutter Rail (Terminal Emerald)
-            let railWidth: CGFloat = (size < 28 ? 36 : 28) * u
-            let railRect = CGRect(x: 176 * u, y: 190 * u, width: railWidth, height: 644 * u)
-            let railPath = RoundedRectangle(cornerRadius: railWidth * 0.5, style: .continuous).path(in: railRect)
-            drawCtx.fill(railPath, with: .color(primaryColor))
+            // The "C": centreline radius 241, open on the right (50° … 310°), thicker when drawn tiny.
+            var arc = Path()
+            arc.addArc(center: CGPoint(x: 512 * u, y: 512 * u), radius: 241 * u,
+                       startAngle: .degrees(-50), endAngle: .degrees(50), clockwise: true)
+            context.stroke(arc, with: .linearGradient(Gradient(colors: [Self.cTop, Self.cBottom]),
+                                                      startPoint: CGPoint(x: 0, y: 212 * u), endPoint: CGPoint(x: 0, y: 812 * u)),
+                           style: StrokeStyle(lineWidth: (size < 28 ? 136 : 118) * u, lineCap: .round))
 
-            // 2. Programmer's Slashed Zero Diagonal (drawn beneath the '0' stadium ring)
-            var zeroSlash = Path()
-            zeroSlash.move(to: pt(618, 418))
-            zeroSlash.addLine(to: pt(770, 266))
-            drawCtx.stroke(
-                zeroSlash,
-                with: .color(slashColor),
-                style: StrokeStyle(lineWidth: (size < 28 ? 44 : 38) * u, lineCap: .round)
-            )
-
-            // 3. Bespoke Monospace Numerals: 3 0 / 1 2
-            let inkColor = showTileBackground
-                ? Color(red: 241 / 255, green: 245 / 255, blue: 249 / 255)
-                : secondaryColor
-            let numeralStroke = StrokeStyle(
-                lineWidth: (size < 28 ? 60 : 52) * u,
-                lineCap: .round,
-                lineJoin: .round
-            )
-
-            var numerals = Path()
-            // Digit '3'
-            numerals.move(to: pt(304, 216))
-            numerals.addLine(to: pt(484, 216))
-            numerals.addLine(to: pt(378, 326))
-            numerals.addLine(to: pt(418, 326))
-            numerals.addCurve(to: pt(394, 468), control1: pt(498, 326), control2: pt(502, 468))
-            numerals.addCurve(to: pt(296, 426), control1: pt(338, 468), control2: pt(308, 450))
-
-            // Digit '0' stadium ring
-            let zeroRect = CGRect(x: 602 * u, y: 216 * u, width: 184 * u, height: 252 * u)
-            numerals.addPath(RoundedRectangle(cornerRadius: 92 * u, style: .circular).path(in: zeroRect))
-
-            // Digit '1'
-            numerals.move(to: pt(326, 612))
-            numerals.addLine(to: pt(396, 556))
-            numerals.addLine(to: pt(396, 808))
-            numerals.move(to: pt(312, 808))
-            numerals.addLine(to: pt(480, 808))
-
-            // Digit '2'
-            numerals.move(to: pt(604, 620))
-            numerals.addCurve(to: pt(696, 556), control1: pt(614, 556), control2: pt(664, 556))
-            numerals.addCurve(to: pt(752, 676), control1: pt(772, 556), control2: pt(800, 616))
-            numerals.addLine(to: pt(602, 808))
-            numerals.addLine(to: pt(790, 808))
-
-            drawCtx.stroke(numerals, with: .color(inkColor), style: numeralStroke)
-
-            // 4. Machined Inner Rim Border
-            if showTileBackground {
-                let borderInset = max(0.5, 5 * u)
-                let borderRect = tileRect.insetBy(dx: borderInset, dy: borderInset)
-                let borderPath = RoundedRectangle(cornerRadius: 223 * u, style: .continuous).path(in: borderRect)
-                drawCtx.stroke(
-                    borderPath,
-                    with: .color(Color(red: 48 / 255, green: 62 / 255, blue: 82 / 255)),
-                    lineWidth: max(0.8, 10 * u)
-                )
+            // Skyline of code bars + a lit window and the cursor.
+            for (x, h) in [(CGFloat(402), CGFloat(150)), (482, 262), (562, 196)] {
+                context.fill(RoundedRectangle(cornerRadius: 18 * u, style: .continuous).path(in: rect(x, 640 - h, 60, h)),
+                             with: .color(Self.ink))
             }
+            if size >= 28 {
+                context.fill(RoundedRectangle(cornerRadius: 6 * u).path(in: rect(497, 412, 30, 24)), with: .color(Self.mint))
+            }
+            context.fill(RoundedRectangle(cornerRadius: 12 * u).path(in: rect(642, 604, 88, 30)), with: .color(Self.mint))
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
     }
 }
 
-/// Single-line horizontal `3012_` bespoke developer wordmark (with slashed zero and emerald terminal block cursor).
+/// "Cityiscoding_" wordmark: "is" in the brand gradient colour and a mint terminal cursor.
 public struct Brand3012WordmarkView: View {
     public var height: CGFloat = 28
     public var inkColor: Color = .primary
-    public var accentColor: Color = Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255)
+    public var accentColor: Color = Color(red: 0x6B / 255, green: 0x8C / 255, blue: 0xFF / 255)
 
     public init(
         height: CGFloat = 28,
         inkColor: Color = .primary,
-        accentColor: Color = Color(red: 16 / 255, green: 185 / 255, blue: 129 / 255)
+        accentColor: Color = Color(red: 0x6B / 255, green: 0x8C / 255, blue: 0xFF / 255)
     ) {
         self.height = height
         self.inkColor = inkColor
@@ -342,7 +250,7 @@ public struct Brand3012WordmarkView: View {
             + Text("coding")
                 .foregroundColor(inkColor)
             RoundedRectangle(cornerRadius: height * 0.04)
-                .fill(accentColor)
+                .fill(IDECodeMarkVector.mint)
                 .frame(width: height * 0.42, height: height * 0.12)
         }
         .font(.system(size: height * 0.92, weight: .heavy, design: .monospaced))

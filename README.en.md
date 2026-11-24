@@ -1,8 +1,9 @@
 <div align="center">
   <p>
-    <img src="Resources/Brand/3012-banner.svg" width="680" alt="3012 — Native Code Editor &amp; Remote Workstation for iOS" />
+    <img src="Resources/Brand/3012-banner.svg" width="680" alt="Cityiscoding — Native Code Editor &amp; Remote Workstation for iOS" />
   </p>
   <p><strong>Native Code Editor, Remote Development Workstation &amp; Agentic IDE for iOS and iPadOS</strong></p>
+  <p>Author: <a href="https://web.facebook.com/cityiscoding1"><strong>Github Cityiscoding</strong></a></p>
 
   <p>
     <a href="README.md">Tiếng Việt</a> |
@@ -15,14 +16,14 @@
   </p>
 
   <p>
-    <a href="https://github.com/userlethekhoi/3012/actions/workflows/build-ipa.yml">
-      <img src="https://img.shields.io/github/actions/workflow/status/userlethekhoi/3012/build-ipa.yml?branch=main&style=flat-square&label=CI%20Build" alt="CI Build Status" />
+    <a href="https://github.com/cityiscoding/cityiscoding_vscode/actions/workflows/build-ipa.yml">
+      <img src="https://img.shields.io/github/actions/workflow/status/cityiscoding/cityiscoding_vscode/build-ipa.yml?branch=main&style=flat-square&label=CI%20Build" alt="CI Build Status" />
     </a>
-    <a href="https://github.com/userlethekhoi/3012/releases/latest">
-      <img src="https://img.shields.io/github/v/release/userlethekhoi/3012?style=flat-square&label=Latest%20Release&color=2563eb" alt="Latest Release" />
+    <a href="https://github.com/cityiscoding/cityiscoding_vscode/releases/latest">
+      <img src="https://img.shields.io/github/v/release/cityiscoding/cityiscoding_vscode?style=flat-square&label=Latest%20Release&color=2563eb" alt="Latest Release" />
     </a>
-    <a href="https://github.com/userlethekhoi/3012/releases/latest/download/Cityiscoding-Unsigned.ipa">
-      <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
+    <a href="https://github.com/cityiscoding/cityiscoding_vscode/releases/latest/download/Cityiscoding-Unsigned.ipa">
+      <img src="https://img.shields.io/badge/Download-Cityiscoding--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Swift-5.10-f05138?style=flat-square" alt="Swift 5.10" />
@@ -46,8 +47,8 @@ Its editor core runs directly on `Runestone` backed by **48 statically compiled 
 
 Every push to `main` is automatically compiled via GitHub Actions on `macos-15` (Xcode 16+) and published as **`Cityiscoding-Unsigned.ipa`** under **Releases** (ad-hoc signed for immediate compatibility with **TrollStore on iOS 15/16+** as well as `.p12` sideloaders).
 
-- **Direct Download (Latest):** [**Cityiscoding-Unsigned.ipa**](https://github.com/userlethekhoi/3012/releases/latest/download/Cityiscoding-Unsigned.ipa)
-- **All Releases & SHA-256 Checksums:** [GitHub Releases](https://github.com/userlethekhoi/3012/releases)
+- **Direct Download (Latest):** [**Cityiscoding-Unsigned.ipa**](https://github.com/cityiscoding/cityiscoding_vscode/releases/latest/download/Cityiscoding-Unsigned.ipa)
+- **All Releases & SHA-256 Checksums:** [GitHub Releases](https://github.com/cityiscoding/cityiscoding_vscode/releases)
 
 ### Installation Guide (`.p12` / TrollStore / Sideload)
 
@@ -188,7 +189,7 @@ Targets, frameworks, and SPM packages are declared in [`project.yml`](project.ym
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/userlethekhoi/3012.git
+git clone https://github.com/cityiscoding/cityiscoding_vscode.git
 cd 3012
 
 # 2. Generate Xcode project from project.yml

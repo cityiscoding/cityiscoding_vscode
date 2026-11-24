@@ -1499,6 +1499,15 @@ extension ExtensionManagerService {
 
     /// Reads why a host died and fixes what can be fixed (shares, missing npm modules, node killed by the
     /// emulator), then starts it again once. Returns true when a retry was scheduled.
+    /// "Cursor workbench file not found" & co: the extension patches the desktop editor's UI files.
+    nonisolated static func needsDesktopWorkbench(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let workbench = lower.contains("workbench") || lower.contains("resources/app/out") || lower.contains("out/vs/")
+        let missing = ["未找到", "找不到", "not found", "cannot find", "could not find", "unable to find", "unable to locate",
+                       "no such file", "enoent", "không tìm thấy"].contains { lower.contains($0) }
+        return workbench && missing
+    }
+
     func autoRepair(ext: InstalledExtension, code: Int, output: [String], relaunch: @escaping () -> Void) -> Bool {
         let now = Date()
         if let last = autoRepairs[ext.id], now.timeIntervalSince(last) < 120 { return false }
@@ -1530,6 +1539,11 @@ extension ExtensionManagerService {
                 AlpineNodeCompat.shared.invalidate()
                 return await AlpineNodeCompat.shared.ensureNode(userInitiated: true, allowInstall: true)
             }
+        }
+        if fix == nil, Self.needsDesktopWorkbench(text) {
+            autoRepairs[ext.id] = now
+            log("ℹ︎ \(ext.displayName) cần sửa file giao diện (workbench) của bản desktop Cursor / VS Code. Giao diện Cityiscoding là app iOS gốc, không có các file đó, nên extension này không chạy được ở đây (không phải lỗi cài đặt).")
+            return false
         }
         guard let fix else { return false }
         autoRepairs[ext.id] = now

@@ -817,6 +817,7 @@ public final class WorkspaceManager: ObservableObject {
 
     public func applyAgentFileEdit(relativePath: String, newContent: String) {
         guard let cleaned = sanitizedSafeRelativePath(relativePath) else { return }
+        ProjectMapService.shared.noteEdited()
         let targetURL = rootURL.appendingPathComponent(cleaned)
         guard canonicalPath(targetURL).hasPrefix(canonicalPath(rootURL) + "/") else { return }
         let parent = targetURL.deletingLastPathComponent()

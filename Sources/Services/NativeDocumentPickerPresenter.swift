@@ -221,6 +221,7 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
     public func presentResourcePicker(
         mode: WorkspaceDocumentPickerMode,
         initialDelay: TimeInterval = 0.08,
+        startDirectory: URL? = nil,
         onPickResources: @escaping ([PickedDocumentResource]) -> Void
     ) {
         activePickSingle = nil
@@ -266,6 +267,8 @@ public final class NativeDocumentPickerPresenter: NSObject, UIDocumentPickerDele
         }
         activePickIsCopy = isCopyMode
         picker.shouldShowFileExtensions = true
+        // Opens Files right in this folder (e.g. the app's own "Cityiscoding" folder) instead of the last location.
+        if let startDirectory { picker.directoryURL = startDirectory }
         picker.delegate = self
         picker.presentationController?.delegate = self
         activePresentedController = picker

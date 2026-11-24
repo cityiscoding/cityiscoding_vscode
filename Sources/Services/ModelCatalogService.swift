@@ -85,7 +85,7 @@ public final class ModelCatalogService: ObservableObject {
         defer { isUpdating = false }
         var updated = 0
         var failed = 0
-        for profile in aiService.profiles where profile.format != .customPost && profile.format != .appleOnDevice && profile.format != .vscodeExtension && profile.format != .claudeCode {
+        for profile in aiService.profiles where profile.format != .customPost && !profile.format.isAgentHosted {
             if profile.requiresAPIKey && aiService.apiKey(for: profile).isEmpty { continue }
             let ok = await aiService.refreshModels(for: profile.id, announceChanges: announce)
             if ok { updated += 1 } else { failed += 1 }

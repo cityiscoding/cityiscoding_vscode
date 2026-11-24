@@ -41,6 +41,13 @@ public struct AIAgentSidePanel: View {
     @State private var newSkillCmd: String = ""
     @State private var newSkillTitle: String = ""
     @State private var newSkillInstruction: String = ""
+    /// Highlighted row of the `/` or `@` list (▲▼ / arrow keys, ↵ picks it).
+    @State private var triggerSelection: Int = 0
+    @State private var lastPromptInput: String = ""
+    @ObservedObject private var skillLibrary = AgentSkillLibrary.shared
+
+    /// Cityiscoding's agent colour (assistant header, command names).
+    private static let agentTint = Color(hex: "#B07CFF")
 
     public init(
         aiService: AIAgentService,
@@ -69,8 +76,9 @@ public struct AIAgentSidePanel: View {
         case mention(query: String, tokenRange: Range<String.Index>)
     }
 
-    private var activeTrigger: TriggerMatch? {
-        let s = promptInput
+    private var activeTrigger: TriggerMatch? { trigger(for: promptInput) }
+
+    private func trigger(for s: String) -> TriggerMatch? {
         guard !s.isEmpty else { return nil }
         let start = s.lastIndex(where: { $0 == " " || $0 == "\n" || $0 == "\t" })
             .map { s.index(after: $0) } ?? s.startIndex
@@ -87,6 +95,126 @@ public struct AIAgentSidePanel: View {
     /// True while prompts go to Claude Code on the user's SSH host (signed-in Claude account) instead of an API provider.
     private var claudeActive: Bool {
         claudeVMActive || (claudeSSH.useAsAgent && claudeSSH.isReady && sshService != nil)
+    }
+
+    private var commandContext: AgentCommandContext {
+        AgentCommandContext(aiService: aiService, workspace: workspace, claude: claude, claudeHost: claudeHost,
+                            claudeActive: claudeActive, tr: { preferences.tr($0, $1) }, openClaudeAccount: onOpenClaudeAccount)
+    }
+
+    /// Rows of the `/` list for the active agent (Claude Code's commands when it is the agent, else the app's,
+    /// the provider's and every skill).
+    private func slashItems(query: String) -> [AgentCommand] {
+        let agent: AgentCommandCatalog.Agent = claudeActive
+            ? .claudeCode
+            : .api(format: aiService.activeProfile?.format ?? .openAICompatible, baseURL: aiService.activeProfile?.baseURL ?? "",
+                   model: aiService.activeProfile?.resolvedModelID ?? "")
+        let all = AgentCommandCatalog.commands(for: agent, skills: aiService.allSkills, library: skillLibrary.skills,
+                                               tr: { preferences.tr($0, $1) })
+        return AgentCommandCatalog.filter(all, query: query)
+    }
+
+    /// Rows of the `@` list: context keywords, older chats (`@chat:`), then files.
+    private func mentionItems(query: String) -> [(token: String, detail: String)] {
+        var items: [(token: String, detail: String)] = [
+            ("@active", preferences.tr("file đang mở", "open file")),
+            ("@selection", preferences.tr("đoạn đang chọn", "selection")),
+            ("@problems", preferences.tr("lỗi / cảnh báo", "diagnostics")),
+            ("@terminal", preferences.tr("output terminal", "terminal output")),
+            ("@git", preferences.tr("thay đổi git", "git changes"))
+        ]
+        for session in aiService.sessions where session.id != aiService.activeSessionID && !session.messages.isEmpty {
+            let slug = AgentMemoryStore.slug(session.title)
+            guard !slug.isEmpty else { continue }
+            items.append(("@chat:" + slug, preferences.tr("phiên cũ · ", "old chat · ") + session.title))
+        }
+        let files = workspace.flattenFiles(in: workspace.fileTree).prefix(4000).map { (token: "@" + workspace.relativePath(for: $0), detail: "") }
+        items += files
+        guard !query.isEmpty else { return Array(items.prefix(60)) }
+        let prefix = items.filter { $0.0.dropFirst().lowercased().hasPrefix(query) }
+        let rest = items.filter { !$0.0.dropFirst().lowercased().hasPrefix(query) && ($0.0.lowercased().contains(query) || $0.1.lowercased().contains(query)) }
+        return Array((prefix + rest).prefix(60))
+    }
+
+    private func triggerCount(_ trigger: TriggerMatch) -> Int {
+        switch trigger {
+        case .slash(let query, _): return slashItems(query: query).count
+        case .mention(let query, _): return mentionItems(query: query).count
+        }
+    }
+
+    private func moveSelection(_ delta: Int) {
+        guard let trigger = activeTrigger else { return }
+        let count = triggerCount(trigger)
+        guard count > 0 else { return }
+        triggerSelection = (triggerSelection + delta + count) % count
+    }
+
+    /// Puts the highlighted row into the composer. Returns the picked command when it takes no arguments.
+    @discardableResult
+    private func acceptSelection(in text: String, trigger: TriggerMatch) -> AgentCommand? {
+        var updated = text
+        var picked: AgentCommand?
+        switch trigger {
+        case .slash(let query, let range):
+            let items = slashItems(query: query)
+            guard !items.isEmpty else { return nil }
+            let item = items[min(triggerSelection, items.count - 1)]
+            updated.replaceSubrange(range, with: item.name + " ")
+            if item.hint.isEmpty { picked = item }
+        case .mention(let query, let range):
+            let items = mentionItems(query: query)
+            guard !items.isEmpty else { return nil }
+            updated.replaceSubrange(range, with: items[min(triggerSelection, items.count - 1)].token + " ")
+        }
+        triggerSelection = 0
+        lastPromptInput = updated
+        promptInput = updated
+        return picked
+    }
+
+    /// Return typed while the list is open picks the highlighted row (a command without arguments also runs).
+    private func handlePromptChange(_ newValue: String) {
+        let previous = lastPromptInput
+        lastPromptInput = newValue
+        guard newValue == previous + "\n" else {
+            if newValue.count != previous.count { triggerSelection = 0 }
+            return
+        }
+        guard let trigger = trigger(for: previous), triggerCount(trigger) > 0 else { return }
+        if let command = acceptSelection(in: previous, trigger: trigger),
+           promptInput.trimmingCharacters(in: .whitespaces) == command.name {
+            sendFromComposer()
+        }
+    }
+
+    /// Slash commands first (they may be handled by the app), then the prompt goes to the active agent.
+    private func sendFromComposer() {
+        let current = promptInput
+        let images = pendingImages
+        promptInput = ""
+        lastPromptInput = ""
+        pendingImages = []
+        attachmentNotice = nil
+        let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/") else {
+            submitPrompt(current, images: images)
+            return
+        }
+        let context = commandContext
+        Task { @MainActor in
+            switch await AgentCommandRunner.run(trimmed, ctx: context) {
+            case .handled?:
+                break
+            case .send(let text)?:
+                submitPrompt(text, images: images)
+            case .insert(let text)?:
+                promptInput = text
+                lastPromptInput = text
+            case nil:
+                submitPrompt(current, images: images)
+            }
+        }
     }
 
     private var canSend: Bool {
@@ -497,6 +625,13 @@ public struct AIAgentSidePanel: View {
                 .background(Color(hex: palette.editorBackground))
                 .foregroundColor(Color(hex: palette.foreground))
                 .cornerRadius(8)
+                .onChange(of: promptInput) { handlePromptChange($0) }
+                .modifier(ArrowKeySelection(active: activeTrigger != nil, move: { moveSelection($0) }, accept: {
+                    if let trigger = activeTrigger, let command = acceptSelection(in: promptInput, trigger: trigger),
+                       promptInput.trimmingCharacters(in: .whitespaces) == command.name {
+                        sendFromComposer()
+                    }
+                }))
 
                 if aiService.isThinking || (claudeActive && claude.isRunning) {
                     Button {
@@ -508,12 +643,7 @@ public struct AIAgentSidePanel: View {
                     }
                 } else {
                     Button {
-                        let current = promptInput
-                        let imgs = pendingImages
-                        promptInput = ""
-                        pendingImages = []
-                        attachmentNotice = nil
-                        submitPrompt(current, images: imgs)
+                        sendFromComposer()
                     } label: {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.system(size: 26))
@@ -535,6 +665,13 @@ public struct AIAgentSidePanel: View {
             }
             aiService.commandWorkingDirectory = { [weak workspace] in
                 AlpineRuntimeService.shared.guestPath(for: workspace?.rootURL)
+            }
+            aiService.projectRootProvider = { [weak workspace] in workspace?.rootURL }
+            lastPromptInput = promptInput
+            let root = workspace.rootURL
+            Task {
+                await AgentSkillLibrary.shared.reload(projectRoot: root)
+                await ProjectMapService.shared.ensureFresh(root: root)
             }
         }
         .sheet(isPresented: $showConfigSheet) {
@@ -618,512 +755,121 @@ public struct AIAgentSidePanel: View {
         .cornerRadius(8)
     }
 
-    // MARK: - Trigger Popover View
+    // MARK: - Trigger list (/ commands, @ context)
+
     @ViewBuilder
     private func triggerAutocompleteBar(trigger: TriggerMatch, palette: IDEColorPalette) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+        let isSlash: Bool = { if case .slash = trigger { return true }; return false }()
+        let count = triggerCount(trigger)
+        let selected = count == 0 ? 0 : min(triggerSelection, count - 1)
+        VStack(spacing: 0) {
             HStack(spacing: 6) {
-                switch trigger {
-                case .slash(let query, let range):
-                    let matched = aiService.allSkills.filter {
-                        query.isEmpty || $0.slashCommand.lowercased().contains(query) || $0.title.lowercased().contains(query)
+                Text(isSlash
+                     ? (claudeActive ? "Claude Code · " : "") + preferences.tr("Lệnh", "Commands") + " (\(count))"
+                     : preferences.tr("Ngữ cảnh", "Context") + " (\(count))")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(Color(hex: palette.gutterForeground))
+                Spacer()
+                Button { moveSelection(-1) } label: { Image(systemName: "chevron.up") }
+                    .keyboardShortcut(.upArrow, modifiers: [])
+                Button { moveSelection(1) } label: { Image(systemName: "chevron.down") }
+                    .keyboardShortcut(.downArrow, modifiers: [])
+                Button {
+                    if let command = acceptSelection(in: promptInput, trigger: trigger),
+                       promptInput.trimmingCharacters(in: .whitespaces) == command.name {
+                        sendFromComposer()
                     }
-                    ForEach(matched) { skill in
-                        Button {
-                            promptInput.replaceSubrange(range, with: "\(skill.slashCommand) ")
-                        } label: {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(skill.slashCommand)
-                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                    .foregroundColor(.orange)
-                                Text(skill.title)
-                                    .font(.system(size: 9.5))
-                                    .foregroundColor(Color(hex: palette.gutterForeground))
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(Color(hex: palette.currentLineBackground))
-                            .cornerRadius(7)
-                        }
-                    }
-                    Button {
-                        showSkillCreatorSheet = true
-                    } label: {
-                        Label(preferences.tr("Tạo Skill mới", "New Skill"), systemImage: "plus.circle")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 6)
-                            .background(Color.orange.opacity(0.18))
-                            .foregroundColor(.orange)
-                            .cornerRadius(7)
-                    }
-
-                case .mention(let query, let range):
-                    let builtins = ["@active", "@selection", "@problems", "@terminal", "@git"]
-                    let files = workspace.flattenFiles(in: workspace.fileTree).map { "@\(workspace.relativePath(for: $0))" }
-                    let candidates = (builtins + files).filter {
-                        query.isEmpty || $0.lowercased().contains(query)
-                    }
-                    ForEach(Array(candidates.prefix(14)), id: \.self) { item in
-                        Button {
-                            promptInput.replaceSubrange(range, with: "\(item) ")
-                        } label: {
-                            Text(item)
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(Color(hex: palette.currentLineBackground))
-                                .foregroundColor(builtins.contains(item) ? .cyan : Color(hex: palette.foreground))
-                                .cornerRadius(7)
-                        }
-                    }
+                } label: { Image(systemName: "return") }
+                if isSlash {
+                    Button { showSkillCreatorSheet = true } label: { Image(systemName: "plus.circle") }
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-        }
-        .background(Color(hex: palette.headerBackground))
-    }
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundColor(Self.agentTint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
 
-    // MARK: - Custom Slash Skill Manager Sheet
-    private var skillCreatorSheet: some View {
-        CompatibleNavigationContainer {
-            Form {
-                Section(preferences.tr("Tạo '/' Skill mới cho AI Agent", "Create New '/' Agent Skill")) {
-                    TextField("/command (vd: /api, /clean)", text: $newSkillCmd)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                    TextField(preferences.tr("Tên ngắn gọn", "Short Title"), text: $newSkillTitle)
-                    TextField(preferences.tr("Chỉ dẫn chi tiết cho AI khi gọi skill này...", "Instruction injected when calling this skill..."), text: $newSkillInstruction)
-                    Button {
-                        aiService.addCustomSkill(slashCommand: newSkillCmd, title: newSkillTitle, instruction: newSkillInstruction)
-                        newSkillCmd = ""
-                        newSkillTitle = ""
-                        newSkillInstruction = ""
-                    } label: {
-                        Label(preferences.tr("Lưu Slash Skill", "Save Slash Skill"), systemImage: "checkmark.circle.fill")
-                    }
-                    .disabled(newSkillCmd.trimmingCharacters(in: .whitespaces).isEmpty || newSkillInstruction.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-
-                Section(preferences.tr("Tất cả Skills (/cmd)", "Available Slash Skills")) {
-                    ForEach(aiService.allSkills) { skill in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("\(skill.slashCommand) — \(skill.title)")
-                                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                                    .foregroundColor(.orange)
-                                Text(skill.summary)
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                            Spacer()
-                            if !skill.isBuiltIn {
-                                Button(role: .destructive) {
-                                    aiService.deleteCustomSkill(id: skill.id)
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .foregroundColor(.red)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        switch trigger {
+                        case .slash(let query, _):
+                            let items = slashItems(query: query)
+                            ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                                triggerRow(index: index, selected: index == selected, palette: palette,
+                                           title: item.name, hint: item.hint, detail: item.summary, badge: item.group) {
+                                    triggerSelection = index
+                                    acceptSelection(in: promptInput, trigger: trigger)
                                 }
-                                .buttonStyle(.borderless)
+                                .id(index)
+                            }
+                        case .mention(let query, _):
+                            let items = mentionItems(query: query)
+                            ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                                triggerRow(index: index, selected: index == selected, palette: palette,
+                                           title: item.token, hint: "", detail: item.detail, badge: nil) {
+                                    triggerSelection = index
+                                    acceptSelection(in: promptInput, trigger: trigger)
+                                }
+                                .id(index)
                             }
                         }
                     }
                 }
-            }
-            .navigationTitle(preferences.tr("Slash Skills (/)", "Agent '/' Skills"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(preferences.tr("Đóng", "Done")) { showSkillCreatorSheet = false }
+                .frame(maxHeight: 210)
+                .onChange(of: triggerSelection) { value in
+                    withAnimation(.easeOut(duration: 0.12)) { proxy.scrollTo(value, anchor: .center) }
                 }
             }
-        }
-    }
-
-    // MARK: - Helpers
-    private func insertAtEnd(_ token: String) {
-        if !promptInput.isEmpty && !promptInput.hasSuffix(" ") && !promptInput.hasSuffix("\n") && token != "/" && token != "@" {
-            promptInput += " "
-        }
-        promptInput += token
-    }
-
-    private func attachUIImage(_ image: UIImage) {
-        guard let compressed = NativeDocumentPickerPresenter.downscaleAndCompress(image) else { return }
-        pendingImages.append(AIAttachmentImage(
-            jpegData: compressed.data,
-            width: compressed.width,
-            height: compressed.height
-        ))
-        attachmentNotice = nil
-    }
-
-    // MARK: - Message Bubbles & Diff Cards
-    @ViewBuilder
-    private func messageBubble(_ msg: AIChatMessage, palette: IDEColorPalette) -> some View {
-        if msg.role == .system {
-            HStack(alignment: .top, spacing: 6) {
-                Image(systemName: "arrow.triangle.2.circlepath")
-                    .font(.system(size: 10, weight: .semibold))
-                Text(msg.text)
+            if count == 0 {
+                Text(isSlash ? preferences.tr("Không có lệnh khớp — Enter sẽ gửi như văn bản.", "No matching command — Enter sends it as text.")
+                             : preferences.tr("Không có mục khớp.", "Nothing matches."))
                     .font(.system(size: 11))
-                    .textSelection(.enabled)
+                    .foregroundColor(Color(hex: palette.gutterForeground))
+                    .padding(8)
             }
-            .foregroundColor(Color(hex: palette.gutterForeground))
+        }
+        .background(Color(hex: palette.currentLineBackground))
+        .cornerRadius(8)
+        .padding(.horizontal, 8)
+        .padding(.bottom, 4)
+    }
+
+    private func triggerRow(index: Int, selected: Bool, palette: IDEColorPalette, title: String, hint: String,
+                            detail: String, badge: String?, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(title)
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .foregroundColor(selected ? .white : Self.agentTint)
+                    .lineLimit(1)
+                    .layoutPriority(2)
+                if !hint.isEmpty {
+                    Text(hint)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(selected ? .white.opacity(0.75) : Color(hex: palette.gutterForeground))
+                        .lineLimit(1)
+                }
+                Text(detail)
+                    .font(.system(size: 11))
+                    .foregroundColor(selected ? .white.opacity(0.9) : Color(hex: palette.foreground).opacity(0.8))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if let badge {
+                    Text(badge)
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundColor(selected ? .white.opacity(0.8) : Color(hex: palette.gutterForeground))
+                        .lineLimit(1)
+                }
+            }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(hex: palette.currentLineBackground).opacity(0.6))
-            .cornerRadius(8)
-        } else {
-            chatBubble(msg, palette: palette)
+            .background(selected ? Self.agentTint.opacity(0.55) : Color.clear)
+            .cornerRadius(5)
+            .contentShape(Rectangle())
         }
-    }
-
-    private func renderedMarkdown(_ text: String) -> AttributedString {
-        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
-    }
-
-    @ViewBuilder
-    private func chatBubble(_ msg: AIChatMessage, palette: IDEColorPalette) -> some View {
-        let pendingEditsCount = msg.proposedEdits.filter { $0.state == .pending }.count
-
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 4) {
-                Image(systemName: msg.role == .user ? "person" : "cpu")
-                    .font(.system(size: 9.5, weight: .semibold))
-                Text(msg.role == .user ? "Bạn" : "Cityiscoding Agent")
-                    .font(.system(size: 10, weight: .bold))
-                if let model = msg.modelLabel, msg.role == .assistant {
-                    Text(model)
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
-                        .lineLimit(1)
-                }
-                Spacer()
-            }
-            .foregroundColor(msg.role == .user ? Color(hex: palette.accent) : .green)
-
-            if !msg.attachedImages.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(msg.attachedImages) { img in
-                            if let uiImg = UIImage(data: img.jpegData) {
-                                Image(uiImage: uiImg)
-                                    .resizable()
-                                    .scaledToFill()
-                                    .frame(width: 72, height: 72)
-                                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                            }
-                        }
-                    }
-                }
-            }
-
-            if msg.isStreaming && msg.text.isEmpty {
-                HStack(spacing: 6) {
-                    ProgressView().scaleEffect(0.7)
-                    Text("Đang kết nối model...")
-                        .font(.system(size: 11))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
-                }
-            } else {
-                Text(renderedMarkdown(msg.isStreaming ? msg.text + " ▍" : msg.text))
-                    .font(.system(size: 12.5))
-                    .foregroundColor(Color(hex: palette.foreground))
-                    .textSelection(.enabled)
-            }
-
-            if pendingEditsCount > 1 {
-                HStack(spacing: 8) {
-                    Button {
-                        aiService.acceptAllEdits(in: msg.id) { rel, body in
-                            workspace.applyAgentFileEdit(relativePath: rel, newContent: body)
-                        }
-                    } label: {
-                        Label(preferences.tr("Accept All (\(pendingEditsCount))", "Accept All (\(pendingEditsCount))"), systemImage: "checkmark.circle.fill")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Color.green.opacity(0.85))
-                            .foregroundColor(.black)
-                            .cornerRadius(6)
-                    }
-
-                    Button {
-                        aiService.rejectAllEdits(in: msg.id)
-                    } label: {
-                        Label(preferences.tr("Reject All", "Reject All"), systemImage: "xmark.circle")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Color.red.opacity(0.18))
-                            .foregroundColor(.red)
-                            .cornerRadius(6)
-                    }
-                }
-            }
-
-            ForEach(msg.proposedEdits) { edit in
-                diffCard(messageID: msg.id, edit: edit, palette: palette)
-            }
-
-            ForEach(msg.proposedCommands) { command in
-                commandCard(messageID: msg.id, command: command, palette: palette)
-            }
-        }
-        .padding(9)
-        .background(
-            msg.role == .user
-                ? Color(hex: palette.accent).opacity(0.14)
-                : Color(hex: palette.editorBackground)
-        )
-        .cornerRadius(10)
-    }
-
-    @ViewBuilder
-    private func diffCard(messageID: UUID, edit: AgentProposedEdit, palette: IDEColorPalette) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Image(systemName: "doc.text.fill")
-                    .foregroundColor(Color(hex: palette.accent))
-                Text(edit.relativePath)
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundColor(Color(hex: palette.foreground))
-                    .lineLimit(1)
-                Text("+\(edit.addedCount) -\(edit.removedCount)")
-                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                    .foregroundColor(Color(hex: palette.gutterForeground))
-                if edit.isPartial {
-                    ProgressView().scaleEffect(0.6)
-                    Text(preferences.tr("đang viết", "writing"))
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundColor(Color(hex: palette.accent))
-                }
-                Spacer()
-                switch edit.state {
-                case .applied:
-                    HStack(spacing: 6) {
-                        Label("Đã áp dụng", systemImage: "checkmark")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(.green)
-                        if edit.previousContent != nil || !edit.existedBeforeEdit {
-                            Button {
-                                aiService.revertAppliedEdit(
-                                    messageID: messageID,
-                                    editID: edit.id,
-                                    restoreHandler: { rel, prev in
-                                        workspace.applyAgentFileEdit(relativePath: rel, newContent: prev)
-                                    },
-                                    deleteHandler: { rel in
-                                        let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
-                                        let rootPrefix = rootCanon.hasSuffix("/") ? rootCanon : rootCanon + "/"
-                                        let targetURL = workspace.rootURL.appendingPathComponent(rel)
-                                        if WorkspaceManager.canonicalPath(targetURL).hasPrefix(rootPrefix) {
-                                            workspace.deleteItem(at: targetURL)
-                                        }
-                                    }
-                                )
-                            } label: {
-                                Text("Undo")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.orange.opacity(0.22))
-                                    .foregroundColor(.orange)
-                                    .cornerRadius(4)
-                            }
-                        }
-                    }
-                case .rejected:
-                    Label("Đã bỏ qua", systemImage: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.secondary)
-                case .pending:
-                    EmptyView()
-                }
-            }
-
-            ScrollView([.horizontal, .vertical], showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(edit.diffPreviewLines.enumerated()), id: \.offset) { _, line in
-                        Text(line)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundColor(
-                                line.hasPrefix("+") ? Color.green :
-                                (line.hasPrefix("-") ? Color.red : Color(hex: palette.gutterForeground))
-                            )
-                    }
-                }
-                .padding(6)
-            }
-            .frame(maxHeight: 150)
-            .background(Color.black.opacity(0.28))
-            .cornerRadius(6)
-
-            if edit.state == .pending && !edit.isPartial && edit.hunks.count > 1 {
-                hunkList(messageID: messageID, edit: edit, palette: palette)
-            }
-
-            if edit.state == .pending && !edit.isPartial {
-                HStack(spacing: 8) {
-                    Button {
-                        workspace.applyAgentFileEdit(relativePath: edit.relativePath, newContent: edit.newContent)
-                        aiService.markEditState(messageID: messageID, editID: edit.id, newState: .applied)
-                    } label: {
-                        Label("Accept & Save", systemImage: "checkmark.circle.fill")
-                            .font(.system(size: 11, weight: .bold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.green.opacity(0.85))
-                            .foregroundColor(.black)
-                            .cornerRadius(6)
-                    }
-
-                    Button {
-                        aiService.markEditState(messageID: messageID, editID: edit.id, newState: .rejected)
-                    } label: {
-                        Label("Reject", systemImage: "xmark")
-                            .font(.system(size: 11, weight: .semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.red.opacity(0.2))
-                            .foregroundColor(.red)
-                            .cornerRadius(6)
-                    }
-                }
-            }
-        }
-        .padding(8)
-        .background(Color(hex: palette.currentLineBackground))
-        .cornerRadius(8)
-    }
-
-    /// Accept/reject each independent change of a file separately.
-    @ViewBuilder
-    private func hunkList(messageID: UUID, edit: AgentProposedEdit, palette: IDEColorPalette) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(preferences.tr("\(edit.hunks.count) thay đổi — chọn từng phần", "\(edit.hunks.count) changes — pick individually"))
-                .font(.system(size: 10, weight: .bold))
-                .foregroundColor(Color(hex: palette.gutterForeground))
-            ForEach(edit.hunks) { hunk in
-                let accepted = edit.acceptedHunks.contains(hunk.id)
-                let rejected = edit.rejectedHunks.contains(hunk.id)
-                HStack(alignment: .top, spacing: 6) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("L\(hunk.oldLine) · -\(hunk.removed.count) +\(hunk.added.count)")
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                            .foregroundColor(Color(hex: palette.gutterForeground))
-                        ForEach(Array(hunk.removed.prefix(3).enumerated()), id: \.offset) { _, line in
-                            Text("- " + line).font(.system(size: 10, design: .monospaced)).foregroundColor(.red).lineLimit(1)
-                        }
-                        ForEach(Array(hunk.added.prefix(3).enumerated()), id: \.offset) { _, line in
-                            Text("+ " + line).font(.system(size: 10, design: .monospaced)).foregroundColor(.green).lineLimit(1)
-                        }
-                    }
-                    Spacer(minLength: 4)
-                    if accepted {
-                        Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
-                    } else if rejected {
-                        Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
-                    } else {
-                        Button {
-                            aiService.acceptHunk(messageID: messageID, editID: edit.id, hunkID: hunk.id) { rel, body in
-                                workspace.applyAgentFileEdit(relativePath: rel, newContent: body)
-                            }
-                        } label: {
-                            Image(systemName: "checkmark.circle").foregroundColor(.green)
-                        }
-                        Button {
-                            aiService.rejectHunk(messageID: messageID, editID: edit.id, hunkID: hunk.id)
-                        } label: {
-                            Image(systemName: "xmark.circle").foregroundColor(.red)
-                        }
-                    }
-                }
-                .padding(6)
-                .background(Color.black.opacity(0.2))
-                .cornerRadius(6)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func commandCard(messageID: UUID, command: AgentProposedCommand, palette: IDEColorPalette) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: "terminal.fill").foregroundColor(Color(hex: palette.accent))
-                Text(command.command)
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .foregroundColor(Color(hex: palette.foreground))
-                    .lineLimit(4)
-                Spacer(minLength: 4)
-                switch command.state {
-                case .running:
-                    ProgressView().scaleEffect(0.7)
-                case .done:
-                    let ok = (command.exitCode ?? -1) == 0 && !command.timedOut
-                    Label(command.timedOut ? "timeout" : "exit \(command.exitCode ?? -1)", systemImage: ok ? "checkmark" : "exclamationmark.triangle")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(ok ? .green : .orange)
-                case .rejected:
-                    Label(preferences.tr("Đã bỏ qua", "Skipped"), systemImage: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.secondary)
-                case .pending:
-                    EmptyView()
-                }
-            }
-            if !command.output.isEmpty {
-                ScrollView([.horizontal, .vertical], showsIndicators: true) {
-                    Text(command.output)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundColor(Color(hex: palette.foreground))
-                        .padding(6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxHeight: 150)
-                .background(Color.black.opacity(0.28))
-                .cornerRadius(6)
-            }
-            if command.state == .pending {
-                if command.isRisky {
-                    Label(preferences.tr("Lệnh có thể xóa dữ liệu — hãy kiểm tra kỹ", "Potentially destructive — review carefully"), systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(.orange)
-                }
-                HStack(spacing: 8) {
-                    Button {
-                        Task { await aiService.runCommand(messageID: messageID, commandID: command.id) }
-                    } label: {
-                        Label(preferences.tr("Chạy trong Alpine", "Run in Alpine"), systemImage: "play.fill")
-                            .font(.system(size: 11, weight: .bold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.green.opacity(0.85))
-                            .foregroundColor(.black)
-                            .cornerRadius(6)
-                    }
-                    Button {
-                        aiService.rejectCommand(messageID: messageID, commandID: command.id)
-                    } label: {
-                        Label(preferences.tr("Bỏ qua", "Skip"), systemImage: "xmark")
-                            .font(.system(size: 11, weight: .semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.red.opacity(0.2))
-                            .foregroundColor(.red)
-                            .cornerRadius(6)
-                    }
-                }
-            }
-        }
-        .padding(8)
-        .background(Color(hex: palette.currentLineBackground))
-        .cornerRadius(8)
+        .buttonStyle(.plain)
     }
 
     private func stopCurrent() {
@@ -1155,13 +901,32 @@ public struct AIAgentSidePanel: View {
             if !tools.isEmpty { env += "\n" + tools.joined(separator: "\n") }
             parts.append(env)
         }
+        let expanded = expandSkills(in: text)
+        // Claude Code's own slash commands, skills and custom commands must reach it unchanged (first thing in -p).
+        if expanded.hasPrefix("/") { return expanded }
+        if claude.messages.isEmpty {
+            parts.append("Cityiscoding giữ bản đồ dự án ở .cityiscoding/PROJECT_MAP.md (tự cập nhật: file + symbol) và bộ nhớ dự án ở .cityiscoding/agent-memory.md: đọc chúng trước khi dò cả cây thư mục.")
+            // Work done by another model in the API agent chat (switching agents keeps the context).
+            let log = AgentMemoryStore.workLog(aiService.messages)
+            let digest = AgentMemoryStore.olderTurnsDigest(aiService.messages, keepRecent: 0, maxChars: 1800)
+            if !log.isEmpty || !digest.isEmpty {
+                parts.append("Trước đó trong Cityiscoding (model khác) đã làm:\n" + [digest, log].filter { !$0.isEmpty }.joined(separator: "\n"))
+            }
+        }
+        // Skills Claude Code cannot see itself (Cityiscoding's global library) that match the request.
+        for skill in skillLibrary.relevant(for: text) where !skill.path.path.contains("/.claude/") {
+            parts.append("Skill /\(skill.name) (\(skill.source)) phù hợp yêu cầu này, hãy làm theo:\n" + String(skill.body.prefix(4000)))
+        }
+        for other in AgentMemoryStore.mentionedSessions(in: text, sessions: aiService.sessions, excluding: nil) {
+            parts.append("Phiên @chat:\(AgentMemoryStore.slug(other.title)):\n" + AgentMemoryStore.sessionDigest(other))
+        }
         if let active = workspace.activeTab {
             parts.append("File đang mở trong editor: " + workspace.relativePath(for: active.fileURL))
         }
         if let snippet = workspace.selectedSnippetInActiveTab() {
             parts.append("Đoạn đang chọn:\n```\n" + snippet + "\n```")
         }
-        parts.append(expandSkills(in: text))
+        parts.append(expanded)
         return parts.joined(separator: "\n\n")
     }
 
@@ -1170,7 +935,11 @@ public struct AIAgentSidePanel: View {
             if claudeVMActive { claudeVM.workingDirectory = AlpineRuntimeService.shared.guestPath(for: workspace.rootURL) }
             attachmentNotice = images.isEmpty ? nil : preferences.tr("Claude Code (tài khoản) chưa nhận ảnh đính kèm.", "Claude Code (account) does not take image attachments yet.")
             let prompt = claudePrompt(text)
-            Task { await claude.send(prompt, ssh: ssh) }
+            let root = workspace.rootURL
+            Task {
+                await ProjectMapService.shared.ensureFresh(root: root)
+                await claude.send(prompt, ssh: ssh)
+            }
             return
         }
         let activePath = workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) }
@@ -1213,6 +982,36 @@ public struct AIAgentSidePanel: View {
                     return try? String(contentsOf: url, encoding: .utf8)
                 }
             )
+        }
+    }
+}
+
+/// ▲▼ / ↵ from a hardware keyboard while the `/` or `@` list is open (iOS 17+; the on-screen ▲▼↵ buttons work everywhere).
+private struct ArrowKeySelection: ViewModifier {
+    let active: Bool
+    let move: (Int) -> Void
+    let accept: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 17.0, *) {
+            content
+                .onKeyPress(.upArrow) {
+                    guard active else { return .ignored }
+                    move(-1)
+                    return .handled
+                }
+                .onKeyPress(.downArrow) {
+                    guard active else { return .ignored }
+                    move(1)
+                    return .handled
+                }
+                .onKeyPress(.tab) {
+                    guard active else { return .ignored }
+                    accept()
+                    return .handled
+                }
+        } else {
+            content
         }
     }
 }

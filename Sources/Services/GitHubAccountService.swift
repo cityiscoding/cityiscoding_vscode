@@ -500,6 +500,8 @@ public final class GitHubAccountService: ObservableObject {
             persistAccounts()
 
             statusMessage = L10n.tr("Đã kết nối @\(login) (\(hasPrivateAccess ? "Private & Public" : "Public")).", "Connected @\(login) (\(hasPrivateAccess ? "Private & Public" : "Public")).")
+            // GitHub's models (Grok first) appear as an agent provider through the official Copilot CLI.
+            if !silentMigration { CopilotCLIService.shared.githubAccountSignedIn() }
             await refreshRepositories(reset: true)
             return true
         } catch {

@@ -3,13 +3,11 @@ import SwiftUI
 import UIKit
 
 public enum IDEAuthorInfo {
-    public static let fullName = "Le The Khoi"
-    public static let countryVietnamese = "Việt Nam"
-    public static let countryEnglish = "Vietnam"
-    public static let telegramHandle = "@coder_009"
-    public static let telegramURL = URL(string: "https://t.me/coder_009")!
-    public static let githubHandle = "@userlethekhoi"
-    public static let githubRepoURL = URL(string: "https://github.com/userlethekhoi/3012")!
+    /// The only author link shown in the app and the READMEs.
+    public static let authorName = "Github Cityiscoding"
+    public static let authorURL = URL(string: "https://web.facebook.com/cityiscoding1")!
+    public static let repoSlug = "cityiscoding/cityiscoding_vscode"
+    public static let githubRepoURL = URL(string: "https://github.com/cityiscoding/cityiscoding_vscode")!
     public static let licenseName = "GNU AGPLv3"
 }
 

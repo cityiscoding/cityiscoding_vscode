@@ -13,11 +13,11 @@ import Foundation
 /// v6: real tree views (`registerTreeDataProvider` / `createTreeView`: children, item commands, context-menu
 /// commands, title / message, refresh events), status bar items and `setContext` keys are bridged to the app.
 enum ExtensionHostScript {
-    static let version = 6
+    static let version = 7
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 6
+// 3012 extension host (shim of the VS Code API). Version: 7
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -35,6 +35,51 @@ const workspaceRoot = args.workspace || '/workspace';
 const activeFile = args.file || null;
 const inboxDir = args.inbox || null;
 const stateDir = extDir ? path.join(extDir, '..', '.state') : '/tmp/3012-ext-state';
+// What a VS Code desktop extension host provides (VS Code OSS layout): appRoot with product.json + package.json,
+// a stable machineId (sha256-like hex), VSCODE_* variables. Cityiscoding's UI is a native iOS app, so there is no
+// workbench (out/vs/workbench/*.js, Cursor's workbench.desktop.main.js) to read or patch.
+const appRoot = extDir ? path.join(extDir, '..', '.host', 'app') : '/tmp/3012-ext-app';
+const hostVersion = '1.105.0';
+try {
+  fs.mkdirSync(appRoot, { recursive: true });
+  const productFile = path.join(appRoot, 'product.json');
+  if (!fs.existsSync(productFile)) {
+    fs.writeFileSync(productFile, JSON.stringify({
+      nameShort: 'Code', nameLong: 'Visual Studio Code', applicationName: 'code', dataFolderName: '.vscode',
+      quality: 'stable', version: hostVersion, commit: 'cityiscoding', date: '2026-01-01T00:00:00.000Z',
+      urlProtocol: 'vscode', extensionsGallery: { serviceUrl: 'https://open-vsx.org/vscode/gallery', itemUrl: 'https://open-vsx.org/vscode/item' },
+      embedderIdentifier: 'cityiscoding-ios'
+    }, null, 2));
+  }
+  const packageFile = path.join(appRoot, 'package.json');
+  if (!fs.existsSync(packageFile)) fs.writeFileSync(packageFile, JSON.stringify({ name: 'code', version: hostVersion, main: './out/main.js' }, null, 2));
+} catch (e) {}
+let machineId = '';
+try {
+  const idFile = path.join(stateDir, 'machine-id');
+  if (fs.existsSync(idFile)) machineId = String(fs.readFileSync(idFile, 'utf8')).trim();
+  if (!/^[0-9a-f]{64}$/.test(machineId)) {
+    machineId = require('crypto').randomBytes(32).toString('hex');
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(idFile, machineId, { mode: 0o600 });
+  }
+} catch (e) { machineId = machineId || 'cityiscoding-ios'; }
+const uiLanguage = String(args.lang || process.env.VSCODE_NLS_LANG || 'en');
+process.env.VSCODE_PID = process.env.VSCODE_PID || String(process.pid);
+process.env.VSCODE_CWD = process.env.VSCODE_CWD || (args.workspace || '/workspace');
+process.env.VSCODE_NLS_CONFIG = process.env.VSCODE_NLS_CONFIG || JSON.stringify({ locale: uiLanguage, osLocale: uiLanguage, availableLanguages: {} });
+process.env.VSCODE_HANDLES_UNCAUGHT_ERRORS = 'true';
+process.env.ELECTRON_RUN_AS_NODE = process.env.ELECTRON_RUN_AS_NODE || '1';
+// Extensions that patch the desktop editor's own UI files report "workbench … not found"; say why instead.
+function explainDesktopOnly(message) {
+  const m = String(message);
+  const workbench = /workbench|resources[\/]app[\/]out|out[\/]vs[\/]/i.test(m);
+  const missing = /未找到|找不到|not found|cannot find|could not find|unable to (find|locate)|no such file|ENOENT|không tìm thấy|kh\u00f4ng t\u00ecm th\u1ea5y/i.test(m);
+  if (!(workbench && missing)) return m;
+  return m + '\n\n(Cityiscoding) Extension này cần sửa file giao diện (workbench) của bản desktop Cursor / VS Code. ' +
+    'Giao diện Cityiscoding là app iOS gốc, không có các file đó, nên chức năng này không chạy được ở đây. ' +
+    '/ This extension patches the desktop editor\'s own workbench files (Cursor / VS Code desktop); Cityiscoding has a native iOS UI, so it cannot work here.';
+}
 let extensionId = 'local.unknown';
 let pkg = {};
 
@@ -406,6 +451,7 @@ function request(kind, payload) {
   });
 }
 function messageWithItems(severity, message, rest) {
+  message = explainDesktopOnly(message);
   let options = {};
   let items = rest;
   if (items.length && items[0] && typeof items[0] === 'object' && !('title' in items[0]) && ('modal' in items[0] || 'detail' in items[0])) { options = items[0]; items = items.slice(1); }
@@ -767,7 +813,7 @@ function treeView(viewId, options) {
 let activationExports;
 
 const vscode = {
-  version: '1.105.0',
+  version: hostVersion,
   Disposable, EventEmitter, Position, Range, Selection, Uri, TextEdit, WorkspaceEdit, SnippetString, MarkdownString, ThemeIcon, ThemeColor, TreeItem,
   CodeActionKind, RelativePattern, FileSystemError, CancellationError, CancellationTokenSource,
   LanguageModelTextPart, LanguageModelToolCallPart, LanguageModelToolResultPart, LanguageModelPromptTsxPart, LanguageModelDataPart,
@@ -988,7 +1034,8 @@ const vscode = {
   tests: { createTestController() { return { items: { add() {}, replace() {}, forEach() {}, get() {}, delete() {}, size: 0 }, createRunProfile() { return { dispose() {} }; }, createTestItem(id, label) { return { id: id, label: label, children: { add() {}, replace() {}, forEach() {} } }; }, dispose() {} }; } },
   comments: { createCommentController() { return { createCommentThread() { return { dispose() {} }; }, dispose() {} }; } },
   env: {
-    appName: 'Visual Studio Code', appRoot: '/opt/3012-ext/.host', appHost: 'desktop', language: 'en', machineId: '3012-ios', sessionId: String(Date.now()), uriScheme: 'vscode', shell: '/bin/sh',
+    appName: 'Visual Studio Code', appRoot: appRoot, appHost: 'desktop', language: uiLanguage, machineId: machineId,
+    sessionId: (require('crypto').randomUUID ? require('crypto').randomUUID() : String(Date.now())) + String(Date.now()), uriScheme: 'vscode', shell: '/bin/sh',
     isTelemetryEnabled: false, isNewAppInstall: false, remoteName: undefined, uiKind: 1, logLevel: 3,
     onDidChangeTelemetryEnabled: noopEvent, onDidChangeLogLevel: noopEvent, onDidChangeShell: noopEvent,
     createTelemetryLogger() { return { logUsage() {}, logError() {}, dispose() {}, onDidChangeEnableStates: noopEvent, isUsageEnabled: false, isErrorsEnabled: false }; },

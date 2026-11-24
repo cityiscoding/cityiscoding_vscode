@@ -272,6 +272,11 @@ public enum AIProviderClient {
             return try await ExtensionManagerService.listModelsForAgent(baseURL: baseURL)
         case .claudeCode:
             return ["default", "sonnet", "opus", "haiku"].map { AIModelInfo(id: $0, displayName: $0) }
+        case .copilotCLI:
+            let needsRefresh = await MainActor.run { CopilotCLIService.shared.models.isEmpty }
+            if needsRefresh { await CopilotCLIService.shared.refreshStatus() }
+            let suggested = await MainActor.run { CopilotCLIService.shared.suggestedModels }
+            return suggested.map { AIModelInfo(id: $0, displayName: $0) }
         }
     }
 
@@ -371,7 +376,8 @@ public enum AIProviderClient {
         history: [AIChatTurn],
         temperature: Double?,
         maxOutputTokens: Int,
-        customConfig: AICustomPostConfig? = nil
+        customConfig: AICustomPostConfig? = nil,
+        options: AIRequestOptions = AIRequestOptions()
     ) -> AsyncThrowingStream<String, Error> {
         let rawBase = baseURL
         let base = normalizedBase(baseURL)
@@ -379,24 +385,43 @@ public enum AIProviderClient {
         return AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    let emit: (String) -> Void = { continuation.yield($0) }
+                    var produced = false
+                    let emit: (String) -> Void = { produced = true; continuation.yield($0) }
+                    // Provider options (/effort, /think, /verbosity): if the provider or model rejects them (HTTP 400
+                    // before any text), the request is sent again without them and the user is told.
+                    func withOptions(_ body: (AIRequestOptions) async throws -> Void) async throws {
+                        do {
+                            try await body(options)
+                        } catch let error as AIProviderError where error.statusCode == 400 && !options.isEmpty && !produced {
+                            continuation.yield("_(Model/nhà cung cấp không nhận tuỳ chọn \(options.summary) — đã gửi lại không kèm tuỳ chọn. Gõ /effort auto, /think auto để tắt.)_\n\n")
+                            try await body(AIRequestOptions())
+                        }
+                    }
                     switch format {
                     case .openAICompatible:
-                        try await streamOpenAICompatible(base: rawBase, key: key, model: model, system: systemPrompt,
-                                                         history: history, temperature: temperature,
-                                                         maxTokens: maxOutputTokens, emit: emit)
+                        try await withOptions { opts in
+                            try await streamOpenAICompatible(base: rawBase, key: key, model: model, system: systemPrompt,
+                                                             history: history, temperature: temperature,
+                                                             maxTokens: maxOutputTokens, options: opts, emit: emit)
+                        }
                     case .openAIResponses:
-                        try await streamOpenAIResponses(base: rawBase, key: key, model: model, system: systemPrompt,
-                                                        history: history, temperature: temperature,
-                                                        maxTokens: maxOutputTokens, emit: emit)
+                        try await withOptions { opts in
+                            try await streamOpenAIResponses(base: rawBase, key: key, model: model, system: systemPrompt,
+                                                            history: history, temperature: temperature,
+                                                            maxTokens: maxOutputTokens, options: opts, emit: emit)
+                        }
                     case .anthropic:
-                        try await streamAnthropic(base: rawBase, key: key, model: model, system: systemPrompt,
-                                                  history: history, temperature: temperature,
-                                                  maxTokens: maxOutputTokens, emit: emit)
+                        try await withOptions { opts in
+                            try await streamAnthropic(base: rawBase, key: key, model: model, system: systemPrompt,
+                                                      history: history, temperature: temperature,
+                                                      maxTokens: maxOutputTokens, options: opts, emit: emit)
+                        }
                     case .gemini:
-                        try await streamGemini(base: rawBase, key: key, model: model, system: systemPrompt,
-                                               history: history, temperature: temperature,
-                                               maxTokens: maxOutputTokens, emit: emit)
+                        try await withOptions { opts in
+                            try await streamGemini(base: rawBase, key: key, model: model, system: systemPrompt,
+                                                   history: history, temperature: temperature,
+                                                   maxTokens: maxOutputTokens, options: opts, emit: emit)
+                        }
                     case .customPost:
                         let cfg = customConfig ?? AICustomPostConfig(endpointURL: base.isEmpty ? rawBase : base)
                         try await streamCustomPost(config: cfg, key: key, model: model, system: systemPrompt,
@@ -411,6 +436,9 @@ public enum AIProviderClient {
                         for try await chunk in stream { emit(chunk) }
                     case .claudeCode:
                         let text = try await ClaudeCodeSSHService.answerForAgent(system: systemPrompt, history: history, model: model)
+                        emit(text)
+                    case .copilotCLI:
+                        let text = try await CopilotCLIService.answerForAgent(system: systemPrompt, history: history, model: model)
                         emit(text)
                     }
                     continuation.finish()
@@ -478,6 +506,18 @@ public enum AIProviderClient {
         }
     }
 
+    /// Claude 4.6+ / 5.x / Fable / Mythos take `thinking: {type: "adaptive"}`; older models a `budget_tokens`.
+    static func anthropicUsesAdaptiveThinking(_ model: String) -> Bool {
+        let lower = model.lowercased()
+        if lower.contains("fable") || lower.contains("mythos") { return true }
+        guard let regex = try? NSRegularExpression(pattern: #"claude-(?:opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?(?!\d)"#) else { return false }
+        let ns = lower as NSString
+        guard let match = regex.firstMatch(in: lower, range: NSRange(location: 0, length: ns.length)),
+              let major = Int(ns.substring(with: match.range(at: 1))) else { return false }
+        let minor = match.range(at: 2).location == NSNotFound ? 0 : (Int(ns.substring(with: match.range(at: 2))) ?? 0)
+        return major >= 5 || (major == 4 && minor >= 6)
+    }
+
     private static func isReasoningModel(_ model: String) -> Bool {
         let lower = model.lowercased()
         let lastSeg = lower.split(separator: "/").last.map(String.init) ?? lower
@@ -487,13 +527,27 @@ public enum AIProviderClient {
 
     private static func streamOpenAICompatible(
         base: String, key: String, model: String, system: String,
-        history: [AIChatTurn], temperature: Double?, maxTokens: Int, emit: (String) -> Void
+        history: [AIChatTurn], temperature: Double?, maxTokens: Int,
+        options: AIRequestOptions = AIRequestOptions(), emit: (String) -> Void
     ) async throws {
         guard let url = AIURLBuilder.chatCompletionsURL(base: base) else { throw AIProviderError.invalidURL(base) }
         let messages = buildOpenAIMessages(system: system, history: history, includeSystem: true)
         var payload: [String: Any] = ["model": model, "messages": messages, "stream": true]
         if let temperature, !isReasoningModel(model) { payload["temperature"] = temperature }
         if maxTokens > 0 { payload["max_tokens"] = maxTokens }
+        if let effort = options.effort {
+            if base.contains("openrouter.ai") {
+                // OpenRouter's unified reasoning parameter.
+                payload["reasoning"] = ["effort": effort == "minimal" ? "low" : (effort == "xhigh" || effort == "max" ? "high" : effort)]
+            } else {
+                payload["reasoning_effort"] = effort == "max" ? "xhigh" : effort
+                if base.contains("api.openai.com"), let limit = payload.removeValue(forKey: "max_tokens") {
+                    payload["max_completion_tokens"] = limit
+                }
+            }
+            payload.removeValue(forKey: "temperature")
+        }
+        if let verbosity = options.verbosity { payload["verbosity"] = verbosity }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -502,7 +556,7 @@ public enum AIProviderClient {
         applyStandardHeaders(to: &req)
         if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         if base.contains("openrouter.ai") {
-            req.setValue("https://github.com/userlethekhoi/3012", forHTTPHeaderField: "HTTP-Referer")
+            req.setValue("https://github.com/cityiscoding/cityiscoding_vscode", forHTTPHeaderField: "HTTP-Referer")
             req.setValue("Cityiscoding Mobile IDE", forHTTPHeaderField: "X-Title")
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
@@ -527,7 +581,8 @@ public enum AIProviderClient {
 
     private static func streamOpenAIResponses(
         base: String, key: String, model: String, system: String,
-        history: [AIChatTurn], temperature: Double?, maxTokens: Int, emit: (String) -> Void
+        history: [AIChatTurn], temperature: Double?, maxTokens: Int,
+        options: AIRequestOptions = AIRequestOptions(), emit: (String) -> Void
     ) async throws {
         guard let url = AIURLBuilder.responsesURL(base: base) else { throw AIProviderError.invalidURL(base) }
         var payload: [String: Any] = [
@@ -544,6 +599,11 @@ public enum AIProviderClient {
         if maxTokens > 0 {
             payload["max_output_tokens"] = maxTokens
         }
+        if let effort = options.effort {
+            payload["reasoning"] = ["effort": effort == "max" ? "xhigh" : effort]
+            payload.removeValue(forKey: "temperature")
+        }
+        if let verbosity = options.verbosity { payload["text"] = ["verbosity": verbosity] }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -552,7 +612,7 @@ public enum AIProviderClient {
         applyStandardHeaders(to: &req)
         if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         if base.contains("openrouter.ai") {
-            req.setValue("https://github.com/userlethekhoi/3012", forHTTPHeaderField: "HTTP-Referer")
+            req.setValue("https://github.com/cityiscoding/cityiscoding_vscode", forHTTPHeaderField: "HTTP-Referer")
             req.setValue("Cityiscoding Mobile IDE", forHTTPHeaderField: "X-Title")
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
@@ -621,7 +681,8 @@ public enum AIProviderClient {
 
     private static func streamAnthropic(
         base: String, key: String, model: String, system: String,
-        history: [AIChatTurn], temperature: Double?, maxTokens: Int, emit: (String) -> Void
+        history: [AIChatTurn], temperature: Double?, maxTokens: Int,
+        options: AIRequestOptions = AIRequestOptions(), emit: (String) -> Void
     ) async throws {
         guard let url = AIURLBuilder.anthropicMessagesURL(base: base) else { throw AIProviderError.invalidURL(base) }
         let formattedMessages: [[String: Any]] = history.map { turn in
@@ -658,6 +719,20 @@ public enum AIProviderClient {
             "stream": true
         ]
         if let temperature { payload["temperature"] = min(1.0, temperature) }
+        if let effort = options.effort {
+            payload["output_config"] = ["effort": effort]
+        }
+        if options.thinking == "on" {
+            if anthropicUsesAdaptiveThinking(model) {
+                payload["thinking"] = ["type": "adaptive"]
+            } else {
+                // Older Claude models: a fixed budget below max_tokens.
+                let budget = min(16_000, max(1024, maxTokens / 2))
+                payload["thinking"] = ["type": "enabled", "budget_tokens": budget]
+                if ((payload["max_tokens"] as? Int) ?? 0) <= budget { payload["max_tokens"] = budget + 4096 }
+            }
+            payload.removeValue(forKey: "temperature")
+        }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
@@ -689,7 +764,8 @@ public enum AIProviderClient {
 
     private static func streamGemini(
         base: String, key: String, model: String, system: String,
-        history: [AIChatTurn], temperature: Double?, maxTokens: Int, emit: (String) -> Void
+        history: [AIChatTurn], temperature: Double?, maxTokens: Int,
+        options: AIRequestOptions = AIRequestOptions(), emit: (String) -> Void
     ) async throws {
         guard let url = AIURLBuilder.geminiStreamURL(base: base, model: model) else {
             throw AIProviderError.invalidURL(base)
@@ -701,6 +777,23 @@ public enum AIProviderClient {
         var genConfig: [String: Any] = [:]
         if let temperature { genConfig["temperature"] = temperature }
         if maxTokens > 0 { genConfig["maxOutputTokens"] = maxTokens }
+        if let thinking = options.thinking {
+            let lower = model.lowercased()
+            if lower.contains("gemini-2") {
+                // Gemini 2.x: token budget (Pro cannot turn thinking fully off).
+                let budget: Int
+                switch thinking {
+                case "off": budget = lower.contains("pro") ? 128 : 0
+                case "low": budget = 1024
+                case "medium": budget = 8192
+                default: budget = 24_576
+                }
+                genConfig["thinkingConfig"] = ["thinkingBudget": budget]
+            } else {
+                // Gemini 3+: thinking level.
+                genConfig["thinkingConfig"] = ["thinkingLevel": (thinking == "off" || thinking == "low") ? "low" : "high"]
+            }
+        }
         if !genConfig.isEmpty { payload["generationConfig"] = genConfig }
 
         var req = URLRequest(url: url)

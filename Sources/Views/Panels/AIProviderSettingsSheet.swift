@@ -72,6 +72,12 @@ public struct AIProviderSettingsSheet: View {
                     Text("Claude Code chính thức tự đăng nhập (tài khoản gói đăng ký, tài khoản API Console hoặc gateway). Khi đăng nhập xong, Cityiscoding tự nhận diện kiểu đăng nhập và tạo agent “Claude Code · …” ở danh sách trên. App không đọc thông tin đăng nhập.")
                 }
 
+                ClaudeSubscriptionQuickSection()
+
+                CopilotCLISection()
+
+                AgentKnowledgeSection()
+
                 Section("Thêm nhà cung cấp — Online") {
                     ForEach(AIProviderPreset.all.filter { !$0.isLocal }) { preset in
                         presetButton(preset)
@@ -347,7 +353,7 @@ struct AIProviderProfileEditor: View {
                 }
 
                 Picker("Định dạng API", selection: formatBinding(p)) {
-                    ForEach(AIAPIFormat.allCases.filter { $0 != .appleOnDevice && $0 != .vscodeExtension && $0 != .claudeCode }) { format in
+                    ForEach(AIAPIFormat.allCases.filter { !$0.isAgentHosted }) { format in
                         Text(format.displayName).tag(format)
                     }
                 }

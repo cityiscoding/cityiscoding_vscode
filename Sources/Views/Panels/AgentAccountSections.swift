@@ -1,0 +1,283 @@
+import SwiftUI
+import UIKit
+
+/// "Account Claude mua gói" in the AI settings: one tap starts the **official** Claude Code login
+/// (`claude auth login`) in the terminal VM, Safari opens Claude's sign-in page by itself, and when the user comes back
+/// with the code the page shows, one tap pastes it into the waiting CLI — the same round trip as in the terminal.
+/// Cityiscoding only relays the link and the code; the CLI keeps the credentials, the app never reads them.
+struct ClaudeSubscriptionQuickSection: View {
+    @ObservedObject private var claude = ClaudeCodeSSHService.vm
+    @ObservedObject private var vmSSH = VMGuestSSH.shared
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var code = ""
+    @State private var note = ""
+    @State private var working = false
+    @State private var openedURL: URL?
+    @State private var showAdvanced = false
+
+    private var host: any ClaudeShellHost { VMGuestSSH.shared }
+
+    var body: some View {
+        Section {
+            if claude.isReady {
+                Label("Đã đăng nhập" + (claude.loginKind.map { " · " + $0.title } ?? "")
+                      + (claude.accountLabel.isEmpty ? "" : " · " + claude.accountLabel), systemImage: "checkmark.seal.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.green)
+                Text("Agent “Claude Code · …” đã có trong danh sách cấu hình ở trên; chọn nó để chat bằng gói Claude của bạn (lệnh /, skill, bản đồ dự án đều dùng được).")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            } else {
+                loginFlow
+            }
+            Button {
+                showAdvanced = true
+            } label: {
+                Label("Kiểu đăng nhập khác (Console API, gateway)…", systemImage: "slider.horizontal.3")
+            }
+        } header: {
+            Text("Account Claude mua gói (Pro / Max / Team)")
+        } footer: {
+            Text("Dùng Claude Code chính thức trong máy ảo terminal: CLI tự đăng nhập với Anthropic, Cityiscoding chỉ mở trang đăng nhập và chuyển mã bạn dán vào CLI. App không đọc hay lưu thông tin đăng nhập.")
+        }
+        .sheet(isPresented: $showAdvanced) { ClaudeVMLoginHost() }
+        .onChange(of: claude.loginURL) { url in
+            // Like the terminal flow: the sign-in page opens by itself.
+            guard let url, url != openedURL else { return }
+            openedURL = url
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        }
+        .onChange(of: claude.loginPhase) { phase in
+            if phase == .succeeded { note = "Đăng nhập thành công." }
+        }
+    }
+
+    @ViewBuilder
+    private var loginFlow: some View {
+        switch claude.loginPhase {
+        case .idle, .failed, .succeeded:
+            if case .failed(let message) = claude.loginPhase {
+                Text(message).font(.footnote).foregroundColor(.orange)
+            }
+            Button {
+                Task { await start() }
+            } label: {
+                HStack {
+                    Label(working ? "Đang chuẩn bị…" : "Đăng nhập bằng tài khoản Claude", systemImage: "person.crop.circle.badge.checkmark")
+                    if working { Spacer(); ProgressView() }
+                }
+            }
+            .disabled(working)
+            if !note.isEmpty {
+                Text(note).font(.footnote).foregroundColor(.secondary)
+            }
+        case .starting:
+            HStack { ProgressView(); Text("Claude Code đang tạo liên kết đăng nhập…").font(.footnote) }
+            cancelButton
+        case .waitingForCode, .verifying:
+            if let url = claude.loginURL {
+                Button {
+                    UIApplication.shared.open(url, options: [:], completionHandler: nil)
+                } label: {
+                    Label("Mở lại trang đăng nhập Claude", systemImage: "safari")
+                }
+            }
+            Text("Đăng nhập trên trang Claude, bấm Authorize, sao chép mã hiện ra rồi quay lại đây.")
+                .font(.footnote)
+                .foregroundColor(.secondary)
+            if #available(iOS 16.0, *) {
+                PasteButton(payloadType: String.self) { strings in
+                    guard let first = strings.first else { return }
+                    Task { @MainActor in
+                        code = first
+                        await submit()
+                    }
+                }
+                .disabled(claude.loginPhase == .verifying)
+            }
+            HStack {
+                TextField("Mã từ trang Claude", text: $code)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.system(size: 13, design: .monospaced))
+                Button("Gửi") { Task { await submit() } }
+                    .disabled(code.trimmingCharacters(in: .whitespaces).isEmpty || claude.loginPhase == .verifying)
+            }
+            if claude.loginPhase == .verifying {
+                HStack { ProgressView(); Text("Claude Code đang xác nhận…").font(.footnote) }
+            }
+            if !claude.loginMessage.isEmpty {
+                Text(claude.loginMessage).font(.footnote).foregroundColor(.orange)
+            }
+            cancelButton
+        }
+    }
+
+    private var cancelButton: some View {
+        Button("Huỷ đăng nhập", role: .destructive) {
+            Task { await claude.cancelLogin(ssh: host) }
+        }
+    }
+
+    private func start() async {
+        working = true
+        defer { working = false }
+        note = ""
+        if !vmSSH.connected {
+            note = "Đang khởi động máy ảo terminal…"
+            guard await AlpineRuntimeService.shared.prepare(), VMGuestSSH.shared.isConnected else {
+                note = "Máy ảo terminal chưa sẵn sàng. Mở terminal (cài đặt máy ảo) rồi thử lại."
+                return
+            }
+        }
+        await claude.refreshStatus(ssh: host)
+        if case .notInstalled = claude.status {
+            note = "Đang cài Claude Code chính thức (npm)…"
+            await claude.install(ssh: host)
+            await claude.refreshStatus(ssh: host)
+        }
+        if claude.isReady {
+            note = "Claude Code đã đăng nhập sẵn."
+            return
+        }
+        note = ""
+        await claude.beginLogin(kind: .subscription, ssh: host)
+    }
+
+    private func submit() async {
+        let value = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return }
+        await claude.submitLoginCode(value, ssh: host)
+        code = ""
+    }
+}
+
+/// GitHub Copilot through the **official** Copilot CLI in the terminal VM (models include Grok, GPT, Claude, Gemini
+/// depending on the plan). The CLI signs in with GitHub's device flow by itself; Cityiscoding opens the page and copies
+/// the code. The GitHub account token is passed only when the CLI documents that token kind.
+struct CopilotCLISection: View {
+    @ObservedObject private var copilot = CopilotCLIService.shared
+    @ObservedObject private var github = GitHubAccountService.shared
+    @ObservedObject private var vmSSH = VMGuestSSH.shared
+
+    var body: some View {
+        Section {
+            statusRow
+            Picker("Gói Copilot đã mua", selection: $copilot.plan) {
+                ForEach(CopilotCLIService.Plan.allCases) { Text($0.title).tag($0) }
+            }
+            if copilot.accountTokenKind != nil {
+                Toggle("Dùng token tài khoản GitHub đã đăng nhập (\(copilot.accountTokenKind ?? ""))", isOn: $copilot.useAccountToken)
+            } else if copilot.accountTokenUnsupported {
+                Text("Token GitHub hiện tại là PAT cổ điển (ghp_), Copilot CLI không nhận loại này: đăng nhập bằng nút bên dưới.")
+                    .font(.footnote)
+                    .foregroundColor(.orange)
+            }
+            loginRows
+            if !copilot.models.isEmpty || !copilot.suggestedModels.isEmpty {
+                Text("Model: " + copilot.suggestedModels.prefix(12).joined(separator: ", "))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(.secondary)
+            }
+            Button {
+                AIAgentService.current?.upsertCopilotProfile(models: copilot.suggestedModels)
+            } label: {
+                Label("Thêm / cập nhật agent “GitHub Copilot”", systemImage: "plus.circle")
+            }
+            if !copilot.installLog.isEmpty {
+                Text(String(copilot.installLog.suffix(600)))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .lineLimit(8)
+            }
+        } header: {
+            Text("GitHub Copilot (Grok, GPT, Claude, Gemini…)")
+        } footer: {
+            Text("Chạy Copilot CLI chính thức (@github/copilot, cần Node ≥ 22) trong máy ảo terminal. Model khả dụng tuỳ gói bạn mua; danh sách lấy từ chính CLI. Chưa kiểm chứng đầy đủ trên Alpine/arm64.")
+        }
+        .task {
+            if vmSSH.connected, copilot.status == .unknown { await copilot.refreshStatus() }
+        }
+    }
+
+    @ViewBuilder
+    private var statusRow: some View {
+        switch copilot.status {
+        case .installed(let version):
+            Label("Copilot CLI \(version)" + (copilot.canAnswer ? " · sẵn sàng" : " · chưa đăng nhập"),
+                  systemImage: copilot.canAnswer ? "checkmark.seal.fill" : "exclamationmark.circle")
+                .foregroundColor(copilot.canAnswer ? .green : .orange)
+        case .notInstalled:
+            Button(copilot.isInstalling ? "Đang cài Copilot CLI…" : "Cài Copilot CLI chính thức") {
+                Task { await copilot.install() }
+            }
+            .disabled(copilot.isInstalling || !vmSSH.connected)
+        case .checking:
+            HStack { ProgressView(); Text("Đang kiểm tra…") }
+        case .vmNotReady:
+            Text("Máy ảo terminal chưa sẵn sàng.").foregroundColor(.secondary)
+        case .failed(let message):
+            Text(message).font(.footnote).foregroundColor(.orange)
+        case .unknown:
+            Button("Kiểm tra Copilot CLI") { Task { await copilot.refreshStatus() } }
+                .disabled(!vmSSH.connected)
+        }
+    }
+
+    @ViewBuilder
+    private var loginRows: some View {
+        if copilot.loggingIn {
+            if !copilot.loginCode.isEmpty {
+                HStack {
+                    Text("Mã thiết bị:")
+                    Text(copilot.loginCode).font(.system(size: 15, weight: .bold, design: .monospaced)).textSelection(.enabled)
+                    Spacer()
+                    Button("Sao chép") { UIPasteboard.general.string = copilot.loginCode }
+                }
+            }
+            if let url = copilot.loginURL {
+                Button {
+                    UIApplication.shared.open(url, options: [:], completionHandler: nil)
+                } label: {
+                    Label("Mở trang GitHub để nhập mã", systemImage: "safari")
+                }
+            } else {
+                HStack { ProgressView(); Text("Đang chờ Copilot CLI…").font(.footnote) }
+            }
+            Button("Huỷ", role: .destructive) { copilot.cancelLogin() }
+        } else {
+            Button {
+                Task { await copilot.beginLogin() }
+            } label: {
+                Label(copilot.signedInByCLI ? "Đăng nhập lại GitHub Copilot" : "Đăng nhập GitHub Copilot (mã thiết bị)", systemImage: "person.badge.key")
+            }
+            .disabled(!vmSSH.connected || copilot.isInstalling)
+        }
+        if !copilot.loginMessage.isEmpty {
+            Text(copilot.loginMessage).font(.footnote).foregroundColor(.secondary)
+        }
+    }
+}
+
+/// Skills (SKILL.md library, AutoSkill-style learning, autoskills) and the project map (native + graphify).
+struct AgentKnowledgeSection: View {
+    @ObservedObject private var skills = AgentSkillLibrary.shared
+    @ObservedObject private var map = ProjectMapService.shared
+
+    var body: some View {
+        Section {
+            Toggle("Tự chọn skill phù hợp cho mọi model", isOn: $skills.autoUse)
+            Text("\(skills.skills.count) skill · /skills xem, /learn rút skill từ phiên chat, /autoskills cài skill theo stack dự án.")
+                .font(.footnote)
+                .foregroundColor(.secondary)
+            Toggle("Tự cập nhật đồ thị graphify sau khi sửa", isOn: $map.autoGraphify)
+            Text("Bản đồ dự án: \(map.fileCount) file" + (map.building ? " · đang quét…" : "") + (map.note.isEmpty ? "" : " · " + map.note) + " · /map, /graphify.")
+                .font(.footnote)
+                .foregroundColor(.secondary)
+        } header: {
+            Text("Skill & bản đồ dự án")
+        } footer: {
+            Text("Mỗi yêu cầu chỉ gửi mục lục skill + tối đa 3 skill khớp nhất, và các file liên quan nhất trong bản đồ dự án, nên tiết kiệm token hơn gửi cả cây thư mục. Skill dùng chung đặt ở Tệp › Cityiscoding › Skills.")
+        }
+    }
+}

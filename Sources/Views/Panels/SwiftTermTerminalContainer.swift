@@ -55,6 +55,8 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
         let termView = TerminalView(frame: .zero)
         termView.translatesAutoresizingMaskIntoConstraints = false
         termView.terminalDelegate = context.coordinator
+        termView.linkHighlightMode = .always
+        termView.linkReporting = .implicit
         applyTheme(to: termView)
         wrapper.addSubview(termView)
 
@@ -104,6 +106,8 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
         private var activeREPL: String? = nil
         private var isExecutingAsyncCommand: Bool = false
         private var utf8Accumulator: [UInt8] = []
+        /// Underlines URLs printed by the SSH server (OSC 8 hyperlinks; tap = copy / open).
+        private let linkDecorator = TerminalLinkDecorator()
         private var escapeBuffer: [UInt8] = []
         private var isCollectingEscape: Bool = false
         private var lastWasCR: Bool = false
@@ -129,7 +133,11 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             localCWD = parent.workspace.rootURL
             parent.sshService.onPTYOutput = { [weak self] bytes in
                 guard let self, let tv = self.terminalView else { return }
-                tv.feed(byteArray: bytes[...])
+                let alternate = tv.getTerminal().isCurrentBufferAlternate
+                let out = self.linkDecorator.process(bytes, alternateScreen: alternate) { [weak tv] rest in
+                    tv?.feed(byteArray: rest[...])
+                }
+                if !out.isEmpty { tv.feed(byteArray: out[...]) }
             }
             parent.daemonService.onTerminalOutput = { [weak self] text in
                 guard let self, let tv = self.terminalView, !self.parent.sshService.isConnected else { return }
@@ -303,9 +311,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
         public func scrolled(source: TerminalView, position: Double) {}
 
         public func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
-            if let url = URL(string: link) {
-                UIApplication.shared.open(url)
-            }
+            Task { @MainActor in TerminalLinkActions.present(link, from: source) }
         }
 
         public func bell(source: TerminalView) {}

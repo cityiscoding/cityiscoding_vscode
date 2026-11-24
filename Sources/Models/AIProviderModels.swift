@@ -17,8 +17,16 @@ public enum AIAPIFormat: String, Codable, CaseIterable, Identifiable {
     /// The official Claude Code CLI in the terminal VM, signed in by the CLI itself (subscription, Console or
     /// gateway). `baseURL` is `claude-code://vm/<login kind>`. 3012 never sees the credentials.
     case claudeCode
+    /// GitHub's models (Grok, GPT, Claude… per the user's Copilot plan) through the official GitHub Copilot CLI in
+    /// the terminal VM. `baseURL` is `copilot-cli://vm`. The CLI signs in by itself.
+    case copilotCLI
 
     public var id: String { rawValue }
+
+    /// Formats driven by a local CLI / extension / on-device model instead of an HTTP API with a key.
+    public var isAgentHosted: Bool {
+        self == .appleOnDevice || self == .vscodeExtension || self == .claudeCode || self == .copilotCLI
+    }
 
     public var displayName: String {
         switch self {
@@ -30,6 +38,7 @@ public enum AIAPIFormat: String, Codable, CaseIterable, Identifiable {
         case .appleOnDevice: return "Apple On-Device"
         case .vscodeExtension: return "VS Code extension (vscode.lm)"
         case .claudeCode: return "Claude Code (CLI chính thức)"
+        case .copilotCLI: return "GitHub Copilot CLI (chính thức)"
         }
     }
 }
@@ -851,7 +860,7 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
             }
             return cfg.headers.contains { $0.isEnabled && $0.value.contains("{{api_key}}") }
         }
-        return preset?.requiresAPIKey ?? (format != .appleOnDevice && format != .vscodeExtension && format != .claudeCode)
+        return preset?.requiresAPIKey ?? !format.isAgentHosted
     }
     public var isLocal: Bool { preset?.isLocal ?? false }
 

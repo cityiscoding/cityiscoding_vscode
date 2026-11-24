@@ -74,7 +74,59 @@ public struct IDEColorPalette: Codable, Identifiable, Equatable {
         self.tag = tag
     }
 
+    /// Cityiscoding's own look: VS Code's Dark Modern structure and Dark+ token hues, on a blue-slate base with
+    /// the brand's electric-blue accent (the default theme since the Cityiscoding rename).
+    public static let cityiscodingDark = IDEColorPalette(
+        id: "cityiscoding-dark",
+        name: "Cityiscoding Dark",
+        isDark: true,
+        editorBackground: "#15181F",
+        sidebarBackground: "#11141A",
+        headerBackground: "#0D1015",
+        foreground: "#D5DAE3",
+        gutterForeground: "#5B6478",
+        currentLineBackground: "#1D2230",
+        selectionBackground: "#29406B",
+        accent: "#4C9AFF",
+        comment: "#6A9A62",
+        keyword: "#C792EA",
+        string: "#E4A57E",
+        number: "#B5CEA8",
+        function: "#E5D99B",
+        typeName: "#4EC9B0",
+        variable: "#9CDCFE",
+        property: "#8FC7F2",
+        operatorToken: "#C8D0DC",
+        tag: "#5FA8F5"
+    )
+
+    public static let cityiscodingLight = IDEColorPalette(
+        id: "cityiscoding-light",
+        name: "Cityiscoding Light",
+        isDark: false,
+        editorBackground: "#FFFFFF",
+        sidebarBackground: "#F4F6FA",
+        headerBackground: "#ECEFF5",
+        foreground: "#1F2430",
+        gutterForeground: "#8A93A6",
+        currentLineBackground: "#F1F4FA",
+        selectionBackground: "#CFE0FF",
+        accent: "#1F6FEB",
+        comment: "#3F8F3A",
+        keyword: "#9B2FD1",
+        string: "#A8471B",
+        number: "#0B7F5E",
+        function: "#7A5A12",
+        typeName: "#1F7F99",
+        variable: "#0B3B8C",
+        property: "#0451A5",
+        operatorToken: "#1F2430",
+        tag: "#1F6FEB"
+    )
+
     public static let builtInThemes: [IDEColorPalette] = [
+        cityiscodingDark,
+        cityiscodingLight,
         IDEColorPalette(
             id: "tokyo-night",
             name: "Tokyo Night",
@@ -542,7 +594,7 @@ public enum VSCodeThemeImporter {
         let name = (root["name"] as? String) ?? fallbackName
         let typeStr = ((root["type"] as? String) ?? "dark").lowercased()
         let isDark = typeStr != "light"
-        let base = isDark ? IDEColorPalette.builtInThemes[0] : IDEColorPalette.builtInThemes[11]
+        let base = isDark ? IDEColorPalette.cityiscodingDark : IDEColorPalette.cityiscodingLight
 
         let colors = (root["colors"] as? [String: String]) ?? [:]
         let editorBg = colors["editor.background"] ?? base.editorBackground
@@ -636,6 +688,9 @@ public final class EditorPreferences: ObservableObject {
 
     public static let appAccentPresets: [(name: String, hex: String)] = [
         ("Theo Theme", ""),
+        ("Cityiscoding Blue", "#4C9AFF"),
+        ("Cityiscoding Violet", "#9C6BFF"),
+        ("Cityiscoding Mint", "#38E1C6"),
         ("iOS Blue", "#0A84FF"),
         ("Cyan", "#38BDF8"),
         ("Indigo", "#6366F1"),
@@ -737,7 +792,13 @@ public final class EditorPreferences: ObservableObject {
             .flatMap(AppLanguage.init(rawValue:)) ?? .vietnamese
         self.appLanguage = savedLang
         AppLanguage.current = savedLang
-        self.selectedThemeID = UserDefaults.standard.string(forKey: "3012.themeID") ?? "tokyo-night"
+        // The Cityiscoding look replaces the old default (Tokyo Night) once; a theme the user picked stays.
+        var themeID = UserDefaults.standard.string(forKey: "3012.themeID") ?? IDEColorPalette.cityiscodingDark.id
+        if !UserDefaults.standard.bool(forKey: "3012.theme.cityiscodingMigrated") {
+            UserDefaults.standard.set(true, forKey: "3012.theme.cityiscodingMigrated")
+            if themeID == "tokyo-night" { themeID = IDEColorPalette.cityiscodingDark.id }
+        }
+        self.selectedThemeID = themeID
         self.customAccentHex = UserDefaults.standard.string(forKey: "3012.customAccentHex") ?? ""
         self.fontName = UserDefaults.standard.string(forKey: "3012.fontName") ?? "Menlo-Regular"
         let savedSize = UserDefaults.standard.double(forKey: "3012.fontSize")

@@ -637,6 +637,11 @@ exit 0
 
     // MARK: - Running prompts
 
+    /// An informational line in the Claude chat (slash command results); never sent to Claude.
+    public func postNote(_ text: String) {
+        messages.append(ClaudeCodeMessage(role: .system, text: text))
+    }
+
     public func newConversation() {
         guard !isRunning else { return }
         messages = []
