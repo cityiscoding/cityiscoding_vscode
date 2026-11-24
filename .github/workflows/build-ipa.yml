@@ -1,5 +1,6 @@
 name: Build 3012 Unsigned IPA
 
+# Note: a run cancelled with "job was not acquired by Runner" (macOS capacity) has no code error; push again to retry.
 on:
   push:
     branches: [ main, master, 'feature/**' ]
