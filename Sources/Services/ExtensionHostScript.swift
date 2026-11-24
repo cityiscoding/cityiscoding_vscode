@@ -10,12 +10,14 @@ import Foundation
 /// `context.secrets` and `getConfiguration().update` persist, `vscode.lm` model providers are bridged into the
 /// agent, built-in commands (reload window, setContext, vscode.open, <view>.focus) work, and unhandled rejections no
 /// longer kill the host.
+/// v6: real tree views (`registerTreeDataProvider` / `createTreeView`: children, item commands, context-menu
+/// commands, title / message, refresh events), status bar items and `setContext` keys are bridged to the app.
 enum ExtensionHostScript {
-    static let version = 5
+    static let version = 6
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 5
+// 3012 extension host (shim of the VS Code API). Version: 6
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -534,7 +536,7 @@ function createPanel(viewType, title, options) {
 }
 
 let pollTimer = null;
-function keepAlive() { return !stopRequested && (panels.size > 0 || lmProviders.size > 0 || lmRuns.size > 0 || !!args.serve); }
+function keepAlive() { return !stopRequested && (panels.size > 0 || treeOpen.size > 0 || lmProviders.size > 0 || lmRuns.size > 0 || !!args.serve); }
 function updatePollerRef() {
   if (!pollTimer) return;
   if (pendingRequests.size > 0 || keepAlive()) { if (pollTimer.ref) pollTimer.ref(); }
@@ -561,6 +563,49 @@ function handleAppMessage(msg) {
     case 'lmRefresh': if (msg.vendor) refreshLmModels(msg.vendor, msg.silent !== false); else lmProviders.forEach((_, v) => refreshLmModels(v, msg.silent !== false)); return;
     case 'openView': openWebviewView(String(msg.view)).catch(e => emit('error', { message: String((e && e.message) || e) })); return;
     case 'command': runCommand(msg.id, msg.args, msg.requestId); return;
+    case 'treeChildren': treeChildren(msg); return;
+    case 'treeOpen': {
+      const id = String(msg.view);
+      if (msg.open) treeOpen.add(id); else treeOpen.delete(id);
+      const rec = treeViews.get(id);
+      if (rec && rec.events) rec.events.visEm.fire({ visible: !!msg.open });
+      updatePollerRef();
+      return;
+    }
+    case 'treeClick': {
+      const rec = treeViews.get(String(msg.view));
+      if (!rec) return;
+      const el = rec.elements.get(msg.handle);
+      if (rec.events && el !== undefined) rec.events.selEm.fire({ selection: [el] });
+      const c = rec.commands.get(msg.handle);
+      if (c && c.command) runCommand(c.command, c.arguments || []);
+      return;
+    }
+    case 'treeExpand': {
+      const rec = treeViews.get(String(msg.view));
+      const el = rec ? rec.elements.get(msg.handle) : undefined;
+      if (rec && rec.events && el !== undefined) (msg.expanded ? rec.events.expEm : rec.events.colEm).fire({ element: el });
+      return;
+    }
+    case 'treeCheckbox': {
+      const rec = treeViews.get(String(msg.view));
+      const el = rec ? rec.elements.get(msg.handle) : undefined;
+      if (rec && rec.events && el !== undefined) rec.events.cbEm.fire({ items: [[el, msg.checked ? 1 : 0]] });
+      return;
+    }
+    case 'treeItemCommand': {
+      // A contributed view/item/context menu command: VS Code passes the element as the first argument.
+      const rec = treeViews.get(String(msg.view));
+      const el = rec ? rec.elements.get(msg.handle) : undefined;
+      runCommand(msg.id, el === undefined ? [] : [el]);
+      return;
+    }
+    case 'statusClick': {
+      const c = statusCommands.get(msg.sid);
+      if (typeof c === 'string') runCommand(c, []);
+      else if (c && c.command) runCommand(c.command, c.arguments || []);
+      return;
+    }
   }
   const rec = msg.panel ? panels.get(msg.panel) : null;
   if (msg.type === 'message') { if (rec) rec.recv.fire(msg.data); return; }
@@ -600,7 +645,7 @@ async function openWebviewView(viewType) {
 
 // Commands VS Code itself provides; extensions call them and used to get "not available".
 const builtinCommands = {
-  'setContext': () => undefined,
+  'setContext': (k, v) => { emit('context', { key: String(k), value: v === undefined ? null : (typeof v === 'object' ? JSON.stringify(v) : v) }); },
   'workbench.action.reloadWindow': () => { emit('reload', { reason: 'reloadWindow' }); },
   'workbench.action.restartExtensionHost': () => { emit('reload', { reason: 'restartExtensionHost' }); },
   'vscode.open': (u) => { const s = typeof u === 'string' ? Uri.parse(u) : u; if (s && s.scheme === 'file') emit('open', { file: s.fsPath }); else if (s) emit('openExternal', { url: String(s) }); },
@@ -625,7 +670,100 @@ function outputChannel(name, opts) {
   }
   return ch;
 }
-const statusItem = () => ({ id: '', name: '', text: '', tooltip: '', command: undefined, color: undefined, backgroundColor: undefined, alignment: 1, priority: 0, accessibilityInformation: undefined, show() {}, hide() {}, dispose() {} });
+// Status bar items are shown by the app (Extensions screen and the tree views); tapping one runs its command.
+let statusSeq = 0;
+const statusCommands = new Map();
+const statusItem = (sidHint) => {
+  const sid = 's' + (++statusSeq);
+  let shown = false;
+  const o = { id: typeof sidHint === 'string' ? sidHint : '', name: '', text: '', tooltip: '', command: undefined, color: undefined, backgroundColor: undefined, alignment: 1, priority: 0, accessibilityInformation: undefined };
+  const push = () => {
+    const c = o.command;
+    if (c) statusCommands.set(sid, c); else statusCommands.delete(sid);
+    const tip = o.tooltip;
+    emit('statusItem', { sid: sid, name: String(o.name || o.id || ''), text: String(o.text || ''), tooltip: typeof tip === 'string' ? tip : (tip && tip.value) || '', command: !!c, visible: shown });
+  };
+  const methods = { show() { shown = true; push(); }, hide() { shown = false; push(); }, dispose() { shown = false; push(); statusCommands.delete(sid); } };
+  return new Proxy(o, {
+    get(t, k) { return k in methods ? methods[k] : t[k]; },
+    set(t, k, v) { t[k] = v; if (shown && (k === 'text' || k === 'tooltip' || k === 'command' || k === 'name')) push(); return true; }
+  });
+};
+
+// Tree views: the app asks for children (by handle) and shows them natively.
+const treeViews = new Map();
+const treeOpen = new Set();
+function registerTree(viewId, provider) {
+  const id = String(viewId);
+  const rec = { provider: provider || {}, elements: new Map(), commands: new Map(), seq: 0, title: undefined, message: undefined, description: undefined };
+  treeViews.set(id, rec);
+  if (provider && typeof provider.onDidChangeTreeData === 'function') {
+    try { provider.onDidChangeTreeData(() => emit('treeChanged', { view: id })); } catch (e) {}
+  }
+  emit('treeRegistered', { view: id });
+  return rec;
+}
+function treeLabel(item) {
+  const l = item.label;
+  if (l && typeof l === 'object') return String(l.label || '');
+  if (l !== undefined && l !== null) return String(l);
+  const u = item.resourceUri;
+  if (u) return path.basename(u.fsPath || u.path || String(u));
+  return '';
+}
+function treeIcon(icon) {
+  if (!icon) return '';
+  if (typeof icon === 'object' && typeof icon.id === 'string') return icon.id;
+  return 'image';
+}
+async function treeChildren(msg) {
+  const id = String(msg.view);
+  const rec = treeViews.get(id);
+  if (!rec) { emit('treeChildren', { view: id, requestId: msg.requestId, error: 'View "' + id + '" chưa được extension đăng ký.' }); return; }
+  try {
+    const parent = msg.handle ? rec.elements.get(msg.handle) : undefined;
+    if (msg.handle && parent === undefined) throw new Error('Mục này đã cũ, hãy làm mới view.');
+    if (!msg.handle && rec.elements.size > 20000) { rec.elements.clear(); rec.commands.clear(); }
+    const kids = (await Promise.resolve(rec.provider.getChildren ? rec.provider.getChildren(parent) : [])) || [];
+    const items = [];
+    for (const el of kids.slice(0, 1000)) {
+      const item = (await Promise.resolve(rec.provider.getTreeItem ? rec.provider.getTreeItem(el) : el)) || {};
+      const h = 'n' + (++rec.seq);
+      rec.elements.set(h, el);
+      if (item.command) rec.commands.set(h, item.command);
+      const tip = item.tooltip;
+      const cb = item.checkboxState;
+      items.push({
+        handle: h, label: treeLabel(item),
+        description: typeof item.description === 'string' ? item.description : '',
+        tooltip: typeof tip === 'string' ? tip : (tip && tip.value) || '',
+        state: Number(item.collapsibleState || 0), icon: treeIcon(item.iconPath), contextValue: String(item.contextValue || ''),
+        hasCommand: !!item.command, checkbox: cb === undefined || cb === null ? -1 : Number(typeof cb === 'object' ? cb.state : cb)
+      });
+    }
+    emit('treeChildren', { view: id, requestId: msg.requestId, items: items, title: rec.title || '', message: rec.message || '', description: rec.description || '' });
+  } catch (e) {
+    emit('treeChildren', { view: id, requestId: msg.requestId, error: String((e && e.message) || e) });
+  }
+}
+function treeView(viewId, options) {
+  const id = String(viewId);
+  const rec = registerTree(id, options && options.treeDataProvider);
+  const selEm = new EventEmitter(), visEm = new EventEmitter(), expEm = new EventEmitter(), colEm = new EventEmitter(), cbEm = new EventEmitter();
+  rec.events = { selEm, visEm, expEm, colEm, cbEm };
+  const meta = () => emit('treeMeta', { view: id, title: rec.title || '', message: rec.message || '', description: rec.description || '' });
+  return {
+    get visible() { return treeOpen.has(id); }, selection: [],
+    onDidChangeSelection: selEm.event, onDidChangeVisibility: visEm.event, onDidExpandElement: expEm.event,
+    onDidCollapseElement: colEm.event, onDidChangeCheckboxState: cbEm.event,
+    get title() { return rec.title; }, set title(v) { rec.title = v; meta(); },
+    get message() { return rec.message; }, set message(v) { rec.message = v; meta(); },
+    get description() { return rec.description; }, set description(v) { rec.description = v; meta(); },
+    badge: undefined,
+    reveal() { return Promise.resolve(); },
+    dispose() { treeViews.delete(id); }
+  };
+}
 let activationExports;
 
 const vscode = {
@@ -702,7 +840,7 @@ const vscode = {
     showWorkspaceFolderPick() { return Promise.resolve(vscode.workspace.workspaceFolders[0]); },
     showTextDocument(doc) { const f = doc && (doc.fileName || (doc.uri && doc.uri.fsPath) || doc.fsPath); if (f) emit('open', { file: f }); return Promise.resolve(activeEditor); },
     createOutputChannel(name, opts) { return outputChannel(String(name), opts); },
-    createStatusBarItem() { return statusItem(); },
+    createStatusBarItem(idOrAlignment) { return statusItem(idOrAlignment); },
     setStatusBarMessage(t) { emit('note', { message: String(t) }); return new Disposable(); },
     withProgress(o, task) {
       const title = (o && o.title) ? String(o.title) : '';
@@ -714,8 +852,8 @@ const vscode = {
     createTerminal() { return { name: 'terminal', processId: Promise.resolve(0), sendText(t) { emit('terminal', { text: String(t) }); }, show() {}, hide() {}, dispose() {} }; },
     createWebviewPanel(viewType, title, showOptions, options) { const p = createPanel(String(viewType), typeof title === 'string' ? title : String(title), options); updatePollerRef(); return p; },
     createTextEditorDecorationType() { return { key: 'd', dispose() {} }; },
-    registerTreeDataProvider() { return new Disposable(); },
-    createTreeView() { return { visible: false, selection: [], onDidChangeSelection: noopEvent, onDidChangeVisibility: noopEvent, onDidExpandElement: noopEvent, onDidCollapseElement: noopEvent, dispose() {}, reveal() { return Promise.resolve(); } }; },
+    registerTreeDataProvider(id, provider) { registerTree(id, provider); return new Disposable(() => treeViews.delete(String(id))); },
+    createTreeView(id, options) { return treeView(id, options); },
     registerWebviewViewProvider(viewType, provider) { viewProviders.set(String(viewType), provider); emit('webviewViewRegistered', { viewType: String(viewType) }); return new Disposable(() => viewProviders.delete(String(viewType))); },
     registerCustomEditorProvider() { return new Disposable(); }, registerWebviewPanelSerializer() { return new Disposable(); }, registerUriHandler() { return new Disposable(); },
     registerFileDecorationProvider() { return new Disposable(); }, registerTerminalProfileProvider() { return new Disposable(); },

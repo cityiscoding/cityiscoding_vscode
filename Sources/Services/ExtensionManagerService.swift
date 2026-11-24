@@ -74,6 +74,8 @@ final class ExtensionHostSession {
     var serve = false
     /// Language model vendors the extension registered in this host.
     var vendors: Set<String> = []
+    /// Tree views the extension registered in this host (registerTreeDataProvider / createTreeView).
+    var treeViews: Set<String> = []
     var activeFile: URL?
     var workspaceRoot: URL?
     var startedAt = Date()
@@ -171,6 +173,15 @@ public final class ExtensionManagerService: ObservableObject {
     private var lastWorkspaceRoot: URL?
     private var didAutostart = false
     private var filesChangedPending = false
+    fileprivate var treeRequests: [String: (sessionID: String, continuation: CheckedContinuation<ExtensionTreePage, Error>)] = [:]
+
+    /// Native tree views: bump per "<extension>/<view>" when the extension fires onDidChangeTreeData.
+    @Published public private(set) var treeVersions: [String: Int] = [:]
+    @Published public private(set) var treeMeta: [String: ExtensionTreeMeta] = [:]
+    /// Status bar items extensions show (VS Code's status bar), keyed by session + item id.
+    @Published public private(set) var statusItems: [ExtensionStatusItem] = []
+    /// `setContext` keys per extension, used to evaluate `when` clauses of contributed menus.
+    @Published public private(set) var contextKeys: [String: [String: String]] = [:]
 
     public var activeWebviewPanel: ExtensionWebviewPanel? {
         guard let id = activeWebviewPanelID else { return nil }
@@ -613,6 +624,24 @@ public final class ExtensionManagerService: ObservableObject {
         case "idle":
             // The host stays alive for its tabs / model provider; the command itself has finished.
             clearBusy(session)
+        case "treeRegistered":
+            if let view = event["view"] as? String { session.treeViews.insert(view) }
+        case "treeChanged":
+            if let view = event["view"] as? String { treeVersions[Self.treeKey(ext.id, view), default: 0] += 1 }
+        case "treeMeta":
+            if let view = event["view"] as? String { treeMeta[Self.treeKey(ext.id, view)] = ExtensionTreeMeta(event) }
+        case "treeChildren":
+            treeChildrenArrived(event, ext: ext)
+        case "statusItem":
+            statusItemChanged(event, session: session, ext: ext)
+        case "context":
+            if let key = event["key"] as? String {
+                let value = event["value"]
+                var keys = contextKeys[ext.id] ?? [:]
+                if value == nil || value is NSNull || (value as? Bool) == false { keys[key] = nil }
+                else { keys[key] = (value as? String) ?? (value as? NSNumber)?.stringValue ?? "true" }
+                contextKeys[ext.id] = keys
+            }
         case "webviewViewRegistered":
             log("· view webview đã đăng ký: " + (event["viewType"] as? String ?? ""))
         case "webviewCreate":
@@ -676,6 +705,7 @@ public final class ExtensionManagerService: ObservableObject {
             entry.continuation.finish(throwing: ExtensionModelError.failed("Extension host đã dừng."))
         }
         for target in webviewPanels where target.sessionID == session.id { target.hostEnded = true }
+        hostEndedForTrees(session: session, ext: ext)
         try? FileManager.default.removeItem(at: session.inbox)
         let code = (status & 0x7f) != 0 ? 128 + (status & 0x7f) : (status >> 8)
         if !session.sawDone && !session.stopRequested {
@@ -1121,5 +1151,297 @@ extension ExtensionManagerService {
         }
         return manager.modelStream(baseURL: baseURL, model: model, system: system, history: history,
                                    temperature: temperature, maxTokens: maxTokens)
+    }
+}
+
+
+// MARK: - Tree views, status bar items, contributed menus (VS Code UI an extension asks for)
+
+public struct ExtensionTreeNode: Identifiable, Equatable {
+    public var id: String { handle }
+    public let handle: String
+    public let label: String
+    public let description: String
+    public let tooltip: String
+    /// 0 none, 1 collapsed, 2 expanded (vscode.TreeItemCollapsibleState).
+    public let state: Int
+    public let icon: String
+    public let contextValue: String
+    public let hasCommand: Bool
+    /// -1 none, 0 unchecked, 1 checked.
+    public let checkbox: Int
+
+    init(_ raw: [String: Any]) {
+        handle = raw["handle"] as? String ?? UUID().uuidString
+        label = raw["label"] as? String ?? ""
+        description = raw["description"] as? String ?? ""
+        tooltip = raw["tooltip"] as? String ?? ""
+        state = (raw["state"] as? NSNumber)?.intValue ?? 0
+        icon = raw["icon"] as? String ?? ""
+        contextValue = raw["contextValue"] as? String ?? ""
+        hasCommand = raw["hasCommand"] as? Bool ?? false
+        checkbox = (raw["checkbox"] as? NSNumber)?.intValue ?? -1
+    }
+}
+
+public struct ExtensionTreeMeta: Equatable {
+    public var title = ""
+    public var message = ""
+    public var description = ""
+
+    init(_ raw: [String: Any]) {
+        title = raw["title"] as? String ?? ""
+        message = raw["message"] as? String ?? ""
+        description = raw["description"] as? String ?? ""
+    }
+}
+
+public struct ExtensionTreePage {
+    public let nodes: [ExtensionTreeNode]
+    public let meta: ExtensionTreeMeta
+}
+
+public struct ExtensionStatusItem: Identifiable, Equatable {
+    public var id: String { sessionID + "/" + sid }
+    public let sessionID: String
+    public let sid: String
+    public let extensionID: String
+    public let extensionName: String
+    public var name: String
+    public var text: String
+    public var tooltip: String
+    public var hasCommand: Bool
+
+    /// Text without `$(icon)` codicon markers.
+    public var plainText: String {
+        text.replacingOccurrences(of: "\\$\\([^)]*\\)", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+    }
+}
+
+/// A command contributed to `menus["view/title"]` or `menus["view/item/context"]`.
+public struct ExtensionMenuCommand: Identifiable, Equatable {
+    public var id: String { command + "|" + when + "|" + group }
+    public let command: String
+    public let title: String
+    public let when: String
+    public let group: String
+    public let icon: String
+}
+
+/// Static UI a manifest declares for its views.
+public struct ExtensionViewContributions {
+    public var treeViews: [ExtensionWebviewView] = []
+    public var titleMenus: [ExtensionMenuCommand] = []
+    public var itemMenus: [ExtensionMenuCommand] = []
+    public var welcome: [String: String] = [:]
+}
+
+/// Minimal VS Code `when` clause evaluation: `||`, `&&`, `!`, `==`, `!=`, `=~ /re/`, `in`-free. Keys 3012 cannot know
+/// count as true so a menu is shown rather than hidden.
+enum ExtensionWhen {
+    static func matches(_ expression: String, context: [String: String]) -> Bool {
+        let expr = expression.trimmingCharacters(in: .whitespaces)
+        if expr.isEmpty { return true }
+        return expr.components(separatedBy: "||").contains { alternative in
+            alternative.components(separatedBy: "&&").allSatisfy { clause($0, context: context) }
+        }
+    }
+
+    private static func unquote(_ raw: String) -> String {
+        var value = raw.trimmingCharacters(in: .whitespaces)
+        if value.count >= 2, let first = value.first, first == "'" || first == "\"", value.last == first {
+            value = String(value.dropFirst().dropLast())
+        }
+        return value
+    }
+
+    private static func clause(_ raw: String, context: [String: String]) -> Bool {
+        let text = raw.trimmingCharacters(in: CharacterSet(charactersIn: " ()"))
+        if text.isEmpty { return true }
+        if let range = text.range(of: "=~") {
+            let key = text[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
+            var pattern = text[range.upperBound...].trimmingCharacters(in: .whitespaces)
+            var options: NSRegularExpression.Options = []
+            if pattern.hasPrefix("/"), let end = pattern.lastIndex(of: "/"), end > pattern.startIndex {
+                if pattern[pattern.index(after: end)...].contains("i") { options.insert(.caseInsensitive) }
+                pattern = String(pattern[pattern.index(after: pattern.startIndex)..<end])
+            }
+            guard let value = context[key] else { return true }
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: options) else { return true }
+            return regex.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)) != nil
+        }
+        for op in ["!=", "=="] {
+            if let range = text.range(of: op) {
+                let key = text[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
+                let expected = unquote(String(text[range.upperBound...]))
+                guard let value = context[key] else { return true }
+                return op == "==" ? value == expected : value != expected
+            }
+        }
+        if text.hasPrefix("!") {
+            let key = text.dropFirst().trimmingCharacters(in: .whitespaces)
+            guard let value = context[key] else { return true }
+            return value.isEmpty || value == "false"
+        }
+        guard let value = context[text] else { return true }
+        return !(value.isEmpty || value == "false")
+    }
+}
+
+extension ExtensionManagerService {
+    static func treeKey(_ extensionID: String, _ view: String) -> String { extensionID + "/" + view }
+
+    /// Tree views, menus and welcome texts the extension's package.json declares (read from disk, so extensions
+    /// installed by older builds work too).
+    public func viewContributions(of ext: InstalledExtension) -> ExtensionViewContributions {
+        let root = ExtensionPaths.root.appendingPathComponent(ext.directoryName, isDirectory: true)
+        guard let raw = try? Data(contentsOf: root.appendingPathComponent("package.json")),
+              let cleaned = ExtensionStoreService.stripJSONComments(from: raw),
+              let pkg = try? JSONSerialization.jsonObject(with: cleaned) as? [String: Any] else { return ExtensionViewContributions() }
+        let nls = Self.loadNLS(at: root)
+        let contributes = (pkg["contributes"] as? [String: Any]) ?? [:]
+        var result = ExtensionViewContributions()
+        var titles: [String: (title: String, icon: String)] = [:]
+        for entry in (contributes["commands"] as? [[String: Any]]) ?? [] {
+            guard let command = entry["command"] as? String else { continue }
+            var icon = ""
+            if let raw = entry["icon"] as? String, raw.hasPrefix("$(") { icon = String(raw.dropFirst(2).dropLast()) }
+            titles[command] = (Self.localize(entry["title"] as? String, nls: nls) ?? command, icon)
+        }
+        if let containers = contributes["views"] as? [String: Any] {
+            for key in containers.keys.sorted() {
+                for entry in (containers[key] as? [[String: Any]]) ?? [] {
+                    guard let viewID = entry["id"] as? String, (entry["type"] as? String) != "webview" else { continue }
+                    let name = Self.localize(entry["name"] as? String, nls: nls) ?? viewID
+                    result.treeViews.append(ExtensionWebviewView(id: viewID, name: name))
+                }
+            }
+        }
+        let menus = (contributes["menus"] as? [String: Any]) ?? [:]
+        func menu(_ key: String) -> [ExtensionMenuCommand] {
+            ((menus[key] as? [[String: Any]]) ?? []).compactMap { entry in
+                guard let command = entry["command"] as? String else { return nil }
+                let info = titles[command]
+                return ExtensionMenuCommand(command: command, title: info?.title ?? command,
+                                            when: entry["when"] as? String ?? "", group: entry["group"] as? String ?? "",
+                                            icon: info?.icon ?? "")
+            }
+        }
+        result.titleMenus = menu("view/title")
+        result.itemMenus = menu("view/item/context")
+        for entry in (contributes["viewsWelcome"] as? [[String: Any]]) ?? [] {
+            if let view = entry["view"] as? String, let contents = Self.localize(entry["contents"] as? String, nls: nls) {
+                result.welcome[view] = contents
+            }
+        }
+        return result
+    }
+
+    /// Context for `when` clauses of one view (plus the item's contextValue for item menus).
+    public func whenContext(extensionID: String, view: String, item: ExtensionTreeNode? = nil) -> [String: String] {
+        var context = contextKeys[extensionID] ?? [:]
+        context["view"] = view
+        context["focusedView"] = view
+        if let item { context["viewItem"] = item.contextValue }
+        return context
+    }
+
+    /// Starts (or reuses) the extension's host and waits until it registered `view`.
+    private func ensureTreeHost(_ ext: InstalledExtension, view: String) async throws -> ExtensionHostSession {
+        if let session = sessions[ext.id], !session.ended, session.treeViews.contains(view) { return session }
+        if sessions[ext.id] == nil || sessions[ext.id]?.ended == true {
+            await startHost(ext: ext, command: nil, viewID: nil, activeFile: nil,
+                            workspaceRoot: lastWorkspaceRoot ?? AlpineRuntimeService.shared.workspaceHostDirectory,
+                            linger: 0, interactive: true, serve: true)
+        }
+        guard let session = sessions[ext.id], !session.ended else {
+            throw ExtensionModelError.failed(message.isEmpty ? "Không khởi động được extension host." : message)
+        }
+        let deadline = Date().addingTimeInterval(120)
+        while !session.treeViews.contains(view), !session.ended, Date() < deadline {
+            try await Task.sleep(nanoseconds: 300_000_000)
+        }
+        guard session.treeViews.contains(view), !session.ended else {
+            throw ExtensionModelError.failed("Extension chưa đăng ký view “\(view)” (có thể nó cần một lệnh hoặc đăng nhập trước).")
+        }
+        return session
+    }
+
+    /// Children of `handle` (nil = root) in an extension tree view.
+    public func treeChildren(_ ext: InstalledExtension, view: String, handle: String?) async throws -> ExtensionTreePage {
+        let session = try await ensureTreeHost(ext, view: view)
+        let requestID = "t" + String(UUID().uuidString.prefix(8)).lowercased()
+        session.send(["type": "treeChildren", "view": view, "handle": handle ?? "", "requestId": requestID])
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 60_000_000_000)
+            if let entry = self?.treeRequests.removeValue(forKey: requestID) {
+                entry.continuation.resume(throwing: ExtensionModelError.failed("Extension không trả lời trong 60 giây."))
+            }
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            treeRequests[requestID] = (session.id, continuation)
+        }
+    }
+
+    public func setTreeOpen(_ open: Bool, ext: InstalledExtension, view: String) {
+        sessions[ext.id]?.send(["type": "treeOpen", "view": view, "open": open])
+    }
+
+    public func treeClick(_ node: ExtensionTreeNode, ext: InstalledExtension, view: String) {
+        sessions[ext.id]?.send(["type": "treeClick", "view": view, "handle": node.handle])
+    }
+
+    public func treeExpanded(_ node: ExtensionTreeNode, expanded: Bool, ext: InstalledExtension, view: String) {
+        sessions[ext.id]?.send(["type": "treeExpand", "view": view, "handle": node.handle, "expanded": expanded])
+    }
+
+    public func treeCheckbox(_ node: ExtensionTreeNode, checked: Bool, ext: InstalledExtension, view: String) {
+        sessions[ext.id]?.send(["type": "treeCheckbox", "view": view, "handle": node.handle, "checked": checked])
+    }
+
+    public func treeItemCommand(_ command: String, node: ExtensionTreeNode?, ext: InstalledExtension, view: String) {
+        guard let session = sessions[ext.id], !session.ended else { return }
+        if let node {
+            session.send(["type": "treeItemCommand", "view": view, "handle": node.handle, "id": command])
+        } else {
+            session.send(["type": "command", "id": command])
+        }
+    }
+
+    public func statusItemClicked(_ item: ExtensionStatusItem) {
+        guard let session = sessions[item.extensionID], session.id == item.sessionID, !session.ended else { return }
+        session.send(["type": "statusClick", "sid": item.sid])
+    }
+
+    fileprivate func treeChildrenArrived(_ event: [String: Any], ext: InstalledExtension) {
+        guard let requestID = event["requestId"] as? String, let entry = treeRequests.removeValue(forKey: requestID) else { return }
+        if let error = event["error"] as? String {
+            entry.continuation.resume(throwing: ExtensionModelError.failed(error))
+            return
+        }
+        let nodes = ((event["items"] as? [[String: Any]]) ?? []).map(ExtensionTreeNode.init)
+        let meta = ExtensionTreeMeta(event)
+        if let view = event["view"] as? String { treeMeta[Self.treeKey(ext.id, view)] = meta }
+        entry.continuation.resume(returning: ExtensionTreePage(nodes: nodes, meta: meta))
+    }
+
+    fileprivate func statusItemChanged(_ event: [String: Any], session: ExtensionHostSession, ext: InstalledExtension) {
+        guard let sid = event["sid"] as? String else { return }
+        let visible = event["visible"] as? Bool ?? false
+        statusItems.removeAll { $0.sessionID == session.id && $0.sid == sid }
+        guard visible else { return }
+        statusItems.append(ExtensionStatusItem(sessionID: session.id, sid: sid, extensionID: ext.id, extensionName: ext.displayName,
+                                               name: event["name"] as? String ?? "", text: event["text"] as? String ?? "",
+                                               tooltip: event["tooltip"] as? String ?? "", hasCommand: event["command"] as? Bool ?? false))
+    }
+
+    fileprivate func hostEndedForTrees(session: ExtensionHostSession, ext: InstalledExtension) {
+        for (id, entry) in treeRequests where entry.sessionID == session.id {
+            treeRequests[id] = nil
+            entry.continuation.resume(throwing: ExtensionModelError.failed("Extension host đã dừng."))
+        }
+        statusItems.removeAll { $0.sessionID == session.id }
+        for view in session.treeViews { treeVersions[Self.treeKey(ext.id, view), default: 0] += 1 }
     }
 }

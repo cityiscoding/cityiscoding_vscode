@@ -107,6 +107,11 @@ while (!detached) {
             break;
         }
         resp = send_command('c');
+    } else if (imm === 0xf00d && x16 === 2n) {
+        // 3012 checking which script is attached: this one already handles brk #0x69.
+        send_command(`P0=${toLE(0x3012F00Dn)};thread:${tid};`);
+        send_command(`P20=${toLE(pc + 4n)};thread:${tid};`);
+        resp = send_command('c');
     } else if (imm === 0xf00d && x16 === 0n) {
         send_command(`P20=${toLE(pc + 4n)};thread:${tid};`);
         detach('requested by app');
@@ -119,4 +124,42 @@ log(`3012: done, prepared ${prepared} region(s)`);
 """#
 
     static var base64: String { Data(source.utf8).base64EncodedString() }
+
+    /// Value a script leaves in x0 after 3012's `brk #0xf00d` / x16 = 2 call when it can serve QEMU.
+    static let adoptedMarker: UInt64 = 0x3012F00D
+
+    /// Sent to an already attached StikDebug `universal.js` (it evaluates it with its own globals: x0, x1, tid,
+    /// legacyCommands, JIT26Detach, numberToLittleEndianHexString). It teaches universal.js QEMU's `brk #0x69`:
+    /// universal.js has already stepped over the brk when a legacy handler runs; the handler prepares the region and
+    /// detaches. The marker in x0 tells 3012 the handler is installed.
+    static let universalHandler = """
+    legacyCommands[0x69] = function (r) { log('3012: preparing QEMU JIT region'); prepare_memory_region(x0, x1); JIT26Detach(); };
+    send_command(`P0=${numberToLittleEndianHexString(0x3012F00Dn)};thread:${tid};`);
+    """
+
+    /// Asks the debugger script already attached (StikDebug launched 3012 itself, usually with universal.js) to take
+    /// 3012's 0x69 handler. Runs the `brk` on its own thread with a deadline: a script that does not understand the
+    /// call cannot freeze the app, the attempt is just reported as failed.
+    static func adoptAttachedScript(timeout: TimeInterval = 5) async -> Bool {
+        final class Once: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = false
+            func claim() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
+        }
+        let once = Once()
+        let script = universalHandler
+        return await withCheckedContinuation { continuation in
+            let thread = Thread {
+                let result = script.withCString { pointer in
+                    a3012_jit26_send_script(pointer, strlen(pointer))
+                }
+                if once.claim() { continuation.resume(returning: result == adoptedMarker) }
+            }
+            thread.name = "3012.jit.adopt"
+            thread.start()
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                if once.claim() { continuation.resume(returning: false) }
+            }
+        }
+    }
 }

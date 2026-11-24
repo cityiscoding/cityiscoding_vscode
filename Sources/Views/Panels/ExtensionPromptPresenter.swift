@@ -9,18 +9,55 @@ import UIKit
 /// nil = cancelled (the extension receives `undefined`, as in VS Code).
 @MainActor
 enum ExtensionPromptPresenter {
+    /// Prompts are shown one at a time, in the order the extensions asked (VS Code shows one input at a time too).
+    /// Presenting a second alert while one is visible, or during a sheet transition, is silently ignored by UIKit and
+    /// left the extension waiting forever (e.g. an input asking for a base URL that never appeared).
+    private static var queueTail: Task<Void, Never>?
+
     static func present(_ request: [String: Any], extensionName: String) async -> Any? {
-        guard let host = topViewController() else { return nil }
+        let previous = queueTail
+        let task = Task { @MainActor () -> Any? in
+            _ = await previous?.value
+            return await presentNow(request, extensionName: extensionName)
+        }
+        queueTail = Task { @MainActor in _ = await task.value }
+        return await task.value
+    }
+
+    private static func presentNow(_ request: [String: Any], extensionName: String) async -> Any? {
         let kind = request["kind"] as? String ?? ""
         switch kind {
         case "input":
-            return await input(request, extensionName: extensionName, host: host)
+            return await input(request, extensionName: extensionName)
         case "message":
-            return await message(request, extensionName: extensionName, host: host)
+            return await message(request, extensionName: extensionName)
         case "quickPick":
-            return await quickPick(request, extensionName: extensionName, host: host)
+            return await quickPick(request, extensionName: extensionName)
         default:
             return nil
+        }
+    }
+
+    /// Presents `controller` on the top view controller, waiting for transitions to end and retrying when UIKit did
+    /// not show it; after ~10 s it gives up so the extension gets `undefined` instead of hanging.
+    private static func show(_ controller: UIViewController, attempt: Int = 0, onGiveUp: @escaping () -> Void) {
+        func retry() {
+            guard attempt < 40 else { onGiveUp(); return }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                show(controller, attempt: attempt + 1, onGiveUp: onGiveUp)
+            }
+        }
+        if controller.presentingViewController != nil { return }
+        guard let host = topViewController(), host !== controller else { retry(); return }
+        if host.transitionCoordinator != nil || host.isBeingPresented || host.isBeingDismissed {
+            retry()
+            return
+        }
+        host.present(controller, animated: true)
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            if controller.presentingViewController == nil && !controller.isBeingPresented { retry() }
         }
     }
 
@@ -41,7 +78,7 @@ enum ExtensionPromptPresenter {
 
     // MARK: Input box
 
-    private static func input(_ request: [String: Any], extensionName: String, host: UIViewController) async -> Any? {
+    private static func input(_ request: [String: Any], extensionName: String) async -> Any? {
         let title = text(request, "title")
         var body = text(request, "prompt")
         let validation = text(request, "validationMessage")
@@ -71,13 +108,13 @@ enum ExtensionPromptPresenter {
             alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak alert] _ in
                 finish(alert?.textFields?.first?.text ?? "")
             })
-            host.present(alert, animated: true)
+            show(alert) { finish(nil) }
         }
     }
 
     // MARK: Message with buttons
 
-    private static func message(_ request: [String: Any], extensionName: String, host: UIViewController) async -> Any? {
+    private static func message(_ request: [String: Any], extensionName: String) async -> Any? {
         let items = (request["items"] as? [String]) ?? []
         var body = text(request, "message")
         let detail = text(request, "detail")
@@ -96,13 +133,13 @@ enum ExtensionPromptPresenter {
                 alert.addAction(UIAlertAction(title: item, style: .default) { _ in finish(index) })
             }
             alert.addAction(UIAlertAction(title: tr("Đóng", "Close"), style: .cancel) { _ in finish(nil) })
-            host.present(alert, animated: true)
+            show(alert) { finish(nil) }
         }
     }
 
     // MARK: Quick pick
 
-    private static func quickPick(_ request: [String: Any], extensionName: String, host: UIViewController) async -> Any? {
+    private static func quickPick(_ request: [String: Any], extensionName: String) async -> Any? {
         let rawItems = (request["items"] as? [[String: Any]]) ?? []
         let items = rawItems.enumerated().map { index, item in
             ExtensionQuickPickItem(index: index,
@@ -136,7 +173,7 @@ enum ExtensionPromptPresenter {
             // Swiping the sheet away would leave the extension waiting forever: use Cancel instead.
             hosting.isModalInPresentation = true
             controller = hosting
-            host.present(hosting, animated: true)
+            show(hosting) { finish(nil) }
         }
     }
 

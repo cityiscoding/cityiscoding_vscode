@@ -103,6 +103,8 @@ public final class JITStatusService: ObservableObject {
     private var scriptRequestedAt: Date?
     private var lastRequestAt: Date?
     private var scriptAttachSeen = false
+    /// universal.js (attached by StikDebug on its own) accepted 3012's handler during this attach.
+    private var adoptedScript = false
 
     /// Official StikDebug request (StikJIT INTEGRATION.md): stikdebug://enable-jit?bundle-id=<id>&pid=<pid>, plus
     /// `script-data` (base64 of `StikDebugJITScript`) where TXM/SPTM needs the region-preparation protocol.
@@ -142,9 +144,19 @@ public final class JITStatusService: ObservableObject {
                     scriptRequestedAt = nil
                     return nil
                 }
-                return "Một debugger đang gắn vào 3012 nhưng không phải do 3012 yêu cầu (script của nó không chuẩn bị được vùng JIT cho QEMU, app sẽ treo). Hãy đóng hẳn 3012, mở lại rồi bấm Cài đặt / Khởi động để 3012 tự mở StikDebug kèm script."
+                // StikDebug launched 3012 itself (usually with universal.js): hand it 3012's brk #0x69 handler.
+                status("StikDebug đang gắn sẵn: đang trao cho script của nó cách chuẩn bị vùng JIT của QEMU…")
+                var adopted = adoptedScript
+                if !adopted { adopted = await StikDebugJITScript.adoptAttachedScript() }
+                if adopted {
+                    adoptedScript = true
+                    scriptAttachSeen = true
+                    return nil
+                }
+                return "Một debugger đang gắn vào 3012 nhưng script của nó không nhận lệnh JIT của 3012 (chỉ universal.js của StikDebug và script của 3012 làm được). Hãy đóng hẳn 3012, mở lại rồi bấm Cài đặt / Khởi động để 3012 tự mở StikDebug kèm script."
             }
             scriptAttachSeen = false
+            adoptedScript = false
             let pending = scriptRequestedAt.map { Date().timeIntervalSince($0) < 60 } ?? false
             if !pending {
                 status("Đang mở StikDebug để bật JIT (kèm script iOS 26 của 3012)…")

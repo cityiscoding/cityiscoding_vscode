@@ -16,6 +16,22 @@ public struct ExtensionsManagerSheet: View {
     @State private var pendingRemoval: InstalledExtension?
     @State private var knownPanelCount = 0
     @State private var settingsTarget: InstalledExtension?
+    @State private var treeTarget: TreeTarget?
+    @State private var treeViewsByExt: [String: [ExtensionWebviewView]] = [:]
+
+    private struct TreeTarget: Identifiable {
+        let ext: InstalledExtension
+        let view: ExtensionWebviewView
+        var id: String { ext.id + "/" + view.id }
+    }
+
+    private func refreshTreeViews() {
+        var map: [String: [ExtensionWebviewView]] = [:]
+        for ext in manager.installed where ext.hasMain {
+            map[ext.id] = manager.viewContributions(of: ext).treeViews
+        }
+        treeViewsByExt = map
+    }
 
     public init(manager: ExtensionManagerService, store: ExtensionStoreService, preferences: EditorPreferences, workspace: WorkspaceManager) {
         self.manager = manager
@@ -172,7 +188,11 @@ public struct ExtensionsManagerSheet: View {
                     Button(preferences.tr("Xong", "Done")) { dismiss() }
                 }
             }
-            .onAppear { knownPanelCount = manager.webviewPanels.count }
+            .onAppear {
+                knownPanelCount = manager.webviewPanels.count
+                refreshTreeViews()
+            }
+            .onChange(of: manager.installed) { _ in refreshTreeViews() }
             // An extension opened a webview tab: close this sheet so the new tab is visible.
             .onChange(of: manager.webviewPanels.count) { count in
                 if count > knownPanelCount { dismiss() }
@@ -190,6 +210,11 @@ public struct ExtensionsManagerSheet: View {
         .sheet(item: $settingsTarget) { ext in
             ExtensionSettingsSheet(ext: ext, preferences: preferences)
         }
+        .background(
+            EmptyView().sheet(item: $treeTarget) { target in
+                ExtensionTreeViewSheet(ext: target.ext, view: target.view, manager: manager, preferences: preferences)
+            }
+        )
         .onChange(of: manager.settingsRequestID) { id in
             guard let id, let ext = manager.installed.first(where: { $0.id == id }) else { return }
             manager.settingsRequestID = nil
@@ -237,6 +262,16 @@ public struct ExtensionsManagerSheet: View {
             if !ext.description.isEmpty {
                 Text(ext.description).font(.system(size: 12)).foregroundColor(.secondary).lineLimit(3)
             }
+            ForEach(manager.statusItems.filter { $0.extensionID == ext.id }) { item in
+                Button {
+                    manager.statusItemClicked(item)
+                } label: {
+                    Label(item.plainText.isEmpty ? item.name : item.plainText, systemImage: "rectangle.bottomthird.inset.filled")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.borderless)
+                .disabled(!item.hasCommand)
+            }
             HStack(spacing: 6) {
                 chip("\(ext.themeIDs.count) theme", icon: "paintpalette", show: ext.themeIDs.count > 0)
                 chip("\(ext.snippetIDs.count) snippet", icon: "text.badge.plus", show: ext.snippetIDs.count > 0)
@@ -268,12 +303,19 @@ public struct ExtensionsManagerSheet: View {
                         .disabled(!ext.enabled || !alpine.isAvailable || manager.runningCommandID != nil)
                     }
                 }
-                if ext.hasMain, let views = ext.webviewViews, !views.isEmpty {
+                if ext.hasMain, !(ext.webviewViews ?? []).isEmpty || !(treeViewsByExt[ext.id] ?? []).isEmpty {
                     Menu {
-                        ForEach(views) { view in
+                        ForEach(ext.webviewViews ?? []) { view in
                             Button(view.name) {
                                 let file = workspace.activeTab?.fileURL
                                 Task { await manager.openView(view, of: ext, activeFile: file, workspaceRoot: workspace.rootURL) }
+                            }
+                        }
+                        ForEach(treeViewsByExt[ext.id] ?? []) { view in
+                            Button {
+                                treeTarget = TreeTarget(ext: ext, view: view)
+                            } label: {
+                                Label(view.name, systemImage: "list.bullet.indent")
                             }
                         }
                     } label: {
