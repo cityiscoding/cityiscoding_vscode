@@ -184,6 +184,7 @@ jobs:
       - name: Build Release App (Unsigned)
         id: build
         run: |
+          rm -rf build/Build/Products/Release-iphoneos/3012.app build/Build/Products/Release-iphoneos/3012.app.dSYM  # pre-rename product in an old cache
           mkdir -p build
           set +e
           xcodebuild build \
@@ -259,9 +260,9 @@ jobs:
 
       - name: Package Unsigned .ipa
         run: |
-          APP_PATH=$(find build/Build/Products/Release-iphoneos -name "3012.app" -type d | head -n 1)
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -name "Cityiscoding.app" -type d | head -n 1)
           if [ -z "$APP_PATH" ]; then
-            echo "Error: 3012.app not found!"
+            echo "Error: Cityiscoding.app not found!"
             ls -la build/Build/Products/Release-iphoneos || true
             exit 1
           fi
@@ -271,21 +272,21 @@ jobs:
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
           # QEMU engine (docs/qemu-plan.md step 2): UTM's aarch64 system emulator + dependencies + EFI firmware.
-          Engine/qemu/embed.sh Payload/3012.app "$RUNNER_TEMP/qemu-engine-cache"
-          codesign --force --deep --sign - --entitlements Tools/entitlements/3012-jit.entitlements --timestamp=none Payload/3012.app
-          zip -qry 3012-Unsigned.ipa Payload
-          ls -lh 3012-Unsigned.ipa
+          Engine/qemu/embed.sh Payload/Cityiscoding.app "$RUNNER_TEMP/qemu-engine-cache"
+          codesign --force --deep --sign - --entitlements Tools/entitlements/3012-jit.entitlements --timestamp=none Payload/Cityiscoding.app
+          zip -qry Cityiscoding-Unsigned.ipa Payload
+          ls -lh Cityiscoding-Unsigned.ipa
 
       - name: Build 3012 VS Code Sync Extension (.vsix)
         run: |
           python3 Tools/vscode-3012-sync/build_vsix.py 3012-vscode-sync.vsix
           ls -lh 3012-vscode-sync.vsix
 
-      - name: Upload 3012-Unsigned.ipa Artifact
+      - name: Upload Cityiscoding-Unsigned.ipa Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: 3012-Unsigned-IPA
-          path: 3012-Unsigned.ipa
+          name: Cityiscoding-Unsigned-IPA
+          path: Cityiscoding-Unsigned.ipa
           if-no-files-found: error
           retention-days: 30
 
@@ -297,7 +298,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish 3012-Unsigned.ipa to GitHub Releases
+      - name: Publish Cityiscoding-Unsigned.ipa to GitHub Releases
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -306,35 +307,35 @@ jobs:
           TAG_NAME="v${APP_VERSION}-b${{ github.run_number }}"
           SHORT_SHA=$(git rev-parse --short HEAD)
           COMMIT_MSG=$(git log -1 --pretty=%s)
-          IPA_SIZE=$(du -h 3012-Unsigned.ipa | cut -f1 | tr -d ' ')
-          shasum -a 256 3012-Unsigned.ipa 3012-vscode-sync.vsix > SHA256SUMS.txt
-          SHA256_VAL=$(grep '3012-Unsigned.ipa' SHA256SUMS.txt | cut -d ' ' -f1)
+          IPA_SIZE=$(du -h Cityiscoding-Unsigned.ipa | cut -f1 | tr -d ' ')
+          shasum -a 256 Cityiscoding-Unsigned.ipa 3012-vscode-sync.vsix > SHA256SUMS.txt
+          SHA256_VAL=$(grep 'Cityiscoding-Unsigned.ipa' SHA256SUMS.txt | cut -d ' ' -f1)
 
           cat <<EOF > RELEASE_NOTES.md
-          ## 3012 Mobile IDE — v${APP_VERSION} (Build #${{ github.run_number }})
+          ## Cityiscoding Mobile IDE — v${APP_VERSION} (Build #${{ github.run_number }})
 
           Direct unsigned iOS/iPadOS application package ready for external certificate signing (\`.p12\` / \`.mobileprovision\` via Feather, ESign, AltStore, SideStore, Sideloadly, or TrollStore).
 
           | Property | Value |
           | :--- | :--- |
           | **Version** | \`${APP_VERSION}\` (Build \`#${{ github.run_number }}\`) |
-          | **Bundle Identifier** | \`com.dev.app3012\` |
+          | **Bundle Identifier** | \`com.cityiscoding.vscode\` |
           | **Target Platform** | \`iOS 15.0+\` / \`iPadOS 15.0+\` (arm64 — TrollStore & Sideload Ready) |
           | **Package Size** | \`${IPA_SIZE}\` |
           | **Commit** | \`${SHORT_SHA}\` — ${COMMIT_MSG} |
           | **SHA-256 (IPA)** | \`${SHA256_VAL}\` |
 
           ### Direct Download
-          - **[Download 3012-Unsigned.ipa](https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}/3012-Unsigned.ipa)**
+          - **[Download Cityiscoding-Unsigned.ipa](https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}/Cityiscoding-Unsigned.ipa)**
           - **[Download 3012-vscode-sync.vsix](https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}/3012-vscode-sync.vsix)** *(VS Code 2-Way E2EE Sync Extension)*
           EOF
 
           if gh release view "${TAG_NAME}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "${TAG_NAME}" 3012-Unsigned.ipa 3012-vscode-sync.vsix SHA256SUMS.txt --clobber --repo "${{ github.repository }}"
+            gh release upload "${TAG_NAME}" Cityiscoding-Unsigned.ipa 3012-vscode-sync.vsix SHA256SUMS.txt --clobber --repo "${{ github.repository }}"
           else
-            gh release create "${TAG_NAME}" 3012-Unsigned.ipa 3012-vscode-sync.vsix SHA256SUMS.txt \
+            gh release create "${TAG_NAME}" Cityiscoding-Unsigned.ipa 3012-vscode-sync.vsix SHA256SUMS.txt \
               --repo "${{ github.repository }}" \
-              --title "3012 v${APP_VERSION} (Build #${{ github.run_number }})" \
+              --title "Cityiscoding v${APP_VERSION} (Build #${{ github.run_number }})" \
               --notes-file RELEASE_NOTES.md \
               --latest
           fi

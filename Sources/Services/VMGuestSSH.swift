@@ -119,7 +119,7 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
 
     /// Interactive login shell on a PTY (terminal tabs). The starting folder travels as A3012_CWD, which
     /// /etc/profile.d/3012.sh in the guest honours (sshd accepts it: `AcceptEnv A3012_*`).
-    public func startShell(cwd: String, cols: Int, rows: Int) -> AlpineProcess {
+    public func startShell(cwd: String, cols: Int, rows: Int, persistentName: String? = nil) -> AlpineProcess {
         let process = AlpineProcess()
         let backend = VMProcessBackend(process: process, interactive: true)
         process.backend = backend
@@ -133,8 +133,11 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
                 wantReply: true, term: "xterm-256color",
                 terminalCharacterWidth: max(cols, 20), terminalRowHeight: max(rows, 5),
                 terminalPixelWidth: 0, terminalPixelHeight: 0, terminalModes: SSHTerminalModes([:]))
-            let env = [SSHChannelRequestEvent.EnvironmentRequest(wantReply: false, name: "A3012_CWD", value: cwd),
+            var env = [SSHChannelRequestEvent.EnvironmentRequest(wantReply: false, name: "A3012_CWD", value: cwd),
                        SSHChannelRequestEvent.EnvironmentRequest(wantReply: false, name: "LANG", value: "C.UTF-8")]
+            if let persistentName, !persistentName.isEmpty {
+                env.append(SSHChannelRequestEvent.EnvironmentRequest(wantReply: false, name: "A3012_TMUX", value: persistentName))
+            }
             do {
                 try await client.withPTY(request, environment: env) { inbound, outbound in
                     await backend.attach(outbound)

@@ -294,7 +294,7 @@ public final class GitService: ObservableObject {
         pendingPushDeletePaths = Array(mergedDeletes).sorted()
 
         let shortSHA = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(7))
-        let authorName = GitHubAccountService.shared.activeAccount?.login ?? "3012 Mobile Dev"
+        let authorName = GitHubAccountService.shared.activeAccount?.login ?? "Cityiscoding Mobile Dev"
         let record = GitCommitRecord(
             id: shortSHA,
             message: msg,
@@ -830,7 +830,7 @@ public final class GitService: ObservableObject {
             // 5. Create atomic commit
             guard let createCommitURL = githubAPIURL(pathSegments: ["repos", owner, repo, "git", "commits"]) else { return false }
             let finalMessage = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? "Sync from 3012 Mobile IDE"
+                ? "Sync from Cityiscoding Mobile IDE"
                 : commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
             var commitBody: [String: Any] = [
                 "message": finalMessage,
@@ -912,9 +912,9 @@ public final class GitService: ObservableObject {
         skippedLargeCount: Int = 0
     ) -> Bool {
         let finalMsg = commitMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "Sync from 3012 Mobile IDE"
+            ? "Sync from Cityiscoding Mobile IDE"
             : commitMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-        let authorName = GitHubAccountService.shared.activeAccount?.login ?? "3012 Mobile Dev"
+        let authorName = GitHubAccountService.shared.activeAccount?.login ?? "Cityiscoding Mobile Dev"
         let record = GitCommitRecord(
             id: String(commitSHA.prefix(7)),
             message: finalMsg,
@@ -1002,7 +1002,7 @@ public final class GitService: ObservableObject {
            let firstData = try? Data(contentsOf: workspaceRoot.appendingPathComponent(firstPath)),
            let contentsURL = githubAPIURL(pathSegments: ["repos", owner, repo, "contents"] + firstPath.split(separator: "/").map(String.init)) {
             let putBody: [String: Any] = [
-                "message": commitMessage.isEmpty ? "Initial commit from 3012 Mobile IDE" : commitMessage,
+                "message": commitMessage.isEmpty ? "Initial commit from Cityiscoding Mobile IDE" : commitMessage,
                 "content": firstData.base64EncodedString(),
                 "branch": branch
             ]
@@ -1286,7 +1286,7 @@ public final class GitService: ObservableObject {
 
             let pushed = await pushToGitHubREST(
                 workspaceRoot: workspaceRoot,
-                commitMessage: "Initial commit from 3012 Mobile IDE",
+                commitMessage: "Initial commit from Cityiscoding Mobile IDE",
                 force: false,
                 pushAllWorkspaceFiles: true
             )

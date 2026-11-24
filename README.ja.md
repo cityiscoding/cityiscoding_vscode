@@ -21,7 +21,7 @@
     <a href="https://github.com/userlethekhoi/3012/releases/latest">
       <img src="https://img.shields.io/github/v/release/userlethekhoi/3012?style=flat-square&label=Latest%20Release&color=2563eb" alt="Latest Release" />
     </a>
-    <a href="https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa">
+    <a href="https://github.com/userlethekhoi/3012/releases/latest/download/Cityiscoding-Unsigned.ipa">
       <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
@@ -36,7 +36,7 @@
 
 ## 概要
 
-**3012**（`com.dev.app3012`）は、**iOS 15.0+** / **iPadOS 15.0+** 向けに `SwiftUI` と `UIKit` のみで設計されたネイティブ統合開発環境（IDE）です。WebView や Electron に頼らず、モバイル端末上で **VS Code** や **Cursor** に匹敵するコーディング体験を実現します。
+**3012**（`com.cityiscoding.vscode`）は、**iOS 15.0+** / **iPadOS 15.0+** 向けに `SwiftUI` と `UIKit` のみで設計されたネイティブ統合開発環境（IDE）です。WebView や Electron に頼らず、モバイル端末上で **VS Code** や **Cursor** に匹敵するコーディング体験を実現します。
 
 エディタ中核には `Runestone` と **48 言語の静的コンパイル済み C/C++ `Tree-sitter` AST パーサー**を採用し、120Hz ProMotion スクロールに対応。さらにローカル Web サーバー（`localhost:5500`）、**端末内 24 時間常駐デーモン＆Telegram Bot ランナー**、**Theos Tweak**（`.deb`/`.dylib`）ビルダー、**xtool Studio**（SwiftPM `.ipa` ビルド＆Mach-O `.dylib` インジェクター）、`SwiftTerm`（`xterm-256color`）ターミナル、`Citadel` **SSH/SFTP** クライアント、Diff プレビュー付き **Coding Agent** を標準搭載しています。
 
@@ -44,19 +44,19 @@
 
 ## ダウンロード＆インストール
 
-`main` ブランチへの更新ごとに GitHub Actions（`macos-15` / Xcode 16+）が自動でビルドを行い、**Releases** に **`3012-Unsigned.ipa`** を公開します（iOS 15/16+ の **TrollStore** や `.p12` 署名ツールでそのまま使える Ad-hoc 署名済み）。
+`main` ブランチへの更新ごとに GitHub Actions（`macos-15` / Xcode 16+）が自動でビルドを行い、**Releases** に **`Cityiscoding-Unsigned.ipa`** を公開します（iOS 15/16+ の **TrollStore** や `.p12` 署名ツールでそのまま使える Ad-hoc 署名済み）。
 
-- **最新版を直接ダウンロード：** [**3012-Unsigned.ipa (Latest Release)**](https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa)
+- **最新版を直接ダウンロード：** [**Cityiscoding-Unsigned.ipa (Latest Release)**](https://github.com/userlethekhoi/3012/releases/latest/download/Cityiscoding-Unsigned.ipa)
 - **リリース一覧＆SHA-256 チェックサム：** [GitHub Releases](https://github.com/userlethekhoi/3012/releases)
 
 ### インストール手順（TrollStore / `.p12` / サイドロード）
 
 | ツール | 必要な環境 | 手順 |
 | :--- | :--- | :--- |
-| **TrollStore** | CoreTrust 対応の iOS 15.0+ – 17.0 | `3012-Unsigned.ipa` を TrollStore で直接開くだけで永続インストール（再署名不要）。 |
-| **Feather / ESign / GBox** | 個人 `.p12` 証明書 + `.mobileprovision` | アプリに証明書を読み込み、`3012-Unsigned.ipa` を選択して **Sign & Install**。 |
-| **AltStore / SideStore** | 個人 Apple ID（無料 / 有料） | **My Apps (+)** から `3012-Unsigned.ipa` を開き、署名・自動更新を実行。 |
-| **Sideloadly (macOS / Windows)** | Apple ID または Developer 証明書 | `3012-Unsigned.ipa` をドラッグ＆ドロップして USB / Wi-Fi 経由でインストール。 |
+| **TrollStore** | CoreTrust 対応の iOS 15.0+ – 17.0 | `Cityiscoding-Unsigned.ipa` を TrollStore で直接開くだけで永続インストール（再署名不要）。 |
+| **Feather / ESign / GBox** | 個人 `.p12` 証明書 + `.mobileprovision` | アプリに証明書を読み込み、`Cityiscoding-Unsigned.ipa` を選択して **Sign & Install**。 |
+| **AltStore / SideStore** | 個人 Apple ID（無料 / 有料） | **My Apps (+)** から `Cityiscoding-Unsigned.ipa` を開き、署名・自動更新を実行。 |
+| **Sideloadly (macOS / Windows)** | Apple ID または Developer 証明書 | `Cityiscoding-Unsigned.ipa` をドラッグ＆ドロップして USB / Wi-Fi 経由でインストール。 |
 
 ---
 
@@ -187,9 +187,9 @@ xcodebuild build \
   AD_HOC_CODE_SIGNING_ALLOWED=YES
 
 mkdir -p Payload
-cp -R build/Build/Products/Release-iphoneos/3012.app Payload/
-codesign --force --deep --sign - --timestamp=none Payload/3012.app
-zip -qry 3012-Unsigned.ipa Payload
+cp -R build/Build/Products/Release-iphoneos/Cityiscoding.app Payload/
+codesign --force --deep --sign - --timestamp=none Payload/Cityiscoding.app
+zip -qry Cityiscoding-Unsigned.ipa Payload
 ```
 
 ---

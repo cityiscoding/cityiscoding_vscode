@@ -13,7 +13,7 @@ public enum TheosBuildMode: String, CaseIterable, Identifiable, Codable {
 
     public var title: String {
         switch self {
-        case .communityServer: return L10n.tr("Máy chủ 3012 Nhanh (Không cần VPS • Tới 300MB)", "3012 Fast Build Server (No VPS • Up to 300MB)")
+        case .communityServer: return L10n.tr("Máy chủ Cityiscoding Nhanh (Không cần VPS • Tới 300MB)", "Cityiscoding Fast Build Server (No VPS • Up to 300MB)")
         case .directVPSTerminal: return L10n.tr("Terminal Linux VPS Trực Tiếp (Không Gửi Lại Zip)", "Direct Linux VPS Terminal (Live Make / Zero Zip)")
         case .privateSSHVPS: return L10n.tr("VPS SSH Nền (Đồng Bộ Delta & Kéo .deb)", "Private SSH VPS (Delta Sync & Auto Pull)")
         case .offlineExport: return L10n.tr("Ngoại tuyến (.zip + GitHub Actions)", "Offline Export (.zip + GitHub Actions)")
@@ -432,7 +432,7 @@ public final class TheosBuildService: ObservableObject {
 
             - (void)applicationDidFinishLaunching:(id)application {
                 %orig;
-                NSLog(@"[\(cleanName)] Tweak loaded via 3012 Mobile IDE!");
+                NSLog(@"[\(cleanName)] Tweak loaded via Cityiscoding Mobile IDE!");
             }
 
             %end
@@ -736,7 +736,7 @@ public final class TheosBuildService: ObservableObject {
 
         isBuilding = true
         activeBuildBaseURL = nil
-        buildLog = "[3012 Theos] Chuẩn bị đóng gói dự án từ \(workspaceRoot.lastPathComponent)...\n"
+        buildLog = "[Cityiscoding Theos] Chuẩn bị đóng gói dự án từ \(workspaceRoot.lastPathComponent)...\n"
         buildStatusText = "Đang chuẩn bị biên dịch..."
         runner.consoleOutput = buildLog
 
@@ -794,7 +794,7 @@ public final class TheosBuildService: ObservableObject {
         activeBuildBaseURL = nil
         isBuilding = false
         buildStatusText = "Đã huỷ build."
-        appendLog("\n[3012] Người dùng đã huỷ tiến trình build.\n", runner: nil)
+        appendLog("\n[Cityiscoding] Người dùng đã huỷ tiến trình build.\n", runner: nil)
 
         if let jobID = jobToCancel, let base = cancelBase {
             let deleteURL = base.appendingPathComponent("v1/builds/\(jobID)")
@@ -821,13 +821,13 @@ public final class TheosBuildService: ObservableObject {
         onWorkspaceChanged: @escaping () -> Void
     ) async {
         guard isTheosWorkspace(workspaceRoot) else {
-            let msg = "[3012] Chưa tìm thấy Makefile / control của Theos trong thư mục dự án. Hãy bấm 'Tạo Mẫu Tweak / Mod Menu' trước.\n"
+            let msg = "[Cityiscoding] Chưa tìm thấy Makefile / control của Theos trong thư mục dự án. Hãy bấm 'Tạo Mẫu Tweak / Mod Menu' trước.\n"
             appendLog(msg, runner: runner)
             buildStatusText = "Thiếu Makefile Theos"
             return
         }
         guard let primaryBase = normalizedBaseURL() else {
-            appendLog("[3012] URL Build Server không hợp lệ.\n", runner: runner)
+            appendLog("[Cityiscoding] URL Build Server không hợp lệ.\n", runner: runner)
             buildStatusText = "Sai URL máy chủ"
             return
         }
@@ -841,18 +841,18 @@ public final class TheosBuildService: ObservableObject {
         }.value
 
         if let errMsg = scan.truncatedReason {
-            appendLog("[3012] \(errMsg)\n", runner: runner)
+            appendLog("[Cityiscoding] \(errMsg)\n", runner: runner)
             buildStatusText = "Vượt giới hạn dự án"
             return
         }
         if scan.files.isEmpty {
-            appendLog("[3012] Không tìm thấy file nguồn hợp lệ trong dự án.\n", runner: runner)
+            appendLog("[Cityiscoding] Không tìm thấy file nguồn hợp lệ trong dự án.\n", runner: runner)
             buildStatusText = "Dự án trống"
             return
         }
 
         let totalProjStr = Self.formatByteCount(scan.totalBytes)
-        appendLog("[3012] Dự án \(scan.projectName): \(scan.files.count) file (\(totalProjStr), tái dùng cache hash \(scan.cacheHits) file).\n", runner: runner)
+        appendLog("[Cityiscoding] Dự án \(scan.projectName): \(scan.files.count) file (\(totalProjStr), tái dùng cache hash \(scan.cacheHits) file).\n", runner: runner)
 
         do {
             let checkBody = try JSONEncoder().encode(["hashes": scan.orderedUniqueHashes])
@@ -870,14 +870,14 @@ public final class TheosBuildService: ObservableObject {
                 resourceTimeout: 45,
                 maxAttempts: 3,
                 onRetry: { [weak self] attempt, nextHost in
-                    self?.appendLog("[3012] Kết nối gián đoạn khi kiểm tra cache, đang thử lại (lần \(attempt + 1)/3 -> \(nextHost))...\n", runner: runner)
+                    self?.appendLog("[Cityiscoding] Kết nối gián đoạn khi kiểm tra cache, đang thử lại (lần \(attempt + 1)/3 -> \(nextHost))...\n", runner: runner)
                 }
             )
 
             let checkCode = checkResult.response.statusCode
             if checkCode == 404 {
                 if scan.totalBytes <= Int64(Self.maxCommunityUploadBytes) {
-                    appendLog("[3012] Máy chủ đang dùng API cũ — tự động dùng luồng gửi .zip...\n", runner: runner)
+                    appendLog("[Cityiscoding] Máy chủ đang dùng API cũ — tự động dùng luồng gửi .zip...\n", runner: runner)
                     await buildViaCommunityServerLegacyZip(
                         workspaceRoot: workspaceRoot,
                         primaryBase: primaryBase,
@@ -885,7 +885,7 @@ public final class TheosBuildService: ObservableObject {
                         onWorkspaceChanged: onWorkspaceChanged
                     )
                 } else {
-                    appendLog("[3012] Máy chủ cần cập nhật BuildServer v2.0 để hỗ trợ dự án lớn > 20 MB (\(totalProjStr)).\n", runner: runner)
+                    appendLog("[Cityiscoding] Máy chủ cần cập nhật BuildServer v2.0 để hỗ trợ dự án lớn > 20 MB (\(totalProjStr)).\n", runner: runner)
                     buildStatusText = "Server chưa hỗ trợ > 20 MB"
                 }
                 return
@@ -894,7 +894,7 @@ public final class TheosBuildService: ObservableObject {
             if !(200...299).contains(checkCode) {
                 let apiErr = try? JSONDecoder().decode(TheosServerErrorResponse.self, from: checkResult.data)
                 let msg = apiErr?.message ?? "HTTP \(checkCode)"
-                appendLog("[3012] Máy chủ từ chối kiểm tra cache: \(msg)\n", runner: runner)
+                appendLog("[Cityiscoding] Máy chủ từ chối kiểm tra cache: \(msg)\n", runner: runner)
                 buildStatusText = msg
                 return
             }
@@ -902,7 +902,7 @@ public final class TheosBuildService: ObservableObject {
             let checkResp = try JSONDecoder().decode(TheosCASCheckResponse.self, from: checkResult.data)
             if let serverMaxProjMB = checkResp.maxProjectMB,
                scan.totalBytes > Int64(serverMaxProjMB) * 1024 * 1024 {
-                appendLog("[3012] Dự án (\(totalProjStr)) vượt giới hạn \(serverMaxProjMB) MB trên máy chủ.\n", runner: runner)
+                appendLog("[Cityiscoding] Dự án (\(totalProjStr)) vượt giới hạn \(serverMaxProjMB) MB trên máy chủ.\n", runner: runner)
                 buildStatusText = "Vượt giới hạn \(serverMaxProjMB) MB"
                 return
             }
@@ -921,7 +921,7 @@ public final class TheosBuildService: ObservableObject {
                 )
                 if !uploaded { return }
             } else {
-                appendLog("[3012] 100% file đã có trên cache máy chủ — gửi 0 KB dữ liệu!\n", runner: runner)
+                appendLog("[Cityiscoding] 100% file đã có trên cache máy chủ — gửi 0 KB dữ liệu!\n", runner: runner)
             }
 
             buildStatusText = "Đang khởi chạy build trên máy chủ..."
@@ -949,14 +949,14 @@ public final class TheosBuildService: ObservableObject {
                 resourceTimeout: 90,
                 maxAttempts: 3,
                 onRetry: { [weak self] attempt, nextHost in
-                    self?.appendLog("[3012] Đang thử gửi lại manifest build (lần \(attempt + 1)/3 -> \(nextHost))...\n", runner: runner)
+                    self?.appendLog("[Cityiscoding] Đang thử gửi lại manifest build (lần \(attempt + 1)/3 -> \(nextHost))...\n", runner: runner)
                 }
             )
 
             if submitResult.response.statusCode == 409,
                let missingResp = try? JSONDecoder().decode(TheosMissingBlobsResponse.self, from: submitResult.data),
                let retryHashes = missingResp.missing, !retryHashes.isEmpty {
-                appendLog("[3012] Máy chủ yêu cầu gửi bổ sung \(retryHashes.count) khối vừa hết hạn...\n", runner: runner)
+                appendLog("[Cityiscoding] Máy chủ yêu cầu gửi bổ sung \(retryHashes.count) khối vừa hết hạn...\n", runner: runner)
                 let reuploaded = try await uploadMissingCASChunks(
                     hashes: retryHashes,
                     chunksByHash: scan.chunksByHash,
@@ -986,7 +986,7 @@ public final class TheosBuildService: ObservableObject {
             if !(200...299).contains(submitResult.response.statusCode) {
                 let apiErr = try? JSONDecoder().decode(TheosServerErrorResponse.self, from: submitResult.data)
                 let msg = apiErr?.message ?? "HTTP \(submitResult.response.statusCode)"
-                appendLog("[3012] Máy chủ từ chối build: \(msg)\n", runner: runner)
+                appendLog("[Cityiscoding] Máy chủ từ chối build: \(msg)\n", runner: runner)
                 buildStatusText = msg
                 return
             }
@@ -1005,7 +1005,7 @@ public final class TheosBuildService: ObservableObject {
             )
         } catch {
             if !Task.isCancelled {
-                appendLog("\n[3012] Lỗi kết nối build server: \(error.localizedDescription)\n", runner: runner)
+                appendLog("\n[Cityiscoding] Lỗi kết nối build server: \(error.localizedDescription)\n", runner: runner)
                 buildStatusText = "Lỗi mạng"
             }
         }
@@ -1052,9 +1052,9 @@ public final class TheosBuildService: ObservableObject {
         if totalProjectBytes > 0 {
             let savedPct = max(0.0, (1.0 - Double(missingTotalBytes) / Double(totalProjectBytes)) * 100.0)
             let savedStr = String(format: "%.1f%%", savedPct)
-            appendLog("[3012] Chỉ gửi \(missingLocs.count) phần thay đổi (\(uploadStr) / \(projStr) — tiết kiệm \(savedStr)) trong \(batches.count) gói...\n", runner: runner)
+            appendLog("[Cityiscoding] Chỉ gửi \(missingLocs.count) phần thay đổi (\(uploadStr) / \(projStr) — tiết kiệm \(savedStr)) trong \(batches.count) gói...\n", runner: runner)
         } else {
-            appendLog("[3012] Đang tải lên \(uploadStr) qua \(batches.count) gói...\n", runner: runner)
+            appendLog("[Cityiscoding] Đang tải lên \(uploadStr) qua \(batches.count) gói...\n", runner: runner)
         }
 
         var sentBytes: Int64 = 0
@@ -1068,7 +1068,7 @@ public final class TheosBuildService: ObservableObject {
             guard let batchFileURL = await Task.detached(priority: .userInitiated, operation: { () -> URL? in
                 Self.writeCASBatchTempFile(batch: batch)
             }).value else {
-                appendLog("[3012] Không tạo được gói dữ liệu tạm để tải lên.\n", runner: runner)
+                appendLog("[Cityiscoding] Không tạo được gói dữ liệu tạm để tải lên.\n", runner: runner)
                 buildStatusText = "Lỗi đọc file"
                 return false
             }
@@ -1087,14 +1087,14 @@ public final class TheosBuildService: ObservableObject {
                 resourceTimeout: 240,
                 maxAttempts: 4,
                 onRetry: { [weak self] attempt, nextHost in
-                    self?.appendLog("[3012] Kết nối gián đoạn ở gói \(batchLabel), đang thử lại (lần \(attempt + 1)/4 -> \(nextHost))...\n", runner: runner)
+                    self?.appendLog("[Cityiscoding] Kết nối gián đoạn ở gói \(batchLabel), đang thử lại (lần \(attempt + 1)/4 -> \(nextHost))...\n", runner: runner)
                     self?.buildStatusText = "Đang thử lại gói \(batchLabel) (\(attempt + 1)/4)..."
                 }
             )
             if !(200...299).contains(upResult.response.statusCode) {
                 let apiErr = try? JSONDecoder().decode(TheosServerErrorResponse.self, from: upResult.data)
                 let msg = apiErr?.message ?? "HTTP \(upResult.response.statusCode)"
-                appendLog("[3012] Lỗi tải lên gói \(batchLabel): \(msg)\n", runner: runner)
+                appendLog("[Cityiscoding] Lỗi tải lên gói \(batchLabel): \(msg)\n", runner: runner)
                 buildStatusText = msg
                 return false
             }
@@ -1112,7 +1112,7 @@ public final class TheosBuildService: ObservableObject {
         guard let zipData = await Task.detached(priority: .userInitiated, operation: { () -> Data? in
             Self.createCleanTheosZipData(workspaceRoot: workspaceRoot)
         }).value else {
-            appendLog("[3012] Không thể nén dự án thành file .zip.\n", runner: runner)
+            appendLog("[Cityiscoding] Không thể nén dự án thành file .zip.\n", runner: runner)
             buildStatusText = "Lỗi nén .zip"
             return
         }
@@ -1121,8 +1121,8 @@ public final class TheosBuildService: ObservableObject {
         if zipSize > Self.maxCommunityUploadBytes {
             let sizeMB = String(format: "%.1f", Double(zipSize) / (1024.0 * 1024.0))
             appendLog(
-                "[3012] Dự án sau khi nén (\(sizeMB) MB) vượt giới hạn 20 MB của Máy chủ Cộng đồng.\n" +
-                "[3012] Gợi ý: Cập nhật BuildServer v2.0 hoặc chuyển sang chế độ VPS SSH Cá nhân / Ngoại tuyến (.zip + GitHub Actions).\n",
+                "[Cityiscoding] Dự án sau khi nén (\(sizeMB) MB) vượt giới hạn 20 MB của Máy chủ Cộng đồng.\n" +
+                "[Cityiscoding] Gợi ý: Cập nhật BuildServer v2.0 hoặc chuyển sang chế độ VPS SSH Cá nhân / Ngoại tuyến (.zip + GitHub Actions).\n",
                 runner: runner
             )
             buildStatusText = "Vượt giới hạn 20 MB"
@@ -1130,7 +1130,7 @@ public final class TheosBuildService: ObservableObject {
         }
 
         let sizeKB = max(1, zipSize / 1024)
-        appendLog("[3012] Đã nén sạch dự án (\(sizeKB) KB). Đang gửi lên \(primaryBase.absoluteString) (scheme: \(packageScheme.rawValue))...\n", runner: runner)
+        appendLog("[Cityiscoding] Đã nén sạch dự án (\(sizeKB) KB). Đang gửi lên \(primaryBase.absoluteString) (scheme: \(packageScheme.rawValue))...\n", runner: runner)
         buildStatusText = "Đang tải lên máy chủ build..."
 
         do {
@@ -1148,7 +1148,7 @@ public final class TheosBuildService: ObservableObject {
                 resourceTimeout: 240,
                 maxAttempts: 4,
                 onRetry: { [weak self] attempt, nextHost in
-                    self?.appendLog("[3012] Kết nối gián đoạn khi tải lên, đang tự thử lại (lần \(attempt + 1)/4 -> \(nextHost))...\n", runner: runner)
+                    self?.appendLog("[Cityiscoding] Kết nối gián đoạn khi tải lên, đang tự thử lại (lần \(attempt + 1)/4 -> \(nextHost))...\n", runner: runner)
                     self?.buildStatusText = "Đang kết nối lại máy chủ build (\(attempt + 1)/4)..."
                 }
             )
@@ -1158,7 +1158,7 @@ public final class TheosBuildService: ObservableObject {
             if !(200...299).contains(http.statusCode) {
                 let apiErr = try? JSONDecoder().decode(TheosServerErrorResponse.self, from: uploadResult.data)
                 let msg = apiErr?.message ?? "HTTP \(http.statusCode)"
-                appendLog("[3012] Máy chủ từ chối build: \(msg)\n", runner: runner)
+                appendLog("[Cityiscoding] Máy chủ từ chối build: \(msg)\n", runner: runner)
                 buildStatusText = msg
                 return
             }
@@ -1173,7 +1173,7 @@ public final class TheosBuildService: ObservableObject {
             )
         } catch {
             if !Task.isCancelled {
-                appendLog("\n[3012] Lỗi kết nối build server: \(error.localizedDescription)\n", runner: runner)
+                appendLog("\n[Cityiscoding] Lỗi kết nối build server: \(error.localizedDescription)\n", runner: runner)
                 buildStatusText = "Lỗi mạng"
             }
         }
@@ -1235,12 +1235,12 @@ public final class TheosBuildService: ObservableObject {
                             continue
                         }
                         if pHttp.statusCode == 404 {
-                            appendLog("\n[3012] Phiên build đã hết hạn trên máy chủ.\n", runner: runner)
+                            appendLog("\n[Cityiscoding] Phiên build đã hết hạn trên máy chủ.\n", runner: runner)
                             buildStatusText = "Build hết hạn"
                         } else {
                             let apiErr = try? JSONDecoder().decode(TheosServerErrorResponse.self, from: pollResult.data)
                             let msg = apiErr?.message ?? "HTTP \(pHttp.statusCode)"
-                            appendLog("\n[3012] Lỗi máy chủ khi theo dõi build: \(msg)\n", runner: runner)
+                            appendLog("\n[Cityiscoding] Lỗi máy chủ khi theo dõi build: \(msg)\n", runner: runner)
                             buildStatusText = msg
                         }
                         return
@@ -1248,7 +1248,7 @@ public final class TheosBuildService: ObservableObject {
 
                     job = try JSONDecoder().decode(TheosBuildJobResponse.self, from: pollResult.data)
                     if consecutivePollFailures > 0 {
-                        appendLog("\n[3012] Đã khôi phục kết nối theo dõi build.\n", runner: runner)
+                        appendLog("\n[Cityiscoding] Đã khôi phục kết nối theo dõi build.\n", runner: runner)
                     }
                     consecutivePollFailures = 0
                     if let nextOff = job.logOffset {
@@ -1262,7 +1262,7 @@ public final class TheosBuildService: ObservableObject {
                     if Self.isTransientNetworkError(error) && consecutivePollFailures < maxConsecutivePollFailures {
                         consecutivePollFailures += 1
                         if consecutivePollFailures == 1 {
-                            appendLog("\n[3012] Mạng tạm gián đoạn, đang giữ phiên build và kết nối lại...\n", runner: runner)
+                            appendLog("\n[Cityiscoding] Mạng tạm gián đoạn, đang giữ phiên build và kết nối lại...\n", runner: runner)
                         }
                         buildStatusText = "Mạng chập chờn — đang giữ phiên build (\(consecutivePollFailures)/\(maxConsecutivePollFailures))..."
                         try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -1301,7 +1301,7 @@ public final class TheosBuildService: ObservableObject {
                     buildStatusText = "Build xong nhưng không tải được file."
                 } else {
                     let listText = savedNames.joined(separator: ", ")
-                    appendLog("\n[3012] Đã tải về packages/: \(listText)\n", runner: runner)
+                    appendLog("\n[Cityiscoding] Đã tải về packages/: \(listText)\n", runner: runner)
                     buildStatusText = "Thành công: \(listText)"
                     onWorkspaceChanged()
                 }
@@ -1311,7 +1311,7 @@ public final class TheosBuildService: ObservableObject {
             }
         } catch {
             if !Task.isCancelled {
-                appendLog("\n[3012] Lỗi kết nối build server: \(error.localizedDescription)\n", runner: runner)
+                appendLog("\n[Cityiscoding] Lỗi kết nối build server: \(error.localizedDescription)\n", runner: runner)
                 buildStatusText = "Lỗi mạng"
             }
         }
@@ -1326,12 +1326,12 @@ public final class TheosBuildService: ObservableObject {
         onWorkspaceChanged: @escaping () -> Void
     ) async {
         guard sshService.isConnected else {
-            appendLog("[3012] Chưa kết nối SSH VPS. Hãy bấm 'Gắn VPS SSH' để đăng nhập VPS Linux.\n", runner: runner)
+            appendLog("[Cityiscoding] Chưa kết nối SSH VPS. Hãy bấm 'Gắn VPS SSH' để đăng nhập VPS Linux.\n", runner: runner)
             buildStatusText = "Chưa kết nối SSH VPS"
             return
         }
         guard isTheosWorkspace(workspaceRoot) else {
-            appendLog("[3012] Chưa tìm thấy Makefile / control trong dự án hiện tại.\n", runner: runner)
+            appendLog("[Cityiscoding] Chưa tìm thấy Makefile / control trong dự án hiện tại.\n", runner: runner)
             buildStatusText = "Thiếu Makefile Theos"
             return
         }
@@ -1363,7 +1363,7 @@ public final class TheosBuildService: ObservableObject {
                     )
                 } else {
                     self.buildStatusText = "make trên VPS báo lỗi (exit \(exitCode))"
-                    self.appendLog("\n[3012] make trên Terminal VPS thoát với mã lỗi \(exitCode).\n", runner: runner)
+                    self.appendLog("\n[Cityiscoding] make trên Terminal VPS thoát với mã lỗi \(exitCode).\n", runner: runner)
                 }
             }
         }
@@ -1374,7 +1374,7 @@ public final class TheosBuildService: ObservableObject {
         let quotedDir = SSHWorkspaceService.shellQuote(remoteDir)
         let cmd = "cd \(quotedDir) && ( [ -n \"$THEOS\" ] || for _t in \"$HOME/theos\" /opt/theos /var/theos /usr/local/theos; do [ -d \"$_t/makefiles\" ] && export THEOS=\"$_t\" && break; done ) && ( [ -f Makefile ] || { _mf=$(find . -maxdepth 4 -type f -name Makefile ! -path './.theos/*' | head -n 1); [ -n \"$_mf\" ] && cd \"$(dirname \"$_mf\")\"; } ) && make -j2 package FINALPACKAGE=1\(schemeEnv); __rc=$?; printf '\\n[3012-MAKE-EXIT:%d]\\n' $__rc"
 
-        appendLog("[3012] Đã mở Terminal VPS và chạy make trực tiếp tại \(remoteDir)\n", runner: runner)
+        appendLog("[Cityiscoding] Đã mở Terminal VPS và chạy make trực tiếp tại \(remoteDir)\n", runner: runner)
         buildStatusText = "Đang chạy make trực tiếp trên Terminal VPS..."
         sshService.sendPTYCommand(cmd)
     }
@@ -1388,12 +1388,12 @@ public final class TheosBuildService: ObservableObject {
         onWorkspaceChanged: @escaping () -> Void
     ) async {
         guard sshService.isConnected else {
-            appendLog("[3012] Chưa kết nối SSH VPS. Hãy mở tab Remote SSH bên trái hoặc bấm 'Gắn VPS SSH' để đăng nhập VPS trước.\n", runner: runner)
+            appendLog("[Cityiscoding] Chưa kết nối SSH VPS. Hãy mở tab Remote SSH bên trái hoặc bấm 'Gắn VPS SSH' để đăng nhập VPS trước.\n", runner: runner)
             buildStatusText = "Chưa kết nối SSH VPS"
             return
         }
         guard isTheosWorkspace(workspaceRoot) else {
-            appendLog("[3012] Chưa tìm thấy Makefile / control trong dự án hiện tại.\n", runner: runner)
+            appendLog("[Cityiscoding] Chưa tìm thấy Makefile / control trong dự án hiện tại.\n", runner: runner)
             buildStatusText = "Thiếu Makefile Theos"
             return
         }
@@ -1451,7 +1451,7 @@ public final class TheosBuildService: ObservableObject {
             buildStatusText = "Đang đồng bộ SFTP tab vừa lưu..."
             await sshService.flushPendingSFTPWrites(extraDirtyFiles: dirtyBeforeSave)
             lastRemoteBuildDir = mountedRemote
-            appendLog("[3012] Dự án đang mở trực tiếp từ VPS (\(mountedRemote)) — không cần gửi file zip.\n", runner: runner)
+            appendLog("[Cityiscoding] Dự án đang mở trực tiếp từ VPS (\(mountedRemote)) — không cần gửi file zip.\n", runner: runner)
             return (mountedRemote, true)
         }
 
@@ -1503,7 +1503,7 @@ public final class TheosBuildService: ObservableObject {
         }
 
         if changedFiles.isEmpty {
-            appendLog("[3012] 0 file thay đổi (delta sync 0 KB) — giữ nguyên cache tại \(remoteProjDir)\n", runner: runner)
+            appendLog("[Cityiscoding] 0 file thay đổi (delta sync 0 KB) — giữ nguyên cache tại \(remoteProjDir)\n", runner: runner)
         } else {
             let neededDirs = Array(Set(changedFiles.compactMap { file -> String? in
                 let parent = (file.relPath as NSString).deletingLastPathComponent
@@ -1522,14 +1522,14 @@ public final class TheosBuildService: ObservableObject {
 
             let totalBytes = changedFiles.reduce(0) { $0 + $1.data.count }
             let kb = max(1, totalBytes / 1024)
-            appendLog("[3012] Đồng bộ delta \(changedFiles.count)/\(localFiles.count) file thay đổi (\(kb) KB) -> \(remoteProjDir)...\n", runner: runner)
+            appendLog("[Cityiscoding] Đồng bộ delta \(changedFiles.count)/\(localFiles.count) file thay đổi (\(kb) KB) -> \(remoteProjDir)...\n", runner: runner)
             buildStatusText = "Đang đồng bộ \(changedFiles.count) file thay đổi..."
 
             for file in changedFiles {
                 do {
                     try await sshService.uploadDataViaSFTP(data: file.data, remotePath: "\(remoteProjDir)/\(file.relPath)")
                 } catch {
-                    appendLog("[3012] Lỗi upload SFTP (\(file.relPath)): \(error.localizedDescription)\n", runner: runner)
+                    appendLog("[Cityiscoding] Lỗi upload SFTP (\(file.relPath)): \(error.localizedDescription)\n", runner: runner)
                     buildStatusText = "Lỗi đồng bộ SFTP"
                     return nil
                 }
@@ -1553,7 +1553,7 @@ public final class TheosBuildService: ObservableObject {
         }
         guard let searchDir = remoteProjectDir ?? lastRemoteBuildDir ?? sshService.remoteDirectoryBound(to: localWorkspaceRoot),
               !searchDir.isEmpty else {
-            appendLog("[3012] Chưa xác định thư mục build trên VPS. Hãy chạy make trước hoặc gắn thư mục VPS.\n", runner: runner)
+            appendLog("[Cityiscoding] Chưa xác định thư mục build trên VPS. Hãy chạy make trước hoặc gắn thư mục VPS.\n", runner: runner)
             buildStatusText = "Chưa có thư mục build trên VPS"
             return
         }
@@ -1569,7 +1569,7 @@ public final class TheosBuildService: ObservableObject {
 
         guard !remoteArtifacts.isEmpty else {
             buildStatusText = "Chưa thấy .deb/.dylib trong \(searchDir)"
-            appendLog("[3012] Không tìm thấy file .deb/.dylib trong \(searchDir) (hãy kiểm tra lại output của make).\n", runner: runner)
+            appendLog("[Cityiscoding] Không tìm thấy file .deb/.dylib trong \(searchDir) (hãy kiểm tra lại output của make).\n", runner: runner)
             return
         }
 
@@ -1591,7 +1591,7 @@ public final class TheosBuildService: ObservableObject {
             buildStatusText = "Không tải được .deb/.dylib từ VPS"
         } else {
             let summary = fetched.joined(separator: ", ")
-            appendLog("[3012] Đã tải từ VPS về packages/: \(summary)\n", runner: runner)
+            appendLog("[Cityiscoding] Đã tải từ VPS về packages/: \(summary)\n", runner: runner)
             buildStatusText = "Thành công (VPS): \(summary)"
             onWorkspaceChanged()
         }
@@ -1611,7 +1611,7 @@ public final class TheosBuildService: ObservableObject {
         guard let zipData = await Task.detached(priority: .userInitiated, operation: { () -> Data? in
             Self.createCleanTheosZipData(workspaceRoot: workspaceRoot)
         }).value else {
-            appendLog("[3012] Lỗi đóng gói .zip ngoại tuyến.\n", runner: runner)
+            appendLog("[Cityiscoding] Lỗi đóng gói .zip ngoại tuyến.\n", runner: runner)
             buildStatusText = "Lỗi nén .zip"
             return
         }
@@ -1622,11 +1622,11 @@ public final class TheosBuildService: ObservableObject {
         let outURL = packagesDir.appendingPathComponent(archiveName)
         do {
             try zipData.write(to: outURL, options: .atomic)
-            appendLog("[3012] Đã tạo .github/workflows/theos-build.yml và đóng gói sẵn sàng tại packages/\(archiveName).\n", runner: runner)
+            appendLog("[Cityiscoding] Đã tạo .github/workflows/theos-build.yml và đóng gói sẵn sàng tại packages/\(archiveName).\n", runner: runner)
             buildStatusText = "Đã xuất \(archiveName)"
             onWorkspaceChanged()
         } catch {
-            appendLog("[3012] Không ghi được file .zip: \(error.localizedDescription)\n", runner: runner)
+            appendLog("[Cityiscoding] Không ghi được file .zip: \(error.localizedDescription)\n", runner: runner)
             buildStatusText = "Lỗi ghi file"
         }
     }
@@ -2048,7 +2048,7 @@ public final class TheosBuildService: ObservableObject {
 
                 guard http.statusCode == 200 else {
                     try? FileManager.default.removeItem(at: downloadedTmp)
-                    appendLog("\n[3012] Không tải được \(fileName) (HTTP \(http.statusCode)).\n", runner: runner)
+                    appendLog("\n[Cityiscoding] Không tải được \(fileName) (HTTP \(http.statusCode)).\n", runner: runner)
                     return false
                 }
 
@@ -2059,7 +2059,7 @@ public final class TheosBuildService: ObservableObject {
                 }
                 if Self.looksLikeUnexpectedHTML(data: headData, response: http) {
                     try? FileManager.default.removeItem(at: downloadedTmp)
-                    appendLog("\n[3012] Máy chủ trả về trang HTML thay vì file \(fileName).\n", runner: runner)
+                    appendLog("\n[Cityiscoding] Máy chủ trả về trang HTML thay vì file \(fileName).\n", runner: runner)
                     return false
                 }
 

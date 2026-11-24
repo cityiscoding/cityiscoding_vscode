@@ -170,7 +170,11 @@ public final class AlpineRuntimeService: ObservableObject {
         isRefreshingEnvironment = true
         defer { isRefreshingEnvironment = false }
         let script = """
-        echo "alpine $(cat /etc/alpine-release 2>/dev/null) $(uname -m)"; \
+        echo "alpine $(cat /etc/alpine-release 2>/dev/null) $(uname -m) kernel $(uname -r) cpus $(nproc 2>/dev/null) mem $(awk '/MemTotal/{print int($2/1024)"MB"}' /proc/meminfo 2>/dev/null)"; \
+        printf 'tools: '; for t in node npm python3 pip3 git gcc g++ make cmake go rustc cargo java php ruby perl lua5.4 sqlite3 curl wget tmux claude; do command -v $t >/dev/null 2>&1 && printf '%s ' "$t"; done; echo; \
+        echo "versions: node $(node -v 2>/dev/null) python $(python3 -V 2>/dev/null | cut -d' ' -f2) git $(git --version 2>/dev/null | cut -d' ' -f3)"; \
+        printf 'shared folders (iPhone files): '; grep ' 9p ' /proc/mounts 2>/dev/null | awk '{print $2}' | tr '\\n' ' '; echo; \
+        echo "network: $(wget -q -T 4 -O /dev/null http://dl-cdn.alpinelinux.org/alpine/ 2>/dev/null && echo online || echo offline)"; \
         echo "apk packages:"; apk info -v 2>/dev/null | sort | head -300 | tr '\\n' ' '; echo; \
         echo "python site-packages:"; ls /usr/lib/python3*/site-packages 2>/dev/null | grep -v -e dist-info -e egg-info -e __pycache__ | head -120 | tr '\\n' ' '; echo; \
         echo "global npm modules:"; ls /usr/lib/node_modules 2>/dev/null | head -40 | tr '\\n' ' '; echo
@@ -476,9 +480,13 @@ public final class AlpineRuntimeService: ObservableObject {
         return process
     }
 
-    /// Opens an interactive login shell.
-    public func startShell(cwd: String = "/workspace", cols: Int = 80, rows: Int = 24) -> AlpineProcess? {
-        startProcess(program: "/bin/sh", arguments: ["-l"], cwd: cwd, cols: cols, rows: rows)
+    /// Opens an interactive login shell. In the terminal VM `persistentName` names the tmux session the shell
+    /// lives in, so it (and its processes) can be attached again after the connection drops.
+    public func startShell(cwd: String = "/workspace", cols: Int = 80, rows: Int = 24, persistentName: String? = nil) -> AlpineProcess? {
+        if usesVM, state == .ready {
+            return VMGuestSSH.shared.startShell(cwd: cwd, cols: cols, rows: rows, persistentName: persistentName)
+        }
+        return startProcess(program: "/bin/sh", arguments: ["-l"], cwd: cwd, cols: cols, rows: rows)
     }
 
     /// Runs `command` with /bin/sh -c and collects the output (stdout+stderr, ANSI-free terminal type).

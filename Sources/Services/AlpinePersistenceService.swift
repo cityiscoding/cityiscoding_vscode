@@ -240,6 +240,8 @@ struct SavedTerminalSession: Codable, Equatable {
     var title: String
     var cwd: String
     var transcript: String
+    /// tmux session of the tab in the terminal VM (re-attached while the VM still runs).
+    var tmux: String?
 }
 
 struct SavedTerminalState: Codable {

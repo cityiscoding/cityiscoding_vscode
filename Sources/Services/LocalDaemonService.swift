@@ -810,7 +810,7 @@ public final class LocalDaemonService: ObservableObject {
                 if line.contains("commands=") || line.contains("Command("),
                    let cmdRange = line.range(of: #"['"]([a-zA-Z0-9_]+)['"]"#, options: .regularExpression) {
                     let cmd = String(line[cmdRange]).trimmingCharacters(in: CharacterSet(charactersIn: "'\""))
-                    var replyText = "Bot Python dang chay ngam 24/7 tren thiet bi 3012!"
+                    var replyText = "Bot Python dang chay ngam 24/7 tren thiet bi Cityiscoding!"
                     let searchEnd = min(lines.count, idx + 8)
                     for k in idx..<searchEnd {
                         if (lines[k].contains("reply_to") || lines[k].contains("send_message") || lines[k].contains("answer")),
@@ -826,7 +826,7 @@ public final class LocalDaemonService: ObservableObject {
             }
             if cmdReplies.isEmpty {
                 cmdReplies = [
-                    ("start", "Python Bot đang chạy ngầm trực tiếp trên thiết bị iOS qua 3012 Daemon!"),
+                    ("start", "Python Bot đang chạy ngầm trực tiếp trên thiết bị iOS qua Cityiscoding Daemon!"),
                     ("ping", "Pong! (On-Device Python Bot Runtime)")
                 ]
             }
@@ -1207,7 +1207,7 @@ final class LocationKeepAlive: NSObject, CLLocationManagerDelegate {
         switch manager.authorizationStatus {
         case .authorizedAlways: onStatus?("Vị trí: Luôn cho phép — đang giữ app sống")
         case .authorizedWhenInUse: onStatus?("Vị trí: chỉ khi dùng app — hãy chọn “Luôn cho phép” trong Cài đặt")
-        case .denied, .restricted: onStatus?("Vị trí bị từ chối — bật trong Cài đặt › 3012 › Vị trí")
+        case .denied, .restricted: onStatus?("Vị trí bị từ chối — bật trong Cài đặt › Cityiscoding › Vị trí")
         default: onStatus?("Chưa cấp quyền vị trí")
         }
     }

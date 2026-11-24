@@ -1,6 +1,6 @@
 name: App3012
 options:
-  bundleIdPrefix: com.dev
+  bundleIdPrefix: com.cityiscoding
   deploymentTarget:
     iOS: "15.0"
   xcodeVersion: "16.0"
@@ -45,9 +45,9 @@ targets:
         buildPhase: resources
     settings:
       base:
-        PRODUCT_NAME: "3012"
+        PRODUCT_NAME: "Cityiscoding"
         PRODUCT_MODULE_NAME: App3012
-        PRODUCT_BUNDLE_IDENTIFIER: com.dev.app3012
+        PRODUCT_BUNDLE_IDENTIFIER: com.cityiscoding.vscode
         MARKETING_VERSION: "5.5.0"
         CURRENT_PROJECT_VERSION: "28"
         SWIFT_VERSION: "5.10"
@@ -58,7 +58,7 @@ targets:
         IPHONEOS_DEPLOYMENT_TARGET: "15.0"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: YES
-        INFOPLIST_KEY_CFBundleDisplayName: "3012"
+        INFOPLIST_KEY_CFBundleDisplayName: "Cityiscoding"
         GENERATE_INFOPLIST_FILE: NO
         CODE_SIGN_IDENTITY: ""
         CODE_SIGNING_REQUIRED: NO
@@ -66,8 +66,8 @@ targets:
     info:
       path: Config/Info.plist
       properties:
-        CFBundleName: "3012"
-        CFBundleDisplayName: "3012"
+        CFBundleName: "Cityiscoding"
+        CFBundleDisplayName: "Cityiscoding"
         CFBundleIconName: AppIcon
         CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
@@ -88,9 +88,9 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        NSLocalNetworkUsageDescription: "3012 kết nối tới PC VS Code Sync, máy chủ AI offline (Ollama, LM Studio), VPS và Live Server trong mạng Wi-Fi của bạn."
-        NSPhotoLibraryUsageDescription: "3012 cho phép đính kèm ảnh chụp màn hình giao diện hoặc log lỗi vào AI Coding Agent để phân tích trực quan."
-        NSCameraUsageDescription: "3012 cho phép chụp ảnh sơ đồ hoặc màn hình lỗi để gửi trực tiếp cho AI Coding Agent."
+        NSLocalNetworkUsageDescription: "Cityiscoding kết nối tới PC VS Code Sync, máy chủ AI offline (Ollama, LM Studio), VPS và Live Server trong mạng Wi-Fi của bạn."
+        NSPhotoLibraryUsageDescription: "Cityiscoding cho phép đính kèm ảnh chụp màn hình giao diện hoặc log lỗi vào AI Coding Agent để phân tích trực quan."
+        NSCameraUsageDescription: "Cityiscoding cho phép chụp ảnh sơ đồ hoặc màn hình lỗi để gửi trực tiếp cho AI Coding Agent."
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         UISupportsDocumentBrowser: false
@@ -115,7 +115,7 @@ targets:
               - public.folder
         CFBundleURLTypes:
           - CFBundleTypeRole: Editor
-            CFBundleURLName: com.dev.app3012.pcsync
+            CFBundleURLName: com.cityiscoding.vscode.pcsync
             CFBundleURLSchemes:
               - 3012sync
         LSApplicationQueriesSchemes:
@@ -124,8 +124,8 @@ targets:
         UIBackgroundModes:
           - audio
           - location
-        NSLocationAlwaysAndWhenInUseUsageDescription: 3012 dùng vị trí nền (độ chính xác thấp, không lưu) để iOS không đóng app khi terminal/bot đang chạy.
-        NSLocationWhenInUseUsageDescription: 3012 dùng vị trí để giữ app hoạt động khi terminal/bot đang chạy.
+        NSLocationAlwaysAndWhenInUseUsageDescription: Cityiscoding dùng vị trí nền (độ chính xác thấp, không lưu) để iOS không đóng app khi terminal/bot đang chạy.
+        NSLocationWhenInUseUsageDescription: Cityiscoding dùng vị trí để giữ app hoạt động khi terminal/bot đang chạy.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true

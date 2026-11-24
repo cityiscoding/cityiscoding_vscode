@@ -84,6 +84,9 @@ public struct MainIDEWorkspaceView: View {
     @ObservedObject private var terminalFocus = TerminalKeyboardFocus.shared
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    /// Which sidebar view the activity bar opened (Explorer / Search / Source Control).
+    @State private var explorerActivity: SidebarActivityTab = .explorer
 
     @State private var showLeftExplorer: Bool = false
     @State private var showRightAIPanel: Bool = false
@@ -179,6 +182,10 @@ public struct MainIDEWorkspaceView: View {
 
                         // 4. Central Workspace Area (Editor / Markdown Preview + Optional Side-by-Side Agent)
                         HStack(spacing: 0) {
+                            // VS Code activity rail (iPad / wide windows)
+                            if !isFullScreenZenMode && horizontalSizeClass == .regular {
+                                activityBar(vertical: true, palette: palette)
+                            }
                             VStack(spacing: 0) {
                                 Group {
                                     if let webviewPanel = extensionManager.activeWebviewPanel {
@@ -205,8 +212,20 @@ public struct MainIDEWorkspaceView: View {
                                 rightAISplitSection(totalWidth: geo.size.width, palette: palette)
                             }
                         }
+
+                        // VS Code activity bar at the bottom on iPhone (hidden while the terminal has the keyboard)
+                        if !isFullScreenZenMode && horizontalSizeClass != .regular && !terminalTakesOver && terminalFocus.keyboardHeight < 1 {
+                            activityBar(vertical: false, palette: palette)
+                        }
                     }
                     .background(Color(hex: palette.editorBackground))
+                    .background(
+                        // Ctrl+` toggles the terminal like VS Code (hardware keyboard).
+                        Button("") { handleActivity(.terminal) }
+                            .keyboardShortcut("`", modifiers: .control)
+                            .opacity(0)
+                            .accessibilityHidden(true)
+                    )
 
                     // Subtle Floating Button to Exit Full-Screen Zen Mode
                     if isFullScreenZenMode {
@@ -248,7 +267,7 @@ public struct MainIDEWorkspaceView: View {
             }
             .ignoresSafeArea(
                 .container,
-                edges: (!isFullScreenZenMode && showBottomPanel) ? [] : .bottom
+                edges: (!isFullScreenZenMode && (showBottomPanel || horizontalSizeClass != .regular)) ? [] : .bottom
             )
 
             // Portrait Overlay Drawers Layer (Respects Safe Area & Keyboard)
@@ -337,7 +356,8 @@ public struct MainIDEWorkspaceView: View {
                                 withAnimation(.easeInOut(duration: 0.2)) {
                                     showLeftExplorer = false
                                 }
-                            }
+                            },
+                            initialActivity: explorerActivity
                         )
                         .frame(width: min(overlayGeo.size.width * 0.86, 350))
                         .transition(.move(edge: .leading))
@@ -1732,6 +1752,68 @@ public struct MainIDEWorkspaceView: View {
     }
 
     // MARK: - Top Header Bar (Workspace + Quick Undo/Redo/Copy/Paste + Run + Agent)
+    // MARK: - Activity bar (VS Code)
+
+    private func activityBar(vertical: Bool, palette: IDEColorPalette) -> some View {
+        IDEActivityBar(
+            vertical: vertical,
+            palette: palette,
+            preferences: preferences,
+            isActive: { item in
+                switch item {
+                case .explorer: return showLeftExplorer && explorerActivity == .explorer
+                case .search: return showLeftExplorer && explorerActivity == .search
+                case .git: return showLeftExplorer && explorerActivity == .git
+                case .terminal: return showBottomPanel && bottomTab == .terminal
+                case .agent: return showRightAIPanel
+                case .extensions, .settings: return false
+                }
+            },
+            badge: { item in
+                switch item {
+                case .git: return !gitService.changedFiles.isEmpty
+                case .terminal: return !showBottomPanel && sshService.isConnected
+                default: return false
+                }
+            },
+            onSelect: { item in handleActivity(item) }
+        )
+    }
+
+    private func handleActivity(_ item: IDEActivityItem) {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+            applyActivity(item)
+        }
+    }
+
+    private func applyActivity(_ item: IDEActivityItem) {
+        switch item {
+        case .explorer, .search, .git:
+            let tab: SidebarActivityTab = item == .explorer ? .explorer : (item == .search ? .search : .git)
+            if showLeftExplorer && explorerActivity == tab {
+                showLeftExplorer = false
+            } else {
+                explorerActivity = tab
+                showLeftExplorer = true
+            }
+        case .terminal:
+            if showBottomPanel && bottomTab == .terminal {
+                showBottomPanel = false
+            } else {
+                bottomTab = .terminal
+                showBottomPanel = true
+            }
+        case .agent:
+            showRightAIPanel.toggle()
+        case .extensions:
+            showLeftExplorer = false
+            showExtensionsSheet = true
+        case .settings:
+            showLeftExplorer = false
+            showSettingsSheet = true
+        }
+    }
+
     @ViewBuilder
     private func topHeaderBar(palette: IDEColorPalette, containerWidth: CGFloat) -> some View {
         let isUltraNarrow = containerWidth < 355
@@ -2284,13 +2366,8 @@ public struct MainIDEWorkspaceView: View {
                     }
 
                     Text(preferences.tr(
-                        "Vuốt mép trái: Explorer • Git • SSH SFTP • OpenVSX\nVuốt mép phải: Coding Agent   |   Cmd+P: Command Palette",
-                        "Swipe left edge: Explorer • Git • SSH SFTP • OpenVSX\nSwipe right edge: Coding Agent   |   Cmd+P: Command Palette",
-                        zh: "左边缘右滑：Explorer • Git • SSH SFTP • OpenVSX\n右边缘左滑：Coding Agent   |   Cmd+P：命令面板",
-                        ja: "左端スワイプ：Explorer • Git • SSH SFTP • OpenVSX\n右端スワイプ：Coding Agent   |   Cmd+P：コマンドパレット",
-                        ko: "왼쪽 스와이프: Explorer • Git • SSH SFTP • OpenVSX\n오른쪽 스와이프: Coding Agent   |   Cmd+P: 명령 팔레트",
-                        ru: "Свайп слева: Explorer • Git • SSH SFTP • OpenVSX\nСвайп справа: Coding Agent   |   Cmd+P: Палитра команд",
-                        es: "Deslizar izq.: Explorer • Git • SSH SFTP • OpenVSX\nDeslizar der.: Coding Agent   |   Cmd+P: Paleta de comandos"
+                        "Thanh hoạt động: Tệp • Tìm • Git • Terminal • Mở rộng • Agent\nCmd+P: Command Palette   |   Ctrl+`: bật/tắt Terminal",
+                        "Activity bar: Files • Search • Git • Terminal • Extensions • Agent\nCmd+P: Command Palette   |   Ctrl+`: toggle Terminal"
                     ))
                     .font(.system(size: 12))
                     .foregroundColor(Color(hex: palette.gutterForeground))

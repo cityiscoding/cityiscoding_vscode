@@ -21,7 +21,7 @@
     <a href="https://github.com/userlethekhoi/3012/releases/latest">
       <img src="https://img.shields.io/github/v/release/userlethekhoi/3012?style=flat-square&label=Latest%20Release&color=2563eb" alt="Latest Release" />
     </a>
-    <a href="https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa">
+    <a href="https://github.com/userlethekhoi/3012/releases/latest/download/Cityiscoding-Unsigned.ipa">
       <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
@@ -36,7 +36,7 @@
 
 ## Tổng quan
 
-**3012** (`com.dev.app3012`) là môi trường phát triển tích hợp (IDE) thuần Native dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc của **VS Code** và **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
+**3012** (`com.cityiscoding.vscode`) là môi trường phát triển tích hợp (IDE) thuần Native dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc của **VS Code** và **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
 
 Vùng soạn thảo được xây dựng trực tiếp trên `UIKit` (`Runestone`) kết hợp **48 bộ phân tích cú pháp C/C++ `Tree-sitter` biên dịch tĩnh**, đảm bảo cuộn mượt 120Hz ProMotion, tích hợp sẵn máy chủ Web `localhost:5500`, hệ thống chạy ngầm **24/7 On-Device Daemon & Telegram Bot**, trình tạo/biên dịch **Theos Tweak** (`.deb`/`.dylib`) và **xtool Studio** (build `.ipa` từ SwiftPM & nhúng `.dylib`), thiết bị đầu cuối **`SwiftTerm`** (`xterm-256color`), kết nối **`SSH/SFTP`** (`Citadel`) và **Coding Agent** hỗ trợ duyệt Diff.
 
@@ -44,19 +44,19 @@ Vùng soạn thảo được xây dựng trực tiếp trên `UIKit` (`Runestone
 
 ## Tải xuống & Cài đặt
 
-Mỗi bản cập nhật trên nhánh `main` được hệ thống GitHub Actions biên dịch tự động trên `macos-15` (Xcode 16+) và xuất bản dưới dạng gói **`3012-Unsigned.ipa`** tại mục **Releases** (đã kèm chữ ký ad-hoc tương thích trực tiếp với **TrollStore trên iOS 15/16+** và các công cụ ký chứng chỉ `.p12`).
+Mỗi bản cập nhật trên nhánh `main` được hệ thống GitHub Actions biên dịch tự động trên `macos-15` (Xcode 16+) và xuất bản dưới dạng gói **`Cityiscoding-Unsigned.ipa`** tại mục **Releases** (đã kèm chữ ký ad-hoc tương thích trực tiếp với **TrollStore trên iOS 15/16+** và các công cụ ký chứng chỉ `.p12`).
 
-- **Tải trực tiếp bản mới nhất:** [**3012-Unsigned.ipa (Latest Release)**](https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa)
+- **Tải trực tiếp bản mới nhất:** [**Cityiscoding-Unsigned.ipa (Latest Release)**](https://github.com/userlethekhoi/3012/releases/latest/download/Cityiscoding-Unsigned.ipa)
 - **Danh sách toàn bộ các bản phát hành & mã băm SHA-256:** [GitHub Releases](https://github.com/userlethekhoi/3012/releases)
 
 ### Hướng dẫn cài đặt (`.p12` / TrollStore / Sideload)
 
 | Công cụ cài đặt | Yêu cầu | Quy trình thực hiện |
 | :--- | :--- | :--- |
-| **TrollStore** | iOS 15.0+ – 17.0 hỗ trợ CoreTrust | Mở trực tiếp `3012-Unsigned.ipa` bằng TrollStore để cài đặt vĩnh viễn, không cần gia hạn chứng chỉ. |
-| **Feather / ESign / GBox** | Chứng chỉ `.p12` + `.mobileprovision` | Nhập chứng chỉ vào ứng dụng ký trên thiết bị, chọn `3012-Unsigned.ipa`, bấm **Sign & Install**. |
-| **AltStore / SideStore** | Apple ID cá nhân (Miễn phí hoặc Trả phí) | Mở `3012-Unsigned.ipa` qua mục **My Apps (+)** để tự động ký và gia hạn định kỳ. |
-| **Sideloadly (macOS / Windows)** | Apple ID hoặc chứng chỉ Developer | Kéo thả `3012-Unsigned.ipa` vào Sideloadly và cài đặt qua USB hoặc Wi-Fi. |
+| **TrollStore** | iOS 15.0+ – 17.0 hỗ trợ CoreTrust | Mở trực tiếp `Cityiscoding-Unsigned.ipa` bằng TrollStore để cài đặt vĩnh viễn, không cần gia hạn chứng chỉ. |
+| **Feather / ESign / GBox** | Chứng chỉ `.p12` + `.mobileprovision` | Nhập chứng chỉ vào ứng dụng ký trên thiết bị, chọn `Cityiscoding-Unsigned.ipa`, bấm **Sign & Install**. |
+| **AltStore / SideStore** | Apple ID cá nhân (Miễn phí hoặc Trả phí) | Mở `Cityiscoding-Unsigned.ipa` qua mục **My Apps (+)** để tự động ký và gia hạn định kỳ. |
+| **Sideloadly (macOS / Windows)** | Apple ID hoặc chứng chỉ Developer | Kéo thả `Cityiscoding-Unsigned.ipa` vào Sideloadly và cài đặt qua USB hoặc Wi-Fi. |
 
 ---
 
@@ -184,7 +184,7 @@ Cấu hình target và phụ thuộc Swift Package Manager được quản lý k
 - macOS 15.0+ đi kèm **Xcode 16.0+**
 - [**XcodeGen**](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
 
-### Các bước biên dịch `3012-Unsigned.ipa`
+### Các bước biên dịch `Cityiscoding-Unsigned.ipa`
 
 ```bash
 # 1. Sao chép mã nguồn
@@ -210,11 +210,11 @@ xcodebuild build \
   CODE_SIGNING_ALLOWED=NO \
   AD_HOC_CODE_SIGNING_ALLOWED=YES
 
-# 5. Ký ad-hoc (tương thích TrollStore) & đóng gói thành 3012-Unsigned.ipa
+# 5. Ký ad-hoc (tương thích TrollStore) & đóng gói thành Cityiscoding-Unsigned.ipa
 mkdir -p Payload
-cp -R build/Build/Products/Release-iphoneos/3012.app Payload/
-codesign --force --deep --sign - --timestamp=none Payload/3012.app
-zip -qry 3012-Unsigned.ipa Payload
+cp -R build/Build/Products/Release-iphoneos/Cityiscoding.app Payload/
+codesign --force --deep --sign - --timestamp=none Payload/Cityiscoding.app
+zip -qry Cityiscoding-Unsigned.ipa Payload
 ```
 
 ---
@@ -224,7 +224,7 @@ zip -qry 3012-Unsigned.ipa Payload
 ```text
 3012/
 ├── .github/workflows/
-│   ├── build-ipa.yml                   # Pipeline CI/CD biên dịch 3012-Unsigned.ipa & phát hành GitHub Releases
+│   ├── build-ipa.yml                   # Pipeline CI/CD biên dịch Cityiscoding-Unsigned.ipa & phát hành GitHub Releases
 │   └── build-server.yml                # CI kiểm thử môi trường Docker Build Server cho Theos
 ├── BuildServer/                        # Hạ tầng máy chủ biên dịch Theos cách ly bằng Docker (tùy chọn tự host)
 ├── Config/

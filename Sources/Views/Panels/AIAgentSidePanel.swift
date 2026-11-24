@@ -795,7 +795,7 @@ public struct AIAgentSidePanel: View {
             HStack(spacing: 4) {
                 Image(systemName: msg.role == .user ? "person" : "cpu")
                     .font(.system(size: 9.5, weight: .semibold))
-                Text(msg.role == .user ? "Bạn" : "3012 Agent")
+                Text(msg.role == .user ? "Bạn" : "Cityiscoding Agent")
                     .font(.system(size: 10, weight: .bold))
                 if let model = msg.modelLabel, msg.role == .assistant {
                     Text(model)
@@ -1147,6 +1147,14 @@ public struct AIAgentSidePanel: View {
     /// Adds the editor context (open file, selection) in front of the prompt for Claude Code.
     private func claudePrompt(_ text: String) -> String {
         var parts: [String] = []
+        // First prompt of a conversation: tell Claude where it runs, so it skips commands that cannot work here.
+        if claudeVMActive, claude.messages.isEmpty {
+            let alpine = AlpineRuntimeService.shared
+            var env = "Môi trường (Cityiscoding tự phát hiện): Alpine Linux aarch64 trong máy ảo QEMU trên iPhone/iPad (CPU giả lập, chậm hơn PC nhiều lần), root, apk/npm/pip/git dùng được. /workspace là thư mục dự án chia sẻ trực tiếp với app. Không có GUI/X11, Docker, systemd (dùng rc-service), KVM, sudo, công cụ iOS/Xcode: đừng thử các lệnh đó."
+            let tools = alpine.environmentSummary.split(separator: "\n").filter { $0.hasPrefix("alpine ") || $0.hasPrefix("tools:") || $0.hasPrefix("versions:") || $0.hasPrefix("network:") }
+            if !tools.isEmpty { env += "\n" + tools.joined(separator: "\n") }
+            parts.append(env)
+        }
         if let active = workspace.activeTab {
             parts.append("File đang mở trong editor: " + workspace.relativePath(for: active.fileURL))
         }

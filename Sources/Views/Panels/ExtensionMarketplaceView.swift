@@ -35,8 +35,8 @@ struct ExtensionMarketplaceView: View {
                 }
             } footer: {
                 Text(preferences.tr(
-                    "Open VSX là kho extension mở (dùng bởi VSCodium, Gitpod…). 3012 cài bản dành cho Alpine arm64 của máy ảo terminal nếu có, nếu không thì bản linux-arm64 rồi bản chung.",
-                    "Open VSX is the open extension registry (used by VSCodium, Gitpod…). 3012 installs the Alpine arm64 build for the terminal VM when there is one, else linux-arm64, else the universal package."
+                    "Open VSX là kho extension mở (dùng bởi VSCodium, Gitpod…). Cityiscoding cài bản dành cho Alpine arm64 của máy ảo terminal nếu có, nếu không thì bản linux-arm64 rồi bản chung.",
+                    "Open VSX is the open extension registry (used by VSCodium, Gitpod…). Cityiscoding installs the Alpine arm64 build for the terminal VM when there is one, else linux-arm64, else the universal package."
                 ))
             }
 

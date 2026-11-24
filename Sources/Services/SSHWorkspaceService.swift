@@ -912,7 +912,7 @@ public final class SSHWorkspaceService: ObservableObject {
           done
         fi
         if [ -z "$THEOS" ]; then export THEOS="$HOME/theos"; fi
-        echo "[3012] THEOS target: $THEOS"
+        echo "[Cityiscoding] THEOS target: $THEOS"
 
         if command -v apt-get >/dev/null 2>&1; then
           SUDO=""
@@ -924,13 +924,13 @@ public final class SSHWorkspaceService: ObservableObject {
         fi
 
         if [ ! -d "$THEOS/makefiles" ]; then
-          echo "[3012] Dang tai Theos ve $THEOS..."
+          echo "[Cityiscoding] Dang tai Theos ve $THEOS..."
           git clone --recursive --depth=1 https://github.com/theos/theos.git "$THEOS"
         fi
 
         mkdir -p "$THEOS/sdks"
         if ! ls -d "$THEOS/sdks/"*.sdk >/dev/null 2>&1; then
-          echo "[3012] Dang tai iOS SDK vao $THEOS/sdks..."
+          echo "[Cityiscoding] Dang tai iOS SDK vao $THEOS/sdks..."
           rm -rf /tmp/_3012_theos_sdks
           if git clone --depth=1 https://github.com/theos/sdks.git /tmp/_3012_theos_sdks; then
             find /tmp/_3012_theos_sdks -maxdepth 2 -name "*.sdk.tar.xz" -exec tar -xJf {} -C "$THEOS/sdks" \\; 2>/dev/null || true

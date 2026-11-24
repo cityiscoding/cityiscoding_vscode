@@ -1,15 +1,15 @@
 #!/bin/bash
 # Step 2 of docs/qemu-plan.md: copy UTM's QEMU aarch64 system emulator (JIT build) and every framework it links
-# into the built 3012.app, plus the EFI firmware it boots with.
+# into the built Cityiscoding.app, plus the EFI firmware it boots with.
 #
-# Usage: Engine/qemu/embed.sh <path/to/3012.app> [<cache dir>]
+# Usage: Engine/qemu/embed.sh <path/to/Cityiscoding.app> [<cache dir>]
 #
 # The UTM IPA is downloaded once per lock file (the workflow caches <cache dir>), verified against the SHA-256 in
 # utm.lock and only read: nothing from it is executed on the build machine. QEMU is GPL-2.0; SOURCE.txt in the app
 # points at the exact source (utmapp/qemu at the UTM tag).
 set -euo pipefail
 
-APP="${1:?usage: embed.sh <3012.app> [cache dir]}"
+APP="${1:?usage: embed.sh <Cityiscoding.app> [cache dir]}"
 CACHE="${2:-${RUNNER_TEMP:-/tmp}/qemu-engine-cache}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=/dev/null

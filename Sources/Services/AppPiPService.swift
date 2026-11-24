@@ -266,7 +266,7 @@ public final class AppPiPService: NSObject, ObservableObject {
         let badgeFont = UIFont.monospacedSystemFont(ofSize: 18, weight: .semibold)
         let bodyFont = UIFont.monospacedSystemFont(ofSize: 19, weight: .regular)
 
-        ("3012" as NSString).draw(at: CGPoint(x: 20, y: 12), withAttributes: [.font: titleFont, .foregroundColor: UIColor.white])
+        (AppBrand.name as NSString).draw(at: CGPoint(x: 20, y: 12), withAttributes: [.font: titleFont, .foregroundColor: UIColor.white])
         let badges = (jitOn ? "JIT ON" : "JIT OFF") + "   " + String(processes) + " proc   " + clock
         let badgeAttributes: [NSAttributedString.Key: Any] = [
             .font: badgeFont,

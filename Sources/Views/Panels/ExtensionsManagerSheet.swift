@@ -150,8 +150,8 @@ public struct ExtensionsManagerSheet: View {
                             "Extension host chạy bằng Node.js chuẩn của Alpine (apk add nodejs npm) trong máy ảo terminal, trên CPU arm64 thật được giả lập đầy đủ, nên extension cần Node mới (và gói native linux-arm64 / alpine-arm64) chạy như trên PC.",
                             "The extension host runs on Alpine's own Node.js (apk add nodejs npm) inside the terminal VM, a fully emulated arm64 CPU, so extensions that need a recent Node (and native linux-arm64 / alpine-arm64 packages) run as on a PC.")
                          : preferences.tr(
-                            "Node 20.15 của Alpine 3.19 bị lỗi “Illegal instruction” (mã 132) trên trình giả lập iSH nên extension không chạy được. 3012 tự cài bản Node 20.8.1 + ICU 73 từ kho Alpine 3.18 (cần Wi-Fi, ~40 MB) rồi chạy extension host bằng bản đó.",
-                            "Node 20.15 from Alpine 3.19 crashes with “Illegal instruction” (code 132) on the iSH emulator, so extensions could not start. 3012 installs Node 20.8.1 + ICU 73 from the Alpine 3.18 repositories (needs Wi-Fi, ~40 MB) and runs the extension host with it."))
+                            "Node 20.15 của Alpine 3.19 bị lỗi “Illegal instruction” (mã 132) trên trình giả lập iSH nên extension không chạy được. Cityiscoding tự cài bản Node 20.8.1 + ICU 73 từ kho Alpine 3.18 (cần Wi-Fi, ~40 MB) rồi chạy extension host bằng bản đó.",
+                            "Node 20.15 from Alpine 3.19 crashes with “Illegal instruction” (code 132) on the iSH emulator, so extensions could not start. Cityiscoding installs Node 20.8.1 + ICU 73 from the Alpine 3.18 repositories (needs Wi-Fi, ~40 MB) and runs the extension host with it."))
                 }
 
                 if !manager.modelProviders.isEmpty || manager.installed.contains(where: { !($0.modelVendors ?? []).isEmpty }) {
@@ -416,8 +416,8 @@ public struct ExtensionsManagerSheet: View {
             Text(preferences.tr("Model từ extension cho Agent", "Models from extensions for the Agent"))
         } footer: {
             Text(preferences.tr(
-                "Extension đăng ký model qua vscode.lm (VS Code 1.104+). Khi có model, 3012 tạo một nhà cung cấp tương ứng trong Cài đặt Agent; khi chat, app tự khởi động extension trong Alpine và chuyển câu hỏi cho nó. Nhập API key bằng nút “Quản lý” (hộp thoại của chính extension).",
-                "Extensions register models through vscode.lm (VS Code 1.104+). Once models exist, 3012 adds a matching provider in the Agent settings; when you chat, the app starts the extension in Alpine and forwards the request. Enter the API key with “Manage” (the extension's own prompt)."
+                "Extension đăng ký model qua vscode.lm (VS Code 1.104+). Khi có model, Cityiscoding tạo một nhà cung cấp tương ứng trong Cài đặt Agent; khi chat, app tự khởi động extension trong Alpine và chuyển câu hỏi cho nó. Nhập API key bằng nút “Quản lý” (hộp thoại của chính extension).",
+                "Extensions register models through vscode.lm (VS Code 1.104+). Once models exist, Cityiscoding adds a matching provider in the Agent settings; when you chat, the app starts the extension in Alpine and forwards the request. Enter the API key with “Manage” (the extension's own prompt)."
             ))
         }
     }

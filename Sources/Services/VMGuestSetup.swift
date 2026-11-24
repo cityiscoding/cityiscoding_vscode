@@ -198,7 +198,7 @@ public final class VMGuestSetup: ObservableObject {
         let vms = VirtualMachineService.shared
         if QEMUEngine.shared.requiresRelaunch {
             phase = .needsRelaunch
-            step = "Hệ thống đã nằm trên ổ đĩa. Hãy đóng hẳn 3012 rồi mở lại để khởi động máy ảo từ ổ đĩa."
+            step = "Hệ thống đã nằm trên ổ đĩa. Hãy đóng hẳn Cityiscoding rồi mở lại để khởi động máy ảo từ ổ đĩa."
             stopListening()
             return
         }
@@ -211,7 +211,7 @@ public final class VMGuestSetup: ObservableObject {
             } catch {
                 if QEMUEngine.shared.requiresRelaunch {
                     phase = .needsRelaunch
-                    step = "Hệ thống đã nằm trên ổ đĩa. Hãy đóng hẳn 3012 rồi mở lại để khởi động máy ảo từ ổ đĩa."
+                    step = "Hệ thống đã nằm trên ổ đĩa. Hãy đóng hẳn Cityiscoding rồi mở lại để khởi động máy ảo từ ổ đĩa."
                 } else {
                     fail(error.localizedDescription)
                 }
@@ -305,12 +305,64 @@ public final class VMGuestSetup: ObservableObject {
       mkdir -p "$dir"
       mountpoint -q "$dir" || mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=none "$tag" "$dir" 2>/dev/null
     done
+    # Files made in /workspace or /documents while the shares did not work stayed on the VM disk, hidden under the
+    # mount now: copy them into the shared folder (subfolder "tu-may-ao-<time>", visible in the Files app), then free
+    # the disk copy. Runs in the background once per boot; a failed copy keeps the originals and is not retried.
+    if mkdir /run/3012-migrate 2>/dev/null; then
+      (
+        mkdir -p /mnt/3012-rootfs /var/lib/3012
+        if mount -o bind / /mnt/3012-rootfs 2>/dev/null; then
+          for d in workspace documents; do
+            src=/mnt/3012-rootfs/$d
+            mountpoint -q "/$d" || continue
+            [ -e "/var/lib/3012/migrate-failed-$d" ] && continue
+            [ -d "$src" ] && [ -n "$(ls -A "$src" 2>/dev/null)" ] || continue
+            dest="/$d/tu-may-ao-$(date +%Y%m%d-%H%M%S)"
+            if mkdir -p "$dest" && cp -R "$src"/. "$dest"/; then
+              rm -rf "$src"/* "$src"/.[!.]* "$src"/..?* 2>/dev/null
+            else
+              touch "/var/lib/3012/migrate-failed-$d"
+            fi
+          done
+          umount /mnt/3012-rootfs
+        fi
+      ) </dev/null >/dev/null 2>&1 &
+    fi
     mkdir -p /etc/profile.d /usr/local/sbin /root/.3012-claude
     cat > /etc/profile.d/3012.sh <<'EOF'
     # 3012: terminal tabs open in the folder the app asked for.
     if [ -n "${A3012_CWD:-}" ] && [ -d "$A3012_CWD" ]; then cd "$A3012_CWD"; elif [ -d /workspace ]; then cd /workspace; fi
     export USE_BUILTIN_RIPGREP=0
+    # Terminal tabs live in tmux sessions named by the app: their processes survive a dropped SSH connection,
+    # the app going to the background and closing/reopening the tab view; closing the tab ends the session.
+    if [ -n "${A3012_TMUX:-}" ] && [ -z "${TMUX:-}" ] && [ -t 0 ] && command -v tmux >/dev/null 2>&1; then
+      exec tmux -u new-session -A -s "$A3012_TMUX" -c "$PWD"
+    fi
     EOF
+    cat > /etc/tmux.conf <<'EOF'
+    # 3012: tmux only keeps terminal tabs alive; the app's own terminal does scrollback, selection and keys.
+    set -g status off
+    set -g mouse off
+    set -g history-limit 20000
+    set -g default-terminal "screen-256color"
+    set -s escape-time 0
+    set -g set-titles off
+    set -g destroy-unattached off
+    setw -g aggressive-resize on
+    set -ga terminal-overrides ',xterm*:smcup@:rmcup@'
+    EOF
+    command -v tmux >/dev/null 2>&1 || ( apk add --no-cache tmux </dev/null >/dev/null 2>&1 & )
+    # Near real-time disk: dirty pages leave the guest after ~1 s (default 30 s) and ext4 commits every second, so a
+    # killed app loses at most the last moment of writes. Data then sits in the disk image on the iPhone.
+    cat > /etc/sysctl.d/3012.conf <<'EOF'
+    vm.dirty_expire_centisecs = 100
+    vm.dirty_writeback_centisecs = 100
+    EOF
+    sysctl -q -p /etc/sysctl.d/3012.conf >/dev/null 2>&1
+    mount -o remount,commit=1 / 2>/dev/null
+    if ! grep -q 'commit=1' /etc/fstab 2>/dev/null; then
+      sed -i -E '/[[:space:]]\/[[:space:]]+ext4[[:space:]]/ s/(ext4[[:space:]]+)([^[:space:]]+)/\1\2,commit=1/' /etc/fstab 2>/dev/null
+    fi
     if ! grep -q '3012-vm-claude v1' /usr/local/sbin/claude 2>/dev/null; then
     cat > /usr/local/sbin/claude <<'EOF'
     #!/bin/sh

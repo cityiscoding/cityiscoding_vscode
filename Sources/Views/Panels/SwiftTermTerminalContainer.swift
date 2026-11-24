@@ -155,7 +155,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 if nowSSH {
                     terminalView?.feed(text: "\r\n\u{001B}[1;32m[SSH] Connected to Remote PTY (\(parent.sshService.connectedProfile?.host ?? "VPS"))\u{001B}[0m\r\n")
                 } else {
-                    terminalView?.feed(text: "\r\n\u{001B}[1;33m[LOCAL] Switched back to 3012 Full Workstation Shell\u{001B}[0m\r\n")
+                    terminalView?.feed(text: "\r\n\u{001B}[1;33m[LOCAL] Switched back to Cityiscoding Full Workstation Shell\u{001B}[0m\r\n")
                     printLocalPrompt()
                 }
             }
@@ -617,7 +617,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 \u{001B}[1;32mOpen & Edit Files in 3012 IDE:\u{001B}[0m
                   code <file>             Open (or create & open) file in 3012 Code Editor
                   open / notepad <file>   Aliases for 'code <file>' (code . refreshes tree)
-                  files / realpath        Show iOS Files.app path ("On My iPhone > 3012 > Workspace")
+                  files / realpath        Show iOS Files.app path ("On My iPhone > Cityiscoding > Workspace")
 
                 \u{001B}[1;33mWindows CMD & Linux File Commands:\u{001B}[0m
                   dir / ls [-la]          List directory contents (supports &&, ;, >, >>)
@@ -664,7 +664,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 if targetName == "." {
                     parent.workspace.reloadTree()
                     let count = parent.workspace.flattenFiles(in: parent.workspace.fileTree).count
-                    emit("\u{001B}[32m[WORKSPACE]\u{001B}[0m Refreshed Workspace (\(count) files). Path: On My iPhone > 3012 > Workspace\n")
+                    emit("\u{001B}[32m[WORKSPACE]\u{001B}[0m Refreshed Workspace (\(count) files). Path: On My iPhone > Cityiscoding > Workspace\n")
                     return
                 }
                 let targetURL = resolvePath(targetName, cwd: cwd)
@@ -676,7 +676,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 }
                 parent.workspace.reloadTree()
                 parent.workspace.openFile(at: targetURL)
-                emit("\u{001B}[1;32m[OPENED]\u{001B}[0m \(parent.workspace.relativePath(for: targetURL)) in 3012 Code Editor.\n")
+                emit("\u{001B}[1;32m[OPENED]\u{001B}[0m \(parent.workspace.relativePath(for: targetURL)) in Cityiscoding Code Editor.\n")
 
             // MARK: Screen & Directory Info
             case "clear", "cls":
@@ -688,7 +688,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             case "files", "realpath":
                 let rel = parent.workspace.relativePath(for: cwd)
                 let label = (cwd.standardizedFileURL == parent.workspace.rootURL.standardizedFileURL) ? "" : "/\(rel)"
-                emit("Files.app : On My iPhone > 3012 > Workspace\(label)\n")
+                emit("Files.app : On My iPhone > Cityiscoding > Workspace\(label)\n")
                 emit("Sandbox   : \(cwd.path)\n")
                 emit("Rights    : Read / Write / Create / Delete / Execute JS & Bots (Full App Container)\n")
 
@@ -824,7 +824,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 let attrs = try? fm.attributesOfItem(atPath: target.path)
                 let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
                 let mod = (attrs?[.modificationDate] as? Date).map { "\($0)" } ?? "-"
-                emit("  File: \(target.lastPathComponent)\n  Path: \(target.path)\n  Size: \(size) bytes\n  Mod : \(mod)\n  Perm: Read/Write (3012 Sandbox Full Access)\n")
+                emit("  File: \(target.lastPathComponent)\n  Path: \(target.path)\n  Size: \(size) bytes\n  Mod : \(mod)\n  Perm: Read/Write (Cityiscoding Sandbox Full Access)\n")
 
             case "mkdir", "md":
                 guard !args.isEmpty else { emit("usage: \(cmd) <dir>\n"); return }
@@ -931,7 +931,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 guard let q = args.last(where: { !$0.hasPrefix("-") }) else { emit("usage: \(cmd) <name>\n"); return }
                 let builtins = ["claude", "opencode", "code", "open", "dir", "ls", "cd", "cls", "clear", "git", "gh", "gcc", "g++", "clang", "python", "node", "swift", "npm", "zip", "unzip", "wget", "curl", "ping"]
                 if (cmd == "which" || cmd == "where") && builtins.contains(q.lowercased()) {
-                    emit("/usr/local/bin/\(q.lowercased()) (3012 Workstation Built-in)\n")
+                    emit("/usr/local/bin/\(q.lowercased()) (Cityiscoding Workstation Built-in)\n")
                 } else {
                     let allFiles = parent.workspace.flattenFiles(in: parent.workspace.fileTree)
                     let hits = allFiles.filter { $0.lastPathComponent.localizedCaseInsensitiveContains(q) }
@@ -976,7 +976,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
 
             case "python", "python3", "py", "gcc", "g++", "clang", "swift", "go", "rustc", "javac", "php", "ruby", "lua", "run":
                 if args.contains("--version") || args.contains("-v") || args.contains("-V") {
-                    emit("\(cmd) (3012 Zero-Config Toolchain + On-Device Sandbox Runtime)\n")
+                    emit("\(cmd) (Cityiscoding Zero-Config Toolchain + On-Device Sandbox Runtime)\n")
                     return
                 }
                 guard let fileArg = args.first(where: { !$0.hasPrefix("-") && !$0.hasSuffix(".out") && !$0.hasSuffix(".exe") }) else {
@@ -1057,7 +1057,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                         emit("\u{001B}[31mnpm ERR!\u{001B}[0m Missing entry script: \(targetScript)\n")
                     }
                 } else {
-                    emit("3012 npm compatibility wrapper v1.0 — try 'npm init -y', 'npm start', or 'npm run <script>'\n")
+                    emit("Cityiscoding npm compatibility wrapper v1.0 — try 'npm init -y', 'npm start', or 'npm run <script>'\n")
                 }
 
             // MARK: Git CLI
@@ -1428,12 +1428,12 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 }
             case "init":
                 await parent.gitService.refreshStatus(workspaceRoot: root, sshService: nil)
-                emit("Initialized local 3012 Git repository tracking in \(root.lastPathComponent)\n")
+                emit("Initialized local Cityiscoding Git repository tracking in \(root.lastPathComponent)\n")
             case "add":
                 await parent.gitService.refreshStatus(workspaceRoot: root, sshService: nil)
                 emit("Staged changes in workspace (\(parent.gitService.changedFiles.count) modified/untracked files).\n")
             case "commit":
-                var message = "Update from 3012 Terminal"
+                var message = "Update from Cityiscoding Terminal"
                 if let mIdx = args.firstIndex(where: { $0 == "-m" || $0 == "-am" }), mIdx + 1 < args.count {
                     message = args[mIdx + 1]
                 }
@@ -1574,7 +1574,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     emit("\u{001B}[31m\(parent.gitService.statusBanner)\u{001B}[0m\n")
                 }
             default:
-                emit("3012 Git CLI: status, init, add, commit -m \"...\", log, diff [file], branch [-a|<name>], checkout [-b] <branch>, switch, remote [-v|add origin|set-url origin], pull, push [-f], clone [-b <branch>] <repo>\n")
+                emit("Cityiscoding Git CLI: status, init, add, commit -m \"...\", log, diff [file], branch [-a|<name>], checkout [-b] <branch>, switch, remote [-v|add origin|set-url origin], pull, push [-f], clone [-b <branch>] <repo>\n")
             }
         }
 
@@ -1626,7 +1626,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                         case .failed(let err):
                             emit("\u{001B}[31m\(err)\u{001B}[0m\n")
                         default:
-                            emit("Open the GitHub panel in 3012 to finish Device Flow sign-in, or run: gh auth login <pat_token>\n")
+                            emit("Open the GitHub panel in Cityiscoding to finish Device Flow sign-in, or run: gh auth login <pat_token>\n")
                         }
                     }
                 case "switch":
@@ -1757,7 +1757,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
 
             case "pr":
                 if sub == "create" {
-                    var title = "Update from 3012 IDE"
+                    var title = "Update from Cityiscoding IDE"
                     var body = ""
                     var base = "main"
                     if let tIdx = rest.firstIndex(where: { $0 == "-t" || $0 == "--title" }), tIdx + 1 < rest.count {
@@ -1779,7 +1779,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 }
 
             default:
-                emit("3012 GitHub CLI (gh): gh auth <status|login|switch|logout> | gh repo <list|clone|create> | gh pr create\n")
+                emit("Cityiscoding GitHub CLI (gh): gh auth <status|login|switch|logout> | gh repo <list|clone|create> | gh pr create\n")
             }
         }
 

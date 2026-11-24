@@ -1479,7 +1479,7 @@ public final class PCSyncService: NSObject, ObservableObject {
             ch.on("close", (code) => { clearTimeout(t); replyFn({ type: "cmd_result", id: msg.id || "", exitCode: code ?? 0, stdout: out, stderr: err }); });
           }
         }
-        const server = http.createServer((_, res) => { res.writeHead(200); res.end("3012 PC Sync Ready\\n"); });
+        const server = http.createServer((_, res) => { res.writeHead(200); res.end("Cityiscoding PC Sync Ready\\n"); });
         server.on("upgrade", (req, sock) => {
           const k = req.headers["sec-websocket-key"];
           if (!k) return sock.destroy();
@@ -1569,7 +1569,7 @@ public final class PCSyncService: NSObject, ObservableObject {
           }, 120);
         });
         server.listen(PORT, "0.0.0.0", () => {
-          console.log("\\n[3012 PC SYNC E2EE READY] ->", RELAY_BASE);
+          console.log("\\n[Cityiscoding PC SYNC E2EE READY] ->", RELAY_BASE);
           console.log("Key :", PERMANENT_KEY);
           if (QUICK_PIN) console.log("PIN :", QUICK_PIN);
           startRelay(PERMANENT_KEY, false);

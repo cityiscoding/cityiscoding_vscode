@@ -71,7 +71,7 @@ public final class JITStatusService: ObservableObject {
         autoRequestIfNeeded()
     }
 
-    private var bundleID: String { Bundle.main.bundleIdentifier ?? "com.dev.app3012" }
+    private var bundleID: String { Bundle.main.bundleIdentifier ?? "com.cityiscoding.vscode" }
 
     /// iOS 26+ on chips with TXM/SPTM (A15 / M2 and newer) only gives JIT when every executable region is prepared
     /// through the debug connection, which needs a script in StikDebug. Sending the script where TXM is absent is
@@ -148,7 +148,7 @@ public final class JITStatusService: ObservableObject {
     /// `relaunchApp=false` keeps this process (StosDebug would otherwise relaunch 3012); StosDebug runs the script
     /// only where it detects TXM, like StikDebug.
     private var stosDebugURL: URL? {
-        var query = [("bundleId", bundleID), ("appName", "3012"), ("pid", String(getpid())), ("relaunchApp", "false")]
+        var query = [("bundleId", bundleID), ("appName", AppBrand.name), ("pid", String(getpid())), ("relaunchApp", "false")]
         if usesScript { query.append(("script", StikDebugJITScript.base64)) }
         return Self.url(scheme: "stosdebug", host: "enableJIT", query: query)
     }
@@ -199,37 +199,37 @@ public final class JITStatusService: ObservableObject {
                     scriptAttachSeen = true
                     return nil
                 }
-                return "Một debugger đang gắn vào 3012 nhưng script của nó không nhận lệnh JIT của 3012 (chỉ universal.js của StikDebug / StosDebug và script của 3012 làm được). Hãy đóng hẳn 3012, mở lại rồi bấm Cài đặt / Khởi động để 3012 tự mở StikDebug / StosDebug kèm script."
+                return "Một debugger đang gắn vào Cityiscoding nhưng script của nó không nhận lệnh JIT của Cityiscoding (chỉ universal.js của StikDebug / StosDebug và script của Cityiscoding làm được). Hãy đóng hẳn Cityiscoding, mở lại rồi bấm Cài đặt / Khởi động để Cityiscoding tự mở StikDebug / StosDebug kèm script."
             }
             scriptAttachSeen = false
             adoptedScript = false
             let pending = scriptRequestedAt.map { Date().timeIntervalSince($0) < 60 } ?? false
             if !pending {
-                status("Đang mở \(activeEnabler?.title ?? "StikDebug") để bật JIT (kèm script iOS 26 của 3012)…")
+                status("Đang mở \(activeEnabler?.title ?? "StikDebug") để bật JIT (kèm script iOS 26 của Cityiscoding)…")
                 guard requestEnable() else {
                     return "Không thấy StikDebug hay StosDebug. Trên iOS 26 cần một trong hai (mã nguồn mở) để bật JIT cho máy ảo."
                 }
             }
-            status("Chờ \(enabler.isEmpty ? "StikDebug" : enabler) gắn vào 3012… (quay lại 3012 sau khi nó báo xong)")
+            status("Chờ \(enabler.isEmpty ? "StikDebug" : enabler) gắn vào Cityiscoding… (quay lại Cityiscoding sau khi nó báo xong)")
             if await waitUntil(seconds: 180, { self.debuggerAttached }) {
                 scriptAttachSeen = true
                 scriptRequestedAt = nil
                 return nil
             }
             scriptRequestedAt = nil
-            return "\(enabler.isEmpty ? "StikDebug" : enabler) chưa gắn vào 3012 sau 3 phút. Kiểm tra file pairing, VPN (LocalDevVPN) rồi thử lại."
+            return "\(enabler.isEmpty ? "StikDebug" : enabler) chưa gắn vào Cityiscoding sau 3 phút. Kiểm tra file pairing, VPN (LocalDevVPN) rồi thử lại."
         }
         if !isEnabled {
             status("Đang mở \(activeEnabler?.title ?? "StikDebug") để bật JIT…")
             guard requestEnable() else {
-                return "JIT đang tắt và không thấy StikDebug / StosDebug. Bật JIT cho 3012 bằng StikDebug, StosDebug, SideStore, AltStore hoặc cài bằng TrollStore."
+                return "JIT đang tắt và không thấy StikDebug / StosDebug. Bật JIT cho Cityiscoding bằng StikDebug, StosDebug, SideStore, AltStore hoặc cài bằng TrollStore."
             }
             guard await waitUntil(seconds: 180, { self.refresh(); return self.isEnabled }) else {
                 return "JIT vẫn chưa bật sau 3 phút."
             }
         }
         if debuggerAttached {
-            status("Chờ debugger tách khỏi 3012…")
+            status("Chờ debugger tách khỏi Cityiscoding…")
             guard await waitUntil(seconds: 20, { !self.debuggerAttached }) else {
                 return "Một debugger vẫn đang gắn vào 3012. QEMU sẽ dừng cả app ở lệnh chuẩn bị JIT; hãy tách debugger (hoặc bật “Luôn gửi script JIT”) rồi thử lại."
             }
@@ -263,7 +263,7 @@ public final class JITStatusService: ObservableObject {
         // TXM: each QEMU start needs StikDebug attached with the script, even when CS_DEBUGGED is already set.
         if usesScript ? debuggerAttached : isEnabled { return }
         if !requestEnable() {
-            detail = "Không thấy StikDebug / StosDebug. Hãy bật JIT cho 3012 bằng StikDebug, StosDebug, SideStore, AltStore hoặc cài bằng TrollStore."
+            detail = "Không thấy StikDebug / StosDebug. Hãy bật JIT cho Cityiscoding bằng StikDebug, StosDebug, SideStore, AltStore hoặc cài bằng TrollStore."
         }
     }
 
@@ -309,7 +309,7 @@ public final class JITStatusService: ObservableObject {
         if debugged {
             state = .debugged
             detail = usesScript
-                ? "JIT đang bật. iOS 26 (TXM): mỗi lần khởi động máy ảo, 3012 mở StikDebug / StosDebug kèm script để chuẩn bị vùng JIT (hoặc dùng script đang gắn sẵn)."
+                ? "JIT đang bật. iOS 26 (TXM): mỗi lần khởi động máy ảo, Cityiscoding mở StikDebug / StosDebug kèm script để chuẩn bị vùng JIT (hoặc dùng script đang gắn sẵn)."
                 : "JIT đang bật (có debugger/JIT enabler gắn vào)."
         } else if Self.probeMapJIT() {
             state = .entitled
@@ -317,7 +317,7 @@ public final class JITStatusService: ObservableObject {
         } else {
             state = .unavailable
             if usesScript {
-                detail = "JIT chưa bật. Trên iOS 26 (TXM), 3012 tự mở StikDebug / StosDebug kèm script JIT của mình mỗi lần khởi động máy ảo."
+                detail = "JIT chưa bật. Trên iOS 26 (TXM), Cityiscoding tự mở StikDebug / StosDebug kèm script JIT của mình mỗi lần khởi động máy ảo."
             } else {
                 detail = "JIT chưa bật. Cần StikDebug (hoặc SideStore/AltStore/TrollStore) để cấp JIT — app sẽ tự yêu cầu khi có."
             }

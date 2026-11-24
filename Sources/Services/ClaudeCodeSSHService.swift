@@ -233,10 +233,26 @@ shift 2
 : > "$D/$ID.exit"
 : > "$D/$ID.jsonl"
 : > "$D/$ID.err"
-if ! cd "$WD" 2>> "$D/$ID.err"; then
-  echo "Không vào được thư mục $WD" >> "$D/$ID.err"
-  echo 3 > "$D/$ID.exit"
-  exit 3
+# Login environment: a third-party gateway exported in a profile (ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN …)
+# must reach the CLI exactly as in an interactive terminal.
+for f in /etc/profile "$HOME/.profile" "$HOME/.bashrc" "$HOME/.ashrc"; do
+  [ -f "$f" ] && . "$f" >/dev/null 2>&1 < /dev/null
+done
+export PATH="$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH"
+if [ ! -d "$WD" ]; then
+  # Terminal VM: the shared folders may not be mounted yet (mounted on demand, same options as 3012's hooks).
+  for pair in workspace:/workspace documents:/documents ext3012:/opt/3012-ext; do
+    tag=${pair%%:*}; dir=${pair#*:}
+    mountpoint -q "$dir" 2>/dev/null || mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=none "$tag" "$dir" 2>/dev/null
+  done
+fi
+if ! cd "$WD" 2>/dev/null; then
+  for alt in "$(dirname "$WD")" /workspace "$HOME"; do
+    if [ -d "$alt" ] && cd "$alt" 2>/dev/null; then
+      echo "3012: thư mục $WD không có trên máy này, Claude chạy trong $alt" >> "$D/$ID.note"
+      break
+    fi
+  done
 fi
 claude -p --output-format stream-json --verbose "$@" < "$D/$ID.prompt" > "$D/$ID.jsonl" 2>> "$D/$ID.err"
 echo "$?" > "$D/$ID.exit"
@@ -281,11 +297,17 @@ exit 0
         }
         status = .checking
         let script = Scripts.prelude + """
+        for f in /etc/profile "$HOME/.profile" "$HOME/.bashrc" "$HOME/.ashrc"; do [ -f "$f" ] && . "$f" >/dev/null 2>&1 < /dev/null; done
+        export PATH="$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH"
         if command -v claude >/dev/null 2>&1; then
           echo "__CC_VERSION__:$(claude --version 2>/dev/null | head -n 1)"
           B="${ANTHROPIC_BASE_URL:-}"
           if [ -z "$B" ] && command -v node >/dev/null 2>&1; then B=$(node -e 'try{const s=require(process.env.HOME+"/.claude/settings.json");process.stdout.write(String((s.env||{}).ANTHROPIC_BASE_URL||""))}catch(e){}' 2>/dev/null); fi
           echo "__CC_BASE__:$B"
+          # Only whether a gateway token exists (never its value).
+          T=""; [ -n "${ANTHROPIC_AUTH_TOKEN:-}${ANTHROPIC_API_KEY:-}" ] && T=yes
+          if [ -z "$T" ] && command -v node >/dev/null 2>&1; then T=$(node -e 'try{const e=(require(process.env.HOME+"/.claude/settings.json").env||{});process.stdout.write(e.ANTHROPIC_AUTH_TOKEN||e.ANTHROPIC_API_KEY?"yes":"")}catch(e){}' 2>/dev/null); fi
+          echo "__CC_GWTOKEN__:$T"
           claude auth status 2>/dev/null
           echo "__CC_AUTH_EXIT__:$?"
         else
@@ -296,6 +318,11 @@ exit 0
         status = Self.parseStatus(output)
         let base = Self.marker("__CC_BASE__:", in: output)
         gatewayHost = URL(string: base)?.host ?? ""
+        // A third-party gateway (ANTHROPIC_BASE_URL + token) works without `claude auth login`.
+        if case .needsLogin(let version) = status, !gatewayHost.isEmpty, gatewayHost.lowercased() != "api.anthropic.com",
+           Self.marker("__CC_GWTOKEN__:", in: output) == "yes" {
+            status = .ready(version: version, account: "gateway · " + gatewayHost)
+        }
         if case .ready = status {
             loginKind = Self.detectKind(authMethod: Self.jsonField("authMethod", in: output), baseURL: base)
             // Signed in inside the VM: give the agent a matching Claude Code entry (subscription / Console / gateway).
@@ -747,7 +774,9 @@ exit 0
             let cleaned = errorText.trimmingCharacters(in: .whitespacesAndNewlines)
             append(.error, cleaned.isEmpty ? "Claude Code kết thúc với mã \(exitCode)." : cleaned)
         }
-        _ = await ssh.executeCommandOnVPS(Scripts.prelude + "rm -f \"$D/\(id).prompt\" \"$D/\(id).jsonl\" \"$D/\(id).err\" \"$D/\(id).exit\" \"$D/\(id).pid\"; echo ok")
+        let note = await ssh.executeCommandOnVPS(Scripts.prelude + "head -c 400 \"$D/\(id).note\" 2>/dev/null; rm -f \"$D/\(id).prompt\" \"$D/\(id).jsonl\" \"$D/\(id).err\" \"$D/\(id).exit\" \"$D/\(id).pid\" \"$D/\(id).note\"")
+        let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedNote.hasPrefix("3012:") { append(.system, trimmedNote) }
         isRunning = false
         currentRunID = nil
         if !changedRemoteFiles.isEmpty {

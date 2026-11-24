@@ -117,6 +117,20 @@ public final class VirtualMachineService: ObservableObject {
 
     private init() {
         reload()
+        // Guest page cache → disk image before iOS may suspend or end the app (the guest also flushes every ~1 s).
+        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willTerminateNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
+                Task { @MainActor in await VirtualMachineService.shared.flushGuest() }
+            }
+        }
+    }
+
+    /// `sync` in the guest, inside a background task so it can finish after the app left the screen.
+    public func flushGuest() async {
+        guard runState == .running else { return }
+        let task = UIApplication.shared.beginBackgroundTask(withName: "3012.vm.sync")
+        defer { if task != .invalid { UIApplication.shared.endBackgroundTask(task) } }
+        _ = await VMGuestSSH.shared.run("sync", timeout: 8)
     }
 
     // MARK: - Paths
@@ -617,7 +631,7 @@ public final class VirtualMachineService: ObservableObject {
             throw failure(2, "Bản build này không kèm engine QEMU cho \(vm.architecture.title).")
         }
         if QEMUEngine.shared.requiresRelaunch {
-            throw failure(4, "QEMU đã dừng đột ngột trong phiên này. Hãy đóng hẳn 3012 (vuốt khỏi đa nhiệm) rồi mở lại.")
+            throw failure(4, "QEMU đã dừng đột ngột trong phiên này. Hãy đóng hẳn Cityiscoding (vuốt khỏi đa nhiệm) rồi mở lại.")
         }
         let fm = FileManager.default
         guard fm.fileExists(atPath: diskURL(for: vm).path) else {
@@ -731,7 +745,7 @@ public final class VirtualMachineService: ObservableObject {
             if !tail.isEmpty { detail += (detail.isEmpty ? "" : "\n") + "QEMU: " + tail }
             if detail.isEmpty {
                 detail = consoleTail.isEmpty
-                    ? "QEMU không in lý do. Log: Tệp → 3012 → VMs → qemu-last.log."
+                    ? "QEMU không in lý do. Log: Tệp → Cityiscoding → VMs → qemu-last.log."
                     : "Console cuối: " + String(consoleTail.suffix(300))
             }
             lastExitDetail = detail
@@ -863,7 +877,7 @@ public final class VirtualMachineService: ObservableObject {
         let vm = runningID.flatMap { id in machines.first { $0.id == id } }
         if text.contains("translator buffer") || text.contains("code_gen_buffer") || text.contains("tcg") && text.contains("failed to initialize") {
             UserDefaults.standard.set(true, forKey: Self.reducedTBKey)
-            return "QEMU không cấp được vùng JIT (bộ đệm dịch mã). Lần sau 3012 dùng bộ đệm nhỏ hơn; hãy đóng hẳn 3012, mở lại và bấm Cài đặt để 3012 tự mở StikDebug / StosDebug."
+            return "QEMU không cấp được vùng JIT (bộ đệm dịch mã). Lần sau Cityiscoding dùng bộ đệm nhỏ hơn; hãy đóng hẳn Cityiscoding, mở lại và bấm Cài đặt để Cityiscoding tự mở StikDebug / StosDebug."
         }
         if text.contains("cannot set up guest memory") || text.contains("cannot allocate memory") || text.contains("out of memory") {
             if var vm {

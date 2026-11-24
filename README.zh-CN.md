@@ -21,7 +21,7 @@
     <a href="https://github.com/userlethekhoi/3012/releases/latest">
       <img src="https://img.shields.io/github/v/release/userlethekhoi/3012?style=flat-square&label=Latest%20Release&color=2563eb" alt="Latest Release" />
     </a>
-    <a href="https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa">
+    <a href="https://github.com/userlethekhoi/3012/releases/latest/download/Cityiscoding-Unsigned.ipa">
       <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
@@ -36,7 +36,7 @@
 
 ## 项目简介
 
-**3012**（`com.dev.app3012`）是一款专为 **iOS 15.0+** 和 **iPadOS 15.0+** 打造的 100% 原生集成开发环境（IDE），基于 `SwiftUI` 与 `UIKit` 构建，在移动端还原 **VS Code** 与 **Cursor** 的工作流，完全摆脱 WebView/Electron 带来的卡顿与功耗。
+**3012**（`com.cityiscoding.vscode`）是一款专为 **iOS 15.0+** 和 **iPadOS 15.0+** 打造的 100% 原生集成开发环境（IDE），基于 `SwiftUI` 与 `UIKit` 构建，在移动端还原 **VS Code** 与 **Cursor** 的工作流，完全摆脱 WebView/Electron 带来的卡顿与功耗。
 
 编辑器核心采用 `Runestone` 并内置 **48 个静态编译的 C/C++ `Tree-sitter` 语法解析器**，支持 120Hz ProMotion 流畅滚动；同时集成 `localhost:5500` 本地 Web 服务器、**本机 24/7 后台守护进程与 Telegram Bot 运行器**、**Theos Tweak**（`.deb`/`.dylib`）构建器、**xtool Studio**（SwiftPM `.ipa` 打包与本机 Mach-O `.dylib` 注入）、`SwiftTerm`（`xterm-256color`）终端、`Citadel` **SSH/SFTP** 远程开发以及带 Diff 审核面板的 **Coding Agent**。
 
@@ -44,19 +44,19 @@
 
 ## 下载与安装
 
-`main` 分支的每次更新均由 GitHub Actions 在 `macos-15`（Xcode 16+）环境下自动编译，并在 **Releases** 中发布 **`3012-Unsigned.ipa`**（已附带 Ad-hoc 签名，可直接通过 **TrollStore** 在 iOS 15/16+ 永久安装，或使用个人 `.p12` 证书签名）。
+`main` 分支的每次更新均由 GitHub Actions 在 `macos-15`（Xcode 16+）环境下自动编译，并在 **Releases** 中发布 **`Cityiscoding-Unsigned.ipa`**（已附带 Ad-hoc 签名，可直接通过 **TrollStore** 在 iOS 15/16+ 永久安装，或使用个人 `.p12` 证书签名）。
 
-- **直接下载最新版本：** [**3012-Unsigned.ipa (Latest Release)**](https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa)
+- **直接下载最新版本：** [**Cityiscoding-Unsigned.ipa (Latest Release)**](https://github.com/userlethekhoi/3012/releases/latest/download/Cityiscoding-Unsigned.ipa)
 - **全部历史版本与 SHA-256 校验：** [GitHub Releases](https://github.com/userlethekhoi/3012/releases)
 
 ### 安装方式（TrollStore / `.p12` / 自签）
 
 | 安装工具 | 环境要求 | 操作步骤 |
 | :--- | :--- | :--- |
-| **TrollStore (巨魔商店)** | 支持 CoreTrust 的 iOS 15.0+ – 17.0 | 直接用 TrollStore 打开 `3012-Unsigned.ipa` 即可永久安装，无需续签。 |
-| **Feather / ESign / GBox** | 个人 `.p12` 证书 + `.mobileprovision` | 导入证书后选择 `3012-Unsigned.ipa`，点击 **Sign & Install**。 |
-| **AltStore / SideStore** | 个人 Apple ID（免费或开发者账号） | 在 **My Apps (+)** 中导入 `3012-Unsigned.ipa` 自动签名与续期。 |
-| **Sideloadly (macOS / Windows)** | Apple ID 或开发者证书 | 将 `3012-Unsigned.ipa` 拖入 Sideloadly，通过 USB 或 Wi-Fi 安装。 |
+| **TrollStore (巨魔商店)** | 支持 CoreTrust 的 iOS 15.0+ – 17.0 | 直接用 TrollStore 打开 `Cityiscoding-Unsigned.ipa` 即可永久安装，无需续签。 |
+| **Feather / ESign / GBox** | 个人 `.p12` 证书 + `.mobileprovision` | 导入证书后选择 `Cityiscoding-Unsigned.ipa`，点击 **Sign & Install**。 |
+| **AltStore / SideStore** | 个人 Apple ID（免费或开发者账号） | 在 **My Apps (+)** 中导入 `Cityiscoding-Unsigned.ipa` 自动签名与续期。 |
+| **Sideloadly (macOS / Windows)** | Apple ID 或开发者证书 | 将 `Cityiscoding-Unsigned.ipa` 拖入 Sideloadly，通过 USB 或 Wi-Fi 安装。 |
 
 ---
 
@@ -176,7 +176,7 @@ flowchart TB
 - macOS 15.0+ 与 **Xcode 16.0+**
 - [**XcodeGen**](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`）
 
-### 编译 `3012-Unsigned.ipa`
+### 编译 `Cityiscoding-Unsigned.ipa`
 
 ```bash
 git clone https://github.com/userlethekhoi/3012.git
@@ -197,9 +197,9 @@ xcodebuild build \
   AD_HOC_CODE_SIGNING_ALLOWED=YES
 
 mkdir -p Payload
-cp -R build/Build/Products/Release-iphoneos/3012.app Payload/
-codesign --force --deep --sign - --timestamp=none Payload/3012.app
-zip -qry 3012-Unsigned.ipa Payload
+cp -R build/Build/Products/Release-iphoneos/Cityiscoding.app Payload/
+codesign --force --deep --sign - --timestamp=none Payload/Cityiscoding.app
+zip -qry Cityiscoding-Unsigned.ipa Payload
 ```
 
 ---

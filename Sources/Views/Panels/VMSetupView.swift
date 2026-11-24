@@ -121,8 +121,8 @@ struct VMSetupView: View {
     private var intro: some View {
         Section {
             Text(preferences.tr(
-                "Terminal của 3012 là một máy ảo Linux thật (QEMU, giống UTM). Lần đầu cần cài một hệ điều hành dòng lệnh từ ISO vào ổ đĩa ảo lưu trên iPhone (Tệp → 3012 → VMs). Hệ thống chạy từ ổ đĩa, không chạy từ RAM, nên mọi gói và file đều còn sau khi tắt app.",
-                "3012's terminal is a real Linux virtual machine (QEMU, like UTM). The first time, a command-line OS is installed from an ISO onto a virtual disk stored on the iPhone (Files → 3012 → VMs). It runs from that disk, not from RAM, so packages and files survive closing the app."
+                "Terminal của Cityiscoding là một máy ảo Linux thật (QEMU, giống UTM). Lần đầu cần cài một hệ điều hành dòng lệnh từ ISO vào ổ đĩa ảo lưu trên iPhone (Tệp → Cityiscoding → VMs). Hệ thống chạy từ ổ đĩa, không chạy từ RAM, nên mọi gói và file đều còn sau khi tắt app.",
+                "Cityiscoding's terminal is a real Linux virtual machine (QEMU, like UTM). The first time, a command-line OS is installed from an ISO onto a virtual disk stored on the iPhone (Files → Cityiscoding → VMs). It runs from that disk, not from RAM, so packages and files survive closing the app."
             ))
             .font(.system(size: 13))
         }
@@ -157,8 +157,8 @@ struct VMSetupView: View {
             Text(preferences.tr("1. Đĩa cài đặt (ISO)", "1. Installer (ISO)"))
         } footer: {
             Text(preferences.tr(
-                "Chỉ hỗ trợ ISO dòng lệnh cho ARM64 (aarch64). Với Alpine, 3012 tự cài vào ổ đĩa. ISO khác: cài thủ công trong console vào /dev/vda, thêm khoá SSH của 3012 cho root rồi khởi động lại.",
-                "Command-line ARM64 (aarch64) ISOs only. Alpine is installed onto the disk automatically. Other ISOs: install manually in the console onto /dev/vda, add 3012's SSH key for root, then reboot."
+                "Chỉ hỗ trợ ISO dòng lệnh cho ARM64 (aarch64). Với Alpine, Cityiscoding tự cài vào ổ đĩa. ISO khác: cài thủ công trong console vào /dev/vda, thêm khoá SSH của Cityiscoding cho root rồi khởi động lại.",
+                "Command-line ARM64 (aarch64) ISOs only. Alpine is installed onto the disk automatically. Other ISOs: install manually in the console onto /dev/vda, add Cityiscoding's SSH key for root, then reboot."
             ))
         }
     }
@@ -190,8 +190,8 @@ struct VMSetupView: View {
                   systemImage: jit.isEnabled ? "bolt.fill" : "bolt.slash")
                 .foregroundColor(jit.isEnabled ? .green : .orange)
             if jit.usesScript {
-                Label(preferences.tr("iOS 26 (TXM): 3012 tự mở StikDebug / StosDebug kèm script JIT riêng mỗi lần khởi động máy ảo, rồi debugger tự tách ra. Nếu bạn mở 3012 từ StikDebug / StosDebug, 3012 dùng luôn script đang gắn.",
-                                     "iOS 26 (TXM): 3012 opens StikDebug / StosDebug with its own JIT script for every VM start; the debugger detaches afterwards. If you launched 3012 from StikDebug / StosDebug, 3012 uses the script already attached."),
+                Label(preferences.tr("iOS 26 (TXM): Cityiscoding tự mở StikDebug / StosDebug kèm script JIT riêng mỗi lần khởi động máy ảo, rồi debugger tự tách ra. Nếu bạn mở Cityiscoding từ StikDebug / StosDebug, Cityiscoding dùng luôn script đang gắn.",
+                                     "iOS 26 (TXM): Cityiscoding opens StikDebug / StosDebug with its own JIT script for every VM start; the debugger detaches afterwards. If you launched Cityiscoding from StikDebug / StosDebug, Cityiscoding uses the script already attached."),
                       systemImage: "info.circle")
                     .font(.system(size: 12)).foregroundColor(.secondary)
             }
@@ -286,8 +286,8 @@ struct VMSetupView: View {
             }
             if case .failed = setup.phase, existingPrimary?.installed != true {
                 if QEMUEngine.shared.requiresRelaunch {
-                    Text(preferences.tr("QEMU đã thoát trong phiên này: hãy vuốt tắt hẳn 3012 rồi mở lại, sau đó bấm Cài đặt và khởi động. 3012 đã tự chỉnh cấu hình theo lỗi trên.",
-                                        "QEMU exited in this session: swipe 3012 away, reopen it, then tap Install and boot. 3012 already adjusted the settings for the error above."))
+                    Text(preferences.tr("QEMU đã thoát trong phiên này: hãy vuốt tắt hẳn Cityiscoding rồi mở lại, sau đó bấm Cài đặt và khởi động. Cityiscoding đã tự chỉnh cấu hình theo lỗi trên.",
+                                        "QEMU exited in this session: swipe Cityiscoding away, reopen it, then tap Install and boot. Cityiscoding already adjusted the settings for the error above."))
                         .font(.system(size: 12)).foregroundColor(.orange)
                 } else {
                     Button(preferences.tr("Thử lại", "Retry")) { Task { await startInstall() } }
@@ -298,8 +298,8 @@ struct VMSetupView: View {
                 Button {
                     UIPasteboard.general.string = vms.lastExitDetail
                 } label: {
-                    Label(preferences.tr("Sao chép lỗi QEMU (log đầy đủ: Tệp → 3012 → VMs → qemu-last.log)",
-                                         "Copy the QEMU error (full log: Files → 3012 → VMs → qemu-last.log)"), systemImage: "doc.on.doc")
+                    Label(preferences.tr("Sao chép lỗi QEMU (log đầy đủ: Tệp → Cityiscoding → VMs → qemu-last.log)",
+                                         "Copy the QEMU error (full log: Files → Cityiscoding → VMs → qemu-last.log)"), systemImage: "doc.on.doc")
                         .font(.system(size: 12))
                 }
             }
@@ -332,8 +332,8 @@ struct VMSetupView: View {
         defer { preparing = false }
         vms.lastError = ""
         if QEMUEngine.shared.requiresRelaunch {
-            vms.lastError = preferences.tr("QEMU đã dừng đột ngột trong phiên này. Hãy đóng hẳn 3012 rồi mở lại để cài tiếp.",
-                                           "QEMU stopped abruptly in this session. Close 3012 completely and reopen it to continue.")
+            vms.lastError = preferences.tr("QEMU đã dừng đột ngột trong phiên này. Hãy đóng hẳn Cityiscoding rồi mở lại để cài tiếp.",
+                                           "QEMU stopped abruptly in this session. Close Cityiscoding completely and reopen it to continue.")
             return
         }
         let vm: VirtualMachineConfig

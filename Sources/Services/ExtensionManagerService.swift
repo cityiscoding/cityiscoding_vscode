@@ -79,6 +79,10 @@ final class ExtensionHostSession {
     var activeFile: URL?
     var workspaceRoot: URL?
     var startedAt = Date()
+    /// Last lines the host printed outside the @@3012 protocol (node errors), read when it exits abnormally.
+    var rawTail: [String] = []
+    /// How to start this host again after an automatic repair.
+    var relaunch: (() -> Void)?
     private var sequence = 0
     private var buffer: [UInt8] = []
     private var scanned = 0
@@ -171,6 +175,8 @@ public final class ExtensionManagerService: ObservableObject {
     private var lmStreams: [String: (sessionID: String, continuation: AsyncThrowingStream<String, Error>.Continuation)] = [:]
     private var modelsVersion: [String: Int] = [:]
     private var lastWorkspaceRoot: URL?
+    /// Last automatic repair per extension (one retry per two minutes, so a broken extension cannot loop).
+    var autoRepairs: [String: Date] = [:]
     private var didAutostart = false
     private var filesChangedPending = false
     fileprivate var treeRequests: [String: (sessionID: String, continuation: CheckedContinuation<ExtensionTreePage, Error>)] = [:]
@@ -478,6 +484,10 @@ public final class ExtensionManagerService: ObservableObject {
         }
 
         ensureHostScript()
+        if alpine.usesVM, !(await ensureGuestSees(ext)) {
+            recomputeBusy()
+            return
+        }
         let fm = FileManager.default
         let sessionID = String(UUID().uuidString.prefix(8)).lowercased()
         let inbox = ExtensionPaths.inboxRoot.appendingPathComponent(sessionID, isDirectory: true)
@@ -514,6 +524,13 @@ public final class ExtensionManagerService: ObservableObject {
             return
         }
         session.process = process
+        session.relaunch = { [weak self] in
+            guard let self else { return }
+            Task {
+                await self.startHost(ext: ext, command: command, viewID: viewID, activeFile: activeFile,
+                                     workspaceRoot: workspaceRoot, linger: linger, interactive: interactive, serve: serve)
+            }
+        }
         sessions[ext.id] = session
         runningHostIDs.insert(ext.id)
         runningCommandID = command?.id ?? viewID ?? "activate"
@@ -558,6 +575,8 @@ public final class ExtensionManagerService: ObservableObject {
               let data = trimmed.dropFirst(7).data(using: .utf8),
               let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = event["type"] as? String else {
+            session.rawTail.append(trimmed)
+            if session.rawTail.count > 60 { session.rawTail.removeFirst(session.rawTail.count - 60) }
             log(trimmed)
             return
         }
@@ -708,6 +727,11 @@ public final class ExtensionManagerService: ObservableObject {
         hostEndedForTrees(session: session, ext: ext)
         try? FileManager.default.removeItem(at: session.inbox)
         let code = (status & 0x7f) != 0 ? 128 + (status & 0x7f) : (status >> 8)
+        if !session.sawDone && !session.stopRequested && code != 0, let relaunch = session.relaunch,
+           autoRepair(ext: ext, code: Int(code), output: session.rawTail, relaunch: relaunch) {
+            if session.filesChanged { onFilesChanged?() }
+            return
+        }
         if !session.sawDone && !session.stopRequested {
             if code == 132 || code == 139 {
                 // SIGILL / SIGSEGV: the emulator killed node. Test it again (and repair) on the next start.
@@ -1443,5 +1467,94 @@ extension ExtensionManagerService {
         }
         statusItems.removeAll { $0.sessionID == session.id }
         for view in session.treeViews { treeVersions[Self.treeKey(ext.id, view), default: 0] += 1 }
+    }
+}
+
+
+// MARK: - Self-healing extension hosts
+
+extension ExtensionManagerService {
+    /// Terminal VM: the extension folder reaches the guest through the `ext3012` 9p share at /opt/3012-ext. Checks
+    /// that the host script and the extension are visible there, mounts the shares again if not, and explains what
+    /// is wrong instead of letting node die with MODULE_NOT_FOUND.
+    func ensureGuestSees(_ ext: InstalledExtension) async -> Bool {
+        let mount = ExtensionPaths.guestMount
+        let check = "test -f \(mount)/.host/host.js && test -d \(SSHWorkspaceService.shellQuote(mount + "/" + ext.directoryName)) && echo __3012_OK__"
+        if (await VMGuestSSH.shared.run(check, timeout: 20)).output.contains("__3012_OK__") { return true }
+        log("· Thư mục extension chưa thấy trong máy ảo: đang gắn lại thư mục chia sẻ…")
+        await VMGuestSetup.refreshGuestHooks()
+        if (await VMGuestSSH.shared.run(check, timeout: 20)).output.contains("__3012_OK__") {
+            log("✓ Đã gắn lại thư mục chia sẻ.")
+            return true
+        }
+        let probe = await VMGuestSSH.shared.run("grep ' 9p ' /proc/mounts; ls /sys/bus/virtio/drivers/9pnet_virtio 2>/dev/null | head -n 5", timeout: 15)
+        if probe.output.contains("virtio") || probe.output.contains(" 9p ") {
+            message = "Máy ảo có thư mục chia sẻ nhưng chưa thấy extension \(ext.displayName). Hãy cài lại extension."
+        } else {
+            message = "Máy ảo đang chạy chưa có thư mục chia sẻ (được khởi động trước bản sửa này). Hãy tắt máy ảo rồi mở lại terminal để gắn thư mục, sau đó kích hoạt lại extension."
+        }
+        log("✖︎ " + message)
+        return false
+    }
+
+    /// Reads why a host died and fixes what can be fixed (shares, missing npm modules, node killed by the
+    /// emulator), then starts it again once. Returns true when a retry was scheduled.
+    func autoRepair(ext: InstalledExtension, code: Int, output: [String], relaunch: @escaping () -> Void) -> Bool {
+        let now = Date()
+        if let last = autoRepairs[ext.id], now.timeIntervalSince(last) < 120 { return false }
+        let text = output.joined(separator: "\n")
+        let alpine = AlpineRuntimeService.shared
+        var fix: (@MainActor () async -> Bool)?
+        var reason = ""
+        if text.contains("Cannot find module '\(ExtensionPaths.guestMount)") {
+            reason = "thiếu file host/extension trong máy ảo"
+            fix = { [weak self] in
+                guard let self else { return false }
+                self.ensureHostScript()
+                return alpine.usesVM ? await self.ensureGuestSees(ext) : true
+            }
+        } else if let module = Self.missingModule(in: text) {
+            reason = "thiếu module npm '\(module)'"
+            let dir = alpine.guestPath(for: ExtensionPaths.root.appendingPathComponent(ext.directoryName, isDirectory: true))
+            fix = { [weak self] in
+                self?.log("· Đang cài phụ thuộc npm cho \(ext.displayName)…")
+                let script = "cd \(SSHWorkspaceService.shellQuote(dir)) && (npm install --omit=dev --no-audit --no-fund --ignore-scripts >/dev/null 2>&1 || npm install --no-audit --no-fund \(SSHWorkspaceService.shellQuote(module)) >/dev/null 2>&1) && echo __3012_OK__"
+                if alpine.usesVM {
+                    return (await VMGuestSSH.shared.run(script, timeout: 600)).output.contains("__3012_OK__")
+                }
+                return false
+            }
+        } else if code == 132 || code == 139 {
+            reason = "node bị dừng đột ngột (exit \(code))"
+            fix = {
+                AlpineNodeCompat.shared.invalidate()
+                return await AlpineNodeCompat.shared.ensureNode(userInitiated: true, allowInstall: true)
+            }
+        }
+        guard let fix else { return false }
+        autoRepairs[ext.id] = now
+        log("⚙︎ Tự sửa: \(reason). Sau đó chạy lại \(ext.displayName).")
+        Task { @MainActor in
+            if await fix() {
+                self.log("↻ Chạy lại \(ext.displayName)…")
+                relaunch()
+            } else {
+                self.log("✖︎ Chưa tự sửa được (\(reason)). Xem log phía trên.")
+            }
+        }
+        return true
+    }
+
+    /// `Cannot find module 'name'` for a package (not a path) in node's output.
+    nonisolated static func missingModule(in text: String) -> String? {
+        guard let range = text.range(of: "Cannot find module '") else { return nil }
+        let rest = text[range.upperBound...]
+        guard let end = rest.firstIndex(of: "'") else { return nil }
+        let name = String(rest[..<end])
+        if name.isEmpty || name.hasPrefix("/") || name.hasPrefix(".") || name.hasPrefix("node:") || name == "vscode" { return nil }
+        // "pkg/sub/path" → "pkg", "@scope/pkg/x" → "@scope/pkg"
+        let parts = name.split(separator: "/")
+        if name.hasPrefix("@"), parts.count >= 2 { return parts[0] + "/" + parts[1] }
+        return parts.first.map(String.init)
     }
 }

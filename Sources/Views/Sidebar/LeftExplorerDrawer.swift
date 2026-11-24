@@ -54,6 +54,8 @@ public struct LeftExplorerDrawer: View {
     var onJumpToSearchHit: ((URL, Int) -> Void)? = nil
     var onOpenSettings: () -> Void
     var onCloseDrawer: () -> Void
+    /// View chosen in the activity bar (Explorer / Search / Source Control).
+    var initialActivity: SidebarActivityTab = .explorer
 
     @ObservedObject private var githubAuth = GitHubAccountService.shared
 
@@ -120,8 +122,10 @@ public struct LeftExplorerDrawer: View {
         onOpenGitHubSheet: @escaping (Int) -> Void = { _ in },
         onJumpToSearchHit: ((URL, Int) -> Void)? = nil,
         onOpenSettings: @escaping () -> Void,
-        onCloseDrawer: @escaping () -> Void
+        onCloseDrawer: @escaping () -> Void,
+        initialActivity: SidebarActivityTab = .explorer
     ) {
+        self.initialActivity = initialActivity
         self.workspace = workspace
         self.preferences = preferences
         self.liveServer = liveServer
@@ -242,6 +246,10 @@ public struct LeftExplorerDrawer: View {
         let palette = preferences.activePalette
 
         HStack(spacing: 0) {
+            // Follows the view picked in the app's activity bar.
+            Color.clear.frame(width: 0, height: 0)
+                .onAppear { activeActivity = initialActivity }
+                .onChange(of: initialActivity) { activeActivity = $0 }
             // VS Code Slim Activity Bar (42pt)
             VStack(spacing: 12) {
                 Button {

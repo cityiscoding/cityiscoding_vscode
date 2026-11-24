@@ -42,7 +42,7 @@ public struct DeveloperPowerToolsSheet: View {
     @State private var httpMethod: String = "GET"
     @State private var requestURL: String = "https://httpbin.org/get"
     @State private var requestHeadersText: String = "Content-Type: application/json"
-    @State private var requestBodyText: String = "{\n  \"app\": \"3012\"\n}"
+    @State private var requestBodyText: String = "{\n  \"app\": \"Cityiscoding\"\n}"
     @State private var responseStatusBadge: String = ""
     @State private var responseLatencyMs: Int = 0
     @State private var responseBody: String = ""

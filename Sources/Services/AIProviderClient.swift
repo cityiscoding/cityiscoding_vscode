@@ -503,7 +503,7 @@ public enum AIProviderClient {
         if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         if base.contains("openrouter.ai") {
             req.setValue("https://github.com/userlethekhoi/3012", forHTTPHeaderField: "HTTP-Referer")
-            req.setValue("3012 Mobile IDE", forHTTPHeaderField: "X-Title")
+            req.setValue("Cityiscoding Mobile IDE", forHTTPHeaderField: "X-Title")
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
@@ -553,7 +553,7 @@ public enum AIProviderClient {
         if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         if base.contains("openrouter.ai") {
             req.setValue("https://github.com/userlethekhoi/3012", forHTTPHeaderField: "HTTP-Referer")
-            req.setValue("3012 Mobile IDE", forHTTPHeaderField: "X-Title")
+            req.setValue("Cityiscoding Mobile IDE", forHTTPHeaderField: "X-Title")
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 

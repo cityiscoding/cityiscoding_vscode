@@ -253,29 +253,18 @@ public struct BottomConsolePreviewPanel: View {
                     }
                     .buttonStyle(.plain)
                 } else if selectedTab == .terminal {
-                    Button {
-                        onOpenSSHQuickSheet()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(sshService.isConnected ? Color.green : Color.orange)
-                                .frame(width: 6, height: 6)
-                            Text(sshService.isConnected
-                                 ? "VPS: \(sshService.connectedProfile?.host ?? "SSH")"
-                                 : preferences.tr("Gắn VPS SSH", "Attach VPS SSH"))
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .lineLimit(1)
+                    // VS Code-style "…" menu: SSH, make, keep-alive and daemons no longer crowd the tab row.
+                    Menu {
+                        Button {
+                            onOpenSSHQuickSheet()
+                        } label: {
+                            Label(sshService.isConnected
+                                  ? "VPS: \(sshService.connectedProfile?.host ?? "SSH")"
+                                  : preferences.tr("Gắn VPS SSH…", "Attach VPS SSH…"),
+                                  systemImage: sshService.isConnected ? "server.rack" : "link.badge.plus")
                         }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .background(sshService.isConnected ? Color.green.opacity(0.18) : Color.orange.opacity(0.16))
-                        .foregroundColor(sshService.isConnected ? .green : .orange)
-                        .cornerRadius(6)
-                    }
-                    .buttonStyle(.plain)
-
-                    if sshService.isConnected {
-                        Menu {
+                        if sshService.isConnected {
+                            Menu {
                             Button {
                                 if let theos = theosService,
                                    theos.isTheosWorkspace(theos.resolveTheosProjectRoot(activeFileURL: workspace.activeTab?.fileURL, workspaceRoot: workspace.rootURL) ?? workspace.rootURL) {
@@ -322,57 +311,39 @@ public struct BottomConsolePreviewPanel: View {
                                     Label(preferences.tr("Lấy .deb / .dylib từ VPS về máy", "Pull .deb / .dylib from VPS"), systemImage: "arrow.down.circle.fill")
                                 }
                             }
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "hammer.fill")
-                                    .font(.system(size: 10, weight: .semibold))
-                                Text("make")
-                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            } label: {
+                                Label("make", systemImage: "hammer.fill")
                             }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(Color.green.opacity(0.16))
-                            .foregroundColor(.green)
-                            .cornerRadius(6)
                         }
-                    }
-
-                    Button {
-                        daemonService.keepTerminalAliveInBackground.toggle()
+                        Divider()
+                        Button {
+                            daemonService.keepTerminalAliveInBackground.toggle()
+                        } label: {
+                            Label(daemonService.keepTerminalAliveInBackground
+                                  ? preferences.tr("Chạy ngầm 24/7: BẬT", "Keep alive 24/7: ON")
+                                  : preferences.tr("Chạy ngầm 24/7: TẮT", "Keep alive 24/7: OFF"),
+                                  systemImage: daemonService.keepTerminalAliveInBackground ? "bolt.fill" : "bolt.slash")
+                        }
+                        Button {
+                            onOpenDaemonManager()
+                        } label: {
+                            Label(preferences.tr("Treo Bot", "Daemons") + " (\(daemonService.runningJobsCount))", systemImage: "paperplane.circle")
+                        }
                     } label: {
                         HStack(spacing: 4) {
-                            Circle()
-                                .fill(daemonService.isKeepAliveActive ? Color.green : Color.gray)
-                                .frame(width: 6, height: 6)
-                            Text(daemonService.keepTerminalAliveInBackground
-                                 ? preferences.tr("24/7 Ngầm: ON", "24/7 BG: ON")
-                                 : preferences.tr("24/7 Ngầm: OFF", "24/7 BG: OFF"))
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                            if sshService.isConnected {
+                                Circle().fill(Color.green).frame(width: 6, height: 6)
+                            }
+                            if daemonService.isKeepAliveActive {
+                                Image(systemName: "bolt.fill").font(.system(size: 10, weight: .bold)).foregroundColor(.green)
+                            }
+                            Image(systemName: "ellipsis.circle")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundColor(Color(hex: palette.foreground))
                         }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .background(daemonService.isKeepAliveActive ? Color.green.opacity(0.18) : Color(hex: palette.currentLineBackground))
-                        .foregroundColor(daemonService.isKeepAliveActive ? .green : Color(hex: palette.gutterForeground))
-                        .cornerRadius(6)
+                        .frame(minWidth: 36, minHeight: 30)
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        onOpenDaemonManager()
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: "paperplane.circle.fill")
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text(preferences.tr("Treo Bot", "Daemons") + " (\(daemonService.runningJobsCount))")
-                                .font(.system(size: 10, weight: .bold))
-                        }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .background(Color(hex: palette.accent).opacity(0.2))
-                        .foregroundColor(Color(hex: palette.accent))
-                        .cornerRadius(6)
-                    }
-                    .buttonStyle(.plain)
                 } else if selectedTab == .output {
                     Button {
                         runner.consoleOutput = ""
@@ -390,16 +361,20 @@ public struct BottomConsolePreviewPanel: View {
                     }
                 } label: {
                     Image(systemName: detent == .expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(Color(hex: palette.foreground))
+                        .frame(width: 34, height: 30)
+                        .contentShape(Rectangle())
                 }
 
                 Button {
                     onClose()
                 } label: {
                     Image(systemName: "chevron.down.circle.fill")
-                        .font(.system(size: 15))
+                        .font(.system(size: 17))
                         .foregroundColor(Color(hex: palette.gutterForeground))
+                        .frame(width: 34, height: 30)
+                        .contentShape(Rectangle())
                 }
             }
             .padding(.horizontal, 10)

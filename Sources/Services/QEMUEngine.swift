@@ -101,19 +101,26 @@ final class QEMUEngine {
     }
 
     /// Whether the embedded emulator was built with virtio-9p (shared folders). An unknown `-fsdev` option would make
-    /// `qemu_init` call exit(), which costs an app restart, so the symbols are checked first. Hidden symbols read as
-    /// "not supported": the VM then runs without shared folders instead of failing.
+    /// `qemu_init` call exit(), which costs an app restart, so this is checked first. UTM's build keeps the 9p
+    /// functions local (not exported), so `dlsym` cannot see them: the QOM type name `virtio-9p-pci` and the `local`
+    /// fs driver are looked up in the binary itself instead (read once, cached).
     func supportsVirtFS(arch: String) -> Bool {
         guard let binary = Self.frameworkBinary(arch: arch) else { return false }
         lock.lock()
-        defer { lock.unlock() }
-        if handle == nil, !requiresRelaunch {
-            handle = dlopen(binary, RTLD_LOCAL | RTLD_NOW)
+        if let cached = virtFSCache[arch] { lock.unlock(); return cached }
+        lock.unlock()
+        var supported = false
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: binary), options: .alwaysMapped) {
+            let device = Data("virtio-9p-pci\0".utf8)
+            let fsdev = Data("fsdev\0".utf8)
+            supported = data.range(of: device) != nil && data.range(of: fsdev) != nil
         }
-        guard let h = handle else { return false }
-        let names: [String] = ["v9fs_device_realize_common", "pdu_submit", "qemu_fsdev_add"]
-        return names.contains { name in dlsym(h, name) != nil }
+        lock.lock()
+        virtFSCache[arch] = supported
+        lock.unlock()
+        return supported
     }
+    private var virtFSCache: [String: Bool] = [:]
 
     /// Loads the framework and its ~25 dependencies (dyld, signature checks, constructors) ahead of `start`, from a
     /// background thread, so the UI never stalls on it.
@@ -122,7 +129,7 @@ final class QEMUEngine {
         lock.lock()
         defer { lock.unlock() }
         guard !requiresRelaunch else {
-            throw EngineError.load("QEMU vừa dừng đột ngột trong phiên này; hãy đóng hẳn 3012 rồi mở lại để chạy máy ảo.")
+            throw EngineError.load("QEMU vừa dừng đột ngột trong phiên này; hãy đóng hẳn Cityiscoding rồi mở lại để chạy máy ảo.")
         }
         if handle == nil {
             guard let h = dlopen(binary, RTLD_LOCAL | RTLD_NOW) else {
@@ -139,7 +146,7 @@ final class QEMUEngine {
         defer { lock.unlock() }
         guard current == nil else { throw EngineError.alreadyRunning }
         guard !requiresRelaunch else {
-            throw EngineError.load("QEMU vừa dừng đột ngột trong phiên này; hãy đóng hẳn 3012 rồi mở lại để chạy máy ảo.")
+            throw EngineError.load("QEMU vừa dừng đột ngột trong phiên này; hãy đóng hẳn Cityiscoding rồi mở lại để chạy máy ảo.")
         }
         guard let binary = Self.frameworkBinary(arch: arch) else { throw EngineError.missing(arch) }
 

@@ -20,7 +20,7 @@ public struct AIProviderSettingsSheet: View {
             List {
                 Section {
                     if aiService.profiles.isEmpty {
-                        Text("Chưa có cấu hình AI nào. Thêm nhà cung cấp bên dưới — 3012 sẽ tự tải danh sách model mới nhất trực tiếp từ nhà cung cấp đó.")
+                        Text("Chưa có cấu hình AI nào. Thêm nhà cung cấp bên dưới — Cityiscoding sẽ tự tải danh sách model mới nhất trực tiếp từ nhà cung cấp đó.")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                     }
@@ -69,7 +69,7 @@ public struct AIProviderSettingsSheet: View {
                 } header: {
                     Text("Claude Code (máy ảo terminal)")
                 } footer: {
-                    Text("Claude Code chính thức tự đăng nhập (tài khoản gói đăng ký, tài khoản API Console hoặc gateway). Khi đăng nhập xong, 3012 tự nhận diện kiểu đăng nhập và tạo agent “Claude Code · …” ở danh sách trên. App không đọc thông tin đăng nhập.")
+                    Text("Claude Code chính thức tự đăng nhập (tài khoản gói đăng ký, tài khoản API Console hoặc gateway). Khi đăng nhập xong, Cityiscoding tự nhận diện kiểu đăng nhập và tạo agent “Claude Code · …” ở danh sách trên. App không đọc thông tin đăng nhập.")
                 }
 
                 Section("Thêm nhà cung cấp — Online") {
@@ -89,7 +89,7 @@ public struct AIProviderSettingsSheet: View {
                 }
 
                 Section("Quyền riêng tư") {
-                    Text("API Key chỉ lưu trong iOS Keychain trên máy này. 3012 không có máy chủ trung gian: code và câu hỏi được gửi trực tiếp từ iPhone tới nhà cung cấp bạn chọn (hoặc xử lý ngay trên máy với cấu hình Offline).")
+                    Text("API Key chỉ lưu trong iOS Keychain trên máy này. Cityiscoding không có máy chủ trung gian: code và câu hỏi được gửi trực tiếp từ iPhone tới nhà cung cấp bạn chọn (hoặc xử lý ngay trên máy với cấu hình Offline).")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
@@ -476,7 +476,7 @@ struct AIProviderProfileEditor: View {
         } header: {
             Text("Custom POST Endpoint")
         } footer: {
-            Text("Tự cấu hình trực tiếp request POST của bạn (URL, Header, Body JSON). 3012 chỉ gửi đúng thông tin bạn cấu hình và dùng User-Agent trung thực, không giả mạo ứng dụng khác.")
+            Text("Tự cấu hình trực tiếp request POST của bạn (URL, Header, Body JSON). Cityiscoding chỉ gửi đúng thông tin bạn cấu hình và dùng User-Agent trung thực, không giả mạo ứng dụng khác.")
         }
 
         Section {
@@ -692,7 +692,7 @@ struct AIProviderProfileEditor: View {
         } header: {
             Text("Model")
         } footer: {
-            Text("Mới nhất: 3012 tự tải danh sách model trực tiếp từ nhà cung cấp (mỗi 6 giờ hoặc khi bạn bấm kiểm tra) và luôn dùng model mới nhất — khi nhà cung cấp ra model mới, app tự chuyển sang mà không cần cập nhật app. Cố định: luôn dùng đúng model bạn chọn.")
+            Text("Mới nhất: Cityiscoding tự tải danh sách model trực tiếp từ nhà cung cấp (mỗi 6 giờ hoặc khi bạn bấm kiểm tra) và luôn dùng model mới nhất — khi nhà cung cấp ra model mới, app tự chuyển sang mà không cần cập nhật app. Cố định: luôn dùng đúng model bạn chọn.")
         }
 
         Section {

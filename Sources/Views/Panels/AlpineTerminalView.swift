@@ -26,8 +26,12 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
         return formatter
     }()
 
-    public init(title: String) {
+    /// tmux session that keeps this tab's shell and processes alive in the terminal VM.
+    public let persistentName: String
+
+    public init(title: String, persistentName: String? = nil) {
         self.title = title
+        self.persistentName = persistentName ?? ("t" + String(UUID().uuidString.prefix(8)).lowercased())
         self.terminalView = TerminalView(frame: .zero)
         super.init()
         terminalView.terminalDelegate = self
@@ -35,23 +39,10 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
         // SwiftTerm positions rows from contentOffset alone; automatic safe-area insets pushed the last rows (the
         // prompt) under the home indicator / panel edge.
         terminalView.contentInsetAdjustmentBehavior = .never
-        // The key row rides on top of the software keyboard instead of taking 32 pt inside the panel, and replaces
-        // SwiftTerm's own accessory (two key rows used to stack up).
-        terminalView.inputAccessoryView = makeAccessoryBar()
-    }
-
-    private func makeAccessoryBar() -> UIView {
-        let height: CGFloat = UIDevice.current.userInterfaceIdiom == .phone ? 38 : 44
-        let container = UIInputView(frame: CGRect(x: 0, y: 0, width: UIScreen.main.bounds.width, height: height),
-                                    inputViewStyle: .keyboard)
-        container.autoresizingMask = [.flexibleWidth]
-        container.allowsSelfSizing = false
-        let bar = makeKeyBar()
-        bar.backgroundColor = .clear
-        bar.frame = container.bounds.insetBy(dx: 0, dy: 3)
-        bar.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        container.addSubview(bar)
-        return container
+        // The key row is part of the terminal panel (AlpineTerminalHost), pinned right above the keyboard. As an
+        // input accessory view it floated over the last rows on iOS 26 (the keyboard layout guide no longer counts
+        // it). An empty accessory also removes SwiftTerm's own key row.
+        terminalView.inputAccessoryView = UIView(frame: .zero)
     }
 
     @MainActor
@@ -67,7 +58,7 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
         }
         restoredTranscript = nil
         let inVM = AlpineRuntimeService.shared.usesVM
-        tv.feed(text: "\u{001B}[1;36mAlpine Linux\u{001B}[0m " + (inVM ? "(máy ảo QEMU, ổ đĩa riêng)" : "on 3012") + "\r\n")
+        tv.feed(text: "\u{001B}[1;36mAlpine Linux\u{001B}[0m " + (inVM ? "(máy ảo QEMU, ổ đĩa riêng)" : "on Cityiscoding") + "\r\n")
         Task { @MainActor in
             let service = AlpineRuntimeService.shared
             let ok = await service.prepare { [weak tv] message in
@@ -81,7 +72,8 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
                 return
             }
             let term = tv.getTerminal()
-            guard let p = service.startShell(cwd: cwd, cols: max(term.cols, 20), rows: max(term.rows, 5)) else {
+            guard let p = service.startShell(cwd: cwd, cols: max(term.cols, 20), rows: max(term.rows, 5),
+                                             persistentName: self.persistentName) else {
                 tv.feed(text: "\u{001B}[31mKhông mở được shell Alpine.\u{001B}[0m\r\n")
                 self.started = false
                 return
@@ -90,10 +82,28 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
             self.isRunning = true
             p.onOutput = { [weak tv] bytes in tv?.feed(byteArray: bytes[...]) }
             p.onExit = { [weak self, weak tv] status in
-                self?.isRunning = false
-                self?.process = nil
-                self?.started = false
-                tv?.feed(text: "\r\n\u{001B}[33m[Tiến trình đã thoát (mã \(status >> 8)) — chạm để mở lại]\u{001B}[0m\r\n")
+                guard let self else { return }
+                self.isRunning = false
+                self.process = nil
+                self.started = false
+                guard service.usesVM, !self.closing else {
+                    tv?.feed(text: "\r\n\u{001B}[33m[Tiến trình đã thoát (mã \(status >> 8)) — chạm để mở lại]\u{001B}[0m\r\n")
+                    return
+                }
+                // The SSH channel ended: if the tab's tmux session is still alive (connection dropped, app was in
+                // the background), attach to it again so its processes keep going on screen.
+                let name = self.persistentName
+                Task { @MainActor in
+                    let check = await VMGuestSSH.shared.run("tmux has-session -t \(name) 2>/dev/null && echo __alive__", timeout: 30)
+                    self.reattaches = self.reattaches.filter { Date().timeIntervalSince($0) < 60 }
+                    if check.output.contains("__alive__"), !self.closing, self.reattaches.count < 3 {
+                        self.reattaches.append(Date())
+                        tv?.feed(text: "\r\n\u{001B}[2m[đã kết nối lại phiên terminal]\u{001B}[0m\r\n")
+                        self.start(cwd: self.lastKnownCwd)
+                    } else {
+                        tv?.feed(text: "\r\n\u{001B}[33m[Tiến trình đã thoát (mã \(status >> 8)) — chạm để mở lại]\u{001B}[0m\r\n")
+                    }
+                }
             }
         }
     }
@@ -104,8 +114,19 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
         start(cwd: cwd)
     }
 
+    /// Recent automatic re-attaches (at most 3 a minute, so a broken session cannot loop).
+    private var reattaches: [Date] = []
+
+    /// Set when the user closes the tab: the tmux session is ended instead of re-attached.
+    public private(set) var closing = false
+
     @MainActor
     public func terminate() {
+        closing = true
+        if AlpineRuntimeService.shared.usesVM {
+            let name = persistentName
+            Task { _ = await VMGuestSSH.shared.run("tmux kill-session -t \(name) 2>/dev/null; true", timeout: 20) }
+        }
         process?.signal(9)
         process?.hangup()
     }
@@ -162,7 +183,7 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
         let keys: [(String, [UInt8])] = [
             ("ESC", [0x1B]), ("TAB", [0x09]), ("CTRL", []),
             ("↑", [0x1B, 0x5B, 0x41]), ("↓", [0x1B, 0x5B, 0x42]), ("←", [0x1B, 0x5B, 0x44]), ("→", [0x1B, 0x5B, 0x43]),
-            ("^C", [0x03]), ("^D", [0x04]), ("^L", [0x0C]), ("^Z", [0x1A]),
+            ("^C", [0x03]), ("^V", []), ("^D", [0x04]), ("^L", [0x0C]), ("^Z", [0x1A]),
             ("-", Array("-".utf8)), ("/", Array("/".utf8)), ("|", Array("|".utf8)), ("~", Array("~".utf8)),
             ("&&", Array(" && ".utf8)), (">", Array(" > ".utf8))
         ]
@@ -183,12 +204,26 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
             if label == "CTRL" {
                 ctrlButton = button
                 button.addAction(UIAction { [weak self] _ in self?.setCtrlSticky(!(self?.ctrlSticky ?? false)) }, for: .touchUpInside)
+            } else if label == "^V" {
+                button.accessibilityLabel = "Dán"
+                button.addAction(UIAction { [weak self] _ in self?.pasteClipboard() }, for: .touchUpInside)
             } else {
                 button.addAction(UIAction { [weak self] _ in self?.process?.write(seq) }, for: .touchUpInside)
             }
             stack.addArrangedSubview(button)
         }
         return bar
+    }
+
+    /// Pastes the clipboard into the shell (bracketed paste when the program asked for it, like a desktop terminal).
+    public func pasteClipboard() {
+        guard let text = UIPasteboard.general.string, !text.isEmpty else { return }
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\r").replacingOccurrences(of: "\n", with: "\r")
+        var bytes = Array(normalized.utf8)
+        if terminalView.getTerminal().bracketedPasteMode {
+            bytes = [0x1B, 0x5B, 0x32, 0x30, 0x30, 0x7E] + bytes + [0x1B, 0x5B, 0x32, 0x30, 0x31, 0x7E]
+        }
+        process?.write(bytes)
     }
 
     private func setCtrlSticky(_ on: Bool) {
@@ -279,7 +314,7 @@ public final class AlpineTerminalManager: ObservableObject {
         let alpine = AlpineRuntimeService.shared
         var chosen: AlpineTerminalSession?
         for (index, saved) in state.sessions.prefix(6).enumerated() {
-            let session = AlpineTerminalSession(title: saved.title)
+            let session = AlpineTerminalSession(title: saved.title, persistentName: saved.tmux)
             session.restoredTranscript = saved.transcript.isEmpty ? nil : saved.transcript
             session.restoredAt = state.savedAt
             sessions.append(session)
@@ -297,7 +332,7 @@ public final class AlpineTerminalManager: ObservableObject {
     public func persistSessions() {
         guard hydrated, AlpinePersistenceService.shared.restoreSessions else { return }
         let slice = sessions.prefix(6)
-        let items = slice.map { SavedTerminalSession(title: $0.title, cwd: $0.lastKnownCwd, transcript: $0.transcriptTail()) }
+        let items = slice.map { SavedTerminalSession(title: $0.title, cwd: $0.lastKnownCwd, transcript: $0.transcriptTail(), tmux: $0.persistentName) }
         let selected = slice.firstIndex(where: { $0.id == selectedID })
         AlpineTerminalStateStore.save(SavedTerminalState(savedAt: Date(), selected: selected, sessions: items))
     }
@@ -313,18 +348,26 @@ struct AlpineTerminalHost: UIViewRepresentable {
         let tv = session.terminalView
         tv.removeFromSuperview()
         wrapper.addSubview(tv)
+        // Key row (ESC, TAB, CTRL, arrows, ^C, ^V…) below the terminal, never on top of it: the terminal ends at the
+        // row's top, and the row sits on the panel bottom or right above the software keyboard, whichever is higher.
+        let bar = session.makeKeyBar()
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        bar.backgroundColor = UIColor.black.withAlphaComponent(0.22)
+        wrapper.addSubview(bar)
+        let barHeight: CGFloat = UIDevice.current.userInterfaceIdiom == .phone ? 40 : 44
+        let fill = bar.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor)
+        fill.priority = .defaultHigh
         NSLayoutConstraint.activate([
             tv.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: 2),
             tv.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
-            tv.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor)
-        ])
-        // The last rows (the prompt) must stay above the software keyboard and its key row: the keyboard layout
-        // guide's top includes the input accessory view, so the terminal ends there while typing.
-        let fill = tv.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor)
-        fill.priority = .defaultHigh
-        NSLayoutConstraint.activate([
+            tv.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
+            tv.bottomAnchor.constraint(equalTo: bar.topAnchor),
+            bar.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
+            bar.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
+            bar.heightAnchor.constraint(equalToConstant: barHeight),
             fill,
-            tv.bottomAnchor.constraint(lessThanOrEqualTo: wrapper.keyboardLayoutGuide.topAnchor)
+            bar.bottomAnchor.constraint(lessThanOrEqualTo: wrapper.bottomAnchor),
+            bar.bottomAnchor.constraint(lessThanOrEqualTo: wrapper.keyboardLayoutGuide.topAnchor)
         ])
         apply(to: wrapper)
         return wrapper

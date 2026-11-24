@@ -21,7 +21,7 @@
     <a href="https://github.com/userlethekhoi/3012/releases/latest">
       <img src="https://img.shields.io/github/v/release/userlethekhoi/3012?style=flat-square&label=Latest%20Release&color=2563eb" alt="Latest Release" />
     </a>
-    <a href="https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa">
+    <a href="https://github.com/userlethekhoi/3012/releases/latest/download/Cityiscoding-Unsigned.ipa">
       <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
@@ -36,7 +36,7 @@
 
 ## Descripción General
 
-**3012** (`com.dev.app3012`) es un entorno de desarrollo integrado (IDE) 100% nativo para **iOS 15.0+** e **iPadOS 15.0+**, construido directamente con `SwiftUI` y `UIKit` para ofrecer el flujo de trabajo de **VS Code** y **Cursor** en dispositivos móviles sin WebView ni Electron.
+**3012** (`com.cityiscoding.vscode`) es un entorno de desarrollo integrado (IDE) 100% nativo para **iOS 15.0+** e **iPadOS 15.0+**, construido directamente con `SwiftUI` y `UIKit` para ofrecer el flujo de trabajo de **VS Code** y **Cursor** en dispositivos móviles sin WebView ni Electron.
 
 El núcleo de edición utiliza `Runestone` junto con **48 analizadores sintácticos `Tree-sitter` en C/C++ compilados estáticamente** para un desplazamiento a 120Hz ProMotion. Incluye de serie un Live Server local en `localhost:5500`, **daemon en segundo plano 24/7 en el dispositivo para bots de Telegram y scripts**, compilador de **Theos Tweak** (`.deb`/`.dylib`), **xtool Studio** (empaquetado `.ipa` con SwiftPM e inyección de `.dylib` en Mach-O), terminal `SwiftTerm` (`xterm-256color`), cliente **SSH/SFTP** con `Citadel` y un **Coding Agent** con revisión de Diff en línea.
 
@@ -44,19 +44,19 @@ El núcleo de edición utiliza `Runestone` junto con **48 analizadores sintácti
 
 ## Descarga e Instalación
 
-Cada actualización en la rama `main` se compila automáticamente en GitHub Actions (`macos-15` / Xcode 16+) y se publica como **`3012-Unsigned.ipa`** en **Releases** (con firma ad-hoc compatible directamente con **TrollStore en iOS 15/16+** y herramientas de firma `.p12`).
+Cada actualización en la rama `main` se compila automáticamente en GitHub Actions (`macos-15` / Xcode 16+) y se publica como **`Cityiscoding-Unsigned.ipa`** en **Releases** (con firma ad-hoc compatible directamente con **TrollStore en iOS 15/16+** y herramientas de firma `.p12`).
 
-- **Descarga directa (Última versión):** [**3012-Unsigned.ipa (Latest Release)**](https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa)
+- **Descarga directa (Última versión):** [**Cityiscoding-Unsigned.ipa (Latest Release)**](https://github.com/userlethekhoi/3012/releases/latest/download/Cityiscoding-Unsigned.ipa)
 - **Todas las versiones y sumas SHA-256:** [GitHub Releases](https://github.com/userlethekhoi/3012/releases)
 
 ### Guía de instalación (TrollStore / `.p12` / Sideload)
 
 | Herramienta | Requisitos | Pasos |
 | :--- | :--- | :--- |
-| **TrollStore** | iOS 15.0+ – 17.0 compatible con CoreTrust | Abre `3012-Unsigned.ipa` directamente en TrollStore para instalar de forma permanente sin renovar firma. |
-| **Feather / ESign / GBox** | Certificado personal `.p12` + `.mobileprovision` | Importa tu certificado en la app de firma, selecciona `3012-Unsigned.ipa` y pulsa **Sign & Install**. |
-| **AltStore / SideStore** | Apple ID personal (Gratuito o de pago) | Abre `3012-Unsigned.ipa` desde **My Apps (+)** para firmar y programar renovaciones automáticas. |
-| **Sideloadly (macOS / Windows)** | Apple ID o certificado de desarrollador | Arrastra `3012-Unsigned.ipa` a Sideloadly e instala por USB o Wi-Fi. |
+| **TrollStore** | iOS 15.0+ – 17.0 compatible con CoreTrust | Abre `Cityiscoding-Unsigned.ipa` directamente en TrollStore para instalar de forma permanente sin renovar firma. |
+| **Feather / ESign / GBox** | Certificado personal `.p12` + `.mobileprovision` | Importa tu certificado en la app de firma, selecciona `Cityiscoding-Unsigned.ipa` y pulsa **Sign & Install**. |
+| **AltStore / SideStore** | Apple ID personal (Gratuito o de pago) | Abre `Cityiscoding-Unsigned.ipa` desde **My Apps (+)** para firmar y programar renovaciones automáticas. |
+| **Sideloadly (macOS / Windows)** | Apple ID o certificado de desarrollador | Arrastra `Cityiscoding-Unsigned.ipa` a Sideloadly e instala por USB o Wi-Fi. |
 
 ---
 
@@ -187,9 +187,9 @@ xcodebuild build \
   AD_HOC_CODE_SIGNING_ALLOWED=YES
 
 mkdir -p Payload
-cp -R build/Build/Products/Release-iphoneos/3012.app Payload/
-codesign --force --deep --sign - --timestamp=none Payload/3012.app
-zip -qry 3012-Unsigned.ipa Payload
+cp -R build/Build/Products/Release-iphoneos/Cityiscoding.app Payload/
+codesign --force --deep --sign - --timestamp=none Payload/Cityiscoding.app
+zip -qry Cityiscoding-Unsigned.ipa Payload
 ```
 
 ---

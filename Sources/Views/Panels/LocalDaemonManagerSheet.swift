@@ -172,8 +172,8 @@ public struct LocalDaemonManagerSheet: View {
                     Text("Picture in Picture")
                 } footer: {
                     Text(preferences.tr(
-                        "PiP hiển thị cửa sổ nổi với phần đuôi output của terminal Alpine đang mở (kèm trạng thái JIT và số tiến trình), giống PiP của YouTube; chạm vào cửa sổ để quay lại app. iOS chỉ cho PiP với video nên 3012 tự vẽ khung hình. Tính năng THỬ NGHIỆM: việc tự bật khi rời app do iOS quyết định và chưa được kiểm chứng trên máy thật; nếu không tự bật, hãy bật PiP bằng nút trên trước khi thoát app, hoặc thử bật “Ưu tiên PiP”.",
-                        "PiP shows a floating window with the tail of the open Alpine terminal's output (plus JIT state and process count), like YouTube's PiP; tap the window to return. iOS only allows PiP for video, so 3012 draws the frames itself. EXPERIMENTAL: whether it starts by itself when you leave the app is up to iOS and was not verified on a real device; if it does not start, use the button above before leaving the app, or try “Prioritise PiP”."
+                        "PiP hiển thị cửa sổ nổi với phần đuôi output của terminal Alpine đang mở (kèm trạng thái JIT và số tiến trình), giống PiP của YouTube; chạm vào cửa sổ để quay lại app. iOS chỉ cho PiP với video nên Cityiscoding tự vẽ khung hình. Tính năng THỬ NGHIỆM: việc tự bật khi rời app do iOS quyết định và chưa được kiểm chứng trên máy thật; nếu không tự bật, hãy bật PiP bằng nút trên trước khi thoát app, hoặc thử bật “Ưu tiên PiP”.",
+                        "PiP shows a floating window with the tail of the open Alpine terminal's output (plus JIT state and process count), like YouTube's PiP; tap the window to return. iOS only allows PiP for video, so Cityiscoding draws the frames itself. EXPERIMENTAL: whether it starts by itself when you leave the app is up to iOS and was not verified on a real device; if it does not start, use the button above before leaving the app, or try “Prioritise PiP”."
                     ))
                 }
 

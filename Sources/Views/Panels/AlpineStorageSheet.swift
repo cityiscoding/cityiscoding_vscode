@@ -70,19 +70,19 @@ struct AlpineStorageSheet: View {
                     Text(preferences.tr("Dữ liệu nằm ở đâu?", "Where does the data live?"))
                 } footer: {
                     Text(preferences.tr(
-                        "Mọi tệp trong Alpine (/root, /home, /usr, /opt, /tmp…) được ghi thẳng vào thư mục data/ trên ổ đĩa, không nằm trong RAM. Lệnh free chỉ cho biết RAM của máy (iOS luôn dùng gần hết RAM), còn df -h / mới là dung lượng ổ đĩa. Chỉ tiến trình đang chạy nằm trong RAM và sẽ dừng khi iOS đóng app; vì vậy 3012 lưu các tab, thư mục và nội dung terminal để mở lại, đồng thời ép ghi xuống ổ đĩa mỗi khi app xuống nền (giống cách UTM lưu trạng thái máy ảo).",
-                        "Every file inside Alpine (/root, /home, /usr, /opt, /tmp…) is written straight into the data/ folder on disk, never held in RAM. The free command only reports the device's RAM (iOS keeps it nearly full), while df -h / shows the disk. Only running processes live in RAM and they stop when iOS closes the app, so 3012 saves your tabs, folders and terminal output to reopen them, and forces a write to disk whenever the app goes to the background (like UTM does for a VM)."
+                        "Mọi tệp trong Alpine (/root, /home, /usr, /opt, /tmp…) được ghi thẳng vào thư mục data/ trên ổ đĩa, không nằm trong RAM. Lệnh free chỉ cho biết RAM của máy (iOS luôn dùng gần hết RAM), còn df -h / mới là dung lượng ổ đĩa. Chỉ tiến trình đang chạy nằm trong RAM và sẽ dừng khi iOS đóng app; vì vậy Cityiscoding lưu các tab, thư mục và nội dung terminal để mở lại, đồng thời ép ghi xuống ổ đĩa mỗi khi app xuống nền (giống cách UTM lưu trạng thái máy ảo).",
+                        "Every file inside Alpine (/root, /home, /usr, /opt, /tmp…) is written straight into the data/ folder on disk, never held in RAM. The free command only reports the device's RAM (iOS keeps it nearly full), while df -h / shows the disk. Only running processes live in RAM and they stop when iOS closes the app, so Cityiscoding saves your tabs, folders and terminal output to reopen them, and forces a write to disk whenever the app goes to the background (like UTM does for a VM)."
                     ))
                 }
 
                 Section {
                     option(.documents,
                            title: preferences.tr("Documents/Alpine — hiện trong Files (mặc định)", "Documents/Alpine — visible in Files (default)"),
-                           detail: preferences.tr("Xem/sao lưu được trong Files › Trên iPhone này › 3012 › Alpine: data/root, data/home, data/usr, data/opt và workspace/. Giữ nguyên khi cập nhật app cùng bundle ID.", "Browse/back up in Files › On My iPhone › 3012 › Alpine: data/root, data/home, data/usr, data/opt and workspace/. Kept across updates with the same bundle ID."))
+                           detail: preferences.tr("Xem/sao lưu được trong Files › Trên iPhone này › Cityiscoding › Alpine: data/root, data/home, data/usr, data/opt và workspace/. Giữ nguyên khi cập nhật app cùng bundle ID.", "Browse/back up in Files › On My iPhone › Cityiscoding › Alpine: data/root, data/home, data/usr, data/opt and workspace/. Kept across updates with the same bundle ID."))
                     if !storage.fileSharingEnabled {
                         Label(preferences.tr(
                             "Bản đã ký này chưa bật “Chia sẻ tệp” nên Files chưa thấy thư mục 3012. Hãy bật Chia sẻ tệp khi ký (ESign) hoặc dùng thư mục tự chọn bên dưới.",
-                            "This signed copy has no “File Sharing”, so Files cannot see the 3012 folder. Enable File Sharing when signing (ESign) or use a custom folder below."
+                            "This signed copy has no “File Sharing”, so Files cannot see the Cityiscoding folder. Enable File Sharing when signing (ESign) or use a custom folder below."
                         ), systemImage: "exclamationmark.triangle")
                         .font(.system(size: 12))
                         .foregroundColor(.orange)

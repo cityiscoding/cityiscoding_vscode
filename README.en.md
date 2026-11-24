@@ -21,7 +21,7 @@
     <a href="https://github.com/userlethekhoi/3012/releases/latest">
       <img src="https://img.shields.io/github/v/release/userlethekhoi/3012?style=flat-square&label=Latest%20Release&color=2563eb" alt="Latest Release" />
     </a>
-    <a href="https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa">
+    <a href="https://github.com/userlethekhoi/3012/releases/latest/download/Cityiscoding-Unsigned.ipa">
       <img src="https://img.shields.io/badge/Download-3012--Unsigned.ipa-10b981?style=flat-square" alt="Download Unsigned IPA" />
     </a>
     <img src="https://img.shields.io/badge/Platform-iOS%2015.0%2B%20%7C%20iPadOS%2015.0%2B-1e293b?style=flat-square" alt="Platform" />
@@ -36,7 +36,7 @@
 
 ## Overview
 
-**3012** (`com.dev.app3012`) is a 100% native Integrated Development Environment (IDE) for **iOS 15.0+** and **iPadOS 15.0+**, built with `SwiftUI` and `UIKit` to deliver a desktop-class **VS Code** and **Cursor** workflow on mobile hardware without Electron or WebView overhead.
+**3012** (`com.cityiscoding.vscode`) is a 100% native Integrated Development Environment (IDE) for **iOS 15.0+** and **iPadOS 15.0+**, built with `SwiftUI` and `UIKit` to deliver a desktop-class **VS Code** and **Cursor** workflow on mobile hardware without Electron or WebView overhead.
 
 Its editor core runs directly on `Runestone` backed by **48 statically compiled C/C++ `Tree-sitter` AST parsers** for 120Hz ProMotion scrolling. Out of the box, 3012 ships with a local `localhost:5500` Live Server, an **on-device 24/7 background daemon & Telegram bot runner**, a **Theos Tweak** (`.deb`/`.dylib`) builder, **xtool Studio** (SwiftPM `.ipa` packaging & Mach-O `.dylib` injection), a full `SwiftTerm` (`xterm-256color`) terminal, **SSH/SFTP** remote development via `Citadel`, and an autonomous **Coding Agent** with inline Diff Review.
 
@@ -44,19 +44,19 @@ Its editor core runs directly on `Runestone` backed by **48 statically compiled 
 
 ## Download & Installation
 
-Every push to `main` is automatically compiled via GitHub Actions on `macos-15` (Xcode 16+) and published as **`3012-Unsigned.ipa`** under **Releases** (ad-hoc signed for immediate compatibility with **TrollStore on iOS 15/16+** as well as `.p12` sideloaders).
+Every push to `main` is automatically compiled via GitHub Actions on `macos-15` (Xcode 16+) and published as **`Cityiscoding-Unsigned.ipa`** under **Releases** (ad-hoc signed for immediate compatibility with **TrollStore on iOS 15/16+** as well as `.p12` sideloaders).
 
-- **Direct Download (Latest):** [**3012-Unsigned.ipa**](https://github.com/userlethekhoi/3012/releases/latest/download/3012-Unsigned.ipa)
+- **Direct Download (Latest):** [**Cityiscoding-Unsigned.ipa**](https://github.com/userlethekhoi/3012/releases/latest/download/Cityiscoding-Unsigned.ipa)
 - **All Releases & SHA-256 Checksums:** [GitHub Releases](https://github.com/userlethekhoi/3012/releases)
 
 ### Installation Guide (`.p12` / TrollStore / Sideload)
 
 | Installer | Requirement | Steps |
 | :--- | :--- | :--- |
-| **TrollStore** | CoreTrust-supported iOS 15.0+ – 17.0 | Open `3012-Unsigned.ipa` directly in TrollStore for permanent installation without re-signing. |
-| **Feather / ESign / GBox** | Personal `.p12` certificate + `.mobileprovision` | Import your certificate into the signing app, select `3012-Unsigned.ipa`, and tap **Sign & Install**. |
-| **AltStore / SideStore** | Personal Apple ID (Free or Paid) | Open `3012-Unsigned.ipa` from **My Apps (+)** to automatically sign and schedule refreshes. |
-| **Sideloadly (macOS / Windows)** | Apple ID or Developer Certificate | Drag and drop `3012-Unsigned.ipa` into Sideloadly and install over USB or Wi-Fi. |
+| **TrollStore** | CoreTrust-supported iOS 15.0+ – 17.0 | Open `Cityiscoding-Unsigned.ipa` directly in TrollStore for permanent installation without re-signing. |
+| **Feather / ESign / GBox** | Personal `.p12` certificate + `.mobileprovision` | Import your certificate into the signing app, select `Cityiscoding-Unsigned.ipa`, and tap **Sign & Install**. |
+| **AltStore / SideStore** | Personal Apple ID (Free or Paid) | Open `Cityiscoding-Unsigned.ipa` from **My Apps (+)** to automatically sign and schedule refreshes. |
+| **Sideloadly (macOS / Windows)** | Apple ID or Developer Certificate | Drag and drop `Cityiscoding-Unsigned.ipa` into Sideloadly and install over USB or Wi-Fi. |
 
 ---
 
@@ -184,7 +184,7 @@ Targets, frameworks, and SPM packages are declared in [`project.yml`](project.ym
 - macOS 15.0+ with **Xcode 16.0+**
 - [**XcodeGen**](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
 
-### Building `3012-Unsigned.ipa`
+### Building `Cityiscoding-Unsigned.ipa`
 
 ```bash
 # 1. Clone the repository
@@ -210,11 +210,11 @@ xcodebuild build \
   CODE_SIGNING_ALLOWED=NO \
   AD_HOC_CODE_SIGNING_ALLOWED=YES
 
-# 5. Ad-hoc sign (TrollStore compatible) & package 3012-Unsigned.ipa
+# 5. Ad-hoc sign (TrollStore compatible) & package Cityiscoding-Unsigned.ipa
 mkdir -p Payload
-cp -R build/Build/Products/Release-iphoneos/3012.app Payload/
-codesign --force --deep --sign - --timestamp=none Payload/3012.app
-zip -qry 3012-Unsigned.ipa Payload
+cp -R build/Build/Products/Release-iphoneos/Cityiscoding.app Payload/
+codesign --force --deep --sign - --timestamp=none Payload/Cityiscoding.app
+zip -qry Cityiscoding-Unsigned.ipa Payload
 ```
 
 ---
@@ -224,7 +224,7 @@ zip -qry 3012-Unsigned.ipa Payload
 ```text
 3012/
 ├── .github/workflows/
-│   ├── build-ipa.yml                   # Automated CI/CD pipeline building 3012-Unsigned.ipa for Releases
+│   ├── build-ipa.yml                   # Automated CI/CD pipeline building Cityiscoding-Unsigned.ipa for Releases
 │   └── build-server.yml                # CI verification for the isolated Docker Theos Build Server
 ├── BuildServer/                        # Self-hostable Docker-isolated Theos build server
 ├── Config/

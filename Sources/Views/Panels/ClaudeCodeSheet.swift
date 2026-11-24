@@ -132,8 +132,8 @@ struct ClaudeCodeSheet: View {
                 Text(preferences.tr("Trạng thái", "Status"))
             } footer: {
                 Text(preferences.tr(
-                    "App chỉ chuyển tiếp thao tác: bạn đăng nhập trên trang của Claude và dán mã xác thực vào đây, Claude Code chính thức trên máy chủ nhận mã đó. Thông tin đăng nhập chỉ nằm trên máy chủ của bạn; 3012 không đọc hay lưu chúng.",
-                    "The app only relays input: you sign in on Claude's own page and paste the code here; the official Claude Code on your host receives it. Credentials stay on your host; 3012 never reads or stores them."
+                    "App chỉ chuyển tiếp thao tác: bạn đăng nhập trên trang của Claude và dán mã xác thực vào đây, Claude Code chính thức trên máy chủ nhận mã đó. Thông tin đăng nhập chỉ nằm trên máy chủ của bạn; Cityiscoding không đọc hay lưu chúng.",
+                    "The app only relays input: you sign in on Claude's own page and paste the code here; the official Claude Code on your host receives it. Credentials stay on your host; Cityiscoding never reads or stores them."
                 ))
             }
 
@@ -287,8 +287,8 @@ struct ClaudeCodeSheet: View {
                     .disabled(!hostConnected)
                 }
                 Text(preferences.tr(
-                    "Claude Code chính thức tự đăng nhập: 3012 chỉ mở trang đăng nhập và chuyển mã bạn dán. Bạn cũng có thể gõ claude trong terminal và đăng nhập ngay trong CLI — app tự nhận diện kiểu đăng nhập và tạo agent tương ứng.",
-                    "The official Claude Code signs in by itself: 3012 only opens the sign-in page and relays the code you paste. You can also type claude in the terminal and sign in inside the CLI — the app detects the sign-in type and creates the matching agent."
+                    "Claude Code chính thức tự đăng nhập: Cityiscoding chỉ mở trang đăng nhập và chuyển mã bạn dán. Bạn cũng có thể gõ claude trong terminal và đăng nhập ngay trong CLI — app tự nhận diện kiểu đăng nhập và tạo agent tương ứng.",
+                    "The official Claude Code signs in by itself: Cityiscoding only opens the sign-in page and relays the code you paste. You can also type claude in the terminal and sign in inside the CLI — the app detects the sign-in type and creates the matching agent."
                 ))
                 .font(.system(size: 11))
                 .foregroundColor(.secondary)

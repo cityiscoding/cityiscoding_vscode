@@ -404,8 +404,8 @@ public struct SettingsAndThemesSheet: View {
                         }
 
                     Text(preferences.tr(
-                        "Khi bật tùy chọn này, bạn có thể viết HTML/CSS/JS trong 3012 rồi chuyển sang Safari mở http://localhost:\(liveServer.port) mà iOS không đóng băng máy chủ.",
-                        "When enabled, you can edit HTML/CSS/JS in 3012 and switch to Safari at http://localhost:\(liveServer.port) without iOS suspending the server."
+                        "Khi bật tùy chọn này, bạn có thể viết HTML/CSS/JS trong Cityiscoding rồi chuyển sang Safari mở http://localhost:\(liveServer.port) mà iOS không đóng băng máy chủ.",
+                        "When enabled, you can edit HTML/CSS/JS in Cityiscoding and switch to Safari at http://localhost:\(liveServer.port) without iOS suspending the server."
                     ))
                     .font(.footnote)
                     .foregroundColor(.secondary)
@@ -439,8 +439,8 @@ public struct SettingsAndThemesSheet: View {
 
                     Toggle(
                         preferences.tr(
-                            "Chống tự tắt màn hình khi đang mở 3012",
-                            "Prevent Screen Auto-Lock While 3012 is Open"
+                            "Chống tự tắt màn hình khi đang mở Cityiscoding",
+                            "Prevent Screen Auto-Lock While Cityiscoding is Open"
                         ),
                         isOn: $daemonService.preventScreenSleep
                     )
@@ -496,8 +496,8 @@ public struct SettingsAndThemesSheet: View {
                     }
 
                     Text(preferences.tr(
-                        "Mặc định nếu để trống VPS, 3012 vẫn tự biên dịch & chạy ngay C, C++20, Objective-C, Python, Swift, JS bằng Zero-Config Sandbox mà không cần cài MinGW hay sửa PATH.",
-                        "Without a VPS configured, 3012 compiles and runs C, C++20, Objective-C, Python, Swift, and JS immediately via Zero-Config Sandbox."
+                        "Mặc định nếu để trống VPS, Cityiscoding vẫn tự biên dịch & chạy ngay C, C++20, Objective-C, Python, Swift, JS bằng Zero-Config Sandbox mà không cần cài MinGW hay sửa PATH.",
+                        "Without a VPS configured, Cityiscoding compiles and runs C, C++20, Objective-C, Python, Swift, and JS immediately via Zero-Config Sandbox."
                     ))
                     .font(.footnote)
                     .foregroundColor(.secondary)
@@ -516,13 +516,13 @@ public struct SettingsAndThemesSheet: View {
                 }
             }
             .navigationTitle(preferences.tr(
-                "Cài đặt 3012 IDE",
-                "3012 IDE Settings",
-                zh: "3012 IDE 设置",
-                ja: "3012 IDE 設定",
-                ko: "3012 IDE 설정",
-                ru: "Настройки 3012 IDE",
-                es: "Ajustes de 3012 IDE"
+                "Cài đặt Cityiscoding IDE",
+                "Cityiscoding IDE Settings",
+                zh: "Cityiscoding IDE 设置",
+                ja: "Cityiscoding IDE 設定",
+                ko: "Cityiscoding IDE 설정",
+                ru: "Настройки Cityiscoding IDE",
+                es: "Ajustes de Cityiscoding IDE"
             ))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -586,7 +586,7 @@ public struct SettingsAndThemesSheet: View {
                         Text("()")
                             .foregroundColor(Color(hex: theme.foreground))
                     }
-                    Text("\"3012 IDE\"")
+                    Text("\"Cityiscoding IDE\"")
                         .foregroundColor(Color(hex: theme.string))
                 }
                 .font(.system(size: 10.5, design: .monospaced))

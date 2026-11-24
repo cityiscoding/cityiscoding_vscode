@@ -20,8 +20,8 @@ struct VirtualMachinesSheet: View {
                     engineBanner
                 } footer: {
                     Text(preferences.tr(
-                        "Terminal của 3012 là máy ảo QEMU (giống UTM) có ổ đĩa riêng lưu trên iPhone (Tệp → 3012 → VMs). Máy ảo đánh dấu “terminal” được dùng cho các tab terminal, extension và lệnh của agent. Cần JIT.",
-                        "3012's terminal is a QEMU VM (like UTM) with its own disk on the iPhone (Files → 3012 → VMs). The VM marked “terminal” runs the terminal tabs, extensions and agent commands. JIT is required."
+                        "Terminal của Cityiscoding là máy ảo QEMU (giống UTM) có ổ đĩa riêng lưu trên iPhone (Tệp → Cityiscoding → VMs). Máy ảo đánh dấu “terminal” được dùng cho các tab terminal, extension và lệnh của agent. Cần JIT.",
+                        "Cityiscoding's terminal is a QEMU VM (like UTM) with its own disk on the iPhone (Files → Cityiscoding → VMs). The VM marked “terminal” runs the terminal tabs, extensions and agent commands. JIT is required."
                     ))
                 }
 
@@ -169,8 +169,8 @@ private struct VirtualMachineCreateSheet: View {
                     Text(preferences.tr("Đĩa cài đặt", "Installer"))
                 } footer: {
                     Text(preferences.tr(
-                        "Với Alpine nên dùng bản “virt” (alpine-virt-…-x86_64.iso hoặc -aarch64.iso): nó xuất console ra cổng serial mà 3012 hiển thị như một terminal.",
-                        "For Alpine use the “virt” image (alpine-virt-…-x86_64.iso or -aarch64.iso): it puts the console on the serial port, which 3012 shows as a terminal."
+                        "Với Alpine nên dùng bản “virt” (alpine-virt-…-x86_64.iso hoặc -aarch64.iso): nó xuất console ra cổng serial mà Cityiscoding hiển thị như một terminal.",
+                        "For Alpine use the “virt” image (alpine-virt-…-x86_64.iso or -aarch64.iso): it puts the console on the serial port, which Cityiscoding shows as a terminal."
                     ))
                 }
                 if !service.lastError.isEmpty {
@@ -265,8 +265,8 @@ private struct VirtualMachineDetail: View {
                         }
                     }))
             } footer: {
-                Text(preferences.tr("Máy ảo chưa cài sẽ boot từ ISO; đã cài thì boot từ ổ đĩa. Máy ảo terminal cần khoá SSH của 3012 cho root (trình thiết lập tự thêm).",
-                                    "A VM that is not installed boots the ISO; an installed one boots its disk. The terminal VM needs 3012's SSH key for root (the setup adds it)."))
+                Text(preferences.tr("Máy ảo chưa cài sẽ boot từ ISO; đã cài thì boot từ ổ đĩa. Máy ảo terminal cần khoá SSH của Cityiscoding cho root (trình thiết lập tự thêm).",
+                                    "A VM that is not installed boots the ISO; an installed one boots its disk. The terminal VM needs Cityiscoding's SSH key for root (the setup adds it)."))
             }
             if service.runningID == vm.id {
                 Section(preferences.tr("Console", "Console")) {
@@ -278,7 +278,7 @@ private struct VirtualMachineDetail: View {
                     .font(.system(size: 10, design: .monospaced))
                     .textSelection(.enabled)
             } header: {
-                Text(preferences.tr("Khoá SSH của 3012 (cho /root/.ssh/authorized_keys)", "3012's SSH key (for /root/.ssh/authorized_keys)"))
+                Text(preferences.tr("Khoá SSH của Cityiscoding (cho /root/.ssh/authorized_keys)", "Cityiscoding's SSH key (for /root/.ssh/authorized_keys)"))
             }
             Section(preferences.tr("Lưu trữ", "Storage")) {
                 let usage = service.diskUsage(vm)
@@ -306,7 +306,7 @@ private struct VirtualMachineDetail: View {
                 Text(preferences.tr("Lệnh QEMU", "QEMU command"))
             } footer: {
                 Text(preferences.tr("Không có màn hình đồ hoạ: console serial và QMP đi qua unix socket để hiện trong terminal của 3012.",
-                                    "Headless: the serial console and QMP use unix sockets so they can show up in a 3012 terminal."))
+                                    "Headless: the serial console and QMP use unix sockets so they can show up in a Cityiscoding terminal."))
             }
         }
         .navigationTitle(vm.name)
