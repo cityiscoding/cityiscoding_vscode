@@ -872,6 +872,446 @@ public struct AIAgentSidePanel: View {
         .buttonStyle(.plain)
     }
 
+    // MARK: - Custom Slash Skill Manager Sheet
+    private var skillCreatorSheet: some View {
+        CompatibleNavigationContainer {
+            Form {
+                Section(preferences.tr("Tạo '/' Skill mới cho AI Agent", "Create New '/' Agent Skill")) {
+                    TextField("/command (vd: /api, /clean)", text: $newSkillCmd)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    TextField(preferences.tr("Tên ngắn gọn", "Short Title"), text: $newSkillTitle)
+                    TextField(preferences.tr("Chỉ dẫn chi tiết cho AI khi gọi skill này...", "Instruction injected when calling this skill..."), text: $newSkillInstruction)
+                    Button {
+                        aiService.addCustomSkill(slashCommand: newSkillCmd, title: newSkillTitle, instruction: newSkillInstruction)
+                        newSkillCmd = ""
+                        newSkillTitle = ""
+                        newSkillInstruction = ""
+                    } label: {
+                        Label(preferences.tr("Lưu Slash Skill", "Save Slash Skill"), systemImage: "checkmark.circle.fill")
+                    }
+                    .disabled(newSkillCmd.trimmingCharacters(in: .whitespaces).isEmpty || newSkillInstruction.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+
+                Section(preferences.tr("Tất cả Skills (/cmd)", "Available Slash Skills")) {
+                    ForEach(aiService.allSkills) { skill in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(skill.slashCommand) — \(skill.title)")
+                                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(.orange)
+                                Text(skill.summary)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            if !skill.isBuiltIn {
+                                Button(role: .destructive) {
+                                    aiService.deleteCustomSkill(id: skill.id)
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .foregroundColor(.red)
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle(preferences.tr("Slash Skills (/)", "Agent '/' Skills"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(preferences.tr("Đóng", "Done")) { showSkillCreatorSheet = false }
+                }
+            }
+        }
+    }
+
+    // MARK: - Helpers
+    private func insertAtEnd(_ token: String) {
+        if !promptInput.isEmpty && !promptInput.hasSuffix(" ") && !promptInput.hasSuffix("\n") && token != "/" && token != "@" {
+            promptInput += " "
+        }
+        promptInput += token
+    }
+
+    private func attachUIImage(_ image: UIImage) {
+        guard let compressed = NativeDocumentPickerPresenter.downscaleAndCompress(image) else { return }
+        pendingImages.append(AIAttachmentImage(
+            jpegData: compressed.data,
+            width: compressed.width,
+            height: compressed.height
+        ))
+        attachmentNotice = nil
+    }
+
+    // MARK: - Message Bubbles & Diff Cards
+    @ViewBuilder
+    private func messageBubble(_ msg: AIChatMessage, palette: IDEColorPalette) -> some View {
+        if msg.role == .system {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 10, weight: .semibold))
+                Text(msg.text)
+                    .font(.system(size: 11))
+                    .textSelection(.enabled)
+            }
+            .foregroundColor(Color(hex: palette.gutterForeground))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(hex: palette.currentLineBackground).opacity(0.6))
+            .cornerRadius(8)
+        } else {
+            chatBubble(msg, palette: palette)
+        }
+    }
+
+    private func renderedMarkdown(_ text: String) -> AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+    }
+
+    @ViewBuilder
+    private func chatBubble(_ msg: AIChatMessage, palette: IDEColorPalette) -> some View {
+        let pendingEditsCount = msg.proposedEdits.filter { $0.state == .pending }.count
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 4) {
+                Image(systemName: msg.role == .user ? "person" : "cpu")
+                    .font(.system(size: 9.5, weight: .semibold))
+                Text(msg.role == .user ? "Bạn" : "Cityiscoding Agent")
+                    .font(.system(size: 10, weight: .bold))
+                if let model = msg.modelLabel, msg.role == .assistant {
+                    Text(model)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundColor(Color(hex: palette.gutterForeground))
+                        .lineLimit(1)
+                }
+                Spacer()
+            }
+            .foregroundColor(msg.role == .user ? Color(hex: palette.accent) : Self.agentTint)
+
+            if !msg.attachedImages.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(msg.attachedImages) { img in
+                            if let uiImg = UIImage(data: img.jpegData) {
+                                Image(uiImage: uiImg)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 72, height: 72)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                            }
+                        }
+                    }
+                }
+            }
+
+            if msg.isStreaming && msg.text.isEmpty {
+                HStack(spacing: 6) {
+                    ProgressView().scaleEffect(0.7)
+                    Text("Đang kết nối model...")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(hex: palette.gutterForeground))
+                }
+            } else {
+                Text(renderedMarkdown(msg.isStreaming ? msg.text + " ▍" : msg.text))
+                    .font(.system(size: 12.5))
+                    .foregroundColor(Color(hex: palette.foreground))
+                    .textSelection(.enabled)
+            }
+
+            if pendingEditsCount > 1 {
+                HStack(spacing: 8) {
+                    Button {
+                        aiService.acceptAllEdits(in: msg.id) { rel, body in
+                            workspace.applyAgentFileEdit(relativePath: rel, newContent: body)
+                        }
+                    } label: {
+                        Label(preferences.tr("Accept All (\(pendingEditsCount))", "Accept All (\(pendingEditsCount))"), systemImage: "checkmark.circle.fill")
+                            .font(.system(size: 10.5, weight: .bold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.green.opacity(0.85))
+                            .foregroundColor(.black)
+                            .cornerRadius(6)
+                    }
+
+                    Button {
+                        aiService.rejectAllEdits(in: msg.id)
+                    } label: {
+                        Label(preferences.tr("Reject All", "Reject All"), systemImage: "xmark.circle")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(Color.red.opacity(0.18))
+                            .foregroundColor(.red)
+                            .cornerRadius(6)
+                    }
+                }
+            }
+
+            ForEach(msg.proposedEdits) { edit in
+                diffCard(messageID: msg.id, edit: edit, palette: palette)
+            }
+
+            ForEach(msg.proposedCommands) { command in
+                commandCard(messageID: msg.id, command: command, palette: palette)
+            }
+        }
+        .padding(9)
+        .background(
+            msg.role == .user
+                ? Color(hex: palette.accent).opacity(0.14)
+                : Color(hex: palette.editorBackground)
+        )
+        .cornerRadius(10)
+    }
+
+    @ViewBuilder
+    private func diffCard(messageID: UUID, edit: AgentProposedEdit, palette: IDEColorPalette) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Image(systemName: "doc.text.fill")
+                    .foregroundColor(Color(hex: palette.accent))
+                Text(edit.relativePath)
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundColor(Color(hex: palette.foreground))
+                    .lineLimit(1)
+                Text("+\(edit.addedCount) -\(edit.removedCount)")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .foregroundColor(Color(hex: palette.gutterForeground))
+                if edit.isPartial {
+                    ProgressView().scaleEffect(0.6)
+                    Text(preferences.tr("đang viết", "writing"))
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(Color(hex: palette.accent))
+                }
+                Spacer()
+                switch edit.state {
+                case .applied:
+                    HStack(spacing: 6) {
+                        Label("Đã áp dụng", systemImage: "checkmark")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.green)
+                        if edit.previousContent != nil || !edit.existedBeforeEdit {
+                            Button {
+                                aiService.revertAppliedEdit(
+                                    messageID: messageID,
+                                    editID: edit.id,
+                                    restoreHandler: { rel, prev in
+                                        workspace.applyAgentFileEdit(relativePath: rel, newContent: prev)
+                                    },
+                                    deleteHandler: { rel in
+                                        let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
+                                        let rootPrefix = rootCanon.hasSuffix("/") ? rootCanon : rootCanon + "/"
+                                        let targetURL = workspace.rootURL.appendingPathComponent(rel)
+                                        if WorkspaceManager.canonicalPath(targetURL).hasPrefix(rootPrefix) {
+                                            workspace.deleteItem(at: targetURL)
+                                        }
+                                    }
+                                )
+                            } label: {
+                                Text("Undo")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.22))
+                                    .foregroundColor(.orange)
+                                    .cornerRadius(4)
+                            }
+                        }
+                    }
+                case .rejected:
+                    Label("Đã bỏ qua", systemImage: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.secondary)
+                case .pending:
+                    EmptyView()
+                }
+            }
+
+            ScrollView([.horizontal, .vertical], showsIndicators: true) {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(edit.diffPreviewLines.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(
+                                line.hasPrefix("+") ? Color.green :
+                                (line.hasPrefix("-") ? Color.red : Color(hex: palette.gutterForeground))
+                            )
+                    }
+                }
+                .padding(6)
+            }
+            .frame(maxHeight: 150)
+            .background(Color.black.opacity(0.28))
+            .cornerRadius(6)
+
+            if edit.state == .pending && !edit.isPartial && edit.hunks.count > 1 {
+                hunkList(messageID: messageID, edit: edit, palette: palette)
+            }
+
+            if edit.state == .pending && !edit.isPartial {
+                HStack(spacing: 8) {
+                    Button {
+                        workspace.applyAgentFileEdit(relativePath: edit.relativePath, newContent: edit.newContent)
+                        aiService.markEditState(messageID: messageID, editID: edit.id, newState: .applied)
+                    } label: {
+                        Label("Accept & Save", systemImage: "checkmark.circle.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.green.opacity(0.85))
+                            .foregroundColor(.black)
+                            .cornerRadius(6)
+                    }
+
+                    Button {
+                        aiService.markEditState(messageID: messageID, editID: edit.id, newState: .rejected)
+                    } label: {
+                        Label("Reject", systemImage: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.red.opacity(0.2))
+                            .foregroundColor(.red)
+                            .cornerRadius(6)
+                    }
+                }
+            }
+        }
+        .padding(8)
+        .background(Color(hex: palette.currentLineBackground))
+        .cornerRadius(8)
+    }
+
+    /// Accept/reject each independent change of a file separately.
+    @ViewBuilder
+    private func hunkList(messageID: UUID, edit: AgentProposedEdit, palette: IDEColorPalette) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(preferences.tr("\(edit.hunks.count) thay đổi — chọn từng phần", "\(edit.hunks.count) changes — pick individually"))
+                .font(.system(size: 10, weight: .bold))
+                .foregroundColor(Color(hex: palette.gutterForeground))
+            ForEach(edit.hunks) { hunk in
+                let accepted = edit.acceptedHunks.contains(hunk.id)
+                let rejected = edit.rejectedHunks.contains(hunk.id)
+                HStack(alignment: .top, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("L\(hunk.oldLine) · -\(hunk.removed.count) +\(hunk.added.count)")
+                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .foregroundColor(Color(hex: palette.gutterForeground))
+                        ForEach(Array(hunk.removed.prefix(3).enumerated()), id: \.offset) { _, line in
+                            Text("- " + line).font(.system(size: 10, design: .monospaced)).foregroundColor(.red).lineLimit(1)
+                        }
+                        ForEach(Array(hunk.added.prefix(3).enumerated()), id: \.offset) { _, line in
+                            Text("+ " + line).font(.system(size: 10, design: .monospaced)).foregroundColor(.green).lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    if accepted {
+                        Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
+                    } else if rejected {
+                        Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
+                    } else {
+                        Button {
+                            aiService.acceptHunk(messageID: messageID, editID: edit.id, hunkID: hunk.id) { rel, body in
+                                workspace.applyAgentFileEdit(relativePath: rel, newContent: body)
+                            }
+                        } label: {
+                            Image(systemName: "checkmark.circle").foregroundColor(.green)
+                        }
+                        Button {
+                            aiService.rejectHunk(messageID: messageID, editID: edit.id, hunkID: hunk.id)
+                        } label: {
+                            Image(systemName: "xmark.circle").foregroundColor(.red)
+                        }
+                    }
+                }
+                .padding(6)
+                .background(Color.black.opacity(0.2))
+                .cornerRadius(6)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func commandCard(messageID: UUID, command: AgentProposedCommand, palette: IDEColorPalette) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "terminal.fill").foregroundColor(Color(hex: palette.accent))
+                Text(command.command)
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundColor(Color(hex: palette.foreground))
+                    .lineLimit(4)
+                Spacer(minLength: 4)
+                switch command.state {
+                case .running:
+                    ProgressView().scaleEffect(0.7)
+                case .done:
+                    let ok = (command.exitCode ?? -1) == 0 && !command.timedOut
+                    Label(command.timedOut ? "timeout" : "exit \(command.exitCode ?? -1)", systemImage: ok ? "checkmark" : "exclamationmark.triangle")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(ok ? .green : .orange)
+                case .rejected:
+                    Label(preferences.tr("Đã bỏ qua", "Skipped"), systemImage: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.secondary)
+                case .pending:
+                    EmptyView()
+                }
+            }
+            if !command.output.isEmpty {
+                ScrollView([.horizontal, .vertical], showsIndicators: true) {
+                    Text(command.output)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(Color(hex: palette.foreground))
+                        .padding(6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 150)
+                .background(Color.black.opacity(0.28))
+                .cornerRadius(6)
+            }
+            if command.state == .pending {
+                if command.isRisky {
+                    Label(preferences.tr("Lệnh có thể xóa dữ liệu — hãy kiểm tra kỹ", "Potentially destructive — review carefully"), systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.orange)
+                }
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await aiService.runCommand(messageID: messageID, commandID: command.id) }
+                    } label: {
+                        Label(preferences.tr("Chạy trong Alpine", "Run in Alpine"), systemImage: "play.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.green.opacity(0.85))
+                            .foregroundColor(.black)
+                            .cornerRadius(6)
+                    }
+                    Button {
+                        aiService.rejectCommand(messageID: messageID, commandID: command.id)
+                    } label: {
+                        Label(preferences.tr("Bỏ qua", "Skip"), systemImage: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.red.opacity(0.2))
+                            .foregroundColor(.red)
+                            .cornerRadius(6)
+                    }
+                }
+            }
+        }
+        .padding(8)
+        .background(Color(hex: palette.currentLineBackground))
+        .cornerRadius(8)
+    }
+
     private func stopCurrent() {
         if claudeActive, let ssh = claudeHost {
             Task { await claude.stop(ssh: ssh) }
