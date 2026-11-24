@@ -433,6 +433,37 @@ public final class AIAgentService: ObservableObject {
         return profile.id
     }
 
+    /// Creates / updates the agent for a Claude Code login detected in the terminal VM (one agent per login type:
+    /// subscription, Console API, gateway). Only the type and a display label are stored, never credentials.
+    @discardableResult
+    public func upsertClaudeCodeProfile(kind: ClaudeCodeSSHService.LoginKind, account: String) -> UUID {
+        let base = "claude-code://vm/" + kind.rawValue
+        let label = "Claude Code · " + kind.title
+        let models = ["default", "sonnet", "opus", "haiku"].map { AIModelInfo(id: $0, displayName: $0 == "default" ? "Mặc định của Claude Code" : $0) }
+        if let index = profiles.firstIndex(where: { $0.format == .claudeCode && $0.baseURL == base }) {
+            var profile = profiles[index]
+            profile.name = account.isEmpty ? label : label + " (" + account + ")"
+            profile.cachedModels = models
+            profiles[index] = profile
+            persistProfiles()
+            return profile.id
+        }
+        let preset = AIProviderPreset(id: "claude-code", name: label, format: .claudeCode, baseURL: base,
+                                      requiresAPIKey: false, isLocal: false, symbol: "person.badge.key",
+                                      defaultModelFilter: "", note: "Claude Code CLI")
+        var profile = AIProviderProfile(preset: preset)
+        profile.name = account.isEmpty ? label : label + " (" + account + ")"
+        profile.selectionMode = .fixed
+        profile.fixedModelID = "default"
+        profile.cachedModels = models
+        profile.lastModelRefresh = Date()
+        profiles.append(profile)
+        persistProfiles()
+        // A fresh sign-in is the user's choice of agent.
+        activeProfileID = profile.id
+        return profile.id
+    }
+
     /// Creates / updates the provider for an extension's `vscode.lm` models.
     public func upsertExtensionModels(extensionID: String, extensionName: String, vendor: String, models: [AIModelInfo]) {
         let base = ExtensionManagerService.modelBaseURL(extensionID: extensionID, vendor: vendor)
@@ -777,7 +808,8 @@ public final class AIAgentService: ObservableObject {
               let profile = activeProfile,
               profile.format != .customPost,
               profile.format != .appleOnDevice,
-              profile.format != .vscodeExtension else { return }
+              profile.format != .vscodeExtension,
+              profile.format != .claudeCode else { return }
         let isStale = profile.lastModelRefresh.map { Date().timeIntervalSince($0) > catalog.interval.seconds } ?? true
         if isStale {
             await refreshModels(for: profile.id)

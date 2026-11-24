@@ -7,8 +7,29 @@ struct ClaudeCodeSheet: View {
     @ObservedObject var sshService: SSHWorkspaceService
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject var preferences: EditorPreferences
-    @ObservedObject private var service = ClaudeCodeSSHService.shared
+    /// true: Claude Code inside the terminal VM; false: on the user's SSH server.
+    let useVM: Bool
+    @ObservedObject private var service: ClaudeCodeSSHService
+    @ObservedObject private var vmSSH = VMGuestSSH.shared
     @Environment(\.dismiss) private var dismiss
+
+    @State private var loginKind: ClaudeCodeSSHService.LoginKind = .subscription
+    @State private var gatewayURL = ""
+    @State private var gatewayToken = ""
+    @State private var gatewayModel = ""
+    @State private var gatewayNote = ""
+
+    init(sshService: SSHWorkspaceService, workspace: WorkspaceManager, preferences: EditorPreferences, useVM: Bool? = nil) {
+        self.sshService = sshService
+        self.workspace = workspace
+        self.preferences = preferences
+        let vm = useVM ?? AlpineRuntimeService.shared.usesVM
+        self.useVM = vm
+        _service = ObservedObject(wrappedValue: vm ? ClaudeCodeSSHService.vm : ClaudeCodeSSHService.shared)
+    }
+
+    private var host: any ClaudeShellHost { useVM ? (VMGuestSSH.shared as any ClaudeShellHost) : (sshService as any ClaudeShellHost) }
+    private var hostConnected: Bool { useVM ? vmSSH.connected : sshService.isConnected }
 
     @State private var tab = 0
     @State private var codeInput = ""
@@ -42,14 +63,15 @@ struct ClaudeCodeSheet: View {
         }
         .task {
             service.noteIntent()
-            if service.workingDirectory == "~",
+            if !useVM, service.workingDirectory == "~",
                let bound = sshService.remoteDirectoryBound(to: workspace.rootURL) {
                 service.workingDirectory = bound
             }
+            if useVM { _ = await AlpineRuntimeService.shared.prepare() }
             if service.status == .unknown || service.status == .notConnected {
-                await service.refreshStatus(ssh: sshService)
+                await service.refreshStatus(ssh: host)
             }
-            await service.installIfWanted(ssh: sshService)
+            await service.installIfWanted(ssh: host)
             if case .ready = service.status { tab = 1 }
         }
         .onChange(of: service.loginPhase) { phase in
@@ -74,7 +96,11 @@ struct ClaudeCodeSheet: View {
         Form {
             Section {
                 statusRow
-                if !sshService.isConnected {
+                if !hostConnected && useVM {
+                    Text(preferences.tr("Máy ảo terminal chưa chạy hoặc chưa SSH được.", "The terminal VM is not running or not reachable over SSH."))
+                        .font(.system(size: 12))
+                        .foregroundColor(.secondary)
+                } else if !hostConnected {
                     Text(preferences.tr(
                         "Cần kết nối một máy chủ SSH (VPS hoặc máy tính của bạn) ở thanh bên → SSH. Claude Code chạy trên máy đó, không chạy trong Alpine của iPhone.",
                         "Connect an SSH host (your VPS or computer) from the sidebar → SSH. Claude Code runs there, not inside the iPhone's Alpine."
@@ -84,15 +110,15 @@ struct ClaudeCodeSheet: View {
                 }
                 HStack {
                     Button {
-                        Task { await service.refreshStatus(ssh: sshService) }
+                        Task { await service.refreshStatus(ssh: host) }
                     } label: {
                         Label(preferences.tr("Kiểm tra lại", "Check again"), systemImage: "arrow.clockwise")
                     }
-                    .disabled(service.status == .checking || !sshService.isConnected)
+                    .disabled(service.status == .checking || !hostConnected)
                     Spacer()
                     if case .ready = service.status {
                         Button(role: .destructive) {
-                            Task { await service.logout(ssh: sshService) }
+                            Task { await service.logout(ssh: host) }
                         } label: {
                             Label(preferences.tr("Đăng xuất", "Sign out"), systemImage: "rectangle.portrait.and.arrow.right")
                         }
@@ -114,7 +140,7 @@ struct ClaudeCodeSheet: View {
             if case .notInstalled = service.status {
                 Section {
                     Button {
-                        Task { await service.install(ssh: sshService) }
+                        Task { await service.install(ssh: host) }
                     } label: {
                         HStack {
                             Label(preferences.tr("Cài Claude Code trên máy chủ", "Install Claude Code on the host"), systemImage: "arrow.down.circle")
@@ -224,13 +250,48 @@ struct ClaudeCodeSheet: View {
         Section {
             switch service.loginPhase {
             case .idle, .succeeded:
-                Button {
-                    codeInput = ""
-                    Task { await service.beginLogin(ssh: sshService) }
-                } label: {
-                    Label(preferences.tr("Đăng nhập bằng tài khoản Claude", "Sign in with your Claude account"), systemImage: "person.badge.key")
+                Picker(preferences.tr("Kiểu đăng nhập", "Sign-in type"), selection: $loginKind) {
+                    ForEach(ClaudeCodeSSHService.LoginKind.allCases) { Text($0.title).tag($0) }
                 }
-                .disabled(!sshService.isConnected)
+                if loginKind == .gateway {
+                    TextField("ANTHROPIC_BASE_URL (https://…)", text: $gatewayURL)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.URL)
+                    SecureField("ANTHROPIC_AUTH_TOKEN", text: $gatewayToken)
+                    TextField(preferences.tr("Model (tuỳ chọn)", "Model (optional)"), text: $gatewayModel)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    Button {
+                        let url = gatewayURL, token = gatewayToken, model = gatewayModel
+                        gatewayToken = ""
+                        Task { gatewayNote = await service.configureGateway(baseURL: url, token: token, model: model, ssh: host) }
+                    } label: {
+                        Label(preferences.tr("Lưu vào cấu hình của Claude Code", "Save into Claude Code's settings"), systemImage: "square.and.arrow.down")
+                    }
+                    .disabled(!hostConnected || gatewayURL.isEmpty || gatewayToken.isEmpty)
+                    if !gatewayNote.isEmpty {
+                        Text(gatewayNote).font(.system(size: 12)).foregroundColor(.secondary)
+                    }
+                } else {
+                    Button {
+                        codeInput = ""
+                        let kind = loginKind
+                        Task { await service.beginLogin(kind: kind, ssh: host) }
+                    } label: {
+                        Label(loginKind == .console
+                              ? preferences.tr("Đăng nhập Anthropic Console (API)", "Sign in with Anthropic Console (API)")
+                              : preferences.tr("Đăng nhập bằng tài khoản Claude", "Sign in with your Claude account"),
+                              systemImage: "person.badge.key")
+                    }
+                    .disabled(!hostConnected)
+                }
+                Text(preferences.tr(
+                    "Claude Code chính thức tự đăng nhập: 3012 chỉ mở trang đăng nhập và chuyển mã bạn dán. Bạn cũng có thể gõ claude trong terminal và đăng nhập ngay trong CLI — app tự nhận diện kiểu đăng nhập và tạo agent tương ứng.",
+                    "The official Claude Code signs in by itself: 3012 only opens the sign-in page and relays the code you paste. You can also type claude in the terminal and sign in inside the CLI — the app detects the sign-in type and creates the matching agent."
+                ))
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
             case .starting:
                 HStack {
                     ProgressView()
@@ -265,7 +326,7 @@ struct ClaudeCodeSheet: View {
                 Button {
                     let code = codeInput
                     codeInput = ""
-                    Task { await service.submitLoginCode(code, ssh: sshService) }
+                    Task { await service.submitLoginCode(code, ssh: host) }
                 } label: {
                     Label(preferences.tr("3. Gửi mã", "3. Send code"), systemImage: "paperplane")
                 }
@@ -283,7 +344,8 @@ struct ClaudeCodeSheet: View {
                     .foregroundColor(.red)
                 Button {
                     codeInput = ""
-                    Task { await service.beginLogin(ssh: sshService) }
+                    let kind = loginKind
+                    Task { await service.beginLogin(kind: kind, ssh: host) }
                 } label: {
                     Label(preferences.tr("Thử đăng nhập lại", "Try signing in again"), systemImage: "arrow.clockwise")
                 }
@@ -300,7 +362,7 @@ struct ClaudeCodeSheet: View {
 
     private var cancelLoginButton: some View {
         Button(role: .cancel) {
-            Task { await service.cancelLogin(ssh: sshService) }
+            Task { await service.cancelLogin(ssh: host) }
         } label: {
             Text(preferences.tr("Huỷ đăng nhập", "Cancel sign-in"))
         }
@@ -353,7 +415,7 @@ struct ClaudeCodeSheet: View {
                     HStack(spacing: 12) {
                         if service.canResumeWatching {
                             Button(preferences.tr("Tiếp tục theo dõi", "Resume watching")) {
-                                service.resumeWatching(ssh: sshService)
+                                service.resumeWatching(ssh: host)
                             }
                             .font(.system(size: 12, weight: .semibold))
                         }
@@ -384,7 +446,7 @@ struct ClaudeCodeSheet: View {
                     .disabled(service.isRunning)
                 if service.isRunning {
                     Button {
-                        Task { await service.stop(ssh: sshService) }
+                        Task { await service.stop(ssh: host) }
                     } label: {
                         Image(systemName: "stop.circle.fill").font(.system(size: 26)).foregroundColor(.red)
                     }
@@ -392,7 +454,7 @@ struct ClaudeCodeSheet: View {
                     Button {
                         let text = prompt
                         prompt = ""
-                        Task { await service.send(text, ssh: sshService) }
+                        Task { await service.send(text, ssh: host) }
                     } label: {
                         Image(systemName: "arrow.up.circle.fill").font(.system(size: 26))
                     }
@@ -419,7 +481,7 @@ struct ClaudeCodeSheet: View {
     }
 
     private var isReady: Bool {
-        if case .ready = service.status { return sshService.isConnected }
+        if case .ready = service.status { return hostConnected }
         return false
     }
 
@@ -456,5 +518,118 @@ struct ClaudeCodeSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
         }
+    }
+}
+
+/// Compact sign-in screen for Claude Code in the terminal VM (opened from the AI provider settings).
+/// The official CLI signs in by itself; this only starts it and relays the code the user pastes.
+struct ClaudeVMLoginHost: View {
+    @ObservedObject private var service = ClaudeCodeSSHService.vm
+    @ObservedObject private var vmSSH = VMGuestSSH.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var kind: ClaudeCodeSSHService.LoginKind = .subscription
+    @State private var code = ""
+    @State private var gatewayURL = ""
+    @State private var gatewayToken = ""
+    @State private var gatewayModel = ""
+    @State private var note = ""
+
+    var body: some View {
+        CompatibleNavigationContainer {
+            Form {
+                Section {
+                    switch service.status {
+                    case .ready(let version, let account):
+                        Label("Đã đăng nhập" + (service.loginKind.map { " · " + $0.title } ?? ""), systemImage: "checkmark.seal.fill")
+                            .foregroundColor(.green)
+                        Text([account, version].filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 11)).foregroundColor(.secondary)
+                    case .notInstalled:
+                        Text("Claude Code chưa được cài trong máy ảo.")
+                        Button(service.isInstalling ? "Đang cài…" : "Cài gói npm chính thức") {
+                            Task { await service.install(ssh: VMGuestSSH.shared) }
+                        }
+                        .disabled(service.isInstalling || !vmSSH.connected)
+                    case .checking:
+                        HStack { ProgressView(); Text("Đang kiểm tra…") }
+                    default:
+                        Text(vmSSH.connected ? "Chưa đăng nhập." : "Máy ảo terminal chưa sẵn sàng.")
+                    }
+                    Button("Kiểm tra lại") { Task { await service.refreshStatus(ssh: VMGuestSSH.shared) } }
+                        .disabled(!vmSSH.connected)
+                } header: {
+                    Text("Trạng thái")
+                }
+
+                Section {
+                    Picker("Kiểu đăng nhập", selection: $kind) {
+                        ForEach(ClaudeCodeSSHService.LoginKind.allCases) { Text($0.title).tag($0) }
+                    }
+                    if kind == .gateway {
+                        TextField("ANTHROPIC_BASE_URL (https://…)", text: $gatewayURL)
+                            .autocorrectionDisabled().textInputAutocapitalization(.never).keyboardType(.URL)
+                        SecureField("ANTHROPIC_AUTH_TOKEN", text: $gatewayToken)
+                        TextField("Model (tuỳ chọn)", text: $gatewayModel)
+                            .autocorrectionDisabled().textInputAutocapitalization(.never)
+                        Button("Lưu vào cấu hình của Claude Code") {
+                            let url = gatewayURL, token = gatewayToken, model = gatewayModel
+                            gatewayToken = ""
+                            Task { note = await service.configureGateway(baseURL: url, token: token, model: model, ssh: VMGuestSSH.shared) }
+                        }
+                        .disabled(!vmSSH.connected || gatewayURL.isEmpty || gatewayToken.isEmpty)
+                    } else {
+                        switch service.loginPhase {
+                        case .waitingForCode:
+                            if let url = service.loginURL {
+                                Button("1. Mở trang đăng nhập") { UIApplication.shared.open(url, options: [:], completionHandler: nil) }
+                            }
+                            TextField("2. Dán mã xác thực", text: $code)
+                                .autocorrectionDisabled().textInputAutocapitalization(.never)
+                                .font(.system(size: 13, design: .monospaced))
+                            Button("3. Gửi mã") {
+                                let value = code
+                                code = ""
+                                Task { await service.submitLoginCode(value, ssh: VMGuestSSH.shared) }
+                            }
+                            .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Button("Huỷ", role: .cancel) { Task { await service.cancelLogin(ssh: VMGuestSSH.shared) } }
+                        case .starting, .verifying:
+                            HStack { ProgressView(); Text("Đang chờ Claude Code…") }
+                        case .failed(let reason):
+                            Text(reason).font(.system(size: 12)).foregroundColor(.red)
+                            loginButton
+                        default:
+                            loginButton
+                        }
+                    }
+                    if !note.isEmpty { Text(note).font(.system(size: 12)).foregroundColor(.secondary) }
+                    if !service.loginMessage.isEmpty { Text(service.loginMessage).font(.system(size: 12)).foregroundColor(.orange) }
+                } header: {
+                    Text("Đăng nhập")
+                } footer: {
+                    Text("Cũng có thể gõ claude trong terminal và đăng nhập ngay trong CLI. Sau khi đăng nhập, agent “Claude Code · <kiểu đăng nhập>” được tạo tự động.")
+                }
+            }
+            .navigationTitle("Claude Code (máy ảo)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("Xong") { dismiss() } }
+            }
+            .task {
+                if await AlpineRuntimeService.shared.prepare() {
+                    await service.refreshStatus(ssh: VMGuestSSH.shared)
+                }
+            }
+        }
+    }
+
+    private var loginButton: some View {
+        Button(kind == .console ? "Đăng nhập Anthropic Console (API)" : "Đăng nhập tài khoản Claude") {
+            let selected = kind
+            Task {
+                if case .notInstalled = service.status { await service.install(ssh: VMGuestSSH.shared) }
+                await service.beginLogin(kind: selected, ssh: VMGuestSSH.shared)
+            }
+        }
+        .disabled(!vmSSH.connected)
     }
 }

@@ -1,8 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// QEMU virtual machines (experimental, step 1): create a VM disk on the iPhone, import a boot ISO, see the QEMU
-/// command line. Starting a VM needs the QEMU engine, which a later build embeds (docs/qemu-plan.md).
+/// QEMU virtual machines: the terminal VM (installed by the first-run setup) and any extra VMs, each with its own
+/// disk on the iPhone. Start / stop, serial console, QEMU command line.
 struct VirtualMachinesSheet: View {
     @ObservedObject var preferences: EditorPreferences
     @ObservedObject private var service = VirtualMachineService.shared
@@ -10,6 +10,7 @@ struct VirtualMachinesSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var showCreate = false
+    @State private var showSetup = false
     @State private var pendingDelete: VirtualMachineConfig?
 
     var body: some View {
@@ -19,8 +20,8 @@ struct VirtualMachinesSheet: View {
                     engineBanner
                 } footer: {
                     Text(preferences.tr(
-                        "Alpine trong terminal chạy bằng iSH (giả lập lệnh Linux, không có kernel) nên không boot được ISO. Máy ảo ở đây dùng QEMU giống UTM: boot ISO thật với ổ đĩa riêng lưu trên iPhone (Tệp → 3012 → VMs). Cần JIT để chạy nhanh; không có JIT QEMU phải thông dịch (chậm hơn nhiều).",
-                        "The terminal's Alpine runs on iSH (it emulates Linux system calls, there is no kernel), so it cannot boot an ISO. These VMs use QEMU like UTM: a real ISO boot with its own disk stored on the iPhone (Files → 3012 → VMs). JIT makes it fast; without JIT QEMU has to interpret (much slower)."
+                        "Terminal của 3012 là máy ảo QEMU (giống UTM) có ổ đĩa riêng lưu trên iPhone (Tệp → 3012 → VMs). Máy ảo đánh dấu “terminal” được dùng cho các tab terminal, extension và lệnh của agent. Cần JIT.",
+                        "3012's terminal is a QEMU VM (like UTM) with its own disk on the iPhone (Files → 3012 → VMs). The VM marked “terminal” runs the terminal tabs, extensions and agent commands. JIT is required."
                     ))
                 }
 
@@ -45,6 +46,11 @@ struct VirtualMachinesSheet: View {
                     } label: {
                         Label(preferences.tr("Tạo máy ảo…", "New VM…"), systemImage: "plus.circle")
                     }
+                    Button {
+                        showSetup = true
+                    } label: {
+                        Label(preferences.tr("Thiết lập máy ảo terminal…", "Set up the terminal VM…"), systemImage: "terminal")
+                    }
                     if !service.busyMessage.isEmpty {
                         HStack { ProgressView(); Text(service.busyMessage).font(.system(size: 12)) }
                     }
@@ -63,6 +69,9 @@ struct VirtualMachinesSheet: View {
             .sheet(isPresented: $showCreate) {
                 VirtualMachineCreateSheet(preferences: preferences)
             }
+            .sheet(isPresented: $showSetup) {
+                VMSetupView(preferences: preferences, onSkip: { showSetup = false })
+            }
             .alert(item: $pendingDelete) { vm in
                 Alert(title: Text(preferences.tr("Xoá \(vm.name)?", "Delete \(vm.name)?")),
                       message: Text(preferences.tr("Ổ đĩa và ISO của máy ảo sẽ bị xoá vĩnh viễn.", "The VM's disk and ISO are deleted permanently.")),
@@ -77,8 +86,8 @@ struct VirtualMachinesSheet: View {
     private var engineBanner: some View {
         switch service.engineStatus {
         case .missing:
-            Label(preferences.tr("Engine QEMU chưa có trong bản build này (bước 2). Hiện có thể tạo ổ đĩa, nạp ISO và xem lệnh QEMU.",
-                                 "The QEMU engine is not in this build yet (step 2). You can already create disks, import ISOs and see the QEMU command."),
+            Label(preferences.tr("Bản build này không kèm engine QEMU.",
+                                 "This build does not include the QEMU engine."),
                   systemImage: "shippingbox")
                 .font(.system(size: 12.5))
                 .foregroundColor(.orange)
@@ -95,7 +104,16 @@ struct VirtualMachinesSheet: View {
     private func machineRow(_ vm: VirtualMachineConfig) -> some View {
         let usage = service.diskUsage(vm)
         return VStack(alignment: .leading, spacing: 3) {
-            Text(vm.name).font(.system(size: 14, weight: .semibold))
+            HStack(spacing: 6) {
+                Text(vm.name).font(.system(size: 14, weight: .semibold))
+                if service.primaryID == vm.id {
+                    Text("terminal").font(.system(size: 10, weight: .bold)).padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(Color.accentColor.opacity(0.2)).cornerRadius(4)
+                }
+                if service.runningID == vm.id {
+                    Image(systemName: "play.circle.fill").foregroundColor(.green).font(.system(size: 12))
+                }
+            }
             Text(verbatim: "\(vm.architecture.title) · \(vm.memoryMB) MB RAM · \(vm.cpuCount) CPU")
                 .font(.system(size: 11.5)).foregroundColor(.secondary)
             Text(verbatim: "Disk \(ByteCountFormatter.string(fromByteCount: usage.allocated, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: usage.virtual, countStyle: .file))"
@@ -172,10 +190,10 @@ private struct VirtualMachineCreateSheet: View {
                         Button(preferences.tr("Tạo", "Create")) {
                             creating = true
                             Task {
-                                let ok = await service.create(name: name, architecture: architecture, memoryMB: memoryMB,
-                                                              cpuCount: cpuCount, diskSizeGB: diskSizeGB, iso: iso)
+                                let created = await service.create(name: name, architecture: architecture, memoryMB: memoryMB,
+                                                                   cpuCount: cpuCount, diskSizeGB: diskSizeGB, iso: iso)
                                 creating = false
-                                if ok { dismiss() }
+                                if created != nil { dismiss() }
                             }
                         }
                         .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -204,15 +222,58 @@ private struct VirtualMachineDetail: View {
     var body: some View {
         List {
             Section {
-                Button {
-                } label: {
-                    Label(preferences.tr("Khởi động", "Start"), systemImage: "play.fill")
+                if service.runningID == vm.id {
+                    Button(role: .destructive) {
+                        Task { await service.stop() }
+                    } label: {
+                        Label(preferences.tr("Tắt máy ảo", "Shut down"), systemImage: "stop.fill")
+                    }
+                } else {
+                    Button {
+                        do {
+                            try service.start(vm, bootInstaller: !vm.installed)
+                        } catch {
+                            service.lastError = error.localizedDescription
+                        }
+                    } label: {
+                        Label(preferences.tr("Khởi động", "Start"), systemImage: "play.fill")
+                    }
+                    .disabled(!service.engineSupports(vm.architecture) || service.runState.isActive)
                 }
-                .disabled(true)
-                Text(service.engineStatus.isAvailable
-                     ? preferences.tr("Khởi động VM sẽ có ở bước 2 (kết nối console serial vào tab terminal).", "Starting a VM arrives in step 2 (serial console in a terminal tab).")
-                     : preferences.tr("Chưa thể khởi động: bản build này chưa kèm engine QEMU (bước 2 của kế hoạch).", "Cannot start yet: this build does not include the QEMU engine (step 2 of the plan)."))
-                    .font(.system(size: 12)).foregroundColor(.secondary)
+                if !service.lastError.isEmpty {
+                    Text(service.lastError).font(.system(size: 12)).foregroundColor(.orange)
+                }
+                if case .failed(let reason) = service.runState {
+                    Text(reason).font(.system(size: 11, design: .monospaced)).foregroundColor(.red)
+                }
+                if service.primaryID != vm.id {
+                    Button(preferences.tr("Dùng làm máy ảo terminal", "Use as the terminal VM")) {
+                        service.primaryID = vm.id
+                    }
+                }
+                Toggle(preferences.tr("Hệ thống đã cài trên ổ đĩa", "System installed on the disk"), isOn: Binding(
+                    get: { service.machines.first { $0.id == vm.id }?.installed ?? vm.installed },
+                    set: { value in
+                        if var current = service.machines.first(where: { $0.id == vm.id }) {
+                            current.installed = value
+                            service.update(current)
+                        }
+                    }))
+            } footer: {
+                Text(preferences.tr("Máy ảo chưa cài sẽ boot từ ISO; đã cài thì boot từ ổ đĩa. Máy ảo terminal cần khoá SSH của 3012 cho root (trình thiết lập tự thêm).",
+                                    "A VM that is not installed boots the ISO; an installed one boots its disk. The terminal VM needs 3012's SSH key for root (the setup adds it)."))
+            }
+            if service.runningID == vm.id {
+                Section(preferences.tr("Console", "Console")) {
+                    VMConsoleView().frame(height: 280).listRowInsets(EdgeInsets())
+                }
+            }
+            Section {
+                Text(VMGuestSSH.shared.publicKeyLine)
+                    .font(.system(size: 10, design: .monospaced))
+                    .textSelection(.enabled)
+            } header: {
+                Text(preferences.tr("Khoá SSH của 3012 (cho /root/.ssh/authorized_keys)", "3012's SSH key (for /root/.ssh/authorized_keys)"))
             }
             Section(preferences.tr("Lưu trữ", "Storage")) {
                 let usage = service.diskUsage(vm)

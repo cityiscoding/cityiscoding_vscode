@@ -14,6 +14,9 @@ public enum AIAPIFormat: String, Codable, CaseIterable, Identifiable {
     /// Models of a VS Code extension (`vscode.lm`) running in the Alpine extension host.
     /// `baseURL` is `vscode-ext://<extension id>/<vendor>`.
     case vscodeExtension
+    /// The official Claude Code CLI in the terminal VM, signed in by the CLI itself (subscription, Console or
+    /// gateway). `baseURL` is `claude-code://vm/<login kind>`. 3012 never sees the credentials.
+    case claudeCode
 
     public var id: String { rawValue }
 
@@ -26,6 +29,7 @@ public enum AIAPIFormat: String, Codable, CaseIterable, Identifiable {
         case .customPost: return "Custom POST API"
         case .appleOnDevice: return "Apple On-Device"
         case .vscodeExtension: return "VS Code extension (vscode.lm)"
+        case .claudeCode: return "Claude Code (CLI chính thức)"
         }
     }
 }
@@ -847,7 +851,7 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
             }
             return cfg.headers.contains { $0.isEnabled && $0.value.contains("{{api_key}}") }
         }
-        return preset?.requiresAPIKey ?? (format != .appleOnDevice && format != .vscodeExtension)
+        return preset?.requiresAPIKey ?? (format != .appleOnDevice && format != .vscodeExtension && format != .claudeCode)
     }
     public var isLocal: Bool { preset?.isLocal ?? false }
 

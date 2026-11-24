@@ -13,6 +13,8 @@ public struct AlpineExecResult {
 /// All callbacks are delivered on the main thread.
 public final class AlpineProcess {
     public internal(set) var handle: Int32 = 0
+    /// Set for processes that run in the terminal VM (over SSH) instead of the iSH emulator.
+    var backend: AlpineProcessBackend?
     public var onOutput: (([UInt8]) -> Void)? {
         didSet { flushPending() }
     }
@@ -42,8 +44,24 @@ public final class AlpineProcess {
         }
     }
 
+    /// Output from a VM process (main thread).
+    func receiveExternal(_ bytes: [UInt8]) {
+        guard isRunning else { return }
+        deliver(bytes)
+    }
+
+    /// End of a VM process (main thread); `status` uses the wait() encoding (exit code << 8).
+    func finishExternal(status: Int32) {
+        guard !finished else { return }
+        finished = true
+        isRunning = false
+        onExit?(status)
+        backend = nil
+        Task { @MainActor in AlpineRuntimeService.shared.processEnded() }
+    }
+
     private func drain() {
-        guard isRunning, handle > 0 else { return }
+        guard backend == nil, isRunning, handle > 0 else { return }
         let capacity = 16 * 1024
         var buf = [UInt8](repeating: 0, count: capacity)
         while true {
@@ -70,12 +88,14 @@ public final class AlpineProcess {
 
     public func write(_ bytes: [UInt8]) {
         guard isRunning else { return }
+        if let backend { backend.write(bytes); return }
         let h = handle
         ioQueue.async { a3012_session_write(h, bytes, bytes.count) }
     }
 
     public func resize(cols: Int, rows: Int) {
         guard isRunning else { return }
+        if let backend { backend.resize(cols: cols, rows: rows); return }
         let h = handle
         ioQueue.async { a3012_session_resize(h, Int32(cols), Int32(rows)) }
     }
@@ -83,12 +103,14 @@ public final class AlpineProcess {
     /// Signals the whole process group (9 = SIGKILL, 2 = SIGINT, 15 = SIGTERM).
     public func signal(_ sig: Int32) {
         guard isRunning else { return }
+        if let backend { backend.signal(sig); return }
         let h = handle
         ioQueue.async { a3012_session_signal(h, sig) }
     }
 
     public func hangup() {
         guard isRunning else { return }
+        if let backend { backend.hangup(); return }
         let h = handle
         ioQueue.async { a3012_session_hangup(h) }
     }
@@ -179,9 +201,67 @@ public final class AlpineRuntimeService: ObservableObject {
         FileManager.default.fileExists(atPath: rootDirectory.appendingPathComponent("data").path)
     }
 
-    /// True when Alpine can be used (rootfs already installed, or bundled so the first use installs it).
+    /// True when Alpine can be used: the terminal VM is installed, or (builds without the QEMU engine) the iSH rootfs.
     public var isAvailable: Bool {
-        isBundledRootfsAvailable || FileManager.default.fileExists(atPath: rootDirectory.appendingPathComponent("data").path)
+        if usesVM { return VirtualMachineService.shared.primaryInstalled }
+        return isBundledRootfsAvailable || FileManager.default.fileExists(atPath: rootDirectory.appendingPathComponent("data").path)
+    }
+
+    /// The terminal runs in the QEMU virtual machine (installed from an ISO onto a disk image) whenever this build
+    /// embeds the engine. The iSH emulator is then never booted: it is only the fallback for builds without QEMU.
+    /// (iSH turns every Linux signal and timer into a host SIGUSR1; with StikDebug attached for JIT each of them
+    /// stopped the app in the debugger, which is what made the app lag so badly with JIT on.)
+    public var usesVM: Bool { VirtualMachineService.shared.engineStatus.isAvailable }
+
+    private var vmPostBootDone = false
+
+    /// Called by `VirtualMachineService` when QEMU has exited.
+    func vmDidStop() {
+        guard usesVM else { return }
+        if state == .ready || state == .booting { state = .stopped }
+        vmPostBootDone = false
+    }
+
+    private func prepareVM(progress: ((String) -> Void)?) async -> Bool {
+        let vms = VirtualMachineService.shared
+        guard let vm = vms.primary, vm.installed else {
+            let message = "Chưa thiết lập máy ảo terminal. Mở “Thiết lập máy ảo” để cài Linux từ ISO."
+            state = .failed(message)
+            progress?(message)
+            return false
+        }
+        if state == .ready, vms.isPrimaryRunning, VMGuestSSH.shared.isConnected { return true }
+        state = .booting
+        if !vms.runState.isActive {
+            progress?("Đang khởi động máy ảo \(vm.name)…")
+            do {
+                try vms.start(vm, bootInstaller: false)
+            } catch {
+                state = .failed(error.localizedDescription)
+                progress?(error.localizedDescription)
+                return false
+            }
+        }
+        progress?("Đang chờ máy ảo khởi động xong (SSH)…")
+        guard await VMGuestSSH.shared.connect(timeout: 300) != nil else {
+            let message = VMGuestSSH.shared.status
+            state = .failed(message)
+            progress?(message)
+            return false
+        }
+        state = .ready
+        if !vmPostBootDone {
+            vmPostBootDone = true
+            AlpinePersistenceService.shared.start()
+            Task {
+                await VMGuestSetup.refreshGuestHooks()
+                await self.refreshEnvironmentSummary(force: true)
+                await ClaudeCodeSSHService.vm.syncAfterConnect(ssh: VMGuestSSH.shared)
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                await AlpineProvisioner.shared.runIfNeeded()
+            }
+        }
+        return true
     }
 
     private init() {
@@ -194,10 +274,11 @@ public final class AlpineRuntimeService: ObservableObject {
 
     /// Installs (first run) and boots the emulated kernel. Safe to call repeatedly.
     public func prepare(progress: ((String) -> Void)? = nil) async -> Bool {
-        if state == .ready { return true }
+        if state == .ready, !usesVM || VirtualMachineService.shared.isPrimaryRunning { return true }
         if let task = prepareTask { return await task.value }
         let task = Task { @MainActor () -> Bool in
             defer { self.prepareTask = nil }
+            if self.usesVM { return await self.prepareVM(progress: progress) }
             do {
                 try await self.installIfNeeded(progress: progress)
                 try await self.bootIfNeeded(progress: progress)
@@ -276,8 +357,6 @@ public final class AlpineRuntimeService: ObservableObject {
         AlpinePersistenceService.shared.start()
         Task {
             await AlpineShims.installIfNeeded()
-            // Picks up `claude setup` / ANTHROPIC_* settings written in Alpine and adds them to the agent.
-            ClaudeAlpineConfigService.shared.start()
             await self.refreshEnvironmentSummary(force: true)
             // Let the user's own shell start first, then top up the programming toolchain in the background.
             try? await Task.sleep(nanoseconds: 4_000_000_000)
@@ -300,6 +379,9 @@ public final class AlpineRuntimeService: ObservableObject {
             return guest
         } else if guest.hasPrefix("/proc") || guest.hasPrefix("/dev") {
             return nil
+        } else if usesVM {
+            // The guest's own disk is not visible from iOS; the shell falls back to $HOME if the folder is gone.
+            return guest
         } else {
             host = rootDirectory.appendingPathComponent("data").path + guest
         }
@@ -352,6 +434,12 @@ public final class AlpineRuntimeService: ObservableObject {
         rows: Int = 24
     ) -> AlpineProcess? {
         guard state == .ready else { return nil }
+        if usesVM {
+            if program == "/bin/sh" && arguments == ["-l"] {
+                return VMGuestSSH.shared.startShell(cwd: cwd, cols: cols, rows: rows)
+            }
+            return VMGuestSSH.shared.startProcess(program: program, arguments: arguments, environment: environment, cwd: cwd)
+        }
         var env = Self.defaultEnvironment
         for (k, v) in environment { env[k] = v }
         let argv = [program] + arguments
@@ -399,6 +487,9 @@ public final class AlpineRuntimeService: ObservableObject {
     ) async -> AlpineExecResult {
         guard await prepare() else {
             return AlpineExecResult(exitCode: -1, output: "Alpine runtime is not available.", timedOut: false, truncated: false)
+        }
+        if usesVM {
+            return await VMGuestSSH.shared.exec(command, cwd: cwd, timeout: timeout, maxBytes: maxBytes, onOutput: onOutput)
         }
         return await withCheckedContinuation { (cont: CheckedContinuation<AlpineExecResult, Never>) in
             guard let p = startProcess(

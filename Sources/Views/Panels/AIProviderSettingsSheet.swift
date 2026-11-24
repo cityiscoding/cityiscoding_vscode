@@ -8,7 +8,8 @@ public struct AIProviderSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var editingProfileID: UUID?
     @State private var showCatalogSheet = false
-    @ObservedObject private var claudeAlpine = ClaudeAlpineConfigService.shared
+    @ObservedObject private var claudeVM = ClaudeCodeSSHService.vm
+    @State private var showClaudeVM = false
 
     public init(aiService: AIAgentService) {
         self.aiService = aiService
@@ -49,34 +50,26 @@ public struct AIProviderSettingsSheet: View {
                 }
 
                 Section {
-                    if let found = claudeAlpine.detected {
-                        Label("\(URL(string: found.baseURL)?.host ?? found.baseURL)\(found.model.isEmpty ? "" : " · " + found.model)", systemImage: "checkmark.seal.fill")
+                    if claudeVM.isReady {
+                        Label("Claude Code" + (claudeVM.loginKind.map { " · " + $0.title } ?? "")
+                              + (claudeVM.accountLabel.isEmpty ? "" : " · " + claudeVM.accountLabel),
+                              systemImage: "checkmark.seal.fill")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(.green)
-                        Text("Nguồn: \(found.source)").font(.caption).foregroundColor(.secondary)
-                        Button {
-                            claudeAlpine.importIntoAgent()
-                        } label: {
-                            Label("Dùng cấu hình này cho Agent", systemImage: "arrow.down.doc")
-                        }
                     } else {
-                        Text("Chưa thấy cấu hình. Trong terminal Alpine gõ claude (lần đầu app tự chạy npm install -g @anthropic-ai/claude-code) hoặc claude setup để nhập Base URL + API key.")
+                        Text("Chưa đăng nhập. Gõ claude trong terminal (lần đầu tự cài gói npm chính thức) rồi đăng nhập ngay trong CLI, hoặc mở màn hình bên dưới và chọn kiểu đăng nhập.")
                             .font(.footnote)
                             .foregroundColor(.secondary)
                     }
-                    if !claudeAlpine.statusText.isEmpty {
-                        Text(claudeAlpine.statusText).font(.caption).foregroundColor(.secondary)
-                    }
-                    Toggle("Tự nhận cấu hình Claude từ Alpine", isOn: $claudeAlpine.autoImport)
                     Button {
-                        claudeAlpine.scan()
+                        showClaudeVM = true
                     } label: {
-                        Label("Quét lại", systemImage: "arrow.clockwise")
+                        Label("Đăng nhập Claude Code trong máy ảo…", systemImage: "person.badge.key")
                     }
                 } header: {
-                    Text("Claude từ terminal Alpine")
+                    Text("Claude Code (máy ảo terminal)")
                 } footer: {
-                    Text("3012 đọc ~/.claude/settings.json (env ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN / ANTHROPIC_MODEL) và các dòng export ANTHROPIC_… trong ~/.profile của Alpine, rồi tạo nhà cung cấp “Claude (Alpine)”. Bản Claude Code chính thức không chạy được trong iSH (x86 32-bit); đăng nhập bằng tài khoản Claude dùng mục Claude Code (SSH) trên máy chủ của bạn. App không đọc thông tin đăng nhập Claude.ai.")
+                    Text("Claude Code chính thức tự đăng nhập (tài khoản gói đăng ký, tài khoản API Console hoặc gateway). Khi đăng nhập xong, 3012 tự nhận diện kiểu đăng nhập và tạo agent “Claude Code · …” ở danh sách trên. App không đọc thông tin đăng nhập.")
                 }
 
                 Section("Thêm nhà cung cấp — Online") {
@@ -107,6 +100,9 @@ public struct AIProviderSettingsSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Xong") { dismiss() }
                 }
+            }
+            .sheet(isPresented: $showClaudeVM) {
+                ClaudeVMLoginHost()
             }
             .sheet(isPresented: $showCatalogSheet) {
                 ModelCatalogSheet(aiService: aiService)
@@ -351,7 +347,7 @@ struct AIProviderProfileEditor: View {
                 }
 
                 Picker("Định dạng API", selection: formatBinding(p)) {
-                    ForEach(AIAPIFormat.allCases.filter { $0 != .appleOnDevice && $0 != .vscodeExtension }) { format in
+                    ForEach(AIAPIFormat.allCases.filter { $0 != .appleOnDevice && $0 != .vscodeExtension && $0 != .claudeCode }) { format in
                         Text(format.displayName).tag(format)
                     }
                 }

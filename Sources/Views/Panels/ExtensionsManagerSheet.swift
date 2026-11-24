@@ -265,21 +265,14 @@ public struct ExtensionsManagerSheet: View {
                 .buttonStyle(.borderless)
             }
             if ext.hasMain {
-                Toggle(isOn: Binding(
-                    get: { manager.isAutostart(ext.id) },
-                    set: { manager.setAutostart($0, id: ext.id) }
-                )) {
-                    Text(preferences.tr("Tự kích hoạt khi mở app", "Activate when the app starts"))
-                        .font(.system(size: 12))
-                }
-                if ext.activatesOnStartup {
-                    Text(preferences.tr(
-                        "Trên VS Code extension này tự chạy ngay khi khởi động. Bật công tắc trên để làm tương tự (khởi động Node trong Alpine nên có thể tốn pin).",
-                        "VS Code activates this extension at startup. Turn the switch on to do the same (it starts Node in Alpine, which can cost battery)."
-                    ))
+                let events = ext.activationEvents ?? []
+                Text(events.isEmpty
+                     ? preferences.tr("Kích hoạt khi dùng lệnh / view của extension (như VS Code).", "Activates when one of its commands / views is used (like VS Code).")
+                     : preferences.tr("Kích hoạt theo khai báo của extension: ", "Activates as the extension declares: ") + events.prefix(6).joined(separator: ", ")
+                        + (events.count > 6 ? " …" : ""))
                     .font(.system(size: 11))
                     .foregroundColor(.secondary)
-                }
+                    .lineLimit(3)
             }
         }
         .padding(.vertical, 4)

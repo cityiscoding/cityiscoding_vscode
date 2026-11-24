@@ -451,7 +451,8 @@ public final class ExtensionManagerService: ObservableObject {
         runningCommandID = command?.id ?? viewID ?? "activate"
         hostStatus = "Đang kiểm tra Node.js trong Alpine…"
         log("· Kiểm tra Node.js trong Alpine…")
-        let nodeOK = await AlpineNodeCompat.shared.ensureNode(userInitiated: interactive, allowInstall: interactive)
+        // In the VM, Node comes from Alpine's own packages (a quick apk add); iSH needed a pinned build.
+        let nodeOK = await AlpineNodeCompat.shared.ensureNode(userInitiated: interactive, allowInstall: interactive || alpine.usesVM)
         hostStatus = ""
         guard nodeOK else {
             recomputeBusy()
@@ -749,11 +750,65 @@ public final class ExtensionManagerService: ObservableObject {
         UserDefaults.standard.set(Array(autostartIDs).sorted(), forKey: Self.autostartKey)
     }
 
-    /// Activates the extensions marked "auto-activate", one after another (once per launch).
+    /// Why VS Code would activate `ext` now, from its own `activationEvents` (nil = not at startup). Only what the
+    /// extension declares counts: `*`, `onStartupFinished`, `onLanguage:<id>` of the open file,
+    /// `workspaceContains:<pattern>` and, for extensions offering chat models, `onLanguageModelChat…`.
+    public func startupActivationReason(_ ext: InstalledExtension, activeFile: URL?, workspaceRoot: URL) -> String? {
+        let events = ext.activationEvents ?? []
+        if let hit = events.first(where: { $0 == "*" || $0 == "onStartupFinished" }) { return hit }
+        if let file = activeFile, let language = Self.languageID(for: file),
+           events.contains("onLanguage:" + language) { return "onLanguage:" + language }
+        for event in events where event.hasPrefix("workspaceContains:") {
+            let pattern = String(event.dropFirst("workspaceContains:".count))
+            if Self.workspaceContains(pattern, root: workspaceRoot) { return event }
+        }
+        if !(ext.modelVendors ?? []).isEmpty, let hit = events.first(where: { $0.hasPrefix("onLanguageModelChat") }) { return hit }
+        return nil
+    }
+
+    static func languageID(for file: URL) -> String? {
+        let map: [String: String] = [
+            "js": "javascript", "mjs": "javascript", "cjs": "javascript", "jsx": "javascriptreact",
+            "ts": "typescript", "tsx": "typescriptreact", "py": "python", "rb": "ruby", "go": "go", "rs": "rust",
+            "java": "java", "kt": "kotlin", "swift": "swift", "c": "c", "h": "c", "cpp": "cpp", "cc": "cpp", "hpp": "cpp",
+            "cs": "csharp", "php": "php", "html": "html", "htm": "html", "css": "css", "scss": "scss", "less": "less",
+            "json": "json", "jsonc": "jsonc", "md": "markdown", "yml": "yaml", "yaml": "yaml", "toml": "toml",
+            "sh": "shellscript", "bash": "shellscript", "zsh": "shellscript", "lua": "lua", "dart": "dart",
+            "vue": "vue", "svelte": "svelte", "xml": "xml", "sql": "sql", "m": "objective-c", "mm": "objective-cpp"
+        ]
+        return map[file.pathExtension.lowercased()]
+    }
+
+    /// `**/package.json`, `*.csproj`, `.git` … checked against the project root (one level deep, like a quick scan).
+    static func workspaceContains(_ pattern: String, root: URL) -> Bool {
+        let last = pattern.split(separator: "/").last.map(String.init) ?? pattern
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: root.path) else { return false }
+        func matches(_ name: String) -> Bool {
+            if !last.contains("*") { return name == last }
+            let parts = last.components(separatedBy: "*")
+            return name.hasPrefix(parts.first ?? "") && name.hasSuffix(parts.last ?? "")
+        }
+        if names.contains(where: matches) { return true }
+        guard pattern.hasPrefix("**/") else { return false }
+        for dir in names where !dir.hasPrefix(".") && dir != "node_modules" {
+            if let inner = try? fm.contentsOfDirectory(atPath: root.appendingPathComponent(dir).path), inner.contains(where: matches) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Activates, once per launch, the extensions whose own `activationEvents` ask for it (see
+    /// `startupActivationReason`). Commands and views still activate their extension on first use.
     public func autostartMarkedExtensions(activeFile: URL?, workspaceRoot: URL) async {
         guard !didAutostart else { return }
         didAutostart = true
-        for ext in installed where ext.enabled && ext.hasMain && autostartIDs.contains(ext.id) {
+        let due = installed.filter { ext in
+            ext.enabled && ext.hasMain && startupActivationReason(ext, activeFile: activeFile, workspaceRoot: workspaceRoot) != nil
+        }
+        for ext in due {
+            log("· \(ext.displayName): kích hoạt theo activationEvents (\(startupActivationReason(ext, activeFile: activeFile, workspaceRoot: workspaceRoot) ?? ""))")
             var waited = 0
             while runningCommandID != nil, waited < 40 {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)

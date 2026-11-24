@@ -66,7 +66,8 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
             tv.feed(text: "\u{001B}[2m" + body + "\r\n── " + stamp + " · phiên trước / previous session ──\u{001B}[0m\r\n")
         }
         restoredTranscript = nil
-        tv.feed(text: "\u{001B}[1;36mAlpine Linux\u{001B}[0m on 3012\r\n")
+        let inVM = AlpineRuntimeService.shared.usesVM
+        tv.feed(text: "\u{001B}[1;36mAlpine Linux\u{001B}[0m " + (inVM ? "(máy ảo QEMU, ổ đĩa riêng)" : "on 3012") + "\r\n")
         Task { @MainActor in
             let service = AlpineRuntimeService.shared
             let ok = await service.prepare { [weak tv] message in
@@ -315,8 +316,15 @@ struct AlpineTerminalHost: UIViewRepresentable {
         NSLayoutConstraint.activate([
             tv.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: 2),
             tv.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
-            tv.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
-            tv.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor)
+            tv.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor)
+        ])
+        // The last rows (the prompt) must stay above the software keyboard and its key row: the keyboard layout
+        // guide's top includes the input accessory view, so the terminal ends there while typing.
+        let fill = tv.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor)
+        fill.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            fill,
+            tv.bottomAnchor.constraint(lessThanOrEqualTo: wrapper.keyboardLayoutGuide.topAnchor)
         ])
         apply(to: wrapper)
         return wrapper

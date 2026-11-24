@@ -4,8 +4,9 @@ import UIKit
 
 /// Detects whether this process may generate executable code (JIT). iOS only allows it when a debugger is
 /// attached (CS_DEBUGGED: StikDebug, SideStore, AltStore, Xcode) or when the IPA was installed with JIT
-/// entitlements (TrollStore / the "3012-JIT.ipa" build). Note: the iSH x86 emulator has no JIT backend, so this
-/// speeds up JavaScriptCore (extension/bot runtimes), not the Alpine emulation itself.
+/// entitlements (TrollStore / the "3012-JIT.ipa" build). JIT is what the terminal VM (QEMU TCG) needs; the old iSH
+/// emulator had no JIT backend and, worse, turned every guest signal/timer into a host SIGUSR1 that an attached
+/// StikDebug had to handle one by one (the lag seen with JIT on). JIT is therefore only requested for the VM.
 @MainActor
 public final class JITStatusService: ObservableObject {
     public static let shared = JITStatusService()
@@ -88,8 +89,28 @@ public final class JITStatusService: ObservableObject {
 
     /// Opens the first installed enabler (at most 2 automatic attempts per launch, so it never loops).
     public func autoRequestIfNeeded() {
-        guard autoEnable, !isEnabled, attempts < 2 else { return }
+        // Only the QEMU terminal VM benefits from JIT; without it, never bring a debugger in for nothing.
+        guard autoEnable, !isEnabled, attempts < 2,
+              AlpineRuntimeService.shared.usesVM, VirtualMachineService.shared.primary != nil else { return }
         requestEnable()
+    }
+
+    /// Asked by the VM screens right before a start; not limited by the automatic-attempt counter.
+    public func requestForVirtualMachine() {
+        refresh()
+        guard !isEnabled else { return }
+        if !requestEnable() {
+            detail = "Không thấy StikDebug. Hãy bật JIT cho 3012 bằng StikDebug / SideStore / AltStore hoặc cài bằng TrollStore."
+        }
+    }
+
+    /// A debugger (StikDebug on iOS 26 / TXM stays attached to serve JIT requests) is attached right now.
+    public var debuggerAttached: Bool {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0 else { return false }
+        return (info.kp_proc.p_flag & P_TRACED) != 0
     }
 
     @discardableResult

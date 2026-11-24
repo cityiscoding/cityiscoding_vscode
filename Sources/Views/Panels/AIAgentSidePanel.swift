@@ -14,7 +14,24 @@ public struct AIAgentSidePanel: View {
     /// Opens the "Claude Code (Claude account)" sheet; the menu entry is hidden when nil.
     var onOpenClaudeAccount: (() -> Void)?
 
-    @ObservedObject private var claude = ClaudeCodeSSHService.shared
+    @ObservedObject private var claudeSSH = ClaudeCodeSSHService.shared
+    @ObservedObject private var claudeVM = ClaudeCodeSSHService.vm
+    @ObservedObject private var vmSSH = VMGuestSSH.shared
+
+    /// Claude Code in the terminal VM is the agent when its agent entry (format `.claudeCode`) is selected or the
+    /// user switched it on in the Claude Code screen.
+    private var claudeVMActive: Bool {
+        claudeVM.isReady && vmSSH.connected && (aiService.activeProfile?.format == .claudeCode || claudeVM.useAsAgent)
+    }
+
+    /// The Claude Code instance the panel talks to (VM first, then the user's SSH server).
+    private var claude: ClaudeCodeSSHService { claudeVMActive || (claudeVM.isReady && !claudeSSH.isReady) ? claudeVM : claudeSSH }
+
+    private var claudeHost: (any ClaudeShellHost)? {
+        if claudeVMActive { return VMGuestSSH.shared }
+        if let sshService, claudeSSH.useAsAgent, claudeSSH.isReady { return sshService }
+        return nil
+    }
 
     @State private var promptInput: String = ""
     @State private var pendingImages: [AIAttachmentImage] = []
@@ -69,7 +86,7 @@ public struct AIAgentSidePanel: View {
 
     /// True while prompts go to Claude Code on the user's SSH host (signed-in Claude account) instead of an API provider.
     private var claudeActive: Bool {
-        claude.useAsAgent && claude.isReady && sshService != nil
+        claudeVMActive || (claudeSSH.useAsAgent && claudeSSH.isReady && sshService != nil)
     }
 
     private var canSend: Bool {
@@ -92,7 +109,7 @@ public struct AIAgentSidePanel: View {
 
                 // Provider & Model Menu
                 Menu {
-                    if claude.isReady, sshService != nil {
+                    if claude.isReady, sshService != nil || claude.isVM {
                         Section(preferences.tr("Tài khoản Claude", "Claude account")) {
                             Button {
                                 claude.useAsAgent = true
@@ -110,10 +127,11 @@ public struct AIAgentSidePanel: View {
                         Section(preferences.tr("Nhà cung cấp", "Providers")) {
                             ForEach(aiService.profiles) { profile in
                                 Button {
-                                    claude.useAsAgent = false
+                                    claudeSSH.useAsAgent = false
+                                    claudeVM.useAsAgent = false
                                     aiService.setActiveProfile(profile.id)
                                 } label: {
-                                    if aiService.activeProfile?.id == profile.id && !claudeActive {
+                                    if aiService.activeProfile?.id == profile.id && (!claudeActive || profile.format == .claudeCode) {
                                         Label(profile.name, systemImage: "checkmark")
                                     } else {
                                         Text(profile.name)
@@ -536,7 +554,10 @@ public struct AIAgentSidePanel: View {
                 Label(preferences.tr("Đang dùng tài khoản Claude", "Using your Claude account"), systemImage: "person.badge.key")
                     .font(.system(size: 12, weight: .bold))
                     .foregroundColor(Color(hex: palette.accent))
-                Text(preferences.tr(
+                Text(claude.isVM ? preferences.tr(
+                    "Prompt chạy bằng Claude Code chính thức trong máy ảo terminal, thư mục \(claude.workingDirectory) (= dự án trên iPhone qua /workspace). Claude sửa trực tiếp file của dự án.",
+                    "Prompts run with the official Claude Code in the terminal VM, folder \(claude.workingDirectory) (= the iPhone project via /workspace). Claude edits the project files directly."
+                ) : preferences.tr(
                     "Prompt chạy bằng Claude Code chính thức trên máy chủ SSH của bạn, trong thư mục \(claude.workingDirectory). Claude tự đọc/sửa file ở đó; mở Claude Code (menu model) để đổi thư mục, quyền và đồng bộ về máy.",
                     "Prompts run with the official Claude Code on your SSH host, in the folder \(claude.workingDirectory). Claude reads/edits files there; open Claude Code (model menu) to change the folder, permissions and sync back."
                 ))
@@ -1106,7 +1127,7 @@ public struct AIAgentSidePanel: View {
     }
 
     private func stopCurrent() {
-        if claudeActive, let ssh = sshService {
+        if claudeActive, let ssh = claudeHost {
             Task { await claude.stop(ssh: ssh) }
         } else {
             aiService.stopGenerating()
@@ -1137,7 +1158,8 @@ public struct AIAgentSidePanel: View {
     }
 
     private func submitPrompt(_ text: String, images: [AIAttachmentImage] = []) {
-        if claudeActive, let ssh = sshService {
+        if claudeActive, let ssh = claudeHost {
+            if claudeVMActive { claudeVM.workingDirectory = AlpineRuntimeService.shared.guestPath(for: workspace.rootURL) }
             attachmentNotice = images.isEmpty ? nil : preferences.tr("Claude Code (tài khoản) chưa nhận ảnh đính kèm.", "Claude Code (account) does not take image attachments yet.")
             let prompt = claudePrompt(text)
             Task { await claude.send(prompt, ssh: ssh) }

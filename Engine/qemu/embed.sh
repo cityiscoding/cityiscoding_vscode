@@ -1,0 +1,78 @@
+#!/bin/bash
+# Step 2 of docs/qemu-plan.md: copy UTM's QEMU aarch64 system emulator (JIT build) and every framework it links
+# into the built 3012.app, plus the EFI firmware it boots with.
+#
+# Usage: Engine/qemu/embed.sh <path/to/3012.app> [<cache dir>]
+#
+# The UTM IPA is downloaded once per lock file (the workflow caches <cache dir>), verified against the SHA-256 in
+# utm.lock and only read: nothing from it is executed on the build machine. QEMU is GPL-2.0; SOURCE.txt in the app
+# points at the exact source (utmapp/qemu at the UTM tag).
+set -euo pipefail
+
+APP="${1:?usage: embed.sh <3012.app> [cache dir]}"
+CACHE="${2:-${RUNNER_TEMP:-/tmp}/qemu-engine-cache}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=/dev/null
+source "$HERE/utm.lock"
+
+ARCHS="${QEMU_ARCHS:-aarch64}"
+IPA="$CACHE/UTM-${UTM_TAG}.ipa"
+mkdir -p "$CACHE"
+if [ ! -f "$IPA" ] || ! echo "${UTM_JIT_SHA256}  $IPA" | shasum -a 256 -c - >/dev/null 2>&1; then
+  echo "Downloading UTM ${UTM_TAG} (${UTM_JIT_ASSET})"
+  curl -fsSL --retry 3 -o "$IPA.part" "https://github.com/utmapp/UTM/releases/download/${UTM_TAG}/${UTM_JIT_ASSET}"
+  echo "${UTM_JIT_SHA256}  $IPA.part" | shasum -a 256 -c -
+  mv "$IPA.part" "$IPA"
+fi
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+unzip -q "$IPA" 'Payload/*/Frameworks/*' 'Payload/*/qemu/*' -d "$WORK"
+UTM_APP="$(ls -d "$WORK"/Payload/*.app | head -n 1)"
+
+TARGETS=""
+for A in $ARCHS; do TARGETS="$TARGETS qemu-$A-softmmu"; done
+# shellcheck disable=SC2086
+python3 -I "$HERE/closure.py" "$UTM_APP" $TARGETS > "$WORK/closure.txt"
+grep -E '^(TOTAL|MISSING)' "$WORK/closure.txt"
+if grep -q '^MISSING' "$WORK/closure.txt"; then
+  echo "::error::QEMU dependency closure is incomplete"
+  exit 1
+fi
+LIST="$(tail -n 1 "$WORK/closure.txt" | python3 -I -c 'import json,sys; print("\n".join(json.load(sys.stdin)["frameworks"]))')"
+
+mkdir -p "$APP/Frameworks"
+for NAME in $LIST; do
+  if [ -d "$UTM_APP/Frameworks/$NAME.framework" ]; then
+    rm -rf "$APP/Frameworks/$NAME.framework"
+    cp -R "$UTM_APP/Frameworks/$NAME.framework" "$APP/Frameworks/"
+    # UTM's signature is replaced by the 3012 signature when the app is signed.
+    rm -rf "$APP/Frameworks/$NAME.framework/_CodeSignature"
+  elif [ -f "$UTM_APP/Frameworks/$NAME" ]; then
+    cp "$UTM_APP/Frameworks/$NAME" "$APP/Frameworks/"
+  fi
+done
+
+# Firmware: the aarch64 "virt" board boots ISOs and installed disks through EDK2 (UEFI). The vars template is
+# copied per VM so boot entries survive reboots.
+mkdir -p "$APP/qemu"
+for F in edk2-aarch64-code.fd edk2-arm-vars.fd; do
+  if [ -f "$UTM_APP/qemu/$F" ]; then cp "$UTM_APP/qemu/$F" "$APP/qemu/"; else echo "::warning::firmware $F not found in UTM"; fi
+done
+{
+  echo "QEMU system emulators ($ARCHS) from UTM ${UTM_TAG} (JIT build)."
+  echo "QEMU is licensed under the GNU GPL v2. Source: https://github.com/utmapp/qemu (the branch used by UTM ${UTM_TAG})."
+  echo "UTM (Apache-2.0): https://github.com/utmapp/UTM/tree/${UTM_TAG}"
+} > "$APP/qemu/SOURCE.txt"
+
+# Sign the nested code first (codesign --deep on the app does not reliably reach loose dylibs).
+for NAME in $LIST; do
+  if [ -d "$APP/Frameworks/$NAME.framework" ]; then
+    codesign --force --sign - --timestamp=none "$APP/Frameworks/$NAME.framework"
+  elif [ -f "$APP/Frameworks/$NAME" ]; then
+    codesign --force --sign - --timestamp=none "$APP/Frameworks/$NAME"
+  fi
+done
+
+du -sh "$APP/Frameworks" "$APP/qemu"
+echo "Embedded: $(echo $LIST | tr '\n' ' ')"

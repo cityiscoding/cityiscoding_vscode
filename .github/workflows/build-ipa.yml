@@ -199,6 +199,12 @@ jobs:
           PY
           exit "$BUILD_RC"
 
+      - name: Cache QEMU engine download (UTM IPA)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/qemu-engine-cache
+          key: qemu-engine-${{ hashFiles('Engine/qemu/utm.lock') }}
+
       - name: Package Unsigned .ipa
         run: |
           APP_PATH=$(find build/Build/Products/Release-iphoneos -name "3012.app" -type d | head -n 1)
@@ -212,6 +218,8 @@ jobs:
           /usr/libexec/PlistBuddy -c "Print :CFBundleIcons" "$APP_PATH/Info.plist"
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
+          # QEMU engine (docs/qemu-plan.md step 2): UTM's aarch64 system emulator + dependencies + EFI firmware.
+          Engine/qemu/embed.sh Payload/3012.app "$RUNNER_TEMP/qemu-engine-cache"
           codesign --force --deep --sign - --entitlements Tools/entitlements/3012-jit.entitlements --timestamp=none Payload/3012.app
           zip -qry 3012-Unsigned.ipa Payload
           ls -lh 3012-Unsigned.ipa

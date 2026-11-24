@@ -59,6 +59,7 @@ struct App3012Main: App {
             .preferredColorScheme(preferences.activePalette.isDark ? .dark : .light)
             .environment(\.locale, Locale(identifier: preferences.appLanguage.localeIdentifier))
             .overlay(alignment: .top) { JITBannerOverlay(preferences: preferences) }
+            .modifier(VMSetupGate(preferences: preferences))
         }
     }
 }

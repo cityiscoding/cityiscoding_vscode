@@ -135,13 +135,13 @@ public final class AlpineNodeCompat: ObservableObject {
         let release = await alpineRelease(alpine)
         state = .installing
 
-        if !Self.needsPinnedBuild(release: release) {
-            // Older Alpine: the stock package runs fine, it is only missing.
+        if alpine.usesVM || !Self.needsPinnedBuild(release: release) {
+            // Real Alpine in the VM, or older Alpine on iSH: the stock package runs fine, it is only missing.
             guard case .missing = first else {
                 return fail("Node.js lỗi trên Alpine \(release) (\(first.shortReason)).")
             }
             detail = "Đang cài Node.js…"
-            _ = await runApk("apk add --no-cache --no-progress nodejs 2>&1", alpine: alpine)
+            _ = await runApk(alpine.usesVM ? "apk add --no-cache --no-progress nodejs npm 2>&1" : "apk add --no-cache --no-progress nodejs 2>&1", alpine: alpine)
             let again = await probe(alpine)
             if case .ok(let version) = again {
                 markReady(version: version, fingerprint: await installedFingerprint(alpine))

@@ -1,0 +1,345 @@
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+import SwiftTerm
+
+/// Mandatory first-run setup of the terminal VM (UTM-style): choose a command-line ISO (Alpine is downloaded and
+/// verified automatically, or pick one from Files), set RAM / CPU / disk, then wait while 3012 boots it, installs
+/// the system onto the VM's disk and boots that disk. The terminal is only available once this succeeded.
+struct VMSetupView: View {
+    @ObservedObject var preferences: EditorPreferences
+    /// Lets the user leave only when the VM cannot work on this device/build (no engine, no JIT, failure).
+    var onSkip: () -> Void
+
+    @ObservedObject private var vms = VirtualMachineService.shared
+    @ObservedObject private var setup = VMGuestSetup.shared
+    @ObservedObject private var jit = JITStatusService.shared
+
+    @State private var isoURL: URL?
+    @State private var isoIsDownloaded = false
+    @State private var downloading = false
+    @State private var downloadNote = ""
+    @State private var showImporter = false
+    @State private var memoryMB = VirtualMachineService.recommendedMemoryMB
+    @State private var cpuCount = VirtualMachineService.recommendedCPUCount
+    @State private var diskGB = 16
+    @State private var preparing = false
+    @State private var showConsole = true
+
+    private var engineReady: Bool { vms.engineSupports(.aarch64) }
+
+    private var existingPrimary: VirtualMachineConfig? { vms.primary }
+
+    var body: some View {
+        CompatibleNavigationContainer {
+            Form {
+                intro
+                if !engineReady {
+                    Section {
+                        Label(preferences.tr("Bản build này không kèm engine QEMU aarch64.", "This build does not include the aarch64 QEMU engine."),
+                              systemImage: "exclamationmark.triangle.fill")
+                            .foregroundColor(.orange)
+                    }
+                } else if setup.phase == .idle || isFailed {
+                    if let vm = existingPrimary, vm.installed {
+                        resumeSection(vm)
+                    } else {
+                        isoSection
+                        configSection
+                    }
+                    jitSection
+                    startSection
+                }
+                if setup.phase != .idle {
+                    progressSection
+                }
+                if setup.phase != .idle || vms.runState.isActive {
+                    Section {
+                        Toggle(preferences.tr("Hiện console", "Show console"), isOn: $showConsole)
+                        if showConsole {
+                            VMConsoleView()
+                                .frame(height: 300)
+                                .listRowInsets(EdgeInsets())
+                        }
+                    } footer: {
+                        Text(preferences.tr("Console serial của máy ảo. Bạn có thể gõ trực tiếp nếu trình cài đặt hỏi thêm.",
+                                            "The VM's serial console. You can type here if the installer asks something."))
+                    }
+                }
+                if canSkip {
+                    Section {
+                        Button(preferences.tr("Để sau (chưa có terminal)", "Later (no terminal yet)"), role: .cancel) { onSkip() }
+                    } footer: {
+                        Text(preferences.tr("Editor vẫn dùng được; terminal, extension và agent chạy lệnh cần máy ảo này.",
+                                            "The editor still works; the terminal, extensions and agent commands need this VM."))
+                    }
+                }
+            }
+            .navigationTitle(preferences.tr("Thiết lập máy ảo terminal", "Set up the terminal VM"))
+            .navigationBarTitleDisplayMode(.inline)
+            .fileImporter(isPresented: $showImporter, allowedContentTypes: Self.isoTypes) { result in
+                if case .success(let url) = result {
+                    isoURL = url
+                    isoIsDownloaded = false
+                }
+            }
+            .onAppear { jit.refresh() }
+        }
+    }
+
+    private var isFailed: Bool {
+        if case .failed = setup.phase { return true }
+        return false
+    }
+
+    private var canSkip: Bool {
+        !engineReady || isFailed || setup.phase == .needsRelaunch || (!jit.isEnabled && !setup.phase.isWorking)
+    }
+
+    private static var isoTypes: [UTType] {
+        [UTType(filenameExtension: "iso"), UTType(filenameExtension: "img"), .diskImage, .data].compactMap { $0 }
+    }
+
+    // MARK: - Sections
+
+    private var intro: some View {
+        Section {
+            Text(preferences.tr(
+                "Terminal của 3012 là một máy ảo Linux thật (QEMU, giống UTM). Lần đầu cần cài một hệ điều hành dòng lệnh từ ISO vào ổ đĩa ảo lưu trên iPhone (Tệp → 3012 → VMs). Hệ thống chạy từ ổ đĩa, không chạy từ RAM, nên mọi gói và file đều còn sau khi tắt app.",
+                "3012's terminal is a real Linux virtual machine (QEMU, like UTM). The first time, a command-line OS is installed from an ISO onto a virtual disk stored on the iPhone (Files → 3012 → VMs). It runs from that disk, not from RAM, so packages and files survive closing the app."
+            ))
+            .font(.system(size: 13))
+        }
+    }
+
+    private var isoSection: some View {
+        Section {
+            Button {
+                Task { await downloadAlpine() }
+            } label: {
+                Label(preferences.tr("Tải Alpine Linux (virt, aarch64) — khuyên dùng", "Download Alpine Linux (virt, aarch64) — recommended"),
+                      systemImage: "arrow.down.circle")
+            }
+            .disabled(downloading)
+            Button {
+                showImporter = true
+            } label: {
+                Label(preferences.tr("Chọn file ISO từ Tệp…", "Choose an ISO from Files…"), systemImage: "opticaldisc")
+            }
+            .disabled(downloading)
+            if downloading || !downloadNote.isEmpty {
+                HStack {
+                    if downloading { ProgressView() }
+                    Text(downloadNote).font(.system(size: 12)).foregroundColor(.secondary)
+                }
+            }
+            if let isoURL {
+                Label(isoURL.lastPathComponent, systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 13, weight: .semibold)).foregroundColor(.green)
+            }
+        } header: {
+            Text(preferences.tr("1. Đĩa cài đặt (ISO)", "1. Installer (ISO)"))
+        } footer: {
+            Text(preferences.tr(
+                "Chỉ hỗ trợ ISO dòng lệnh cho ARM64 (aarch64). Với Alpine, 3012 tự cài vào ổ đĩa. ISO khác: cài thủ công trong console vào /dev/vda, thêm khoá SSH của 3012 cho root rồi khởi động lại.",
+                "Command-line ARM64 (aarch64) ISOs only. Alpine is installed onto the disk automatically. Other ISOs: install manually in the console onto /dev/vda, add 3012's SSH key for root, then reboot."
+            ))
+        }
+    }
+
+    private var configSection: some View {
+        Section {
+            Stepper(value: $memoryMB, in: 256...VirtualMachineService.maximumMemoryMB, step: 256) {
+                Text(verbatim: "RAM: \(memoryMB) MB")
+            }
+            Stepper(value: $cpuCount, in: 1...max(1, min(8, ProcessInfo.processInfo.activeProcessorCount))) {
+                Text(verbatim: "CPU: \(cpuCount)")
+            }
+            Stepper(value: $diskGB, in: 4...256, step: 4) {
+                Text(verbatim: preferences.tr("Ổ đĩa: \(diskGB) GB (thưa — chỉ chiếm chỗ khi ghi)", "Disk: \(diskGB) GB (sparse — uses space only when written)"))
+            }
+        } header: {
+            Text(preferences.tr("2. Cấu hình", "2. Configuration"))
+        } footer: {
+            Text(preferences.tr(
+                "Mặc định được chọn theo máy này (\(ByteCountFormatter.string(fromByteCount: Int64(ProcessInfo.processInfo.physicalMemory), countStyle: .memory)) RAM, \(ProcessInfo.processInfo.activeProcessorCount) nhân). Máy ảo dùng CPU Cortex-A72 giả lập với TCG đa luồng — nhanh nhất cho iPhone.",
+                "Defaults are picked for this device (\(ByteCountFormatter.string(fromByteCount: Int64(ProcessInfo.processInfo.physicalMemory), countStyle: .memory)) RAM, \(ProcessInfo.processInfo.activeProcessorCount) cores). The VM uses an emulated Cortex-A72 with multi-threaded TCG — the fastest setup on iPhone."
+            ))
+        }
+    }
+
+    private var jitSection: some View {
+        Section {
+            Label(jit.isEnabled ? preferences.tr("JIT đang bật", "JIT is on") : preferences.tr("JIT đang tắt", "JIT is off"),
+                  systemImage: jit.isEnabled ? "bolt.fill" : "bolt.slash")
+                .foregroundColor(jit.isEnabled ? .green : .orange)
+            if !jit.isEnabled {
+                Button(preferences.tr("Bật JIT bằng StikDebug", "Enable JIT with StikDebug")) {
+                    jit.requestForVirtualMachine()
+                }
+                Text(jit.detail).font(.system(size: 12)).foregroundColor(.secondary)
+            }
+        } header: {
+            Text("JIT")
+        } footer: {
+            Text(preferences.tr(
+                "QEMU dịch mã máy ảo bằng JIT. Không có JIT (StikDebug, SideStore, AltStore hoặc TrollStore) máy ảo không chạy được.",
+                "QEMU translates guest code with JIT. Without JIT (StikDebug, SideStore, AltStore or TrollStore) the VM cannot run."
+            ))
+        }
+    }
+
+    private func resumeSection(_ vm: VirtualMachineConfig) -> some View {
+        Section {
+            Text(preferences.tr("Hệ thống đã được cài trên ổ đĩa của “\(vm.name)”.", "The system is installed on “\(vm.name)”'s disk."))
+            Button {
+                setup.finishFromDisk(vm)
+            } label: {
+                Label(preferences.tr("Khởi động từ ổ đĩa", "Boot from disk"), systemImage: "play.fill")
+            }
+            .disabled(!jit.isEnabled)
+        }
+    }
+
+    private var startSection: some View {
+        Section {
+            Button {
+                Task { await startInstall() }
+            } label: {
+                HStack {
+                    if preparing { ProgressView() }
+                    Label(preferences.tr("Cài đặt và khởi động", "Install and boot"), systemImage: "play.circle.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                }
+            }
+            .disabled(preparing || (isoURL == nil && existingPrimary?.hasInstaller != true) || !jit.isEnabled || existingPrimary?.installed == true)
+            if !vms.lastError.isEmpty {
+                Text(vms.lastError).font(.system(size: 12)).foregroundColor(.orange)
+            }
+        }
+    }
+
+    private var progressSection: some View {
+        Section {
+            HStack(alignment: .top, spacing: 10) {
+                switch setup.phase {
+                case .done:
+                    Image(systemName: "checkmark.seal.fill").foregroundColor(.green)
+                case .failed:
+                    Image(systemName: "xmark.octagon.fill").foregroundColor(.red)
+                case .needsRelaunch:
+                    Image(systemName: "arrow.clockwise.circle.fill").foregroundColor(.orange)
+                default:
+                    ProgressView()
+                }
+                Text(setup.step).font(.system(size: 13))
+            }
+            if setup.phase.isWorking {
+                Button(preferences.tr("Huỷ", "Cancel"), role: .destructive) { setup.cancel() }
+            }
+            if case .failed = setup.phase, let vm = existingPrimary, !vm.installed {
+                Button(preferences.tr("Thử lại", "Retry")) { setup.install(vm) }
+            }
+        } header: {
+            Text(preferences.tr("Tiến trình", "Progress"))
+        }
+    }
+
+    // MARK: - Actions
+
+    private func downloadAlpine() async {
+        downloading = true
+        defer { downloading = false }
+        do {
+            let url = try await vms.downloadAlpineISO { note in downloadNote = note }
+            isoURL = url
+            isoIsDownloaded = true
+            downloadNote = preferences.tr("Đã tải và kiểm tra SHA-256.", "Downloaded and SHA-256 verified.")
+        } catch {
+            downloadNote = error.localizedDescription
+        }
+    }
+
+    private func startInstall() async {
+        preparing = true
+        defer { preparing = false }
+        var vm = existingPrimary
+        if vm == nil || (vm?.installed == false && isoURL != nil) {
+            if let old = vm { vms.delete(old) }
+            guard let created = await vms.create(name: "Alpine", architecture: .aarch64, memoryMB: memoryMB, cpuCount: cpuCount,
+                                                 diskSizeGB: diskGB, iso: isoURL, moveISO: isoIsDownloaded) else { return }
+            vm = created
+            vms.primaryID = created.id
+        }
+        guard let vm else { return }
+        setup.install(vm)
+    }
+}
+
+/// SwiftTerm view showing the VM's serial console; typing goes to the console.
+struct VMConsoleView: UIViewRepresentable {
+    final class Coordinator: NSObject, TerminalViewDelegate {
+        var listener: UUID?
+
+        func send(source: TerminalView, data: ArraySlice<UInt8>) {
+            let bytes = Array(data)
+            Task { @MainActor in VirtualMachineService.shared.sendToConsole(bytes) }
+        }
+        func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {}
+        func setTerminalTitle(source: TerminalView, title: String) {}
+        func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+        func scrolled(source: TerminalView, position: Double) {}
+        func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {}
+        func bell(source: TerminalView) {}
+        func clipboardCopy(source: TerminalView, content: Data) {
+            UIPasteboard.general.string = String(decoding: content, as: UTF8.self)
+        }
+        func iTermContent(source: TerminalView, content: ArraySlice<UInt8>) {}
+        func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> TerminalView {
+        let tv = TerminalView(frame: .zero)
+        tv.terminalDelegate = context.coordinator
+        tv.contentInsetAdjustmentBehavior = .never
+        tv.font = UIFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        tv.nativeBackgroundColor = .black
+        tv.nativeForegroundColor = UIColor(white: 0.9, alpha: 1)
+        let service = VirtualMachineService.shared
+        let history = service.consoleBuffer
+        if !history.isEmpty { tv.feed(byteArray: history[...]) }
+        context.coordinator.listener = service.addConsoleListener { [weak tv] bytes in
+            tv?.feed(byteArray: bytes[...])
+        }
+        return tv
+    }
+
+    func updateUIView(_ uiView: TerminalView, context: Context) {}
+
+    static func dismantleUIView(_ uiView: TerminalView, coordinator: Coordinator) {
+        if let id = coordinator.listener {
+            Task { @MainActor in VirtualMachineService.shared.removeConsoleListener(id) }
+        }
+    }
+}
+
+/// Shows the mandatory VM setup over the whole app until the terminal VM is installed and booted.
+struct VMSetupGate: ViewModifier {
+    @ObservedObject var preferences: EditorPreferences
+    @ObservedObject private var vms = VirtualMachineService.shared
+    @ObservedObject private var setup = VMGuestSetup.shared
+    @State private var skipped = false
+
+    private var presented: Bool {
+        guard !skipped, vms.engineStatus.isAvailable else { return false }
+        return !vms.primaryInstalled || (setup.phase != .idle && setup.phase != .done)
+    }
+
+    func body(content: Content) -> some View {
+        content.fullScreenCover(isPresented: Binding(get: { presented }, set: { if !$0 { skipped = true } })) {
+            VMSetupView(preferences: preferences, onSkip: { skipped = true })
+        }
+    }
+}

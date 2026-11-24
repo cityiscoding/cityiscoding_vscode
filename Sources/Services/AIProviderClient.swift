@@ -270,6 +270,8 @@ public enum AIProviderClient {
             return [AIModelInfo(id: "apple-on-device", displayName: "Apple Intelligence On-Device")]
         case .vscodeExtension:
             return try await ExtensionManagerService.listModelsForAgent(baseURL: baseURL)
+        case .claudeCode:
+            return ["default", "sonnet", "opus", "haiku"].map { AIModelInfo(id: $0, displayName: $0) }
         }
     }
 
@@ -407,6 +409,9 @@ public enum AIProviderClient {
                             baseURL: rawBase, model: model, system: systemPrompt, history: history,
                             temperature: temperature, maxTokens: maxOutputTokens)
                         for try await chunk in stream { emit(chunk) }
+                    case .claudeCode:
+                        let text = try await ClaudeCodeSSHService.answerForAgent(system: systemPrompt, history: history, model: model)
+                        emit(text)
                     }
                     continuation.finish()
                 } catch {

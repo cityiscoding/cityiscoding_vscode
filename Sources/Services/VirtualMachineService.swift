@@ -1,16 +1,18 @@
 import Foundation
 import UIKit
+import CryptoKit
 
-/// QEMU virtual machines, UTM-style (step 1 of docs/qemu-plan.md).
+/// QEMU virtual machines, UTM-style (docs/qemu-plan.md).
 ///
 /// A VM is a folder `Documents/VMs/<name>.3012vm/` (visible in the Files app, like UTM's `.utm` bundles):
-///  - `config.json` — architecture, RAM, CPU count, disk size;
-///  - `disk.img`    — the VM's hard disk, a sparse raw image (takes real space only as the guest writes to it);
-///  - `installer.iso` — the boot ISO imported from Files (removable once the system is installed).
+///  - `config.json`   — architecture, RAM, CPU count, disk size, install state;
+///  - `disk.img`      — the VM's hard disk, a sparse raw image (takes real space only as the guest writes to it);
+///  - `efi-vars.fd`   — the UEFI variable store (boot entries survive reboots);
+///  - `installer.iso` — the boot ISO (removable once the system is installed on the disk).
 ///
-/// Step 1 creates and manages these disks and builds the exact QEMU command line. The QEMU engine itself (UTM's
-/// QEMU frameworks, see `.github/workflows/qemu-engine.yml`) is not embedded in this build yet, so a VM cannot
-/// start; `engineStatus` reports that honestly instead of pretending.
+/// The *primary* VM is the one 3012 uses as its terminal: the first-run setup installs a command-line Linux (Alpine)
+/// from an ISO onto `disk.img` and from then on every terminal tab, the extension host, the agent's commands and the
+/// Claude Code CLI run inside it over SSH (`VMGuestSSH`). Nothing runs from RAM: the system lives on the disk image.
 public struct VirtualMachineConfig: Codable, Identifiable, Equatable {
     public enum Architecture: String, Codable, CaseIterable, Identifiable {
         case x86_64
@@ -28,6 +30,41 @@ public struct VirtualMachineConfig: Codable, Identifiable, Equatable {
     public var hasInstaller: Bool
     public var installerName: String?
     public var createdAt: Date
+    /// The operating system is installed on `disk.img` (the VM boots from the disk, not from the ISO).
+    public var installed: Bool
+    /// Host port forwarded to the guest's SSH server (127.0.0.1 only).
+    public var sshPort: Int
+
+    public init(id: UUID, name: String, architecture: Architecture, memoryMB: Int, cpuCount: Int, diskSizeGB: Int,
+                hasInstaller: Bool, installerName: String?, createdAt: Date, installed: Bool = false, sshPort: Int = 22022) {
+        self.id = id
+        self.name = name
+        self.architecture = architecture
+        self.memoryMB = memoryMB
+        self.cpuCount = cpuCount
+        self.diskSizeGB = diskSizeGB
+        self.hasInstaller = hasInstaller
+        self.installerName = installerName
+        self.createdAt = createdAt
+        self.installed = installed
+        self.sshPort = sshPort
+    }
+
+    // VMs created by the previous build have no `installed` / `sshPort`.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        architecture = try c.decode(Architecture.self, forKey: .architecture)
+        memoryMB = try c.decode(Int.self, forKey: .memoryMB)
+        cpuCount = try c.decode(Int.self, forKey: .cpuCount)
+        diskSizeGB = try c.decode(Int.self, forKey: .diskSizeGB)
+        hasInstaller = try c.decodeIfPresent(Bool.self, forKey: .hasInstaller) ?? false
+        installerName = try c.decodeIfPresent(String.self, forKey: .installerName)
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        installed = try c.decodeIfPresent(Bool.self, forKey: .installed) ?? false
+        sshPort = try c.decodeIfPresent(Int.self, forKey: .sshPort) ?? 22022
+    }
 }
 
 @MainActor
@@ -44,13 +81,39 @@ public final class VirtualMachineService: ObservableObject {
         }
     }
 
+    public enum RunState: Equatable {
+        case stopped
+        case starting
+        case running
+        case stopping
+        case failed(String)
+
+        public var isActive: Bool { self == .starting || self == .running || self == .stopping }
+    }
+
     @Published public private(set) var machines: [VirtualMachineConfig] = []
     @Published public private(set) var busyMessage: String = ""
     @Published public var lastError: String = ""
+    @Published public private(set) var runState: RunState = .stopped
+    @Published public private(set) var runningID: UUID?
+    /// Last part of the serial console as text (ANSI removed), for the setup screen's status line.
+    @Published public private(set) var consoleTail: String = ""
+
+    /// Raw serial console output since the VM started (bounded), so a console view opened late can replay it.
+    public private(set) var consoleBuffer: [UInt8] = []
+    private var consoleListeners: [UUID: ([UInt8]) -> Void] = [:]
+    private var console: UnixSocketStream?
+    private var qmp: UnixSocketStream?
+    private var qmpBuffer = ""
+    private var startedProcessCount = false
+
+    private static let primaryKey = "3012.vm.primary"
 
     private init() {
         reload()
     }
+
+    // MARK: - Paths
 
     public var rootDirectory: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("VMs", isDirectory: true)
@@ -62,6 +125,7 @@ public final class VirtualMachineService: ObservableObject {
 
     public func diskURL(for vm: VirtualMachineConfig) -> URL { bundleURL(for: vm).appendingPathComponent("disk.img") }
     public func installerURL(for vm: VirtualMachineConfig) -> URL { bundleURL(for: vm).appendingPathComponent("installer.iso") }
+    public func efiVarsURL(for vm: VirtualMachineConfig) -> URL { bundleURL(for: vm).appendingPathComponent("efi-vars.fd") }
 
     static func safeName(_ raw: String) -> String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_ ."))
@@ -72,8 +136,10 @@ public final class VirtualMachineService: ObservableObject {
 
     // MARK: - Engine
 
-    /// UTM ships each system emulator as `qemu-<arch>-softmmu.framework`; 3012 will embed the same in step 2.
-    public var engineStatus: EngineStatus {
+    /// UTM ships each system emulator as `qemu-<arch>-softmmu.framework`; 3012 embeds the aarch64 one.
+    public var engineStatus: EngineStatus { Self.detectedEngine }
+
+    private static let detectedEngine: EngineStatus = {
         guard let frameworks = Bundle.main.privateFrameworksURL,
               let names = try? FileManager.default.contentsOfDirectory(atPath: frameworks.path) else { return .missing }
         let targets = names.compactMap { name -> String? in
@@ -81,6 +147,60 @@ public final class VirtualMachineService: ObservableObject {
             return String(name.dropFirst("qemu-".count).dropLast("-softmmu.framework".count))
         }
         return targets.isEmpty ? .missing : .bundled(targets: targets.sorted())
+    }()
+
+    public func engineSupports(_ arch: VirtualMachineConfig.Architecture) -> Bool {
+        if case .bundled(let targets) = engineStatus { return targets.contains(arch.rawValue) }
+        return false
+    }
+
+    // MARK: - Primary VM (the terminal)
+
+    public var primaryID: UUID? {
+        get { UserDefaults.standard.string(forKey: Self.primaryKey).flatMap(UUID.init(uuidString:)) }
+        set {
+            UserDefaults.standard.set(newValue?.uuidString, forKey: Self.primaryKey)
+            objectWillChange.send()
+        }
+    }
+
+    public var primary: VirtualMachineConfig? {
+        guard let id = primaryID else { return nil }
+        return machines.first { $0.id == id }
+    }
+
+    /// The terminal VM has a system installed on its disk.
+    public var primaryInstalled: Bool { primary?.installed == true }
+
+    public var isPrimaryRunning: Bool { runningID != nil && runningID == primaryID && runState == .running }
+
+    // MARK: - Device-aware defaults ("support more devices")
+
+    /// Guest RAM that leaves room for iOS and the app itself (QEMU allocates guest RAM lazily).
+    public static var recommendedMemoryMB: Int {
+        let gb = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+        switch gb {
+        case 7.5...: return 2048
+        case 5.5...: return 1536
+        case 3.5...: return 1024
+        default: return 768
+        }
+    }
+
+    public static var maximumMemoryMB: Int {
+        let gb = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+        return gb >= 7.5 ? 4096 : (gb >= 5.5 ? 3072 : (gb >= 3.5 ? 2048 : 1024))
+    }
+
+    /// vCPUs: multi-threaded TCG maps one host thread per vCPU; keep cores free for the UI.
+    public static var recommendedCPUCount: Int {
+        min(4, max(1, ProcessInfo.processInfo.activeProcessorCount - 2))
+    }
+
+    /// Translation cache (MB): bigger is faster, but it counts against the app's memory limit.
+    static var translationCacheMB: Int {
+        let gb = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+        return gb >= 5.5 ? 256 : 128
     }
 
     // MARK: - Library
@@ -98,15 +218,25 @@ public final class VirtualMachineService: ObservableObject {
         machines = found.sorted { $0.createdAt > $1.createdAt }
     }
 
-    private func save(_ vm: VirtualMachineConfig) throws {
+    func save(_ vm: VirtualMachineConfig) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(vm).write(to: bundleURL(for: vm).appendingPathComponent("config.json"), options: .atomic)
+        if let index = machines.firstIndex(where: { $0.id == vm.id }) {
+            machines[index] = vm
+        } else {
+            reload()
+        }
     }
 
-    /// Creates the VM folder, a sparse disk of `diskSizeGB` and copies the ISO in (it can be several GB).
+    func update(_ vm: VirtualMachineConfig) {
+        try? save(vm)
+    }
+
+    /// Creates the VM folder, a sparse disk of `diskSizeGB`, the UEFI vars store and copies the ISO in.
+    @discardableResult
     public func create(name: String, architecture: VirtualMachineConfig.Architecture, memoryMB: Int, cpuCount: Int,
-                       diskSizeGB: Int, iso: URL?) async -> Bool {
+                       diskSizeGB: Int, iso: URL?, moveISO: Bool = false) async -> VirtualMachineConfig? {
         lastError = ""
         var vm = VirtualMachineConfig(id: UUID(), name: Self.safeName(name), architecture: architecture,
                                       memoryMB: memoryMB, cpuCount: cpuCount, diskSizeGB: diskSizeGB,
@@ -115,7 +245,7 @@ public final class VirtualMachineService: ObservableObject {
         let fm = FileManager.default
         guard !fm.fileExists(atPath: bundle.path) else {
             lastError = "Đã có máy ảo tên “\(vm.name)”."
-            return false
+            return nil
         }
         do {
             try fm.createDirectory(at: bundle, withIntermediateDirectories: true)
@@ -131,13 +261,18 @@ public final class VirtualMachineService: ObservableObject {
                 defer { try? handle.close() }
                 try handle.truncate(atOffset: bytes)
             }.value
+            prepareEFIVars(for: vm)
             if let iso {
                 busyMessage = "Đang chép ISO vào máy ảo…"
                 let target = installerURL(for: vm)
                 try await Task.detached(priority: .userInitiated) {
                     let scoped = iso.startAccessingSecurityScopedResource()
                     defer { if scoped { iso.stopAccessingSecurityScopedResource() } }
-                    try FileManager.default.copyItem(at: iso, to: target)
+                    if moveISO {
+                        try FileManager.default.moveItem(at: iso, to: target)
+                    } else {
+                        try FileManager.default.copyItem(at: iso, to: target)
+                    }
                 }.value
                 vm.hasInstaller = true
                 vm.installerName = iso.lastPathComponent
@@ -145,13 +280,21 @@ public final class VirtualMachineService: ObservableObject {
             try save(vm)
             busyMessage = ""
             reload()
-            return true
+            return vm
         } catch {
             busyMessage = ""
             lastError = "Không tạo được máy ảo: \(error.localizedDescription)"
             try? fm.removeItem(at: bundle)
-            return false
+            return nil
         }
+    }
+
+    private func prepareEFIVars(for vm: VirtualMachineConfig) {
+        let target = efiVarsURL(for: vm)
+        guard !FileManager.default.fileExists(atPath: target.path),
+              let template = QEMUEngine.dataDirectory?.appendingPathComponent("edk2-arm-vars.fd"),
+              FileManager.default.fileExists(atPath: template.path) else { return }
+        try? FileManager.default.copyItem(at: template, to: target)
     }
 
     public func removeInstaller(_ vm: VirtualMachineConfig) {
@@ -164,7 +307,12 @@ public final class VirtualMachineService: ObservableObject {
     }
 
     public func delete(_ vm: VirtualMachineConfig) {
+        guard runningID != vm.id else {
+            lastError = "Hãy tắt máy ảo trước khi xoá."
+            return
+        }
         try? FileManager.default.removeItem(at: bundleURL(for: vm))
+        if primaryID == vm.id { primaryID = nil }
         reload()
     }
 
@@ -175,47 +323,427 @@ public final class VirtualMachineService: ObservableObject {
         return (Int64(values?.totalFileAllocatedSize ?? 0), Int64(values?.fileSize ?? 0))
     }
 
-    // MARK: - QEMU command line
+    // MARK: - Alpine ISO download
 
-    /// Unix sockets have a ~104 byte path limit, so they live in the (shorter) temporary directory.
-    public func socketPath(_ vm: VirtualMachineConfig, kind: String) -> String {
-        let tmp = FileManager.default.temporaryDirectory.path
-        return (tmp as NSString).appendingPathComponent("vm-\(vm.id.uuidString.prefix(8).lowercased())-\(kind).sock")
+    /// Downloads the current Alpine "virt" ISO for aarch64 from the official CDN and checks its SHA-256 against
+    /// `latest-releases.yaml`. Returns the local file (in tmp) on success.
+    public func downloadAlpineISO(progress: @escaping (String) -> Void) async throws -> URL {
+        let base = URL(string: "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/")!
+        progress("Đang lấy danh sách bản phát hành Alpine…")
+        let (yamlData, _) = try await URLSession.shared.data(from: base.appendingPathComponent("latest-releases.yaml"))
+        let yaml = String(decoding: yamlData, as: UTF8.self)
+        guard let entry = Self.parseAlpineRelease(yaml, flavor: "alpine-virt") else {
+            throw NSError(domain: "VM", code: 10, userInfo: [NSLocalizedDescriptionKey: "Không đọc được latest-releases.yaml của Alpine."])
+        }
+        progress("Đang tải \(entry.file)…")
+        let target = FileManager.default.temporaryDirectory.appendingPathComponent(entry.file)
+        try? FileManager.default.removeItem(at: target)
+        let delegate = DownloadProgress { fraction in
+            progress(String(format: "Đang tải %@… %.0f%%", entry.file, fraction * 100))
+        }
+        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let downloaded = try await delegate.download(base.appendingPathComponent(entry.file), session: session)
+        try FileManager.default.moveItem(at: downloaded, to: target)
+        progress("Đang kiểm tra SHA-256…")
+        let digest = try await Task.detached(priority: .userInitiated) { () -> String in
+            let handle = try FileHandle(forReadingFrom: target)
+            defer { try? handle.close() }
+            var hasher = SHA256()
+            while true {
+                let chunk = handle.readData(ofLength: 4 * 1024 * 1024)
+                if chunk.isEmpty { break }
+                hasher.update(data: chunk)
+            }
+            return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        }.value
+        guard digest == entry.sha256.lowercased() else {
+            try? FileManager.default.removeItem(at: target)
+            throw NSError(domain: "VM", code: 11, userInfo: [NSLocalizedDescriptionKey: "ISO tải về sai SHA-256, đã xoá."])
+        }
+        return target
     }
 
-    /// The arguments 3012 will pass to QEMU (headless: serial console → terminal tab, QMP for control).
-    public func qemuArguments(_ vm: VirtualMachineConfig, jit: Bool) -> [String] {
-        let disk = diskURL(for: vm).path
-        var args: [String] = []
-        switch vm.architecture {
-        case .x86_64:
-            args += ["-machine", "q35", "-cpu", "max"]
-        case .aarch64:
-            args += ["-machine", "virt", "-cpu", "max", "-bios", "edk2-aarch64-code.fd"]
+    /// Picks `file:` and `sha256:` of the given flavor from Alpine's latest-releases.yaml.
+    nonisolated static func parseAlpineRelease(_ yaml: String, flavor: String) -> (file: String, sha256: String)? {
+        var currentFlavor = ""
+        var file = ""
+        var sha = ""
+        func flush() -> (String, String)? {
+            (currentFlavor == flavor && file.hasSuffix(".iso") && !sha.isEmpty) ? (file, sha) : nil
         }
-        args += ["-accel", jit ? "tcg,thread=multi,tb-size=256" : "tcg,thread=single",
-                 "-smp", "\(max(1, vm.cpuCount))", "-m", "\(max(128, vm.memoryMB))",
-                 "-drive", "if=none,id=hd0,file=\(disk),format=raw,cache=writethrough,discard=unmap",
+        for raw in yaml.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("-") {
+                if let done = flush() { return done }
+                currentFlavor = ""; file = ""; sha = ""
+            }
+            let body = line.hasPrefix("-") ? String(line.dropFirst()).trimmingCharacters(in: .whitespaces) : line
+            if body.hasPrefix("flavor:") { currentFlavor = body.dropFirst("flavor:".count).trimmingCharacters(in: .whitespaces) }
+            if body.hasPrefix("file:") { file = body.dropFirst("file:".count).trimmingCharacters(in: .whitespaces) }
+            if body.hasPrefix("sha256:") { sha = body.dropFirst("sha256:".count).trimmingCharacters(in: .whitespaces) }
+        }
+        return flush()
+    }
+
+    // MARK: - QEMU command line
+
+    /// Unix sockets have a ~104 byte path limit; only one VM runs at a time, so short fixed names in tmp are enough.
+    public func socketPath(kind: String) -> String {
+        (FileManager.default.temporaryDirectory.path as NSString).appendingPathComponent("vm\(kind).sock")
+    }
+
+    private static func escape(_ value: String) -> String { value.replacingOccurrences(of: ",", with: ",,") }
+
+    /// Host folders shared with the guest over virtio-9p (mount tag → host folder). Same guest paths as before:
+    /// /workspace (projects), /documents, /opt/3012-ext (extensions + their Node host).
+    public var sharedFolders: [(tag: String, url: URL)] {
+        let alpine = AlpineRuntimeService.shared
+        let fm = FileManager.default
+        let workspace = alpine.workspaceHostDirectory
+        try? fm.createDirectory(at: workspace, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: ExtensionPaths.root, withIntermediateDirectories: true)
+        return [("workspace", workspace),
+                ("documents", fm.urls(for: .documentDirectory, in: .userDomainMask)[0]),
+                ("ext3012", ExtensionPaths.root)]
+    }
+
+    /// The arguments for QEMU (headless: serial console → terminal, QMP for control, SSH forwarded to localhost).
+    /// Tuned for TCG on iPhone: aarch64 guest on the arm64 host, a Cortex-A72 CPU model (no pointer-auth / SVE
+    /// emulation, which are slow in TCG), multi-threaded TCG, virtio everywhere, and a write-back disk cache whose
+    /// flushes the guest controls (the data is on the disk image, not in RAM).
+    public func qemuArguments(_ vm: VirtualMachineConfig, bootInstaller: Bool, jitFromDebugger: Bool, shares: Bool) -> [String] {
+        let disk = Self.escape(diskURL(for: vm).path)
+        var args: [String] = ["qemu-system-\(vm.architecture.rawValue)", "-name", "3012"]
+        if let data = QEMUEngine.dataDirectory { args += ["-L", data.path] }
+        var accel = "tcg,thread=multi,tb-size=\(Self.translationCacheMB)"
+        // Debugger-granted JIT has no MAP_JIT RWX pages: QEMU maps the code buffer twice (RW + RX), as UTM does.
+        if jitFromDebugger { accel += ",split-wx=on" }
+        switch vm.architecture {
+        case .aarch64:
+            args += ["-machine", "virt,gic-version=3", "-cpu", "cortex-a72"]
+            if let code = QEMUEngine.dataDirectory?.appendingPathComponent("edk2-aarch64-code.fd").path {
+                if FileManager.default.fileExists(atPath: efiVarsURL(for: vm).path) {
+                    args += ["-drive", "if=pflash,format=raw,unit=0,file=\(Self.escape(code)),readonly=on",
+                             "-drive", "if=pflash,format=raw,unit=1,file=\(Self.escape(efiVarsURL(for: vm).path))"]
+                } else {
+                    args += ["-bios", code]
+                }
+            }
+        case .x86_64:
+            args += ["-machine", "q35,vmport=off,hpet=off", "-cpu", "max"]
+        }
+        args += ["-accel", accel,
+                 "-smp", "\(max(1, vm.cpuCount))", "-m", "\(max(256, vm.memoryMB))",
+                 "-rtc", "base=utc",
+                 "-device", "virtio-rng-pci",
+                 "-drive", "if=none,id=hd0,file=\(disk),format=raw,cache=writeback,aio=threads,discard=unmap,detect-zeroes=unmap",
                  "-device", "virtio-blk-pci,drive=hd0,bootindex=1"]
-        if vm.hasInstaller {
-            args += ["-drive", "if=none,id=cd0,file=\(installerURL(for: vm).path),format=raw,media=cdrom,readonly=on"]
-            if vm.architecture == .x86_64 {
-                args += ["-device", "ide-cd,drive=cd0,bootindex=0"]
-            } else {
-                args += ["-device", "virtio-scsi-pci,id=scsi0", "-device", "scsi-cd,drive=cd0,bootindex=0"]
+        if bootInstaller && vm.hasInstaller {
+            args += ["-device", "virtio-scsi-pci,id=scsi0",
+                     "-drive", "if=none,id=cd0,file=\(Self.escape(installerURL(for: vm).path)),format=raw,media=cdrom,readonly=on",
+                     "-device", "scsi-cd,bus=scsi0.0,drive=cd0,bootindex=0"]
+        }
+        args += ["-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:\(vm.sshPort)-:22",
+                 "-device", "virtio-net-pci,netdev=net0,romfile="]
+        if shares {
+            for (index, share) in sharedFolders.enumerated() {
+                args += ["-fsdev", "local,id=fs\(index),path=\(Self.escape(share.url.path)),security_model=none",
+                         "-device", "virtio-9p-pci,fsdev=fs\(index),mount_tag=\(share.tag)"]
             }
         }
-        args += ["-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0",
-                 "-display", "none", "-monitor", "none",
-                 "-serial", "unix:\(socketPath(vm, kind: "serial")),server=on,wait=off",
-                 "-qmp", "unix:\(socketPath(vm, kind: "qmp")),server=on,wait=off"]
+        args += ["-display", "none", "-monitor", "none",
+                 "-chardev", "socket,id=con0,path=\(Self.escape(socketPath(kind: "s"))),server=on,wait=off",
+                 "-serial", "chardev:con0",
+                 "-qmp", "unix:\(Self.escape(socketPath(kind: "q"))),server=on,wait=off"]
         return args
     }
 
     public func commandLine(_ vm: VirtualMachineConfig, jit: Bool) -> String {
-        let binary = "qemu-system-" + vm.architecture.rawValue
-        return ([binary] + qemuArguments(vm, jit: jit).map { arg in
+        qemuArguments(vm, bootInstaller: !vm.installed, jitFromDebugger: jit, shares: true).map { arg in
             arg.contains(" ") ? "'\(arg)'" : arg
-        }).joined(separator: " ")
+        }.joined(separator: " ")
+    }
+
+    // MARK: - Run
+
+    /// Starts `vm` in this process. Throws when the engine is missing, JIT is off or another VM runs.
+    public func start(_ vm: VirtualMachineConfig, bootInstaller: Bool) throws {
+        guard !runState.isActive else {
+            if runningID == vm.id { return }
+            throw NSError(domain: "VM", code: 1, userInfo: [NSLocalizedDescriptionKey: "Một máy ảo khác đang chạy."])
+        }
+        guard engineSupports(vm.architecture) else {
+            throw NSError(domain: "VM", code: 2, userInfo: [NSLocalizedDescriptionKey:
+                "Bản build này không kèm engine QEMU cho \(vm.architecture.title)."])
+        }
+        let jit = JITStatusService.shared
+        jit.refresh()
+        guard jit.isEnabled else {
+            jit.requestForVirtualMachine()
+            throw NSError(domain: "VM", code: 3, userInfo: [NSLocalizedDescriptionKey:
+                "Máy ảo cần JIT (StikDebug, SideStore, AltStore hoặc TrollStore). Bật JIT cho 3012 rồi thử lại."])
+        }
+        for kind in ["s", "q"] { unlink(socketPath(kind: kind)) }
+        consoleBuffer.removeAll()
+        consoleTail = ""
+        lastError = ""
+        let args = qemuArguments(vm, bootInstaller: bootInstaller, jitFromDebugger: jit.state == .debugged,
+                                 shares: QEMUEngine.shared.supportsVirtFS(arch: vm.architecture.rawValue))
+        runState = .starting
+        runningID = vm.id
+        do {
+            try QEMUEngine.shared.start(arch: vm.architecture.rawValue, arguments: args) { [weak self] report in
+                self?.engineDidExit(report)
+            }
+        } catch {
+            runState = .failed(error.localizedDescription)
+            runningID = nil
+            throw error
+        }
+        if !startedProcessCount {
+            startedProcessCount = true
+            AlpineRuntimeService.shared.processStarted()
+        }
+        Task { await self.attachSockets() }
+    }
+
+    private func attachSockets() async {
+        // QEMU creates the sockets during qemu_init; give it a moment (TCG start-up can be slow on older devices).
+        for _ in 0..<150 {
+            guard runState.isActive else { return }
+            if console == nil, FileManager.default.fileExists(atPath: socketPath(kind: "s")) {
+                let stream = UnixSocketStream()
+                stream.onData = { [weak self] bytes in self?.consoleReceived(bytes) }
+                stream.onClose = { [weak self] in self?.console = nil }
+                if stream.connect(path: socketPath(kind: "s")) { console = stream }
+            }
+            if qmp == nil, FileManager.default.fileExists(atPath: socketPath(kind: "q")) {
+                let stream = UnixSocketStream()
+                stream.onData = { [weak self] bytes in self?.qmpReceived(bytes) }
+                stream.onClose = { [weak self] in self?.qmp = nil }
+                if stream.connect(path: socketPath(kind: "q")) {
+                    qmp = stream
+                    stream.send(Array("{\"execute\":\"qmp_capabilities\"}\n".utf8))
+                }
+            }
+            if console != nil && qmp != nil {
+                if runState == .starting { runState = .running }
+                return
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        if console == nil, runState.isActive {
+            lastError = "Không kết nối được console serial của máy ảo."
+        }
+    }
+
+    private func engineDidExit(_ report: QEMUEngine.ExitReport) {
+        console?.close()
+        qmp?.close()
+        console = nil
+        qmp = nil
+        let wasStopping = runState == .stopping
+        if report.initFailed || (report.viaExit && !wasStopping && report.status != 0) {
+            let tail = consoleTail.isEmpty ? "" : "\n" + consoleTail.suffix(300)
+            runState = .failed("QEMU dừng (mã \(report.status)).\(tail)")
+        } else {
+            runState = .stopped
+        }
+        runningID = nil
+        if startedProcessCount {
+            startedProcessCount = false
+            AlpineRuntimeService.shared.processEnded()
+        }
+        VMGuestSSH.shared.vmStopped()
+        AlpineRuntimeService.shared.vmDidStop()
+    }
+
+    /// Waits until QEMU has exited (guest poweroff, quit or crash). Returns false on timeout.
+    public func waitForExit(timeout: TimeInterval) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while runState.isActive {
+            if Date() >= deadline { return false }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        return true
+    }
+
+    /// ACPI power button (the guest shuts down cleanly and flushes its disk), then `quit` if it does not.
+    public func stop(force: Bool = false) async {
+        guard runState.isActive else { return }
+        runState = .stopping
+        if !force {
+            sendQMP("system_powerdown")
+            if await waitForExit(timeout: 45) { return }
+        }
+        sendQMP("quit")
+        _ = await waitForExit(timeout: 10)
+    }
+
+    private func sendQMP(_ command: String) {
+        qmp?.send(Array("{\"execute\":\"\(command)\"}\n".utf8))
+    }
+
+    private func qmpReceived(_ bytes: [UInt8]) {
+        qmpBuffer += String(decoding: bytes, as: UTF8.self)
+        if qmpBuffer.count > 8192 { qmpBuffer = String(qmpBuffer.suffix(4096)) }
+    }
+
+    // MARK: - Serial console
+
+    public func addConsoleListener(_ listener: @escaping ([UInt8]) -> Void) -> UUID {
+        let id = UUID()
+        consoleListeners[id] = listener
+        return id
+    }
+
+    public func removeConsoleListener(_ id: UUID) {
+        consoleListeners[id] = nil
+    }
+
+    public func sendToConsole(_ bytes: [UInt8]) {
+        console?.send(bytes)
+    }
+
+    public func sendToConsole(_ text: String) {
+        sendToConsole(Array(text.utf8))
+    }
+
+    private func consoleReceived(_ bytes: [UInt8]) {
+        consoleBuffer.append(contentsOf: bytes)
+        if consoleBuffer.count > 512 * 1024 { consoleBuffer.removeFirst(consoleBuffer.count - 384 * 1024) }
+        let text = ClaudeCodeSSHService.stripANSI(String(decoding: bytes, as: UTF8.self)).replacingOccurrences(of: "\r", with: "")
+        consoleTail = String((consoleTail + text).suffix(2000))
+        for listener in consoleListeners.values { listener(bytes) }
+    }
+}
+
+/// URLSession download with progress, bridged to async.
+private final class DownloadProgress: NSObject, URLSessionDownloadDelegate {
+    private let onProgress: (Double) -> Void
+    private var continuation: CheckedContinuation<URL, Error>?
+    private var lastReported = -1.0
+
+    init(onProgress: @escaping (Double) -> Void) {
+        self.onProgress = onProgress
+    }
+
+    func download(_ url: URL, session: URLSession) async throws -> URL {
+        try await withCheckedThrowingContinuation { cont in
+            continuation = cont
+            session.downloadTask(with: url).resume()
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        let fraction = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
+        guard fraction - lastReported >= 0.01 else { return }
+        lastReported = fraction
+        DispatchQueue.main.async { self.onProgress(fraction) }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        // The file at `location` is deleted when this returns: move it somewhere stable first.
+        let kept = FileManager.default.temporaryDirectory.appendingPathComponent("dl-" + UUID().uuidString)
+        do {
+            try FileManager.default.moveItem(at: location, to: kept)
+            continuation?.resume(returning: kept)
+        } catch {
+            continuation?.resume(throwing: error)
+        }
+        continuation = nil
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            continuation?.resume(throwing: error)
+            continuation = nil
+        } else if let http = task.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            continuation?.resume(throwing: NSError(domain: "VM", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]))
+            continuation = nil
+        }
+    }
+}
+
+/// A unix-domain stream socket client (QEMU's serial console and QMP). Callbacks run on the main thread.
+final class UnixSocketStream {
+    var onData: (([UInt8]) -> Void)?
+    var onClose: (() -> Void)?
+    private var fd: Int32 = -1
+    private var source: DispatchSourceRead?
+    private let queue = DispatchQueue(label: "3012.vm.socket")
+
+    func connect(path: String) -> Bool {
+        let sock = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard sock >= 0 else { return false }
+        var noSigPipe: Int32 = 1
+        setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        let capacity = MemoryLayout.size(ofValue: addr.sun_path)
+        guard bytes.count < capacity else {
+            Darwin.close(sock)
+            return false
+        }
+        withUnsafeMutableBytes(of: &addr.sun_path) { buffer in
+            buffer.copyBytes(from: bytes)
+            buffer[bytes.count] = 0
+        }
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        let rc = withUnsafePointer(to: &addr) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(sock, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard rc == 0 else {
+            Darwin.close(sock)
+            return false
+        }
+        fd = sock
+        let source = DispatchSource.makeReadSource(fileDescriptor: sock, queue: queue)
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+            let n = read(sock, &buffer, buffer.count)
+            if n > 0 {
+                let chunk = Array(buffer[0..<n])
+                DispatchQueue.main.async { self.onData?(chunk) }
+            } else if n == 0 || (errno != EAGAIN && errno != EINTR) {
+                self.source?.cancel()
+            }
+        }
+        source.setCancelHandler { [weak self] in
+            Darwin.close(sock)
+            DispatchQueue.main.async { self?.onClose?() }
+        }
+        self.source = source
+        source.resume()
+        return true
+    }
+
+    func send(_ bytes: [UInt8]) {
+        let sock = fd
+        guard sock >= 0, !bytes.isEmpty else { return }
+        queue.async {
+            var offset = 0
+            while offset < bytes.count {
+                let n = bytes[offset...].withUnsafeBufferPointer { write(sock, $0.baseAddress, $0.count) }
+                if n <= 0 {
+                    if errno == EINTR || errno == EAGAIN { continue }
+                    return
+                }
+                offset += n
+            }
+        }
+    }
+
+    func close() {
+        source?.cancel()
+        source = nil
+        fd = -1
     }
 }

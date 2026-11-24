@@ -16,7 +16,6 @@ public struct ClaudeCodeMessage: Identifiable, Equatable {
 /// (Claude Code is a native binary that cannot run inside the iSH/Alpine emulator, so this needs an SSH host.)
 @MainActor
 public final class ClaudeCodeSSHService: ObservableObject {
-    public static let shared = ClaudeCodeSSHService()
 
     public enum Status: Equatable {
         case unknown
@@ -78,20 +77,26 @@ public final class ClaudeCodeSSHService: ObservableObject {
         didSet { UserDefaults.standard.set(allowShell, forKey: Keys.shell) }
     }
 
-    private enum Keys {
-        static let model = "3012.claude.ssh.model"
-        static let mode = "3012.claude.ssh.mode"
-        static let shell = "3012.claude.ssh.shell"
-        static let useAsAgent = "3012.claude.useAsAgent"
-        static let agentChoiceMade = "3012.claude.agentChoiceMade"
-        static let autoInstall = "3012.claude.autoInstall"
-        static let intent = "3012.claude.intent"
+    /// UserDefaults keys; the VM instance uses its own set so both hosts keep separate choices.
+    private struct KeySet {
+        let model, mode, shell, useAsAgent, agentChoiceMade, autoInstall, intent: String
+        init(scope: String) {
+            let p = scope.isEmpty ? "3012.claude" : "3012.claude.\(scope)"
+            model = p + ".ssh.model"
+            mode = p + ".ssh.mode"
+            shell = p + ".ssh.shell"
+            useAsAgent = p + ".useAsAgent"
+            agentChoiceMade = p + ".agentChoiceMade"
+            autoInstall = p + ".autoInstall"
+            intent = p + ".intent"
+        }
     }
+    private let Keys: KeySet
 
     /// The AI agent panel sends its prompts to Claude Code (the user's Claude account) while this is on.
     /// It is switched on by itself the first time a signed-in Claude Code is detected — signing in "saves" the
     /// account into the agent. Only the choice is stored; the credentials stay on the user's host.
-    @Published public var useAsAgent: Bool = UserDefaults.standard.bool(forKey: "3012.claude.useAsAgent") {
+    @Published public var useAsAgent: Bool = false {
         didSet {
             UserDefaults.standard.set(useAsAgent, forKey: Keys.useAsAgent)
             agentChoiceMade = true
@@ -101,7 +106,7 @@ public final class ClaudeCodeSSHService: ObservableObject {
 
     /// Set once the user opened the Claude account screen, chose Claude as the agent, or has a signed-in Claude Code.
     /// Automatic installs only happen after that, so an unrelated SSH host is never touched.
-    private var hasIntent: Bool = UserDefaults.standard.bool(forKey: "3012.claude.intent")
+    private var hasIntent = false
 
     public func noteIntent() {
         guard !hasIntent else { return }
@@ -111,17 +116,17 @@ public final class ClaudeCodeSSHService: ObservableObject {
 
     /// Installs Claude Code on the host when it is missing, the user wants Claude (see `noteIntent`) and the
     /// "install automatically" switch is on. Safe to call repeatedly.
-    public func installIfWanted(ssh: SSHWorkspaceService) async {
+    public func installIfWanted(ssh: any ClaudeShellHost) async {
         guard autoInstall, hasIntent, ssh.isConnected, !isInstalling, !isRunning else { return }
         if case .notInstalled = status { await install(ssh: ssh) }
     }
 
     /// Install Claude Code on the SSH host by itself when it is missing (official installer, npm as a fallback).
-    @Published public var autoInstall: Bool = (UserDefaults.standard.object(forKey: "3012.claude.autoInstall") as? Bool) ?? true {
+    @Published public var autoInstall: Bool = true {
         didSet { UserDefaults.standard.set(autoInstall, forKey: Keys.autoInstall) }
     }
 
-    private var agentChoiceMade: Bool = UserDefaults.standard.bool(forKey: "3012.claude.agentChoiceMade") {
+    private var agentChoiceMade = false {
         didSet { UserDefaults.standard.set(agentChoiceMade, forKey: Keys.agentChoiceMade) }
     }
 
@@ -136,6 +141,30 @@ public final class ClaudeCodeSSHService: ObservableObject {
         return ""
     }
 
+    private var vmWatcher: Task<Void, Never>?
+
+    /// Notices a sign-in done directly in the terminal (`claude` → /login): the VM's `claude` wrapper touches
+    /// ~/.3012-claude/touch whenever the CLI exits, and the status is read again when that changes.
+    private func startWatchingVM() {
+        guard isVM, vmWatcher == nil else { return }
+        vmWatcher = Task { [weak self] in
+            var last = ""
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                guard let self else { return }
+                let host = VMGuestSSH.shared
+                guard host.isConnected, !self.isRunning, self.loginPhase == .idle || self.loginPhase == .succeeded else { continue }
+                let stamp = await host.run("stat -c %Y \"$HOME/.3012-claude/touch\" 2>/dev/null; true", timeout: 15).output
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !stamp.isEmpty, stamp != last {
+                    let first = last.isEmpty
+                    last = stamp
+                    if !first || !self.isReady { await self.refreshStatus(ssh: host) }
+                }
+            }
+        }
+    }
+
     private func statusDidChange() {
         guard case .ready = status else { return }
         noteIntent()
@@ -146,7 +175,7 @@ public final class ClaudeCodeSSHService: ObservableObject {
 
     /// Called when the SSH connection comes up: reads the Claude Code status and, when the user already showed
     /// interest in Claude, installs it if it is missing.
-    public func syncAfterConnect(ssh: SSHWorkspaceService) async {
+    public func syncAfterConnect(ssh: any ClaudeShellHost) async {
         await refreshStatus(ssh: ssh)
         await installIfWanted(ssh: ssh)
     }
@@ -163,8 +192,24 @@ public final class ClaudeCodeSSHService: ObservableObject {
     private var consumedLines = 0
     private var sawResult = false
 
-    private init() {
+    /// Claude Code on the user's own SSH server.
+    public static let shared = ClaudeCodeSSHService(scope: "")
+    /// Claude Code inside the terminal VM (installed by the official npm package, signed in by the CLI itself).
+    public static let vm = ClaudeCodeSSHService(scope: "vm")
+
+    /// "" for the SSH server, "vm" for the terminal VM.
+    public let scope: String
+    public var isVM: Bool { scope == "vm" }
+
+    private init(scope: String) {
+        self.scope = scope
+        self.Keys = KeySet(scope: scope)
         let defaults = UserDefaults.standard
+        useAsAgent = defaults.bool(forKey: Keys.useAsAgent)
+        hasIntent = defaults.bool(forKey: Keys.intent)
+        autoInstall = (defaults.object(forKey: Keys.autoInstall) as? Bool) ?? true
+        agentChoiceMade = defaults.bool(forKey: Keys.agentChoiceMade)
+        if isVM { workingDirectory = "/workspace" }
         model = defaults.string(forKey: Keys.model) ?? ""
         permissionMode = PermissionMode(rawValue: defaults.string(forKey: Keys.mode) ?? "") ?? .acceptEdits
         allowShell = defaults.bool(forKey: Keys.shell)
@@ -174,7 +219,7 @@ public final class ClaudeCodeSSHService: ObservableObject {
 
     private enum Scripts {
         /// PATH covers the native installer (~/.local/bin); $D is the scratch folder on the host.
-        static let prelude = "export PATH=\"$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH\"; D=\"$HOME/.3012-claude\"; mkdir -p \"$D\"\n"
+        static let prelude = "export PATH=\"$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH\"; [ -f /etc/alpine-release ] && export USE_BUILTIN_RIPGREP=0; D=\"$HOME/.3012-claude\"; mkdir -p \"$D\"\n"
 
         /// Runs one prompt (read from $ID.prompt) detached from the SSH session and records its output in files.
         static let run = #"""
@@ -210,9 +255,9 @@ cd "$HOME" || exit 1
 sleep 900 > "$D/login.fifo" &
 HOLD=$!
 if [ "$(uname)" = Darwin ]; then
-  script -q /dev/null sh -c 'stty cols 1000 rows 50 2>/dev/null; claude auth login' < "$D/login.fifo" >> "$D/login.out" 2>&1
+  script -q /dev/null sh -c 'stty cols 1000 rows 50 2>/dev/null; claude auth login '"$1" < "$D/login.fifo" >> "$D/login.out" 2>&1
 else
-  script -qfc "stty cols 1000 rows 50 2>/dev/null; claude auth login" /dev/null < "$D/login.fifo" >> "$D/login.out" 2>&1
+  script -qfc "stty cols 1000 rows 50 2>/dev/null; claude auth login $1" /dev/null < "$D/login.fifo" >> "$D/login.out" 2>&1
 fi
 echo "exit:$?" > "$D/login.done"
 kill "$HOLD" 2>/dev/null
@@ -229,7 +274,7 @@ exit 0
 
     // MARK: - Status / install
 
-    public func refreshStatus(ssh: SSHWorkspaceService) async {
+    public func refreshStatus(ssh: any ClaudeShellHost) async {
         guard ssh.isConnected else {
             status = .notConnected
             return
@@ -238,6 +283,9 @@ exit 0
         let script = Scripts.prelude + """
         if command -v claude >/dev/null 2>&1; then
           echo "__CC_VERSION__:$(claude --version 2>/dev/null | head -n 1)"
+          B="${ANTHROPIC_BASE_URL:-}"
+          if [ -z "$B" ] && command -v node >/dev/null 2>&1; then B=$(node -e 'try{const s=require(process.env.HOME+"/.claude/settings.json");process.stdout.write(String((s.env||{}).ANTHROPIC_BASE_URL||""))}catch(e){}' 2>/dev/null); fi
+          echo "__CC_BASE__:$B"
           claude auth status 2>/dev/null
           echo "__CC_AUTH_EXIT__:$?"
         else
@@ -246,6 +294,30 @@ exit 0
         """
         let output = await ssh.executeCommandOnVPS(script)
         status = Self.parseStatus(output)
+        let base = Self.marker("__CC_BASE__:", in: output)
+        gatewayHost = URL(string: base)?.host ?? ""
+        if case .ready = status {
+            loginKind = Self.detectKind(authMethod: Self.jsonField("authMethod", in: output), baseURL: base)
+            // Signed in inside the VM: give the agent a matching Claude Code entry (subscription / Console / gateway).
+            if isVM, let kind = loginKind {
+                AIAgentService.current?.upsertClaudeCodeProfile(kind: kind, account: accountLabel)
+            }
+        } else {
+            loginKind = nil
+        }
+        if isVM { startWatchingVM() }
+    }
+
+    nonisolated static func marker(_ prefix: String, in output: String) -> String {
+        guard let range = output.range(of: prefix, options: .backwards) else { return "" }
+        return (output[range.upperBound...].components(separatedBy: .newlines).first ?? "").trimmingCharacters(in: .whitespaces)
+    }
+
+    nonisolated static func jsonField(_ name: String, in output: String) -> String {
+        guard let open = output.firstIndex(of: "{"), let close = output.lastIndex(of: "}"), open < close,
+              let data = String(output[open...close]).data(using: .utf8),
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return "" }
+        return object[name] as? String ?? ""
     }
 
     nonisolated static func parseStatus(_ output: String) -> Status {
@@ -277,11 +349,21 @@ exit 0
     }
 
     /// Official installer (https://claude.ai/install.sh); falls back to npm when the script is unavailable.
-    public func install(ssh: SSHWorkspaceService) async {
+    public func install(ssh: any ClaudeShellHost) async {
         guard ssh.isConnected, !isInstalling else { return }
         isInstalling = true
-        installLog = "Đang cài Claude Code trên máy chủ…\n"
+        installLog = isVM ? "Đang cài Claude Code (gói npm chính thức) trong máy ảo…\n" : "Đang cài Claude Code trên máy chủ…\n"
         defer { isInstalling = false }
+        if isVM {
+            // Alpine (musl): the official npm package with the system ripgrep, as Claude Code's docs describe.
+            installLog += await ssh.executeCommandOnVPS(Scripts.prelude + """
+            apk add --no-cache nodejs npm libgcc libstdc++ ripgrep bash curl util-linux-misc 2>&1 | tail -n 5
+            npm install -g @anthropic-ai/claude-code@latest 2>&1 | tail -n 15
+            command -v claude >/dev/null 2>&1 && claude --version
+            """)
+            await refreshStatus(ssh: ssh)
+            return
+        }
         let script = Scripts.prelude + """
         (curl -fsSL https://claude.ai/install.sh | bash) 2>&1 | tail -n 25
         if ! command -v claude >/dev/null 2>&1; then
@@ -297,7 +379,7 @@ exit 0
         await refreshStatus(ssh: ssh)
     }
 
-    public func logout(ssh: SSHWorkspaceService) async {
+    public func logout(ssh: any ClaudeShellHost) async {
         guard ssh.isConnected else { return }
         _ = await ssh.executeCommandOnVPS(Scripts.prelude + "claude auth logout 2>&1 | tail -n 3")
         await refreshStatus(ssh: ssh)
@@ -305,7 +387,105 @@ exit 0
 
     // MARK: - Login (paste the code from the Claude sign-in page)
 
-    public func beginLogin(ssh: SSHWorkspaceService) async {
+    /// How the user signs in. The official CLI does the sign-in itself in every case; 3012 only starts it.
+    public enum LoginKind: String, CaseIterable, Identifiable {
+        /// Claude account with a Pro / Max / Team / Enterprise subscription (`claude auth login`).
+        case subscription
+        /// Anthropic Console account, API usage billing (`claude auth login --console`).
+        case console
+        /// The user's LLM gateway: ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN in ~/.claude/settings.json.
+        case gateway
+
+        public var id: String { rawValue }
+
+        public var title: String {
+            switch self {
+            case .subscription: return "Tài khoản Claude (gói đăng ký)"
+            case .console: return "Tài khoản API (Anthropic Console)"
+            case .gateway: return "Gateway API"
+            }
+        }
+
+        var loginFlags: String { self == .console ? "--console" : "" }
+    }
+
+    /// Login type detected from `claude auth status` (`authMethod`) and the configured base URL.
+    @Published public private(set) var loginKind: LoginKind?
+    @Published public private(set) var gatewayHost = ""
+
+    nonisolated static func detectKind(authMethod: String, baseURL: String) -> LoginKind? {
+        let host = URL(string: baseURL)?.host?.lowercased() ?? ""
+        if !host.isEmpty, host != "api.anthropic.com" { return .gateway }
+        switch authMethod {
+        case "claude.ai": return .subscription
+        case "api_key", "api_key_helper": return .console
+        case "oauth_token": return .subscription
+        case "third_party": return .gateway
+        default: return nil
+        }
+    }
+
+    /// One prompt through `claude -p` in the terminal VM for the generic agent path (provider format `.claudeCode`).
+    /// The agent panel uses the richer `send` (streamed tool steps) instead.
+    public static func answerForAgent(system: String, history: [AIChatTurn], model: String) async throws -> String {
+        let service = ClaudeCodeSSHService.vm
+        let host = VMGuestSSH.shared
+        guard await AlpineRuntimeService.shared.prepare(), host.isConnected else {
+            throw NSError(domain: "ClaudeCode", code: 1, userInfo: [NSLocalizedDescriptionKey: "Máy ảo terminal chưa sẵn sàng."])
+        }
+        var transcript: [String] = []
+        if !system.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { transcript.append(system) }
+        for turn in history {
+            transcript.append((turn.role.rawValue == "user" ? "User: " : "Assistant: ") + turn.text)
+        }
+        let prompt = transcript.joined(separator: "\n\n")
+        let b64 = Data(prompt.utf8).base64EncodedString()
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let modelArg = (trimmedModel.isEmpty || trimmedModel == "default") ? "" : " --model " + SSHWorkspaceService.shellQuote(trimmedModel)
+        let script = Scripts.prelude + """
+        printf %s '\(b64)' | base64 -d > "$D/agent.prompt"
+        cd \(service.remoteDirectoryExpression()) 2>/dev/null || cd "$HOME"
+        claude -p --output-format text\(modelArg) < "$D/agent.prompt" 2>&1
+        RC=$?; rm -f "$D/agent.prompt"; exit $RC
+        """
+        let result = await host.run(script, timeout: 30 * 60)
+        guard result.code == 0 else {
+            throw NSError(domain: "ClaudeCode", code: Int(result.code), userInfo: [NSLocalizedDescriptionKey: result.output.isEmpty ? "claude -p lỗi (mã \(result.code))" : String(result.output.suffix(800))])
+        }
+        return result.output
+    }
+
+    public func beginLogin(ssh: any ClaudeShellHost) async {
+        await beginLogin(kind: .subscription, ssh: ssh)
+    }
+
+    /// Writes the gateway into ~/.claude/settings.json (`env`), which is where Claude Code reads it. The token goes
+    /// straight to the CLI's own settings on the host/VM; 3012 does not keep it.
+    public func configureGateway(baseURL: String, token: String, model: String, ssh: any ClaudeShellHost) async -> String {
+        guard ssh.isConnected else { return "Chưa kết nối." }
+        let payload: [String: String] = ["ANTHROPIC_BASE_URL": baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                                         "ANTHROPIC_AUTH_TOKEN": token.trimmingCharacters(in: .whitespacesAndNewlines),
+                                         "ANTHROPIC_MODEL": model.trimmingCharacters(in: .whitespacesAndNewlines)]
+        let json = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+        let b64 = json.base64EncodedString()
+        let script = Scripts.prelude + """
+        mkdir -p "$HOME/.claude"
+        printf %s '\(b64)' | base64 -d > "$D/gw.json"
+        node -e '
+        const fs=require("fs"),f=process.env.HOME+"/.claude/settings.json";
+        let s={};try{s=JSON.parse(fs.readFileSync(f,"utf8"))}catch(e){}
+        const g=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));
+        s.env=s.env||{};for(const k of Object.keys(g)){if(g[k])s.env[k]=g[k];else delete s.env[k]}
+        fs.writeFileSync(f,JSON.stringify(s,null,2));fs.chmodSync(f,0o600);console.log("saved")
+        ' "$D/gw.json" 2>&1
+        rm -f "$D/gw.json"
+        """
+        let output = await ssh.executeCommandOnVPS(script)
+        await refreshStatus(ssh: ssh)
+        return output.contains("saved") ? "Đã lưu gateway vào ~/.claude/settings.json." : "Không lưu được: \(output.prefix(200))"
+    }
+
+    public func beginLogin(kind: LoginKind, ssh: any ClaudeShellHost) async {
         guard ssh.isConnected else {
             status = .notConnected
             return
@@ -320,7 +500,7 @@ exit 0
             : > "$D/login.out"
             : > "$D/login.done"
             S=""; command -v setsid >/dev/null 2>&1 && S=setsid
-            nohup $S sh "$D/login.sh" </dev/null >/dev/null 2>&1 &
+            nohup $S sh "$D/login.sh" \(kind.loginFlags) </dev/null >/dev/null 2>&1 &
             echo $! > "$D/login.pid"
             echo started
             """
@@ -332,7 +512,7 @@ exit 0
         loginTask = Task { await self.pollLogin(ssh: ssh) }
     }
 
-    private func pollLogin(ssh: SSHWorkspaceService) async {
+    private func pollLogin(ssh: any ClaudeShellHost) async {
         var iterations = 0
         while !Task.isCancelled, iterations < 400 {
             iterations += 1
@@ -390,7 +570,7 @@ exit 0
     }
 
     /// Types the code from the Claude sign-in page into the waiting CLI.
-    public func submitLoginCode(_ raw: String, ssh: SSHWorkspaceService) async {
+    public func submitLoginCode(_ raw: String, ssh: any ClaudeShellHost) async {
         let code = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty, code.count < 2048,
               !code.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else {
@@ -418,7 +598,7 @@ exit 0
         }
     }
 
-    public func cancelLogin(ssh: SSHWorkspaceService) async {
+    public func cancelLogin(ssh: any ClaudeShellHost) async {
         loginTask?.cancel()
         loginTask = nil
         loginPhase = .idle
@@ -439,7 +619,7 @@ exit 0
         canResumeWatching = false
     }
 
-    public func send(_ prompt: String, ssh: SSHWorkspaceService) async {
+    public func send(_ prompt: String, ssh: any ClaudeShellHost) async {
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isRunning else { return }
         guard ssh.isConnected else {
@@ -490,7 +670,7 @@ exit 0
     }
 
     /// Picks the output of a run that was still going when the connection dropped.
-    public func resumeWatching(ssh: SSHWorkspaceService) {
+    public func resumeWatching(ssh: any ClaudeShellHost) {
         guard canResumeWatching, !isRunning, let id = currentRunID, ssh.isConnected else { return }
         canResumeWatching = false
         isRunning = true
@@ -498,7 +678,7 @@ exit 0
         runTask = Task { await self.watch(runID: id, ssh: ssh) }
     }
 
-    public func stop(ssh: SSHWorkspaceService) async {
+    public func stop(ssh: any ClaudeShellHost) async {
         guard let id = currentRunID, ssh.isConnected else { return }
         _ = await ssh.executeCommandOnVPS(Scripts.prelude + "P=$(cat \"$D/\(id).pid\" 2>/dev/null); if [ -n \"$P\" ]; then kill -TERM -- \"-$P\" 2>/dev/null; kill -TERM \"$P\" 2>/dev/null; fi; echo 143 > \"$D/\(id).exit\"; echo ok")
         runNote = "Đã gửi lệnh dừng."
@@ -512,7 +692,7 @@ exit 0
         return shellQuote(trimmed)
     }
 
-    private func watch(runID: String, ssh: SSHWorkspaceService) async {
+    private func watch(runID: String, ssh: any ClaudeShellHost) async {
         var misses = 0
         let deadline = Date().addingTimeInterval(60 * 60)
         while !Task.isCancelled, Date() < deadline {
@@ -561,7 +741,7 @@ exit 0
         }
     }
 
-    private func finishRun(id: String, exitCode: Int, ssh: SSHWorkspaceService) async {
+    private func finishRun(id: String, exitCode: Int, ssh: any ClaudeShellHost) async {
         if exitCode != 0 && !sawResult {
             let errorText = await ssh.executeCommandOnVPS(Scripts.prelude + "tail -c 1500 \"$D/\(id).err\" 2>/dev/null")
             let cleaned = errorText.trimmingCharacters(in: .whitespacesAndNewlines)
