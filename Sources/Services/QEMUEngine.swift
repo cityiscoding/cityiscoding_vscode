@@ -36,10 +36,10 @@ final class QEMUEngine {
         let initFailed: Bool
     }
 
-    private typealias InitFn = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32
-    private typealias VoidFn = @convention(c) () -> Void
+    fileprivate typealias InitFn = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32
+    fileprivate typealias VoidFn = @convention(c) () -> Void
 
-    private final class Run {
+    fileprivate final class Run {
         let initFn: InitFn
         let mainLoop: VoidFn
         let cleanup: VoidFn
@@ -107,7 +107,8 @@ final class QEMUEngine {
             handle = dlopen(binary, RTLD_LOCAL | RTLD_NOW)
         }
         guard let h = handle else { return false }
-        return ["v9fs_device_realize_common", "pdu_submit", "qemu_fsdev_add"].contains { dlsym(h, $0) != nil }
+        let names: [String] = ["v9fs_device_realize_common", "pdu_submit", "qemu_fsdev_add"]
+        return names.contains { name in dlsym(h, name) != nil }
     }
 
     /// Starts QEMU with `arguments` (argv[0] included). `completion` runs on the main thread when QEMU ends.
