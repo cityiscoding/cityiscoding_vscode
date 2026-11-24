@@ -222,6 +222,13 @@ public enum AIProviderClient {
         return "3012/\(appVersion) (iOS \(os.majorVersion).\(os.minorVersion))"
     }
 
+    /// Anthropic-compatible gateways configured for Claude Code with `ANTHROPIC_AUTH_TOKEN` read the key from
+    /// `Authorization: Bearer`; api.anthropic.com itself only uses `x-api-key`.
+    private static func applyGatewayBearer(to req: inout URLRequest, key: String) {
+        guard !key.isEmpty, let host = req.url?.host?.lowercased(), host != "api.anthropic.com" else { return }
+        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+    }
+
     private static func applyStandardHeaders(to req: inout URLRequest) {
         let hasUA = req.allHTTPHeaderFields?.keys.contains(where: { $0.caseInsensitiveCompare("User-Agent") == .orderedSame }) ?? false
         if !hasUA {
@@ -261,6 +268,8 @@ public enum AIProviderClient {
             let status = appleOnDeviceStatus()
             guard status.available else { throw AIProviderError.unavailable(status.detail) }
             return [AIModelInfo(id: "apple-on-device", displayName: "Apple Intelligence On-Device")]
+        case .vscodeExtension:
+            return try await ExtensionManagerService.listModelsForAgent(baseURL: baseURL)
         }
     }
 
@@ -304,6 +313,7 @@ public enum AIProviderClient {
         applyStandardHeaders(to: &req)
         req.setValue(key, forHTTPHeaderField: "x-api-key")
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        applyGatewayBearer(to: &req, key: key)
         let json = try await fetchJSON(req)
         guard let dict = json as? [String: Any], let data = dict["data"] as? [[String: Any]] else { return [] }
         return data.compactMap { item in
@@ -392,6 +402,11 @@ public enum AIProviderClient {
                                                    maxTokens: maxOutputTokens, emit: emit)
                     case .appleOnDevice:
                         try await runAppleOnDevice(system: systemPrompt, history: history, emit: emit)
+                    case .vscodeExtension:
+                        let stream = await ExtensionManagerService.streamForAgent(
+                            baseURL: rawBase, model: model, system: systemPrompt, history: history,
+                            temperature: temperature, maxTokens: maxOutputTokens)
+                        for try await chunk in stream { emit(chunk) }
                     }
                     continuation.finish()
                 } catch {
@@ -646,6 +661,7 @@ public enum AIProviderClient {
         applyStandardHeaders(to: &req)
         req.setValue(key, forHTTPHeaderField: "x-api-key")
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        applyGatewayBearer(to: &req, key: key)
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         var produced = false

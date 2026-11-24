@@ -1,0 +1,110 @@
+name: QEMU engine probe (UTM frameworks)
+
+# Step 1 of docs/qemu-plan.md: inspect the QEMU frameworks of a pinned UTM release (entry points, dependency
+# closure, firmware, size) and keep them as an artifact for step 2 (embedding the engine in the 3012 IPA).
+# Informational only: it never publishes anything and does not affect the 3012 build.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master, 'feature/**' ]
+    paths:
+      - 'Engine/qemu/**'
+      - '.github/workflows/qemu-engine.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qemu-engine-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    name: Probe UTM ${{ matrix.variant }} frameworks
+    runs-on: macos-15
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [ jit, se ]
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Download pinned UTM release
+        run: |
+          set -euo pipefail
+          source Engine/qemu/utm.lock
+          if [ "${{ matrix.variant }}" = "jit" ]; then ASSET="$UTM_JIT_ASSET"; SUM="$UTM_JIT_SHA256"; else ASSET="$UTM_SE_ASSET"; SUM="$UTM_SE_SHA256"; fi
+          mkdir -p "$RUNNER_TEMP/utm-download"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/utm-download/utm.ipa" "https://github.com/utmapp/UTM/releases/download/${UTM_TAG}/${ASSET}"
+          echo "${SUM}  $RUNNER_TEMP/utm-download/utm.ipa" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/utm"
+          unzip -q "$RUNNER_TEMP/utm-download/utm.ipa" -d "$RUNNER_TEMP/utm"
+          APP="$(ls -d "$RUNNER_TEMP"/utm/Payload/*.app | head -n 1)"
+          echo "UTM_APP=$APP" >> "$GITHUB_ENV"
+          echo "App bundle: $APP"
+
+      - name: List frameworks and QEMU entry points
+        run: |
+          set -uo pipefail
+          OUT="$RUNNER_TEMP/report"
+          mkdir -p "$OUT"
+          {
+            echo "# UTM ${{ matrix.variant }} — frameworks"
+            ls "$UTM_APP/Frameworks"
+            echo
+            echo "# Largest frameworks"
+            du -sk "$UTM_APP/Frameworks"/* | sort -n | tail -n 40
+            echo
+            for F in "$UTM_APP"/Frameworks/qemu-*-softmmu.framework; do
+              [ -d "$F" ] || continue
+              NAME="$(basename "$F" .framework)"
+              BIN="$F/$NAME"
+              echo "## $NAME"
+              lipo -info "$BIN" || true
+              otool -l "$BIN" | grep -A3 LC_BUILD_VERSION | head -n 8 || true
+              echo "### exported qemu / main symbols"
+              nm -gU "$BIN" | grep -E ' _(qemu_[a-z_]*(init|main|cleanup|exit|loop)[a-z_]*|main)$' || true
+              echo
+            done
+            echo "# Firmware / data files"
+            find "$UTM_APP" \( -name 'bios-256k.bin' -o -name 'edk2-*' -o -name 'efi-*.rom' -o -name 'vgabios*.bin' -o -name 'kvmvapic.bin' \) -maxdepth 4 | sed "s#$UTM_APP/##" | sort
+          } | tee "$OUT/frameworks.txt"
+
+      - name: Dependency closure (x86_64 + aarch64 system emulators)
+        run: |
+          set -uo pipefail
+          OUT="$RUNNER_TEMP/report"
+          python3 -I Engine/qemu/closure.py "$UTM_APP" qemu-x86_64-softmmu qemu-aarch64-softmmu | tee "$OUT/closure.txt"
+          {
+            echo "### UTM ${{ matrix.variant }} → QEMU engine for 3012"
+            echo '```'
+            grep -E '^(TOTAL|MISSING)' "$OUT/closure.txt" || true
+            grep -A12 '## qemu-x86_64-softmmu' "$OUT/frameworks.txt" | grep -E '^_|^ *_|qemu' | head -n 20 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package engine candidate
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/report"
+          LIST="$(tail -n 1 "$OUT/closure.txt" | python3 -I -c 'import json,sys; print("\n".join(json.load(sys.stdin)["frameworks"]))')"
+          mkdir -p "$RUNNER_TEMP/engine/Frameworks"
+          for NAME in $LIST; do
+            if [ -d "$UTM_APP/Frameworks/$NAME.framework" ]; then cp -R "$UTM_APP/Frameworks/$NAME.framework" "$RUNNER_TEMP/engine/Frameworks/"; else cp "$UTM_APP/Frameworks/$NAME" "$RUNNER_TEMP/engine/Frameworks/" 2>/dev/null || true; fi
+          done
+          if [ -d "$UTM_APP/qemu" ]; then cp -R "$UTM_APP/qemu" "$RUNNER_TEMP/engine/qemu-data"; fi
+          cp "$OUT"/*.txt "$RUNNER_TEMP/engine/"
+          source Engine/qemu/utm.lock
+          echo "UTM ${UTM_TAG} (${{ matrix.variant }}). QEMU is GPL-2.0: source at https://github.com/utmapp/qemu" > "$RUNNER_TEMP/engine/SOURCE.txt"
+          (cd "$RUNNER_TEMP/engine" && du -sh . && ls)
+
+      - name: Upload engine candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-engine-${{ matrix.variant }}
+          path: ${{ runner.temp }}/engine
+          retention-days: 14

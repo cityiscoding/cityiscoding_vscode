@@ -276,6 +276,8 @@ public final class AlpineRuntimeService: ObservableObject {
         AlpinePersistenceService.shared.start()
         Task {
             await AlpineShims.installIfNeeded()
+            // Picks up `claude setup` / ANTHROPIC_* settings written in Alpine and adds them to the agent.
+            ClaudeAlpineConfigService.shared.start()
             await self.refreshEnvironmentSummary(force: true)
             // Let the user's own shell start first, then top up the programming toolchain in the background.
             try? await Task.sleep(nanoseconds: 4_000_000_000)

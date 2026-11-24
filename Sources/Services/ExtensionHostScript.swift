@@ -2,14 +2,20 @@ import Foundation
 
 /// Node.js host that runs a VS Code extension inside the Alpine terminal.
 /// iOS cannot spawn a Node extension host, so 3012 runs the extension's `main` module under Alpine's `node`
-/// with a small implementation of the `vscode` API. The script talks to the app through `@@3012 {json}` lines on stdout
-/// and receives messages from the app (webview messages, close, stop) as JSON files in an inbox directory.
+/// with an implementation of the `vscode` API. The script talks to the app through `@@3012 {json}` lines on stdout
+/// and receives messages from the app (webview messages, prompt answers, model requests, stop) as JSON files in an
+/// inbox directory.
+///
+/// v5: interactive prompts are answered by native dialogs in the app (input box / quick pick / message buttons),
+/// `context.secrets` and `getConfiguration().update` persist, `vscode.lm` model providers are bridged into the
+/// agent, built-in commands (reload window, setContext, vscode.open, <view>.focus) work, and unhandled rejections no
+/// longer kill the host.
 enum ExtensionHostScript {
-    static let version = 4
+    static let version = 5
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 4
+// 3012 extension host (shim of the VS Code API). Version: 5
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -25,10 +31,17 @@ for (let i = 2; i < process.argv.length; i++) {
 const extDir = args.ext;
 const workspaceRoot = args.workspace || '/workspace';
 const activeFile = args.file || null;
+const inboxDir = args.inbox || null;
+const stateDir = extDir ? path.join(extDir, '..', '.state') : '/tmp/3012-ext-state';
+let extensionId = 'local.unknown';
+let pkg = {};
 
 function emit(type, data) {
   try { process.stdout.write('@@3012 ' + JSON.stringify(Object.assign({ type: type }, data || {})) + '\n'); } catch (e) {}
 }
+function errText(e) { return String((e && (e.stack || e.message)) || e); }
+process.on('unhandledRejection', e => emit('warn', { message: 'Unhandled rejection: ' + String((e && e.message) || e) }));
+process.on('uncaughtException', e => emit('error', { message: 'Uncaught: ' + errText(e) }));
 
 class Disposable {
   constructor(fn) { this._fn = fn; }
@@ -36,10 +49,16 @@ class Disposable {
   static from(...items) { return new Disposable(() => items.forEach(i => i && i.dispose && i.dispose())); }
 }
 class EventEmitter {
-  constructor() { this._l = []; this.event = (listener, thisArg) => { const fn = thisArg ? listener.bind(thisArg) : listener; this._l.push(fn); return new Disposable(() => { this._l = this._l.filter(x => x !== fn); }); }; }
-  fire(e) { this._l.slice().forEach(l => { try { l(e); } catch (err) {} }); }
+  constructor() { this._l = []; this.event = (listener, thisArg, disposables) => { const fn = thisArg ? listener.bind(thisArg) : listener; this._l.push(fn); const d = new Disposable(() => { this._l = this._l.filter(x => x !== fn); }); if (Array.isArray(disposables)) disposables.push(d); return d; }; }
+  fire(e) { this._l.slice().forEach(l => { try { const r = l(e); if (r && r.catch) r.catch(() => {}); } catch (err) {} }); }
   dispose() { this._l = []; }
 }
+class CancellationTokenSource {
+  constructor() { const em = new EventEmitter(); this._em = em; this.token = { isCancellationRequested: false, onCancellationRequested: em.event }; }
+  cancel() { if (!this.token.isCancellationRequested) { this.token.isCancellationRequested = true; this._em.fire(); } }
+  dispose() { this._em.dispose(); }
+}
+const noneToken = { isCancellationRequested: false, onCancellationRequested: () => new Disposable() };
 class Position {
   constructor(line, character) { this.line = line; this.character = character; }
   isEqual(o) { return this.line === o.line && this.character === o.character; }
@@ -48,8 +67,8 @@ class Position {
   isBeforeOrEqual(o) { return !this.isAfter(o); }
   isAfterOrEqual(o) { return !this.isBefore(o); }
   compareTo(o) { return this.isBefore(o) ? -1 : (this.isEqual(o) ? 0 : 1); }
-  translate(dl, dc) { return new Position(this.line + (dl || 0), this.character + (dc || 0)); }
-  with(l, c) { return new Position(l === undefined ? this.line : l, c === undefined ? this.character : c); }
+  translate(dl, dc) { if (typeof dl === 'object') { dc = dl.characterDelta; dl = dl.lineDelta; } return new Position(this.line + (dl || 0), this.character + (dc || 0)); }
+  with(l, c) { if (typeof l === 'object') { c = l.character; l = l.line; } return new Position(l === undefined ? this.line : l, c === undefined ? this.character : c); }
 }
 class Range {
   constructor(a, b, c, d) {
@@ -60,21 +79,34 @@ class Range {
   get isSingleLine() { return this.start.line === this.end.line; }
   contains(x) { const p = x.start ? x : { start: x, end: x }; return !p.start.isBefore(this.start) && !p.end.isAfter(this.end); }
   isEqual(o) { return this.start.isEqual(o.start) && this.end.isEqual(o.end); }
-  with(s, e) { return new Range(s || this.start, e || this.end); }
+  intersection(o) { const s = this.start.isAfter(o.start) ? this.start : o.start; const e = this.end.isBefore(o.end) ? this.end : o.end; return s.isAfter(e) ? undefined : new Range(s, e); }
+  union(o) { return new Range(this.start.isBefore(o.start) ? this.start : o.start, this.end.isAfter(o.end) ? this.end : o.end); }
+  with(s, e) { if (s && s.start !== undefined && !(s instanceof Position)) { e = s.end; s = s.start; } return new Range(s || this.start, e || this.end); }
 }
 class Selection extends Range {
   constructor(a, b, c, d) { super(a, b, c, d); this.anchor = this.start; this.active = this.end; }
   get isReversed() { return false; }
 }
 class Uri {
-  constructor(scheme, p) { this.scheme = scheme; this.path = p; this.authority = ''; this.query = ''; this.fragment = ''; }
+  constructor(scheme, authority, p, query, fragment) { this.scheme = scheme || 'file'; this.authority = authority || ''; this.path = p || '/'; this.query = query || ''; this.fragment = fragment || ''; }
   get fsPath() { return this.path; }
-  static file(p) { return new Uri('file', p); }
-  static parse(s) { const m = /^([a-zA-Z][\w+.-]*):\/\/(.*)$/.exec(s); return m ? new Uri(m[1], m[1] === 'file' ? m[2] : '/' + m[2]) : new Uri('file', s); }
-  static joinPath(base, ...segs) { return new Uri(base.scheme, path.posix.join(base.path, ...segs)); }
-  with(c) { const u = new Uri(c.scheme || this.scheme, c.path === undefined ? this.path : c.path); return u; }
-  toString() { return this.scheme + '://' + this.path; }
-  toJSON() { return { scheme: this.scheme, path: this.path, fsPath: this.path }; }
+  static file(p) { return new Uri('file', '', String(p)); }
+  static from(c) { return new Uri(c.scheme, c.authority, c.path, c.query, c.fragment); }
+  static parse(s) {
+    s = String(s);
+    const m = /^([a-zA-Z][\w+.-]*):(\/\/([^\/?#]*))?([^?#]*)(\?([^#]*))?(#(.*))?$/.exec(s);
+    if (!m) return Uri.file(s);
+    let p = m[4] || '';
+    try { p = decodeURIComponent(p); } catch (e) {}
+    return new Uri(m[1], m[3] || '', p || '/', m[6] || '', m[8] || '');
+  }
+  static joinPath(base, ...segs) { return base.with({ path: path.posix.join(base.path, ...segs) }); }
+  with(c) { return new Uri(c.scheme !== undefined ? c.scheme : this.scheme, c.authority !== undefined ? c.authority : this.authority, c.path !== undefined ? c.path : this.path, c.query !== undefined ? c.query : this.query, c.fragment !== undefined ? c.fragment : this.fragment); }
+  toString(skipEncoding) {
+    const p = skipEncoding ? this.path : encodeURI(this.path);
+    return this.scheme + '://' + this.authority + p + (this.query ? '?' + this.query : '') + (this.fragment ? '#' + this.fragment : '');
+  }
+  toJSON() { return { scheme: this.scheme, authority: this.authority, path: this.path, query: this.query, fragment: this.fragment, fsPath: this.path }; }
 }
 class TextEdit {
   constructor(range, newText) { this.range = range; this.newText = newText; }
@@ -88,8 +120,125 @@ class WorkspaceEdit {
   replace(uri, r, t) { this._add(uri, new TextEdit(r, t)); }
   insert(uri, p, t) { this._add(uri, TextEdit.insert(p, t)); }
   delete(uri, r) { this._add(uri, TextEdit.delete(r)); }
-  set(uri, edits) { edits.forEach(e => this._add(uri, e)); }
+  set(uri, edits) { (edits || []).forEach(e => this._add(uri, Array.isArray(e) ? e[0] : e)); }
+  has(uri) { return this._e.has(uri.fsPath); }
+  entries() { return Array.from(this._e.entries()).map(([k, v]) => [Uri.file(k), v]); }
+  createFile(uri, o) { try { if (!(o && o.ignoreIfExists && fs.existsSync(uri.fsPath))) { fs.mkdirSync(path.dirname(uri.fsPath), { recursive: true }); fs.writeFileSync(uri.fsPath, (o && o.contents) ? Buffer.from(o.contents) : ''); } } catch (e) {} }
+  deleteFile(uri) { try { fs.rmSync(uri.fsPath, { recursive: true, force: true }); } catch (e) {} }
+  renameFile(a, b) { try { fs.renameSync(a.fsPath, b.fsPath); } catch (e) {} }
   get size() { return this._e.size; }
+}
+class SnippetString { constructor(v) { this.value = v || ''; } appendText(s) { this.value += String(s).replace(/[$}\\]/g, '\\$&'); return this; } appendPlaceholder(s) { this.value += '${' + (typeof s === 'string' ? s : '') + '}'; return this; } appendTabstop(n) { this.value += '$' + (n || 0); return this; } appendVariable(n, d) { this.value += '${' + n + (d ? ':' + d : '') + '}'; return this; } appendChoice(c) { this.value += '${1|' + c.join(',') + '|}'; return this; } }
+class MarkdownString { constructor(v, supportThemeIcons) { this.value = v || ''; this.isTrusted = false; this.supportThemeIcons = !!supportThemeIcons; this.supportHtml = false; } appendMarkdown(s) { this.value += s; return this; } appendText(s) { this.value += s; return this; } appendCodeblock(c, l) { this.value += '\n```' + (l || '') + '\n' + c + '\n```\n'; return this; } }
+class ThemeIcon { constructor(id, color) { this.id = id; this.color = color; } }
+ThemeIcon.File = new ThemeIcon('file'); ThemeIcon.Folder = new ThemeIcon('folder');
+class ThemeColor { constructor(id) { this.id = id; } }
+class TreeItem { constructor(label, state) { if (label && typeof label === 'object' && label.scheme) { this.resourceUri = label; } else { this.label = label; } this.collapsibleState = state || 0; } }
+class CodeActionKind { constructor(v) { this.value = v; } append(p) { return new CodeActionKind(this.value ? this.value + '.' + p : p); } contains(o) { return o.value === this.value || o.value.startsWith(this.value + '.'); } intersects(o) { return this.contains(o) || o.contains(this); } }
+['Empty:', 'QuickFix:quickfix', 'Refactor:refactor', 'RefactorExtract:refactor.extract', 'RefactorInline:refactor.inline', 'RefactorRewrite:refactor.rewrite', 'Source:source', 'SourceOrganizeImports:source.organizeImports', 'SourceFixAll:source.fixAll', 'Notebook:notebook'].forEach(s => { const [k, v] = s.split(':'); CodeActionKind[k] = new CodeActionKind(v); });
+class RelativePattern { constructor(base, pattern) { this.baseUri = typeof base === 'string' ? Uri.file(base) : (base.uri || base); this.base = this.baseUri.fsPath; this.pattern = pattern; } }
+class FileSystemError extends Error { constructor(m) { super(typeof m === 'string' ? m : (m && m.toString()) || 'FileSystemError'); this.code = 'Unknown'; } }
+['FileNotFound', 'FileExists', 'FileNotADirectory', 'FileIsADirectory', 'NoPermissions', 'Unavailable'].forEach(n => { FileSystemError[n] = m => { const e = new FileSystemError(m || n); e.code = n; return e; }; });
+class CancellationError extends Error { constructor() { super('Canceled'); this.name = 'Canceled'; } }
+
+// ---- Language model API (vscode.lm) — bridged into the 3012 agent ----
+class LanguageModelTextPart { constructor(value) { this.value = String(value === undefined ? '' : value); } }
+class LanguageModelToolCallPart { constructor(callId, name, input) { this.callId = callId; this.name = name; this.input = input; } }
+class LanguageModelToolResultPart { constructor(callId, content) { this.callId = callId; this.content = content || []; } }
+class LanguageModelPromptTsxPart { constructor(value) { this.value = value; } }
+class LanguageModelDataPart {
+  constructor(data, mimeType) { this.data = data; this.mimeType = mimeType; }
+  static image(data, mime) { return new LanguageModelDataPart(data, mime); }
+  static json(v, mime) { return new LanguageModelDataPart(Buffer.from(JSON.stringify(v)), mime || 'text/x-json'); }
+  static text(v, mime) { return new LanguageModelDataPart(Buffer.from(String(v)), mime || 'text/plain'); }
+}
+const LanguageModelChatMessageRole = { User: 1, Assistant: 2, System: 3 };
+class LanguageModelChatMessage {
+  constructor(role, content, name) { this.role = role; this.content = typeof content === 'string' ? [new LanguageModelTextPart(content)] : (content || []); this.name = name; }
+  static User(c, n) { return new LanguageModelChatMessage(1, c, n); }
+  static Assistant(c, n) { return new LanguageModelChatMessage(2, c, n); }
+}
+class LanguageModelError extends Error {
+  constructor(m, code) { super(m || 'LanguageModelError'); this.code = code || 'Unknown'; }
+  static NoPermissions(m) { return new LanguageModelError(m, 'NoPermissions'); }
+  static NotFound(m) { return new LanguageModelError(m, 'NotFound'); }
+  static Blocked(m) { return new LanguageModelError(m, 'Blocked'); }
+}
+const lmProviders = new Map(); // vendor -> { provider, legacy, models: [] }
+const lmRuns = new Map();
+const lmChanged = new EventEmitter();
+
+function modelSummary(i) {
+  return { id: String(i.id), name: String(i.name || i.id), family: i.family ? String(i.family) : '', version: i.version ? String(i.version) : '',
+    maxInputTokens: Number(i.maxInputTokens) || 0, maxOutputTokens: Number(i.maxOutputTokens) || 0, detail: i.detail ? String(i.detail) : (i.tooltip ? String(i.tooltip) : '') };
+}
+async function refreshLmModels(vendor, silent) {
+  const rec = lmProviders.get(vendor);
+  if (!rec) return;
+  try {
+    let infos = [];
+    if (rec.legacy) infos = [rec.metadata];
+    else {
+      const p = rec.provider;
+      const fn = p.provideLanguageModelChatInformation || p.prepareLanguageModelChatInformation || p.provideLanguageModelChatInfo;
+      if (typeof fn === 'function') infos = (await fn.call(p, { silent: silent !== false }, noneToken)) || [];
+    }
+    rec.models = infos.filter(Boolean);
+    emit('lmModels', { vendor: vendor, models: rec.models.map(modelSummary) });
+    lmChanged.fire();
+  } catch (e) {
+    emit('lmModels', { vendor: vendor, models: [], error: String((e && e.message) || e) });
+  }
+}
+function textOfPart(p) {
+  if (p === undefined || p === null) return null;
+  if (typeof p === 'string') return p;
+  if (p.part !== undefined) return textOfPart(p.part); // legacy { index, part }
+  if (p instanceof LanguageModelTextPart || typeof p.value === 'string') return p.value;
+  return null;
+}
+async function runLmChat(msg) {
+  const id = msg.id;
+  let rec = lmProviders.get(msg.vendor);
+  if (!rec && lmProviders.size > 0) rec = lmProviders.values().next().value;
+  if (!rec) { emit('lmError', { id: id, message: 'Extension has not registered a language model provider (yet).' }); return; }
+  if (!rec.legacy && (!rec.models || rec.models.length === 0)) await refreshLmModels(msg.vendor, false);
+  const info = (rec.models || []).find(m => String(m.id) === String(msg.model)) || (rec.models || [])[0];
+  if (!info && !rec.legacy) { emit('lmError', { id: id, message: 'No models available from this extension. Configure it (API key) first.' }); return; }
+  const messages = (msg.messages || []).map(m => new LanguageModelChatMessage(m.role === 'assistant' ? 2 : 1, String(m.text || '')));
+  const cts = new CancellationTokenSource();
+  lmRuns.set(id, cts);
+  let produced = false;
+  const progress = { report(part) { const t = textOfPart(part); if (t) { produced = true; emit('lmChunk', { id: id, text: t }); } } };
+  const modelOptions = {};
+  if (typeof msg.temperature === 'number') modelOptions.temperature = msg.temperature;
+  if (msg.maxTokens) modelOptions.max_tokens = msg.maxTokens;
+  try {
+    if (rec.legacy) await rec.provider.provideLanguageModelResponse(messages, { modelOptions: modelOptions }, extensionId, progress, cts.token);
+    else await rec.provider.provideLanguageModelChatResponse(info, messages, { modelOptions: modelOptions, tools: [], toolMode: 1, requestInitiator: extensionId }, progress, cts.token);
+    emit('lmDone', { id: id, produced: produced });
+  } catch (e) {
+    emit('lmError', { id: id, message: String((e && e.message) || e) });
+  } finally { lmRuns.delete(id); }
+}
+function chatModelObject(vendor, info) {
+  return {
+    id: String(info.id), name: String(info.name || info.id), vendor: vendor, family: info.family || '', version: info.version || '',
+    maxInputTokens: info.maxInputTokens || 0,
+    countTokens(t) { const s = typeof t === 'string' ? t : JSON.stringify(t); return Promise.resolve(Math.ceil(s.length / 4)); },
+    sendRequest(messages, options, token) {
+      const rec = lmProviders.get(vendor);
+      const chunks = []; let done = false; let waiter = null; let failure = null;
+      const push = t => { chunks.push(t); if (waiter) { const w = waiter; waiter = null; w(); } };
+      const progress = { report(part) { const t = textOfPart(part); if (t) push(t); } };
+      const run = (rec.legacy ? rec.provider.provideLanguageModelResponse(messages, options || {}, extensionId, progress, token || noneToken)
+        : rec.provider.provideLanguageModelChatResponse(info, messages, Object.assign({ modelOptions: {}, tools: [], toolMode: 1 }, options || {}), progress, token || noneToken));
+      Promise.resolve(run).then(() => { done = true; if (waiter) waiter(); }, e => { failure = e; done = true; if (waiter) waiter(); });
+      async function* text() { while (true) { if (chunks.length) { yield chunks.shift(); continue; } if (done) { if (failure) throw failure; return; } await new Promise(r => { waiter = r; }); } }
+      async function* stream() { for await (const t of text()) yield new LanguageModelTextPart(t); }
+      return Promise.resolve({ text: text(), stream: stream() });
+    }
+  };
 }
 
 function offsetOf(text, pos) {
@@ -110,7 +259,7 @@ function applyEdits(text, edits) {
 }
 function guessLanguage(file) {
   const ext = path.extname(file).slice(1).toLowerCase();
-  const map = { js: 'javascript', ts: 'typescript', py: 'python', c: 'c', h: 'c', cpp: 'cpp', cc: 'cpp', swift: 'swift', rb: 'ruby', go: 'go', rs: 'rust', java: 'java', json: 'json', md: 'markdown', html: 'html', css: 'css', sh: 'shellscript', yml: 'yaml', yaml: 'yaml', php: 'php', lua: 'lua' };
+  const map = { js: 'javascript', jsx: 'javascriptreact', ts: 'typescript', tsx: 'typescriptreact', py: 'python', c: 'c', h: 'c', cpp: 'cpp', cc: 'cpp', swift: 'swift', rb: 'ruby', go: 'go', rs: 'rust', java: 'java', kt: 'kotlin', json: 'json', md: 'markdown', html: 'html', css: 'css', scss: 'scss', sh: 'shellscript', yml: 'yaml', yaml: 'yaml', php: 'php', lua: 'lua', vue: 'vue', dart: 'dart', toml: 'toml', xml: 'xml', sql: 'sql' };
   return map[ext] || 'plaintext';
 }
 function makeDocument(file) {
@@ -118,39 +267,223 @@ function makeDocument(file) {
   try { text = fs.readFileSync(file, 'utf8'); } catch (e) {}
   const lines = text.split('\n');
   return {
-    uri: Uri.file(file), fileName: file, languageId: guessLanguage(file), version: 1, isDirty: false, isUntitled: false, eol: 1,
-    lineCount: lines.length,
+    uri: Uri.file(file), fileName: file, languageId: guessLanguage(file), version: 1, isDirty: false, isUntitled: false, isClosed: false, eol: 1,
+    lineCount: lines.length, encoding: 'utf8',
     getText(range) { return range ? text.slice(offsetOf(text, range.start), offsetOf(text, range.end)) : text; },
-    lineAt(n) { const i = typeof n === 'number' ? n : n.line; const t = lines[i] || ''; return { text: t, lineNumber: i, range: new Range(i, 0, i, t.length), isEmptyOrWhitespace: t.trim() === '' }; },
+    lineAt(n) { const i = typeof n === 'number' ? n : n.line; const t = lines[i] || ''; return { text: t, lineNumber: i, range: new Range(i, 0, i, t.length), rangeIncludingLineBreak: new Range(i, 0, i + 1, 0), firstNonWhitespaceCharacterIndex: t.length - t.trimStart().length, isEmptyOrWhitespace: t.trim() === '' }; },
     positionAt(o) { return positionOf(text, o); },
     offsetAt(p) { return offsetOf(text, p); },
+    getWordRangeAtPosition(p) { const t = lines[p.line] || ''; let s = p.character, e = p.character; while (s > 0 && /\w/.test(t[s - 1])) s--; while (e < t.length && /\w/.test(t[e])) e++; return s === e ? undefined : new Range(p.line, s, p.line, e); },
     save() { return Promise.resolve(true); },
     validateRange(r) { return r; }, validatePosition(p) { return p; }
   };
 }
 function writeEditsToFile(file, edits) {
-  const text = fs.readFileSync(file, 'utf8');
+  let text = '';
+  try { text = fs.readFileSync(file, 'utf8'); } catch (e) {}
   fs.writeFileSync(file, applyEdits(text, edits));
   emit('fileChanged', { file: file });
 }
 
 const commands = new Map();
-const configDefaults = {};
 let activeEditor;
 if (activeFile && fs.existsSync(activeFile)) {
   const doc = makeDocument(activeFile);
   activeEditor = {
-    document: doc, selection: new Selection(0, 0, 0, 0), selections: [new Selection(0, 0, 0, 0)], visibleRanges: [], options: {},
+    document: doc, selection: new Selection(0, 0, 0, 0), selections: [new Selection(0, 0, 0, 0)], visibleRanges: [], options: { tabSize: 4, insertSpaces: true }, viewColumn: 1,
     edit(cb) {
       const edits = [];
-      const builder = { replace(r, t) { edits.push(new TextEdit(r.start ? r : new Range(r, r), t)); }, insert(p, t) { edits.push(TextEdit.insert(p, t)); }, delete(r) { edits.push(TextEdit.delete(r)); } };
+      const builder = { replace(r, t) { edits.push(new TextEdit(r.start ? r : new Range(r, r), t)); }, insert(p, t) { edits.push(TextEdit.insert(p, t)); }, delete(r) { edits.push(TextEdit.delete(r)); }, setEndOfLine() {} };
       cb(builder);
       writeEditsToFile(activeFile, edits);
       return Promise.resolve(true);
     },
-    insertSnippet() { return Promise.resolve(false); },
-    revealRange() {}, setDecorations() {}
+    insertSnippet(s, where) { const p = where && where.start ? where.start : (where || new Position(0, 0)); writeEditsToFile(activeFile, [TextEdit.insert(p.line !== undefined ? p : new Position(0, 0), (s && s.value) || String(s))]); return Promise.resolve(true); },
+    revealRange() {}, setDecorations() {}, show() {}, hide() {}
   };
+}
+
+// ---- Persistent state: secrets and settings (survive restarts of the host) ----
+function readJSON(file, fallback) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return fallback; } }
+function writeJSON(file, obj, mode) {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = file + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), { mode: mode || 0o644 });
+    fs.renameSync(tmp, file);
+    if (mode) { try { fs.chmodSync(file, mode); } catch (e) {} }
+  } catch (e) { emit('warn', { message: 'Could not save ' + path.basename(file) + ': ' + e.message }); }
+}
+function memento(file) {
+  let data = readJSON(file, {});
+  return {
+    keys() { return Object.keys(data); },
+    get(k, d) { return data[k] === undefined ? d : data[k]; },
+    update(k, v) { if (v === undefined) delete data[k]; else data[k] = v; writeJSON(file, data); return Promise.resolve(); },
+    setKeysForSync() {}
+  };
+}
+function secretStorage(file) {
+  let data = readJSON(file, {});
+  const changed = new EventEmitter();
+  return {
+    get(k) { return Promise.resolve(data[k]); },
+    keys() { return Promise.resolve(Object.keys(data)); },
+    store(k, v) { data[k] = String(v); writeJSON(file, data, 0o600); emit('secretChanged', { key: String(k) }); changed.fire({ key: k }); return Promise.resolve(); },
+    delete(k) { delete data[k]; writeJSON(file, data, 0o600); changed.fire({ key: k }); return Promise.resolve(); },
+    onDidChange: changed.event
+  };
+}
+const settingsFile = path.join(stateDir, 'settings.json');
+let userSettings = readJSON(settingsFile, {});
+let settingsMtime = 0;
+try { settingsMtime = fs.statSync(settingsFile).mtimeMs; } catch (e) {}
+const configDefaults = {};
+const configChanged = new EventEmitter();
+function changeEvent(keys) {
+  return { affectsConfiguration(section) { return keys.some(k => k === section || k.startsWith(section + '.') || section.startsWith(k + '.')); } };
+}
+function lookupSetting(full) {
+  if (userSettings[full] !== undefined) return userSettings[full];
+  if (configDefaults[full] !== undefined) return configDefaults[full];
+  // Section objects: collect "full.x" keys into an object.
+  const prefix = full + '.';
+  let obj; const all = Object.assign({}, configDefaults, userSettings);
+  for (const k of Object.keys(all)) {
+    if (!k.startsWith(prefix)) continue;
+    obj = obj || {};
+    const parts = k.slice(prefix.length).split('.');
+    let cur = obj;
+    for (let i = 0; i < parts.length - 1; i++) { cur[parts[i]] = cur[parts[i]] || {}; cur = cur[parts[i]]; }
+    cur[parts[parts.length - 1]] = all[k];
+  }
+  return obj;
+}
+function getConfiguration(section) {
+  const sec = section ? String(section) : '';
+  const full = k => (sec ? sec + '.' + k : String(k));
+  const api = {
+    get(key, def) { const v = lookupSetting(full(key)); return v === undefined ? def : v; },
+    has(key) { return lookupSetting(full(key)) !== undefined; },
+    inspect(key) { const f = full(key); return { key: f, defaultValue: configDefaults[f], globalValue: userSettings[f], workspaceValue: undefined, workspaceFolderValue: undefined }; },
+    update(key, value) {
+      const f = full(key);
+      if (value === undefined) delete userSettings[f]; else userSettings[f] = value;
+      writeJSON(settingsFile, userSettings);
+      try { settingsMtime = fs.statSync(settingsFile).mtimeMs; } catch (e) {}
+      emit('settingChanged', { key: f });
+      configChanged.fire(changeEvent([f]));
+      return Promise.resolve();
+    }
+  };
+  return new Proxy(api, { get(t, p) { if (p in t) return t[p]; if (typeof p === 'string') return lookupSetting(full(p)); return undefined; } });
+}
+function checkSettingsFile() {
+  let m = 0;
+  try { m = fs.statSync(settingsFile).mtimeMs; } catch (e) { return; }
+  if (m === settingsMtime) return;
+  settingsMtime = m;
+  const next = readJSON(settingsFile, null);
+  if (!next) return;
+  const keys = new Set(Object.keys(next).concat(Object.keys(userSettings)));
+  const changed = Array.from(keys).filter(k => JSON.stringify(next[k]) !== JSON.stringify(userSettings[k]));
+  userSettings = next;
+  if (changed.length) configChanged.fire(changeEvent(changed));
+}
+
+// ---- Requests to the app (native prompts); answers arrive through the inbox ----
+let reqSeq = 0;
+const pendingRequests = new Map();
+function request(kind, payload) {
+  if (!inboxDir) return Promise.resolve(null);
+  const id = 'q' + (++reqSeq);
+  return new Promise(resolve => {
+    pendingRequests.set(id, resolve);
+    emit('uiRequest', Object.assign({ id: id, kind: kind }, payload || {}));
+    updatePollerRef();
+  });
+}
+function messageWithItems(severity, message, rest) {
+  let options = {};
+  let items = rest;
+  if (items.length && items[0] && typeof items[0] === 'object' && !('title' in items[0]) && ('modal' in items[0] || 'detail' in items[0])) { options = items[0]; items = items.slice(1); }
+  items = items.filter(i => i !== undefined && i !== null);
+  emit(severity === 'error' ? 'error' : (severity === 'warning' ? 'warn' : 'info'), { message: String(message) });
+  if (items.length === 0) return Promise.resolve(undefined);
+  const titles = items.map(i => (typeof i === 'string' ? i : String(i.title)));
+  return request('message', { severity: severity, message: String(message), detail: options.detail ? String(options.detail) : '', modal: !!options.modal, items: titles })
+    .then(v => (typeof v === 'number' && v >= 0 && v < items.length ? items[v] : undefined));
+}
+async function inputBox(o) {
+  o = o || {};
+  let value = o.value !== undefined ? String(o.value) : '';
+  let validation = '';
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const answer = await request('input', { title: o.title ? String(o.title) : '', prompt: o.prompt ? String(o.prompt) : '', placeHolder: o.placeHolder ? String(o.placeHolder) : '', value: value, password: !!o.password, validationMessage: validation });
+    if (answer === null || answer === undefined) return undefined;
+    value = String(answer);
+    if (typeof o.validateInput !== 'function') return value;
+    let res;
+    try { res = await o.validateInput(value); } catch (e) { res = undefined; }
+    const text = res && typeof res === 'object' ? res.message : res;
+    if (!text) return value;
+    validation = String(text);
+  }
+  return undefined;
+}
+function normalizeItems(list) {
+  return (list || []).map(i => (typeof i === 'string' ? { label: i, _raw: i } : Object.assign({}, i, { _raw: i }))).filter(i => i.kind !== -1);
+}
+async function quickPick(items, o) {
+  o = o || {};
+  const list = normalizeItems(await Promise.resolve(items));
+  if (list.length === 0) { emit('note', { message: 'Quick pick has no items' }); return undefined; }
+  const answer = await request('quickPick', {
+    title: o.title ? String(o.title) : '', placeHolder: o.placeHolder ? String(o.placeHolder) : '', canPickMany: !!o.canPickMany,
+    items: list.map(i => ({ label: String(i.label), description: i.description ? String(i.description) : '', detail: i.detail ? String(i.detail) : '', picked: !!i.picked }))
+  });
+  if (answer === null || answer === undefined) return undefined;
+  if (o.canPickMany) return (Array.isArray(answer) ? answer : [answer]).map(n => list[n] && list[n]._raw).filter(x => x !== undefined);
+  const n = Array.isArray(answer) ? answer[0] : answer;
+  const picked = list[n] ? list[n]._raw : undefined;
+  if (picked !== undefined && typeof o.onDidSelectItem === 'function') { try { o.onDidSelectItem(picked); } catch (e) {} }
+  return picked;
+}
+function createQuickPickObject() {
+  const accept = new EventEmitter(), hide = new EventEmitter(), sel = new EventEmitter(), act = new EventEmitter(), val = new EventEmitter(), btn = new EventEmitter(), itemBtn = new EventEmitter();
+  let shown = false;
+  const qp = {
+    items: [], selectedItems: [], activeItems: [], value: '', placeholder: '', title: '', busy: false, enabled: true, canSelectMany: false, matchOnDescription: false, matchOnDetail: false, ignoreFocusOut: false, buttons: [], step: undefined, totalSteps: undefined, keepScrollPosition: false,
+    onDidAccept: accept.event, onDidHide: hide.event, onDidChangeSelection: sel.event, onDidChangeActive: act.event, onDidChangeValue: val.event, onDidTriggerButton: btn.event, onDidTriggerItemButton: itemBtn.event,
+    async show() {
+      if (shown) return; shown = true;
+      for (let i = 0; i < 100 && (qp.items.length === 0 || qp.busy); i++) await sleep(100);
+      const list = normalizeItems(qp.items);
+      const answer = list.length ? await request('quickPick', { title: String(qp.title || ''), placeHolder: String(qp.placeholder || ''), canPickMany: !!qp.canSelectMany, items: list.map(i => ({ label: String(i.label), description: i.description ? String(i.description) : '', detail: i.detail ? String(i.detail) : '', picked: !!i.picked })) }) : null;
+      shown = false;
+      if (answer === null || answer === undefined) { hide.fire(); return; }
+      const idx = Array.isArray(answer) ? answer : [answer];
+      qp.selectedItems = idx.map(n => list[n] && list[n]._raw).filter(x => x !== undefined);
+      qp.activeItems = qp.selectedItems.slice();
+      act.fire(qp.activeItems); sel.fire(qp.selectedItems); accept.fire();
+    },
+    hide() { hide.fire(); }, dispose() {}
+  };
+  return qp;
+}
+function createInputBoxObject() {
+  const accept = new EventEmitter(), hide = new EventEmitter(), val = new EventEmitter(), btn = new EventEmitter();
+  const ib = {
+    value: '', placeholder: '', password: false, prompt: '', title: '', validationMessage: undefined, busy: false, enabled: true, ignoreFocusOut: false, buttons: [], valueSelection: undefined,
+    onDidAccept: accept.event, onDidHide: hide.event, onDidChangeValue: val.event, onDidTriggerButton: btn.event,
+    async show() {
+      const answer = await request('input', { title: String(ib.title || ''), prompt: String(ib.prompt || ''), placeHolder: String(ib.placeholder || ''), value: String(ib.value || ''), password: !!ib.password, validationMessage: ib.validationMessage ? String(ib.validationMessage.message || ib.validationMessage) : '' });
+      if (answer === null || answer === undefined) { hide.fire(); return; }
+      ib.value = String(answer); val.fire(ib.value); accept.fire();
+    },
+    hide() { hide.fire(); }, dispose() {}
+  };
+  return ib;
 }
 
 // ---- Webview panels (shown by the app as tabs) ----
@@ -161,9 +494,8 @@ let stopRequested = false;
 const startedAt = Date.now();
 
 class WebviewUri extends Uri {
-  constructor(p) { super('vscode-resource', p); this.authority = 'local'; }
+  constructor(p) { super('vscode-resource', 'local', p); }
   toString() { return 'vscode-resource://local' + encodeURI(this.path); }
-  toJSON() { return { scheme: this.scheme, authority: this.authority, path: this.path, fsPath: this.path }; }
 }
 function webviewUri(u) {
   const p = typeof u === 'string' ? u : (u.fsPath || u.path);
@@ -178,7 +510,7 @@ function createPanel(viewType, title, options) {
   let titleValue = title || viewType;
   let disposed = false;
   const webview = {
-    options: (options && options.webviewOptions) || {},
+    options: (options && (options.webviewOptions || options)) || {},
     get html() { return html; },
     set html(v) { html = String(v === undefined || v === null ? '' : v); if (!disposed) emit('webviewHtml', { panel: id, html: html }); },
     onDidReceiveMessage: recv.event,
@@ -201,24 +533,39 @@ function createPanel(viewType, title, options) {
   return panel;
 }
 
-const inboxDir = args.inbox || null;
+let pollTimer = null;
+function keepAlive() { return !stopRequested && (panels.size > 0 || lmProviders.size > 0 || lmRuns.size > 0 || !!args.serve); }
+function updatePollerRef() {
+  if (!pollTimer) return;
+  if (pendingRequests.size > 0 || keepAlive()) { if (pollTimer.ref) pollTimer.ref(); }
+  else if (pollTimer.unref) pollTimer.unref();
+}
+function startPoller() {
+  if (!inboxDir || pollTimer) return;
+  let tick = 0;
+  pollTimer = setInterval(() => { pollInbox(); if (++tick % 10 === 0) checkSettingsFile(); }, 200);
+  updatePollerRef();
+}
+function runCommand(id, cmdArgs, requestId) {
+  Promise.resolve().then(() => vscode.commands.executeCommand(id, ...(cmdArgs || [])))
+    .then(r => { if (requestId) emit('commandResult', { id: requestId, value: r === undefined ? null : (typeof r === 'string' ? r : JSON.stringify(r)) }); },
+      e => { emit('error', { message: String((e && e.message) || e) }); if (requestId) emit('commandResult', { id: requestId, error: String((e && e.message) || e) }); });
+}
 function handleAppMessage(msg) {
   if (!msg || typeof msg !== 'object') return;
-  if (msg.type === 'stop') { stopRequested = true; return; }
+  switch (msg.type) {
+    case 'stop': stopRequested = true; lmRuns.forEach(c => c.cancel()); updatePollerRef(); return;
+    case 'uiResponse': { const r = pendingRequests.get(msg.id); if (r) { pendingRequests.delete(msg.id); r(msg.value === undefined ? null : msg.value); updatePollerRef(); } return; }
+    case 'lmChat': runLmChat(msg); return;
+    case 'lmCancel': { const c = lmRuns.get(msg.id); if (c) c.cancel(); return; }
+    case 'lmRefresh': if (msg.vendor) refreshLmModels(msg.vendor, msg.silent !== false); else lmProviders.forEach((_, v) => refreshLmModels(v, msg.silent !== false)); return;
+    case 'openView': openWebviewView(String(msg.view)).catch(e => emit('error', { message: String((e && e.message) || e) })); return;
+    case 'command': runCommand(msg.id, msg.args, msg.requestId); return;
+  }
   const rec = msg.panel ? panels.get(msg.panel) : null;
   if (msg.type === 'message') { if (rec) rec.recv.fire(msg.data); return; }
-  if (msg.type === 'closed') { if (rec) rec.panel._closedByApp(); return; }
+  if (msg.type === 'closed') { if (rec) rec.panel._closedByApp(); updatePollerRef(); return; }
   if (msg.type === 'visible') { if (rec) { rec.panel.visible = !!msg.visible; rec.panel.active = !!msg.visible; rec.vs.fire({ webviewPanel: rec.panel }); } return; }
-  if (msg.type === 'openView') {
-    openWebviewView(String(msg.view)).catch(e => emit('error', { message: String((e && e.message) || e) }));
-    return;
-  }
-  if (msg.type === 'command') {
-    const fn = commands.get(msg.id);
-    if (!fn) { emit('warn', { message: 'Command not available in 3012 host: ' + msg.id }); return; }
-    try { Promise.resolve(fn.apply(null, msg.args || [])).catch(e => emit('error', { message: String((e && e.message) || e) })); }
-    catch (e) { emit('error', { message: String((e && e.message) || e) }); }
-  }
 }
 function pollInbox() {
   if (!inboxDir) return;
@@ -229,7 +576,7 @@ function pollInbox() {
     let msg = null;
     try { msg = JSON.parse(fs.readFileSync(f, 'utf8')); } catch (e) {}
     try { fs.unlinkSync(f); } catch (e) {}
-    handleAppMessage(msg);
+    try { handleAppMessage(msg); } catch (e) { emit('error', { message: errText(e) }); }
   }
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -243,95 +590,170 @@ async function openWebviewView(viewType) {
   }
   const panel = createPanel(viewType, viewType, {});
   const view = {
-    viewType: viewType, webview: panel.webview, description: undefined, visible: true,
+    viewType: viewType, webview: panel.webview, description: undefined, badge: undefined, visible: true,
     get title() { return panel.title; }, set title(v) { panel.title = v; },
     show() { panel.reveal(); }, onDidDispose: panel.onDidDispose, onDidChangeVisibility: panel.onDidChangeViewState
   };
-  await provider.resolveWebviewView(view, { state: undefined }, { isCancellationRequested: false, onCancellationRequested: () => new Disposable() });
+  await provider.resolveWebviewView(view, { state: undefined }, noneToken);
+  updatePollerRef();
 }
 
+// Commands VS Code itself provides; extensions call them and used to get "not available".
+const builtinCommands = {
+  'setContext': () => undefined,
+  'workbench.action.reloadWindow': () => { emit('reload', { reason: 'reloadWindow' }); },
+  'workbench.action.restartExtensionHost': () => { emit('reload', { reason: 'restartExtensionHost' }); },
+  'vscode.open': (u) => { const s = typeof u === 'string' ? Uri.parse(u) : u; if (s && s.scheme === 'file') emit('open', { file: s.fsPath }); else if (s) emit('openExternal', { url: String(s) }); },
+  'vscode.openWith': (u) => builtinCommands['vscode.open'](u),
+  'workbench.action.openSettings': (q) => { emit('openSettings', { query: typeof q === 'string' ? q : '' }); },
+  'workbench.action.openGlobalSettings': () => { emit('openSettings', { query: '' }); },
+  'workbench.extensions.action.showExtensionsWithIds': () => undefined,
+  'workbench.action.focusSideBar': () => undefined, 'workbench.action.closeSidebar': () => undefined,
+  'workbench.action.openWalkthrough': () => undefined, 'workbench.action.files.save': () => undefined,
+  'editor.action.formatDocument': () => undefined, 'cursorMove': () => undefined, 'revealLine': () => undefined,
+  'vscode.executeDocumentSymbolProvider': () => [], 'vscode.executeCompletionItemProvider': () => ({ items: [] })
+};
+
 const never = () => new Disposable();
-const noopEvent = () => never();
+const noopEvent = (l, t, d) => { const x = new Disposable(); if (Array.isArray(d)) d.push(x); return x; };
+function outputChannel(name, opts) {
+  const write = t => emit('output', { channel: name, text: String(t) });
+  const ch = { name: name, append(t) { write(t); }, appendLine(t) { write(String(t) + '\n'); }, clear() {}, show() {}, hide() {}, dispose() {}, replace(t) { write(String(t) + '\n'); } };
+  if (opts && (opts.log || opts === true)) {
+    const lv = (l) => (m, ...rest) => write('[' + l + '] ' + (m instanceof Error ? m.message : String(m)) + (rest.length ? ' ' + rest.map(r => (typeof r === 'string' ? r : JSON.stringify(r))).join(' ') : '') + '\n');
+    Object.assign(ch, { logLevel: 3, onDidChangeLogLevel: noopEvent, trace: lv('trace'), debug: lv('debug'), info: lv('info'), warn: lv('warn'), error: lv('error') });
+  }
+  return ch;
+}
+const statusItem = () => ({ id: '', name: '', text: '', tooltip: '', command: undefined, color: undefined, backgroundColor: undefined, alignment: 1, priority: 0, accessibilityInformation: undefined, show() {}, hide() {}, dispose() {} });
+let activationExports;
+
 const vscode = {
-  version: '1.90.0',
-  Disposable, EventEmitter, Position, Range, Selection, Uri, TextEdit, WorkspaceEdit,
-  CancellationTokenSource: class { constructor() { this.token = { isCancellationRequested: false, onCancellationRequested: noopEvent }; } cancel() {} dispose() {} },
+  version: '1.105.0',
+  Disposable, EventEmitter, Position, Range, Selection, Uri, TextEdit, WorkspaceEdit, SnippetString, MarkdownString, ThemeIcon, ThemeColor, TreeItem,
+  CodeActionKind, RelativePattern, FileSystemError, CancellationError, CancellationTokenSource,
+  LanguageModelTextPart, LanguageModelToolCallPart, LanguageModelToolResultPart, LanguageModelPromptTsxPart, LanguageModelDataPart,
+  LanguageModelChatMessage, LanguageModelChatMessageRole, LanguageModelError,
+  LanguageModelChatToolMode: { Auto: 1, Required: 2 },
   StatusBarAlignment: { Left: 1, Right: 2 },
   ProgressLocation: { SourceControl: 1, Window: 10, Notification: 15 },
   DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
+  DiagnosticTag: { Unnecessary: 1, Deprecated: 2 },
   ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
   ViewColumn: { Active: -1, Beside: -2, One: 1, Two: 2, Three: 3 },
   TextEditorRevealType: { Default: 0, InCenter: 1, InCenterIfOutsideViewport: 2, AtTop: 3 },
+  TextEditorSelectionChangeKind: { Keyboard: 1, Mouse: 2, Command: 3 },
+  TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+  QuickPickItemKind: { Separator: -1, Default: 0 },
   EndOfLine: { LF: 1, CRLF: 2 },
   ExtensionMode: { Production: 1, Development: 2, Test: 3 },
+  ExtensionKind: { UI: 1, Workspace: 2 },
+  UIKind: { Desktop: 1, Web: 2 },
+  ColorThemeKind: { Light: 1, Dark: 2, HighContrast: 3, HighContrastLight: 4 },
+  LogLevel: { Off: 0, Trace: 1, Debug: 2, Info: 3, Warning: 4, Error: 5 },
   FileType: { Unknown: 0, File: 1, Directory: 2, SymbolicLink: 64 },
+  FileChangeType: { Changed: 1, Created: 2, Deleted: 3 },
   CompletionItemKind: new Proxy({}, { get: (_, k) => k }),
   SymbolKind: new Proxy({}, { get: (_, k) => k }),
   CompletionItem: class { constructor(label, kind) { this.label = label; this.kind = kind; } },
-  MarkdownString: class { constructor(v) { this.value = v || ''; } appendMarkdown(s) { this.value += s; return this; } appendText(s) { this.value += s; return this; } },
-  ThemeColor: class { constructor(id) { this.id = id; } },
-  ThemeIcon: class { constructor(id) { this.id = id; } },
-  Diagnostic: class { constructor(range, message, severity) { this.range = range; this.message = message; this.severity = severity; } },
+  CompletionList: class { constructor(items, isIncomplete) { this.items = items || []; this.isIncomplete = !!isIncomplete; } },
+  InlineCompletionItem: class { constructor(text, range, command) { this.insertText = text; this.range = range; this.command = command; } },
+  InlineCompletionList: class { constructor(items) { this.items = items || []; } },
+  Hover: class { constructor(contents, range) { this.contents = Array.isArray(contents) ? contents : [contents]; this.range = range; } },
+  Location: class { constructor(uri, rangeOrPos) { this.uri = uri; this.range = rangeOrPos; } },
+  CodeLens: class { constructor(range, command) { this.range = range; this.command = command; } get isResolved() { return !!this.command; } },
+  CodeAction: class { constructor(title, kind) { this.title = title; this.kind = kind; } },
+  DocumentLink: class { constructor(range, target) { this.range = range; this.target = target; } },
+  FoldingRange: class { constructor(start, end, kind) { this.start = start; this.end = end; this.kind = kind; } },
+  ThemableDecorationAttachmentRenderOptions: class {},
+  Diagnostic: class { constructor(range, message, severity) { this.range = range; this.message = message; this.severity = severity === undefined ? 0 : severity; } },
+  TabInputText: class { constructor(uri) { this.uri = uri; } },
+  TabInputWebview: class { constructor(viewType) { this.viewType = viewType; } },
   commands: {
-    registerCommand(id, fn) { commands.set(id, fn); return new Disposable(() => commands.delete(id)); },
+    registerCommand(id, fn, thisArg) { commands.set(id, thisArg ? fn.bind(thisArg) : fn); return new Disposable(() => commands.delete(id)); },
     registerTextEditorCommand(id, fn) { commands.set(id, (...a) => fn(activeEditor, { replace() {}, insert() {}, delete() {} }, ...a)); return new Disposable(() => commands.delete(id)); },
     executeCommand(id, ...a) {
       const fn = commands.get(id);
-      if (!fn) { emit('warn', { message: 'Command not available in 3012 host: ' + id }); return Promise.resolve(undefined); }
-      return Promise.resolve(fn(...a));
+      if (fn) { try { return Promise.resolve(fn(...a)); } catch (e) { return Promise.reject(e); } }
+      if (builtinCommands[id]) return Promise.resolve(builtinCommands[id](...a));
+      const focus = /^(.+)\.focus$/.exec(id);
+      if (focus && viewProviders.has(focus[1])) return openWebviewView(focus[1]);
+      if (/^workbench\.view\./.test(id)) return Promise.resolve(undefined);
+      emit('warn', { message: 'Command not available in 3012 host: ' + id });
+      return Promise.resolve(undefined);
     },
-    getCommands() { return Promise.resolve(Array.from(commands.keys())); }
+    getCommands() { return Promise.resolve(Array.from(commands.keys()).concat(Object.keys(builtinCommands))); }
   },
   window: {
     get activeTextEditor() { return activeEditor; },
     get visibleTextEditors() { return activeEditor ? [activeEditor] : []; },
-    showInformationMessage(m, ...items) { emit('info', { message: String(m) }); return Promise.resolve(undefined); },
-    showWarningMessage(m, ...items) { emit('warn', { message: String(m) }); return Promise.resolve(undefined); },
-    showErrorMessage(m, ...items) { emit('error', { message: String(m) }); return Promise.resolve(undefined); },
-    showInputBox(o) { emit('note', { message: 'Input prompt skipped: ' + ((o && (o.prompt || o.placeHolder)) || '') }); return Promise.resolve(o && o.value !== undefined ? o.value : undefined); },
-    showQuickPick(items) { emit('note', { message: 'Quick pick skipped (not interactive in 3012 host)' }); return Promise.resolve(undefined); },
-    showTextDocument(doc) { const f = doc && (doc.fileName || (doc.uri && doc.uri.fsPath)); if (f) emit('open', { file: f }); return Promise.resolve(activeEditor); },
-    createOutputChannel(name) {
-      return { name: name, append(t) { emit('output', { channel: name, text: String(t) }); }, appendLine(t) { emit('output', { channel: name, text: String(t) + '\n' }); }, clear() {}, show() {}, hide() {}, dispose() {}, replace(t) { emit('output', { channel: name, text: String(t) + '\n' }); } };
-    },
-    createStatusBarItem() { return { text: '', tooltip: '', command: undefined, show() {}, hide() {}, dispose() {} }; },
+    activeColorTheme: { kind: 2 },
+    tabGroups: { all: [], activeTabGroup: { tabs: [], activeTab: undefined, isActive: true, viewColumn: 1 }, onDidChangeTabs: noopEvent, onDidChangeTabGroups: noopEvent, close() { return Promise.resolve(true); } },
+    terminals: [], activeTerminal: undefined, visibleNotebookEditors: [], activeNotebookEditor: undefined,
+    showInformationMessage(m, ...items) { return messageWithItems('info', m, items); },
+    showWarningMessage(m, ...items) { return messageWithItems('warning', m, items); },
+    showErrorMessage(m, ...items) { return messageWithItems('error', m, items); },
+    showInputBox(o) { return inputBox(o); },
+    showQuickPick(items, o) { return quickPick(items, o); },
+    createQuickPick() { return createQuickPickObject(); },
+    createInputBox() { return createInputBoxObject(); },
+    showOpenDialog(o) { return inputBox({ title: (o && o.title) || 'Open', prompt: 'Path inside Alpine (e.g. /workspace/file.txt)', value: (o && o.defaultUri && o.defaultUri.fsPath) || workspaceRoot }).then(v => (v ? [Uri.file(v)] : undefined)); },
+    showSaveDialog(o) { return inputBox({ title: (o && o.title) || 'Save', prompt: 'Path inside Alpine', value: (o && o.defaultUri && o.defaultUri.fsPath) || workspaceRoot + '/' }).then(v => (v ? Uri.file(v) : undefined)); },
+    showWorkspaceFolderPick() { return Promise.resolve(vscode.workspace.workspaceFolders[0]); },
+    showTextDocument(doc) { const f = doc && (doc.fileName || (doc.uri && doc.uri.fsPath) || doc.fsPath); if (f) emit('open', { file: f }); return Promise.resolve(activeEditor); },
+    createOutputChannel(name, opts) { return outputChannel(String(name), opts); },
+    createStatusBarItem() { return statusItem(); },
     setStatusBarMessage(t) { emit('note', { message: String(t) }); return new Disposable(); },
-    withProgress(o, task) { return Promise.resolve(task({ report() {} }, { isCancellationRequested: false, onCancellationRequested: noopEvent })); },
-    createTerminal() { return { sendText(t) { emit('terminal', { text: String(t) }); }, show() {}, hide() {}, dispose() {} }; },
-    createWebviewPanel(viewType, title, showOptions, options) { return createPanel(String(viewType), typeof title === 'string' ? title : String(title), options); },
-    createTextEditorDecorationType() { return { dispose() {} }; },
+    withProgress(o, task) {
+      const title = (o && o.title) ? String(o.title) : '';
+      if (title) emit('progress', { title: title, message: '' });
+      const cts = new CancellationTokenSource();
+      return Promise.resolve(task({ report(v) { if (v && v.message) emit('progress', { title: title, message: String(v.message) }); } }, cts.token))
+        .finally(() => emit('progress', { title: title, done: true }));
+    },
+    createTerminal() { return { name: 'terminal', processId: Promise.resolve(0), sendText(t) { emit('terminal', { text: String(t) }); }, show() {}, hide() {}, dispose() {} }; },
+    createWebviewPanel(viewType, title, showOptions, options) { const p = createPanel(String(viewType), typeof title === 'string' ? title : String(title), options); updatePollerRef(); return p; },
+    createTextEditorDecorationType() { return { key: 'd', dispose() {} }; },
     registerTreeDataProvider() { return new Disposable(); },
-    createTreeView() { return { dispose() {}, reveal() { return Promise.resolve(); } }; },
+    createTreeView() { return { visible: false, selection: [], onDidChangeSelection: noopEvent, onDidChangeVisibility: noopEvent, onDidExpandElement: noopEvent, onDidCollapseElement: noopEvent, dispose() {}, reveal() { return Promise.resolve(); } }; },
     registerWebviewViewProvider(viewType, provider) { viewProviders.set(String(viewType), provider); emit('webviewViewRegistered', { viewType: String(viewType) }); return new Disposable(() => viewProviders.delete(String(viewType))); },
     registerCustomEditorProvider() { return new Disposable(); }, registerWebviewPanelSerializer() { return new Disposable(); }, registerUriHandler() { return new Disposable(); },
+    registerFileDecorationProvider() { return new Disposable(); }, registerTerminalProfileProvider() { return new Disposable(); },
     onDidChangeActiveTextEditor: noopEvent, onDidChangeTextEditorSelection: noopEvent, onDidChangeVisibleTextEditors: noopEvent,
-    onDidOpenTerminal: noopEvent, onDidCloseTerminal: noopEvent, onDidChangeWindowState: noopEvent,
-    state: { focused: true }
+    onDidOpenTerminal: noopEvent, onDidCloseTerminal: noopEvent, onDidChangeWindowState: noopEvent, onDidChangeActiveColorTheme: noopEvent,
+    onDidChangeTextEditorVisibleRanges: noopEvent, onDidChangeActiveTerminal: noopEvent,
+    state: { focused: true, active: true }
   },
   workspace: {
     workspaceFolders: [{ uri: Uri.file(workspaceRoot), name: path.basename(workspaceRoot), index: 0 }],
     rootPath: workspaceRoot,
     name: path.basename(workspaceRoot),
+    workspaceFile: undefined, isTrusted: true, notebookDocuments: [],
     textDocuments: activeEditor ? [activeEditor.document] : [],
     getWorkspaceFolder() { return { uri: Uri.file(workspaceRoot), name: path.basename(workspaceRoot), index: 0 }; },
     asRelativePath(p) { const f = typeof p === 'string' ? p : p.fsPath; return path.relative(workspaceRoot, f); },
-    getConfiguration(section) {
-      const get = (key, def) => {
-        const full = section ? section + '.' + key : key;
-        return configDefaults[full] !== undefined ? configDefaults[full] : def;
-      };
-      return { get, has: k => get(k, undefined) !== undefined, inspect: k => ({ key: k, defaultValue: get(k, undefined) }), update() { return Promise.resolve(); } };
+    getConfiguration(section) { return getConfiguration(section); },
+    openTextDocument(arg) {
+      if (arg && typeof arg === 'object' && !arg.fsPath && !arg.uri && (arg.content !== undefined || arg.language)) {
+        const tmp = path.join(stateDir, 'untitled-' + Date.now() + '.txt');
+        try { fs.mkdirSync(stateDir, { recursive: true }); fs.writeFileSync(tmp, String(arg.content || '')); } catch (e) {}
+        return Promise.resolve(makeDocument(tmp));
+      }
+      const f = typeof arg === 'string' ? arg : (arg.fsPath || (arg.uri && arg.uri.fsPath));
+      return Promise.resolve(makeDocument(f));
     },
-    openTextDocument(arg) { const f = typeof arg === 'string' ? arg : (arg.fsPath || (arg.uri && arg.uri.fsPath)); return Promise.resolve(makeDocument(f)); },
     applyEdit(we) {
       try { we._e.forEach((edits, file) => writeEditsToFile(file, edits)); return Promise.resolve(true); }
       catch (e) { emit('error', { message: String(e.message || e) }); return Promise.resolve(false); }
     },
-    findFiles(glob) {
-      const ext = /\.([\w]+)\}?$/.exec(String(glob));
+    saveAll() { return Promise.resolve(true); },
+    findFiles(glob, exclude, max) {
+      const g = glob && glob.pattern ? glob.pattern : String(glob);
+      const ext = /\.([\w]+)\}?$/.exec(g);
+      const limit = max || 500;
       const out = [];
       (function walk(dir, depth) {
-        if (depth > 6 || out.length > 500) return;
+        if (depth > 6 || out.length >= limit) return;
         let names = [];
         try { names = fs.readdirSync(dir); } catch (e) { return; }
         for (const n of names) {
@@ -340,23 +762,29 @@ const vscode = {
           let st; try { st = fs.statSync(full); } catch (e) { continue; }
           if (st.isDirectory()) walk(full, depth + 1);
           else if (!ext || full.endsWith('.' + ext[1])) out.push(Uri.file(full));
+          if (out.length >= limit) return;
         }
-      })(workspaceRoot, 0);
+      })(glob && glob.base ? glob.base : workspaceRoot, 0);
       return Promise.resolve(out);
     },
     fs: {
-      readFile(u) { return Promise.resolve(new Uint8Array(fs.readFileSync(u.fsPath))); },
-      writeFile(u, data) { fs.writeFileSync(u.fsPath, Buffer.from(data)); emit('fileChanged', { file: u.fsPath }); return Promise.resolve(); },
-      readDirectory(u) { return Promise.resolve(fs.readdirSync(u.fsPath).map(n => [n, fs.statSync(path.join(u.fsPath, n)).isDirectory() ? 2 : 1])); },
+      readFile(u) { try { return Promise.resolve(new Uint8Array(fs.readFileSync(u.fsPath))); } catch (e) { return Promise.reject(FileSystemError.FileNotFound(u.fsPath)); } },
+      writeFile(u, data) { fs.mkdirSync(path.dirname(u.fsPath), { recursive: true }); fs.writeFileSync(u.fsPath, Buffer.from(data)); emit('fileChanged', { file: u.fsPath }); return Promise.resolve(); },
+      readDirectory(u) { try { return Promise.resolve(fs.readdirSync(u.fsPath).map(n => { let d = false; try { d = fs.statSync(path.join(u.fsPath, n)).isDirectory(); } catch (e) {} return [n, d ? 2 : 1]; })); } catch (e) { return Promise.reject(FileSystemError.FileNotFound(u.fsPath)); } },
       createDirectory(u) { fs.mkdirSync(u.fsPath, { recursive: true }); return Promise.resolve(); },
       delete(u) { fs.rmSync(u.fsPath, { recursive: true, force: true }); return Promise.resolve(); },
-      stat(u) { const s = fs.statSync(u.fsPath); return Promise.resolve({ type: s.isDirectory() ? 2 : 1, size: s.size, ctime: s.ctimeMs, mtime: s.mtimeMs }); }
+      rename(a, b) { fs.renameSync(a.fsPath, b.fsPath); return Promise.resolve(); },
+      copy(a, b) { fs.cpSync(a.fsPath, b.fsPath, { recursive: true }); return Promise.resolve(); },
+      stat(u) { try { const s = fs.statSync(u.fsPath); return Promise.resolve({ type: s.isDirectory() ? 2 : 1, size: s.size, ctime: s.ctimeMs, mtime: s.mtimeMs }); } catch (e) { return Promise.reject(FileSystemError.FileNotFound(u.fsPath)); } },
+      isWritableFileSystem() { return true; }
     },
-    onDidChangeConfiguration: noopEvent, onDidChangeTextDocument: noopEvent, onDidOpenTextDocument: noopEvent,
+    onDidChangeConfiguration: configChanged.event, onDidChangeTextDocument: noopEvent, onDidOpenTextDocument: noopEvent,
     onDidCloseTextDocument: noopEvent, onDidSaveTextDocument: noopEvent, onWillSaveTextDocument: noopEvent,
     onDidChangeWorkspaceFolders: noopEvent, onDidCreateFiles: noopEvent, onDidDeleteFiles: noopEvent, onDidRenameFiles: noopEvent,
+    onWillCreateFiles: noopEvent, onWillDeleteFiles: noopEvent, onWillRenameFiles: noopEvent, onDidGrantWorkspaceTrust: noopEvent,
     createFileSystemWatcher() { return { onDidCreate: noopEvent, onDidChange: noopEvent, onDidDelete: noopEvent, dispose() {} }; },
-    registerTextDocumentContentProvider() { return new Disposable(); }
+    registerTextDocumentContentProvider() { return new Disposable(); },
+    registerFileSystemProvider() { return new Disposable(); }
   },
   languages: {
     registerCompletionItemProvider: never, registerHoverProvider: never, registerDefinitionProvider: never,
@@ -364,25 +792,85 @@ const vscode = {
     registerReferenceProvider: never, registerRenameProvider: never, registerSignatureHelpProvider: never,
     registerDocumentRangeFormattingEditProvider: never, registerCodeLensProvider: never, registerDocumentLinkProvider: never,
     registerInlayHintsProvider: never, registerFoldingRangeProvider: never, registerColorProvider: never,
+    registerInlineCompletionItemProvider: never,
     createDiagnosticCollection(name) {
       return { name: name, set(uri, diags) { emit('diagnostics', { file: uri && uri.fsPath, count: (diags || []).length }); }, delete() {}, clear() {}, forEach() {}, get() { return []; }, has() { return false; }, dispose() {} };
     },
-    getLanguages() { return Promise.resolve([]); },
+    createLanguageStatusItem() { return Object.assign(statusItem(), { severity: 0, selector: undefined, busy: false }); },
+    getLanguages() { return Promise.resolve(['plaintext', 'javascript', 'typescript', 'python', 'json', 'markdown']); },
+    getDiagnostics() { return []; },
     setTextDocumentLanguage(d) { return Promise.resolve(d); },
     match() { return 0; },
     onDidChangeDiagnostics: noopEvent
   },
-  env: {
-    appName: '3012', appRoot: '/', language: 'en', machineId: '3012-ios', sessionId: String(Date.now()), uriScheme: 'vscode', shell: '/bin/sh', isTelemetryEnabled: false,
-    clipboard: { readText() { return Promise.resolve(''); }, writeText(t) { emit('clipboard', { text: String(t) }); return Promise.resolve(); } },
-    openExternal(u) { emit('openExternal', { url: String(u) }); return Promise.resolve(true); }
+  lm: {
+    registerLanguageModelChatProvider(vendor, provider) {
+      const v = String(vendor);
+      lmProviders.set(v, { provider: provider, legacy: false, models: [] });
+      emit('lmProvider', { vendor: v });
+      if (provider && typeof provider.onDidChangeLanguageModelChatInformation === 'function') {
+        try { provider.onDidChangeLanguageModelChatInformation(() => refreshLmModels(v, true)); } catch (e) {}
+      }
+      setTimeout(() => refreshLmModels(v, true), 50);
+      updatePollerRef();
+      return new Disposable(() => { lmProviders.delete(v); emit('lmModels', { vendor: v, models: [] }); updatePollerRef(); });
+    },
+    // Proposed API used by older model-provider extensions.
+    registerChatModelProvider(id, provider, metadata) {
+      const v = String((metadata && metadata.vendor) || id);
+      const meta = Object.assign({ id: String(id), name: String((metadata && metadata.name) || id) }, metadata || {});
+      lmProviders.set(v, { provider: provider, legacy: true, metadata: meta, models: [meta] });
+      emit('lmProvider', { vendor: v });
+      setTimeout(() => refreshLmModels(v, true), 50);
+      updatePollerRef();
+      return new Disposable(() => { lmProviders.delete(v); emit('lmModels', { vendor: v, models: [] }); updatePollerRef(); });
+    },
+    selectChatModels(selector) {
+      const out = [];
+      lmProviders.forEach((rec, vendor) => {
+        if (selector && selector.vendor && selector.vendor !== vendor) return;
+        (rec.models || []).forEach(info => {
+          if (selector && selector.id && selector.id !== info.id) return;
+          if (selector && selector.family && selector.family !== info.family) return;
+          out.push(chatModelObject(vendor, info));
+        });
+      });
+      return Promise.resolve(out);
+    },
+    registerTool() { return new Disposable(); },
+    invokeTool() { return Promise.reject(new Error('Tools are not available in the 3012 host')); },
+    tools: [],
+    onDidChangeChatModels: lmChanged.event
   },
-  extensions: { getExtension() { return undefined; }, all: [], onDidChange: noopEvent },
-  debug: { registerDebugConfigurationProvider: never, onDidStartDebugSession: noopEvent, onDidTerminateDebugSession: noopEvent },
-  tasks: { registerTaskProvider: never },
-  scm: { createSourceControl() { return { dispose() {}, createResourceGroup() { return { dispose() {} }; } }; } },
-  authentication: { getSession() { return Promise.resolve(undefined); }, onDidChangeSessions: noopEvent },
-  l10n: { t(m) { return typeof m === 'string' ? m : m.message; } }
+  chat: {
+    createChatParticipant(id, handler) { return { id: id, requestHandler: handler, iconPath: undefined, followupProvider: undefined, onDidReceiveFeedback: noopEvent, dispose() {} }; },
+    registerChatVariableResolver() { return new Disposable(); }
+  },
+  notebooks: { createNotebookController() { return { dispose() {} }; }, registerNotebookCellStatusBarItemProvider() { return new Disposable(); }, createRendererMessaging() { return { onDidReceiveMessage: noopEvent, postMessage() { return Promise.resolve(false); } }; } },
+  tests: { createTestController() { return { items: { add() {}, replace() {}, forEach() {}, get() {}, delete() {}, size: 0 }, createRunProfile() { return { dispose() {} }; }, createTestItem(id, label) { return { id: id, label: label, children: { add() {}, replace() {}, forEach() {} } }; }, dispose() {} }; } },
+  comments: { createCommentController() { return { createCommentThread() { return { dispose() {} }; }, dispose() {} }; } },
+  env: {
+    appName: 'Visual Studio Code', appRoot: '/opt/3012-ext/.host', appHost: 'desktop', language: 'en', machineId: '3012-ios', sessionId: String(Date.now()), uriScheme: 'vscode', shell: '/bin/sh',
+    isTelemetryEnabled: false, isNewAppInstall: false, remoteName: undefined, uiKind: 1, logLevel: 3,
+    onDidChangeTelemetryEnabled: noopEvent, onDidChangeLogLevel: noopEvent, onDidChangeShell: noopEvent,
+    createTelemetryLogger() { return { logUsage() {}, logError() {}, dispose() {}, onDidChangeEnableStates: noopEvent, isUsageEnabled: false, isErrorsEnabled: false }; },
+    clipboard: { readText() { return Promise.resolve(''); }, writeText(t) { emit('clipboard', { text: String(t) }); return Promise.resolve(); } },
+    openExternal(u) { emit('openExternal', { url: String(u) }); return Promise.resolve(true); },
+    asExternalUri(u) { return Promise.resolve(u); }
+  },
+  extensions: {
+    getExtension(id) {
+      if (!id || String(id).toLowerCase() !== extensionId.toLowerCase()) return undefined;
+      return { id: extensionId, extensionPath: extDir, extensionUri: Uri.file(extDir), packageJSON: pkg, extensionKind: 2, isActive: true, get exports() { return activationExports; }, activate() { return Promise.resolve(activationExports); } };
+    },
+    get all() { const e = vscode.extensions.getExtension(extensionId); return e ? [e] : []; },
+    onDidChange: noopEvent
+  },
+  debug: { registerDebugConfigurationProvider: never, registerDebugAdapterDescriptorFactory: never, onDidStartDebugSession: noopEvent, onDidTerminateDebugSession: noopEvent, onDidChangeActiveDebugSession: noopEvent, breakpoints: [], startDebugging() { return Promise.resolve(false); } },
+  tasks: { registerTaskProvider: never, fetchTasks() { return Promise.resolve([]); }, executeTask() { return Promise.reject(new Error('Tasks are not available in the 3012 host')); }, onDidStartTask: noopEvent, onDidEndTask: noopEvent, onDidEndTaskProcess: noopEvent },
+  scm: { inputBox: { value: '' }, createSourceControl() { return { inputBox: { value: '' }, dispose() {}, createResourceGroup() { return { resourceStates: [], dispose() {} }; } }; } },
+  authentication: { getSession() { return Promise.resolve(undefined); }, getAccounts() { return Promise.resolve([]); }, registerAuthenticationProvider() { return new Disposable(); }, onDidChangeSessions: noopEvent },
+  l10n: { t(m, ...rest) { let s = typeof m === 'string' ? m : m.message; const a = rest.length === 1 && typeof rest[0] === 'object' ? rest[0] : rest; return String(s).replace(/\{(\w+)\}/g, (x, k) => (a[k] !== undefined ? String(a[k]) : x)); }, bundle: undefined, uri: undefined }
 };
 
 // Unknown register*/on*/create*/watch* members become harmless no-ops so more extensions can activate.
@@ -395,58 +883,61 @@ function lenient(obj) {
     }
   });
 }
-vscode.window = lenient(vscode.window);
-vscode.workspace = lenient(vscode.workspace);
-vscode.languages = lenient(vscode.languages);
+['window', 'workspace', 'languages', 'lm', 'chat', 'notebooks', 'tests', 'comments', 'env', 'debug', 'tasks', 'scm', 'authentication'].forEach(k => { vscode[k] = lenient(vscode[k]); });
+// Unknown PascalCase members (classes / enums added in newer VS Code) resolve to a generic constructible value.
+function Generic(...a) { this.args = a; }
+const vscodeModule = new Proxy(vscode, {
+  get(target, prop) {
+    if (prop in target) return target[prop];
+    if (prop === '__esModule' || prop === 'default' || prop === 'then' || typeof prop !== 'string') return undefined;
+    if (/^[A-Z]/.test(prop)) return new Proxy(Generic, { get: (t, k) => (k in t ? t[k] : k) });
+    return undefined;
+  }
+});
 
 const origLoad = Module._load;
 Module._load = function (request, parent, isMain) {
-  if (request === 'vscode') return vscode;
+  if (request === 'vscode') return vscodeModule;
   return origLoad.apply(this, arguments);
 };
 
-function memento(file) {
-  let data = {};
-  try { data = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) {}
-  return {
-    keys() { return Object.keys(data); },
-    get(k, d) { return data[k] === undefined ? d : data[k]; },
-    update(k, v) { if (v === undefined) delete data[k]; else data[k] = v; try { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(data)); } catch (e) {} return Promise.resolve(); },
-    setKeysForSync() {}
-  };
-}
-
 async function main() {
   if (!extDir) { emit('error', { message: 'Missing --ext' }); return 2; }
-  const pkg = JSON.parse(fs.readFileSync(path.join(extDir, 'package.json'), 'utf8'));
+  pkg = JSON.parse(fs.readFileSync(path.join(extDir, 'package.json'), 'utf8'));
+  extensionId = (pkg.publisher || 'local') + '.' + pkg.name;
   const cfg = pkg.contributes && pkg.contributes.configuration;
-  [].concat(cfg || []).forEach(c => { const p = c.properties || {}; Object.keys(p).forEach(k => { if (p[k].default !== undefined) configDefaults[k] = p[k].default; }); });
+  [].concat(cfg || []).forEach(c => { const p = (c && c.properties) || {}; Object.keys(p).forEach(k => { if (p[k].default !== undefined) configDefaults[k] = p[k].default; }); });
 
   const entry = pkg.main || pkg.browser;
   if (!entry) { emit('error', { message: 'This extension has no "main" entry (declarative only).' }); return 3; }
   let entryPath = path.resolve(extDir, entry);
   if (!fs.existsSync(entryPath) && fs.existsSync(entryPath + '.js')) entryPath += '.js';
 
-  const stateDir = path.join(extDir, '..', '.state');
-  const id = (pkg.publisher || 'local') + '.' + pkg.name;
+  const id = extensionId;
+  const storage = path.join(stateDir, id);
+  try { fs.mkdirSync(storage, { recursive: true }); } catch (e) {}
   const context = {
     subscriptions: [], extensionPath: extDir, extensionUri: Uri.file(extDir), extensionMode: 1,
+    extension: { id: id, extensionPath: extDir, extensionUri: Uri.file(extDir), packageJSON: pkg, extensionKind: 2, isActive: true, exports: undefined },
     globalState: memento(path.join(stateDir, id + '.global.json')), workspaceState: memento(path.join(stateDir, id + '.workspace.json')),
-    globalStoragePath: path.join(stateDir, id), storagePath: path.join(stateDir, id), logPath: path.join(stateDir, id),
-    storageUri: Uri.file(path.join(stateDir, id)), globalStorageUri: Uri.file(path.join(stateDir, id)),
+    globalStoragePath: storage, storagePath: storage, logPath: storage,
+    storageUri: Uri.file(storage), globalStorageUri: Uri.file(storage), logUri: Uri.file(storage),
     asAbsolutePath(rel) { return path.join(extDir, rel); },
-    environmentVariableCollection: { replace() {}, append() {}, prepend() {}, clear() {} },
-    secrets: { get() { return Promise.resolve(undefined); }, store() { return Promise.resolve(); }, delete() { return Promise.resolve(); } }
+    environmentVariableCollection: { persistent: true, description: '', replace() {}, append() {}, prepend() {}, get() {}, forEach() {}, delete() {}, clear() {}, getScoped() { return context.environmentVariableCollection; } },
+    secrets: secretStorage(path.join(stateDir, id + '.secrets.json')),
+    languageModelAccessInformation: { onDidChange: noopEvent, canSendRequest() { return true; } }
   };
 
+  startPoller();
   const watchdog = setInterval(() => {
-    if (panels.size === 0 && Date.now() - startedAt > 300000) { emit('error', { message: 'Timeout (300s)' }); process.exit(124); }
+    if (!keepAlive() && pendingRequests.size === 0 && Date.now() - startedAt > 300000) { emit('error', { message: 'Timeout (300s)' }); process.exit(124); }
   }, 5000);
   if (watchdog.unref) watchdog.unref();
 
   const mod = require(entryPath);
-  if (typeof mod.activate === 'function') await mod.activate(context);
-  emit('activated', { id: id, commands: Array.from(commands.keys()), views: Array.from(viewProviders.keys()) });
+  if (typeof mod.activate === 'function') activationExports = await mod.activate(context);
+  context.extension.exports = activationExports;
+  emit('activated', { id: id, commands: Array.from(commands.keys()), views: Array.from(viewProviders.keys()), lm: Array.from(lmProviders.keys()) });
 
   if (args.list) return 0;
   if (args.command) {
@@ -460,11 +951,14 @@ async function main() {
   // Extensions often open their panel a moment after activation.
   const lingerMs = Math.max(0, Number(args.linger || 0)) * 1000;
   const lingerStart = Date.now();
-  while (panels.size === 0 && Date.now() - lingerStart < lingerMs) { pollInbox(); await sleep(200); }
-  // While a webview tab is open the host stays alive to deliver messages in both directions.
-  if (panels.size > 0) {
-    emit('idle', { panels: panels.size });
-    while (!stopRequested && panels.size > 0) { pollInbox(); await sleep(200); }
+  while (!keepAlive() && Date.now() - lingerStart < lingerMs) await sleep(200);
+  // Prompts started by a command (API key boxes etc.) still have to be answered.
+  while (!stopRequested && pendingRequests.size > 0 && !keepAlive()) await sleep(200);
+  // While a webview tab is open or a model provider is registered the host stays alive.
+  if (keepAlive()) {
+    emit('idle', { panels: panels.size, lm: lmProviders.size });
+    updatePollerRef();
+    while (keepAlive()) await sleep(250);
   }
   if (typeof mod.deactivate === 'function') { try { await mod.deactivate(); } catch (e) {} }
   context.subscriptions.forEach(s => { try { s && s.dispose && s.dispose(); } catch (e) {} });
@@ -472,6 +966,6 @@ async function main() {
 }
 
 main().then(code => { emit('done', { code: code }); setTimeout(() => process.exit(code), 50); },
-  err => { emit('error', { message: String((err && err.stack) || err) }); emit('done', { code: 1 }); setTimeout(() => process.exit(1), 50); });
+  err => { emit('error', { message: errText(err) }); emit('done', { code: 1 }); setTimeout(() => process.exit(1), 50); });
 """#
 }

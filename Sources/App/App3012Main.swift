@@ -80,6 +80,7 @@ public struct MainIDEWorkspaceView: View {
     @ObservedObject var pcSyncService: PCSyncService
     @ObservedObject var extensionManager: ExtensionManagerService
     @ObservedObject private var githubAuth = GitHubAccountService.shared
+    @ObservedObject private var terminalFocus = TerminalKeyboardFocus.shared
 
     @Environment(\.scenePhase) private var scenePhase
 
@@ -156,15 +157,18 @@ public struct MainIDEWorkspaceView: View {
                     VStack(spacing: 0) {
                         if !isFullScreenZenMode {
                             // 1. Ultra-Slim Top Header Bar (Responsive down to 320pt iPad Slide Over & 375pt iPhone 7/8)
-                            topHeaderBar(palette: palette, containerWidth: geo.size.width)
+                            // (steps aside while typing in the terminal on a short screen, e.g. landscape iPhone)
+                            if !(terminalTakesOver && geo.size.height < 460) {
+                                topHeaderBar(palette: palette, containerWidth: geo.size.width)
+                            }
 
                             // 2. Dedicated VS Code File Tab Bar Row (Newest on Left -> Older pushed Right)
-                            if !workspace.openTabs.isEmpty || !extensionManager.webviewPanels.isEmpty {
+                            if !terminalTakesOver, !workspace.openTabs.isEmpty || !extensionManager.webviewPanels.isEmpty {
                                 openFilesTabStrip(palette: palette)
                             }
 
                             // 3. Slim 27pt Breadcrumb, Diagnostics, Quick Toggles & Markdown/Timeline Strip
-                            if extensionManager.activeWebviewPanel == nil, let activeTab = workspace.activeTab {
+                            if !terminalTakesOver, extensionManager.activeWebviewPanel == nil, let activeTab = workspace.activeTab {
                                 editorSubToolbar(activeTab: activeTab, palette: palette)
                                 if showInlineFindBar {
                                     inlineFindReplaceBar(activeTab: activeTab, palette: palette)
@@ -175,14 +179,20 @@ public struct MainIDEWorkspaceView: View {
                         // 4. Central Workspace Area (Editor / Markdown Preview + Optional Side-by-Side Agent)
                         HStack(spacing: 0) {
                             VStack(spacing: 0) {
-                                if let webviewPanel = extensionManager.activeWebviewPanel {
-                                    // UI of a VS Code extension (webview tab)
-                                    ExtensionWebviewTabView(panel: webviewPanel, palette: palette)
-                                } else if let activeTab = workspace.activeTab {
-                                    centralEditorAndPreviewArea(activeTab: activeTab, palette: palette, isWide: isWideLayout)
-                                } else {
-                                    emptyEditorPlaceholder(palette: palette)
+                                Group {
+                                    if let webviewPanel = extensionManager.activeWebviewPanel {
+                                        // UI of a VS Code extension (webview tab)
+                                        ExtensionWebviewTabView(panel: webviewPanel, palette: palette)
+                                    } else if let activeTab = workspace.activeTab {
+                                        centralEditorAndPreviewArea(activeTab: activeTab, palette: palette, isWide: isWideLayout)
+                                    } else {
+                                        emptyEditorPlaceholder(palette: palette)
+                                    }
                                 }
+                                // Kept alive (editor state, webview) but collapsed while the terminal has the keyboard.
+                                .frame(maxHeight: terminalTakesOver ? 0 : .infinity)
+                                .clipped()
+                                .allowsHitTesting(!terminalTakesOver)
 
                                 if !isFullScreenZenMode && showBottomPanel {
                                     bottomSplitSection(totalHeight: geo.size.height, palette: palette)
@@ -510,6 +520,10 @@ public struct MainIDEWorkspaceView: View {
                 workspace.reloadTree()
                 workspace.reloadOpenTabsFromDisk()
             }
+            extensionManager.onOpenFile = { url in
+                extensionManager.activeWebviewPanelID = nil
+                workspace.openFile(at: url)
+            }
         }
         .task {
             // Pick up newly released models in the background shortly after launch (Settings > model update).
@@ -783,6 +797,11 @@ public struct MainIDEWorkspaceView: View {
         }
     }
 
+    /// The software keyboard is up for a terminal shown in the bottom panel.
+    private var terminalTakesOver: Bool {
+        terminalFocus.active && showBottomPanel && !isFullScreenZenMode && bottomTab == .terminal
+    }
+
     @ViewBuilder
     private func bottomSplitSection(totalHeight: CGFloat, palette: IDEColorPalette) -> some View {
         let minBottomH: CGFloat = min(120, max(72, totalHeight * 0.25))
@@ -791,6 +810,7 @@ public struct MainIDEWorkspaceView: View {
             max(customBottomPanelHeight ?? bottomDetent.height(in: totalHeight), minBottomH),
             maxBottomH
         )
+        if !terminalTakesOver {
         resizableSplitBar(
             isHorizontal: true,
             palette: palette,
@@ -808,6 +828,7 @@ public struct MainIDEWorkspaceView: View {
                 customBottomPanelHeight = nil
             }
         )
+        }
         BottomConsolePreviewPanel(
             selectedTab: $bottomTab,
             detent: $bottomDetent,
@@ -846,7 +867,9 @@ public struct MainIDEWorkspaceView: View {
                 }
             }
         )
-        .frame(height: activeBottomH)
+        // While typing in the terminal it takes the whole height (the editor above is collapsed).
+        .frame(height: terminalTakesOver ? nil : activeBottomH)
+        .frame(maxHeight: terminalTakesOver ? .infinity : nil)
         .onChange(of: bottomDetent) { _ in
             customBottomPanelHeight = nil
         }

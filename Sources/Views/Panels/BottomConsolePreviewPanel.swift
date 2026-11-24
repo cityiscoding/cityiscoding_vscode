@@ -61,6 +61,8 @@ public struct WebDevToolsLogEntry: Identifiable, Equatable {
 public struct BottomConsolePreviewPanel: View {
     @Binding var selectedTab: BottomPanelTab
     @Binding var detent: BottomPanelDetent
+    @ObservedObject private var terminalFocus = TerminalKeyboardFocus.shared
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @ObservedObject var runner: CodeRunnerService
     @ObservedObject var liveServer: LiveServerService
     @ObservedObject var sshService: SSHWorkspaceService
@@ -136,6 +138,8 @@ public struct BottomConsolePreviewPanel: View {
 
         VStack(spacing: 0) {
             // Compact Panel Header with 3-detent resize & Safari launcher
+            // (hidden on a landscape phone while the terminal has the keyboard: every row counts there)
+            if !(terminalFocus.active && selectedTab == .terminal && verticalSizeClass == .compact) {
             HStack(spacing: 6) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
@@ -403,6 +407,7 @@ public struct BottomConsolePreviewPanel: View {
             .background(Color(hex: palette.headerBackground))
 
             Divider().overlay(Color.white.opacity(0.08))
+            }
 
             Group {
                 switch selectedTab {

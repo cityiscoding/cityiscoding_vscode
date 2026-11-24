@@ -8,6 +8,7 @@ public struct AIProviderSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var editingProfileID: UUID?
     @State private var showCatalogSheet = false
+    @ObservedObject private var claudeAlpine = ClaudeAlpineConfigService.shared
 
     public init(aiService: AIAgentService) {
         self.aiService = aiService
@@ -45,6 +46,37 @@ public struct AIProviderSettingsSheet: View {
                     }
                 } footer: {
                     Text("Bật tự động cập nhật hoặc cập nhật thủ công danh sách model, và tải danh mục model của Cursor.")
+                }
+
+                Section {
+                    if let found = claudeAlpine.detected {
+                        Label("\(URL(string: found.baseURL)?.host ?? found.baseURL)\(found.model.isEmpty ? "" : " · " + found.model)", systemImage: "checkmark.seal.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.green)
+                        Text("Nguồn: \(found.source)").font(.caption).foregroundColor(.secondary)
+                        Button {
+                            claudeAlpine.importIntoAgent()
+                        } label: {
+                            Label("Dùng cấu hình này cho Agent", systemImage: "arrow.down.doc")
+                        }
+                    } else {
+                        Text("Chưa thấy cấu hình. Trong terminal Alpine gõ claude (lần đầu app tự chạy npm install -g @anthropic-ai/claude-code) hoặc claude setup để nhập Base URL + API key.")
+                            .font(.footnote)
+                            .foregroundColor(.secondary)
+                    }
+                    if !claudeAlpine.statusText.isEmpty {
+                        Text(claudeAlpine.statusText).font(.caption).foregroundColor(.secondary)
+                    }
+                    Toggle("Tự nhận cấu hình Claude từ Alpine", isOn: $claudeAlpine.autoImport)
+                    Button {
+                        claudeAlpine.scan()
+                    } label: {
+                        Label("Quét lại", systemImage: "arrow.clockwise")
+                    }
+                } header: {
+                    Text("Claude từ terminal Alpine")
+                } footer: {
+                    Text("3012 đọc ~/.claude/settings.json (env ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN / ANTHROPIC_MODEL) và các dòng export ANTHROPIC_… trong ~/.profile của Alpine, rồi tạo nhà cung cấp “Claude (Alpine)”. Bản Claude Code chính thức không chạy được trong iSH (x86 32-bit); đăng nhập bằng tài khoản Claude dùng mục Claude Code (SSH) trên máy chủ của bạn. App không đọc thông tin đăng nhập Claude.ai.")
                 }
 
                 Section("Thêm nhà cung cấp — Online") {
@@ -319,7 +351,7 @@ struct AIProviderProfileEditor: View {
                 }
 
                 Picker("Định dạng API", selection: formatBinding(p)) {
-                    ForEach(AIAPIFormat.allCases.filter { $0 != .appleOnDevice }) { format in
+                    ForEach(AIAPIFormat.allCases.filter { $0 != .appleOnDevice && $0 != .vscodeExtension }) { format in
                         Text(format.displayName).tag(format)
                     }
                 }

@@ -32,6 +32,26 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
         super.init()
         terminalView.terminalDelegate = self
         terminalView.translatesAutoresizingMaskIntoConstraints = false
+        // SwiftTerm positions rows from contentOffset alone; automatic safe-area insets pushed the last rows (the
+        // prompt) under the home indicator / panel edge.
+        terminalView.contentInsetAdjustmentBehavior = .never
+        // The key row rides on top of the software keyboard instead of taking 32 pt inside the panel, and replaces
+        // SwiftTerm's own accessory (two key rows used to stack up).
+        terminalView.inputAccessoryView = makeAccessoryBar()
+    }
+
+    private func makeAccessoryBar() -> UIView {
+        let height: CGFloat = UIDevice.current.userInterfaceIdiom == .phone ? 38 : 44
+        let container = UIInputView(frame: CGRect(x: 0, y: 0, width: UIScreen.main.bounds.width, height: height),
+                                    inputViewStyle: .keyboard)
+        container.autoresizingMask = [.flexibleWidth]
+        container.allowsSelfSizing = false
+        let bar = makeKeyBar()
+        bar.backgroundColor = .clear
+        bar.frame = container.bounds.insetBy(dx: 0, dy: 3)
+        bar.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        container.addSubview(bar)
+        return container
     }
 
     @MainActor
@@ -288,18 +308,12 @@ struct AlpineTerminalHost: UIViewRepresentable {
 
     func makeUIView(context: Context) -> UIView {
         let wrapper = UIView()
-        let keyBar = session.makeKeyBar()
-        keyBar.translatesAutoresizingMaskIntoConstraints = false
-        wrapper.addSubview(keyBar)
+        wrapper.clipsToBounds = true
         let tv = session.terminalView
         tv.removeFromSuperview()
         wrapper.addSubview(tv)
         NSLayoutConstraint.activate([
-            keyBar.topAnchor.constraint(equalTo: wrapper.topAnchor),
-            keyBar.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
-            keyBar.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
-            keyBar.heightAnchor.constraint(equalToConstant: 32),
-            tv.topAnchor.constraint(equalTo: keyBar.bottomAnchor),
+            tv.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: 2),
             tv.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
             tv.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
             tv.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor)
@@ -337,6 +351,7 @@ struct TerminalTabsHost<SSHView: View>: View {
     @ObservedObject var provisioner = AlpineProvisioner.shared
     @State private var showStorageSheet = false
     @State private var showProvisionSheet = false
+    @State private var showVMSheet = false
 
     init(preferences: EditorPreferences, workspaceRoot: URL, sshConnected: Bool, onOpenSSH: @escaping () -> Void = {}, @ViewBuilder sshView: () -> SSHView) {
         self.preferences = preferences
@@ -400,6 +415,11 @@ struct TerminalTabsHost<SSHView: View>: View {
                             } label: {
                                 Label(preferences.tr("SSH tới VPS…", "SSH to VPS…"), systemImage: "network")
                             }
+                            Button {
+                                showVMSheet = true
+                            } label: {
+                                Label(preferences.tr("Máy ảo QEMU (boot ISO, thử nghiệm)…", "QEMU VMs (boot an ISO, experimental)…"), systemImage: "desktopcomputer")
+                            }
                         }
                         if !alpine.isAvailable {
                             Text(preferences.tr("Bản build này không kèm rootfs Alpine", "This build has no Alpine rootfs"))
@@ -462,6 +482,9 @@ struct TerminalTabsHost<SSHView: View>: View {
         }
         .sheet(isPresented: $showProvisionSheet) {
             AlpineProvisionSheet(preferences: preferences)
+        }
+        .sheet(isPresented: $showVMSheet) {
+            VirtualMachinesSheet(preferences: preferences)
         }
     }
 

@@ -11,6 +11,9 @@ public enum AIAPIFormat: String, Codable, CaseIterable, Identifiable {
     case gemini
     case customPost
     case appleOnDevice
+    /// Models of a VS Code extension (`vscode.lm`) running in the Alpine extension host.
+    /// `baseURL` is `vscode-ext://<extension id>/<vendor>`.
+    case vscodeExtension
 
     public var id: String { rawValue }
 
@@ -22,6 +25,7 @@ public enum AIAPIFormat: String, Codable, CaseIterable, Identifiable {
         case .gemini: return "Google Gemini"
         case .customPost: return "Custom POST API"
         case .appleOnDevice: return "Apple On-Device"
+        case .vscodeExtension: return "VS Code extension (vscode.lm)"
         }
     }
 }
@@ -843,7 +847,7 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
             }
             return cfg.headers.contains { $0.isEnabled && $0.value.contains("{{api_key}}") }
         }
-        return preset?.requiresAPIKey ?? (format != .appleOnDevice)
+        return preset?.requiresAPIKey ?? (format != .appleOnDevice && format != .vscodeExtension)
     }
     public var isLocal: Bool { preset?.isLocal ?? false }
 

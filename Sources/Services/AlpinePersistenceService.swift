@@ -322,5 +322,7 @@ enum AlpineShims {
         fi
         """#
         _ = await AlpineRuntimeService.shared.exec(command, cwd: "/", timeout: 30)
+        // `claude` wrapper: installs the npm package on first use, explains the iSH limit, offers `claude setup`.
+        _ = await AlpineRuntimeService.shared.exec(ClaudeAlpineConfigService.shimInstallCommand, cwd: "/", timeout: 30)
     }
 }

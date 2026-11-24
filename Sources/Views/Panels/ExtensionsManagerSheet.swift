@@ -14,6 +14,7 @@ public struct ExtensionsManagerSheet: View {
     @State private var showImporter = false
     @State private var pendingRemoval: InstalledExtension?
     @State private var knownPanelCount = 0
+    @State private var settingsTarget: InstalledExtension?
 
     public init(manager: ExtensionManagerService, store: ExtensionStoreService, preferences: EditorPreferences, workspace: WorkspaceManager) {
         self.manager = manager
@@ -39,6 +40,21 @@ public struct ExtensionsManagerSheet: View {
                     }
                     .disabled(manager.isBusy)
                     if manager.isBusy { ProgressView() }
+                    if !manager.runningHostIDs.isEmpty {
+                        Button {
+                            Task { await manager.reloadExtensions(nil) }
+                        } label: {
+                            Label(preferences.tr("Tải lại extension đang chạy (áp dụng thay đổi)", "Reload running extensions (apply changes)"),
+                                  systemImage: "arrow.clockwise")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                    }
+                    if !manager.hostStatus.isEmpty {
+                        HStack(spacing: 6) {
+                            ProgressView().scaleEffect(0.7)
+                            Text(manager.hostStatus).font(.system(size: 11.5)).foregroundColor(Color(hex: palette.gutterForeground))
+                        }
+                    }
                     if !manager.message.isEmpty {
                         Text(manager.message)
                             .font(.system(size: 12))
@@ -46,8 +62,8 @@ public struct ExtensionsManagerSheet: View {
                     }
                 } footer: {
                     Text(preferences.tr(
-                        "Theme và snippet được áp dụng trực tiếp. Mã extension (main) chạy bằng Node.js trong terminal Alpine với API vscode thu gọn: lệnh, thông báo, output, đọc/ghi file workspace và webview. Khi extension mở một webview (như trên VS Code), giao diện của nó hiện thành một tab trên thanh tab ngang. Language server và debugger chưa được hỗ trợ.",
-                        "Themes and snippets apply natively. Extension code (main) runs on Node.js inside the Alpine terminal with a reduced vscode API: commands, messages, output, workspace file read/write and webviews. When an extension opens a webview (as in VS Code) its UI appears as a tab in the horizontal tab bar. Language servers and debuggers are not supported."
+                        "Theme và snippet được áp dụng trực tiếp. Mã extension (main) chạy bằng Node.js trong terminal Alpine với API vscode: lệnh, hộp nhập / chọn / thông báo có nút (hiện thành hộp thoại iOS), secret storage và settings được lưu lại, output, đọc/ghi file workspace, webview (thành tab trên thanh tab ngang) và vscode.lm (model của extension được thêm vào Agent). Cài lại .vsix khi extension đang chạy sẽ tự khởi động lại nó, không cần mở lại app. Language server và debugger chưa được hỗ trợ.",
+                        "Themes and snippets apply natively. Extension code (main) runs on Node.js inside the Alpine terminal with the vscode API: commands, input / quick pick / message buttons (shown as iOS dialogs), persistent secret storage and settings, output, workspace file read/write, webviews (tabs in the horizontal tab bar) and vscode.lm (an extension's models are added to the Agent). Re-installing a .vsix while it runs restarts it — no app restart needed. Language servers and debuggers are not supported."
                     ))
                 }
 
@@ -81,6 +97,10 @@ public struct ExtensionsManagerSheet: View {
                         "Node 20.15 của Alpine 3.19 bị lỗi “Illegal instruction” (mã 132) trên trình giả lập iSH nên extension không chạy được. 3012 tự cài bản Node 20.8.1 + ICU 73 từ kho Alpine 3.18 (cần Wi-Fi, ~40 MB) rồi chạy extension host bằng bản đó.",
                         "Node 20.15 from Alpine 3.19 crashes with “Illegal instruction” (code 132) on the iSH emulator, so extensions could not start. 3012 installs Node 20.8.1 + ICU 73 from the Alpine 3.18 repositories (needs Wi-Fi, ~40 MB) and runs the extension host with it."
                     ))
+                }
+
+                if !manager.modelProviders.isEmpty || manager.installed.contains(where: { !($0.modelVendors ?? []).isEmpty }) {
+                    modelSection(palette: palette)
                 }
 
                 Section(preferences.tr("Đã cài (\(manager.installed.count))", "Installed (\(manager.installed.count))")) {
@@ -128,6 +148,14 @@ public struct ExtensionsManagerSheet: View {
                 }
             }
         }
+        .sheet(item: $settingsTarget) { ext in
+            ExtensionSettingsSheet(ext: ext, preferences: preferences)
+        }
+        .onChange(of: manager.settingsRequestID) { id in
+            guard let id, let ext = manager.installed.first(where: { $0.id == id }) else { return }
+            manager.settingsRequestID = nil
+            settingsTarget = ext
+        }
         .alert(item: $pendingRemoval) { ext in
             Alert(
                 title: Text(preferences.tr("Gỡ \(ext.displayName)?", "Uninstall \(ext.displayName)?")),
@@ -167,6 +195,7 @@ public struct ExtensionsManagerSheet: View {
                 chip("\(ext.languageCount) ngôn ngữ", icon: "chevron.left.forwardslash.chevron.right", show: ext.languageCount > 0)
                 chip("Node host", icon: "shippingbox", show: ext.hasMain)
                 chip("\(ext.webviewViews?.count ?? 0) webview", icon: "macwindow", show: (ext.webviewViews?.count ?? 0) > 0)
+                chip("Model → Agent", icon: "brain", show: !(ext.modelVendors ?? []).isEmpty)
             }
             HStack(spacing: 10) {
                 if ext.hasMain {
@@ -219,6 +248,14 @@ public struct ExtensionsManagerSheet: View {
                     .disabled(!ext.enabled || !alpine.isAvailable || manager.runningCommandID != nil)
                 }
                 Spacer()
+                if ext.hasMain {
+                    Button {
+                        settingsTarget = ext
+                    } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .buttonStyle(.borderless)
+                }
                 Button(role: .destructive) {
                     pendingRemoval = ext
                 } label: {
@@ -246,6 +283,59 @@ public struct ExtensionsManagerSheet: View {
             }
         }
         .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private func modelSection(palette: IDEColorPalette) -> some View {
+        Section {
+            ForEach(manager.installed.filter { !($0.modelVendors ?? []).isEmpty }) { ext in
+                ForEach(ext.modelVendors ?? [], id: \.self) { vendor in
+                    let provider = manager.modelProviders.first { $0.extensionID == ext.id && $0.vendor == vendor }
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Image(systemName: "brain").foregroundColor(Color(hex: palette.accent))
+                            Text("\(ext.displayName) · \(vendor)").font(.system(size: 13, weight: .semibold))
+                            Spacer()
+                            if let provider {
+                                Text(verbatim: "\(provider.models.count) model").font(.system(size: 11)).foregroundColor(.secondary)
+                            }
+                        }
+                        if let error = provider?.error {
+                            Text(error).font(.system(size: 11)).foregroundColor(.orange)
+                        } else if let provider, !provider.models.isEmpty {
+                            Text(provider.models.prefix(6).map { $0.displayName }.joined(separator: ", "))
+                                .font(.system(size: 11)).foregroundColor(.secondary).lineLimit(2)
+                        }
+                        HStack(spacing: 12) {
+                            Button {
+                                Task { await manager.manageModels(extensionID: ext.id, vendor: vendor) }
+                            } label: {
+                                Label(preferences.tr("Quản lý model / API key", "Manage models / API key"), systemImage: "key")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(!ext.enabled || !alpine.isAvailable)
+                            Button {
+                                Task { _ = try? await manager.extensionModels(baseURL: ExtensionManagerService.modelBaseURL(extensionID: ext.id, vendor: vendor)) }
+                            } label: {
+                                Label(preferences.tr("Tải danh sách model", "Load models"), systemImage: "arrow.down.circle")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(!ext.enabled || !alpine.isAvailable)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        } header: {
+            Text(preferences.tr("Model từ extension cho Agent", "Models from extensions for the Agent"))
+        } footer: {
+            Text(preferences.tr(
+                "Extension đăng ký model qua vscode.lm (VS Code 1.104+). Khi có model, 3012 tạo một nhà cung cấp tương ứng trong Cài đặt Agent; khi chat, app tự khởi động extension trong Alpine và chuyển câu hỏi cho nó. Nhập API key bằng nút “Quản lý” (hộp thoại của chính extension).",
+                "Extensions register models through vscode.lm (VS Code 1.104+). Once models exist, 3012 adds a matching provider in the Agent settings; when you chat, the app starts the extension in Alpine and forwards the request. Enter the API key with “Manage” (the extension's own prompt)."
+            ))
+        }
     }
 
     @ViewBuilder

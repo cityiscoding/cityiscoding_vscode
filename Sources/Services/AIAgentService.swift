@@ -387,10 +387,83 @@ public final class AIAgentService: ObservableObject {
         AgentSkill.builtInSkills + customSkills
     }
 
+    /// The app-wide instance (owned by `App3012Main`), for services that feed providers in (extensions, Alpine).
+    public private(set) static weak var current: AIAgentService?
+
     public init() {
         loadProfiles()
         loadCustomSkills()
         loadSessions()
+        Self.current = self
+    }
+
+    // MARK: - Providers fed by other parts of the app
+
+    /// Creates / updates the Anthropic provider built from a Claude configuration found in Alpine
+    /// (`claude setup` → ~/.claude/settings.json). Returns the profile id.
+    @discardableResult
+    public func upsertClaudeAlpineProfile(existingID: UUID?, baseURL: String, key: String, model: String) -> UUID {
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let index = existingID.flatMap { id in profiles.firstIndex(where: { $0.id == id }) }
+            ?? profiles.firstIndex(where: { $0.format == .anthropic && $0.baseURL == baseURL && $0.name.hasPrefix("Claude (Alpine)") })
+        var profile: AIProviderProfile
+        if let index {
+            profile = profiles[index]
+        } else {
+            let preset = AIProviderPreset.all.first(where: { $0.id == "anthropic" })
+                ?? AIProviderPreset(id: "anthropic", name: "Anthropic Claude", format: .anthropic, baseURL: baseURL,
+                                    requiresAPIKey: true, isLocal: false, symbol: "cloud", defaultModelFilter: "", note: "")
+            profile = AIProviderProfile(preset: preset)
+            profile.name = "Claude (Alpine)"
+        }
+        profile.format = .anthropic
+        profile.baseURL = baseURL
+        if !trimmedModel.isEmpty {
+            profile.selectionMode = .fixed
+            profile.fixedModelID = trimmedModel
+        }
+        if let index {
+            profiles[index] = profile
+        } else {
+            profiles.append(profile)
+        }
+        KeychainVault.saveString(key, forKey: profile.keychainAccount)
+        persistProfiles()
+        activeProfileID = profile.id
+        return profile.id
+    }
+
+    /// Creates / updates the provider for an extension's `vscode.lm` models.
+    public func upsertExtensionModels(extensionID: String, extensionName: String, vendor: String, models: [AIModelInfo]) {
+        let base = ExtensionManagerService.modelBaseURL(extensionID: extensionID, vendor: vendor)
+        if let index = profiles.firstIndex(where: { $0.format == .vscodeExtension && $0.baseURL == base }) {
+            var profile = profiles[index]
+            guard !models.isEmpty else { return }
+            profile.cachedModels = models
+            profile.lastModelRefresh = Date()
+            if profile.fixedModelID.isEmpty || !models.contains(where: { $0.id == profile.fixedModelID }) {
+                profile.fixedModelID = models[0].id
+            }
+            profiles[index] = profile
+            persistProfiles()
+            return
+        }
+        guard let first = models.first else { return }
+        let preset = AIProviderPreset(id: "vscode-extension", name: extensionName, format: .vscodeExtension, baseURL: base,
+                                      requiresAPIKey: false, isLocal: true, symbol: "puzzlepiece.extension",
+                                      defaultModelFilter: "", note: "vscode.lm")
+        var profile = AIProviderProfile(preset: preset)
+        profile.name = "\(extensionName) · \(vendor)"
+        profile.selectionMode = .fixed
+        profile.fixedModelID = first.id
+        profile.cachedModels = models
+        profile.lastModelRefresh = Date()
+        profiles.append(profile)
+        persistProfiles()
+        // First models from an extension and no usable provider yet: use them right away.
+        if let active = activeProfile, active.requiresAPIKey, apiKey(for: active).isEmpty {
+            activeProfileID = profile.id
+        }
     }
 
     // MARK: - Slash Skills
@@ -703,7 +776,8 @@ public final class AIAgentService: ObservableObject {
         guard catalog.autoUpdate,
               let profile = activeProfile,
               profile.format != .customPost,
-              profile.format != .appleOnDevice else { return }
+              profile.format != .appleOnDevice,
+              profile.format != .vscodeExtension else { return }
         let isStale = profile.lastModelRefresh.map { Date().timeIntervalSince($0) > catalog.interval.seconds } ?? true
         if isStale {
             await refreshModels(for: profile.id)
