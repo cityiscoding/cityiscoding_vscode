@@ -17,6 +17,16 @@ an ISO. QEMU emulates a whole PC / ARM board, kernel included.
 - **License**: QEMU is GPL-2.0. Shipping its binaries means publishing the source of the exact build (UTM's fork is
   public) and keeping the license texts. UTM itself is Apache-2.0.
 
+## Probe results (run 45305313540, UTM v5.0.9-2)
+
+- Every `qemu-<arch>-softmmu.framework` is arm64 with minimum iOS 15.0 (matches 3012's deployment target).
+  Each exports `qemu_init`, `qemu_main_loop` and `qemu_cleanup`.
+- Shipping x86_64 + aarch64 with every dependency:
+  - JIT build: **80.4 MB** (x86_64 24.8 MB, aarch64 30.3 MB, plus glib, pixman, slirp, spice-server and
+    gstreamer). No dependency is missing.
+  - SE (TCI, no JIT) build: **403 MB**, because each emulator alone is ~190 MB. Too large for the default IPA.
+- Firmware files are in `UTM.app/qemu/` (`bios-256k.bin`, `edk2-aarch64-code.fd`, …).
+
 ## Steps
 
 1. **Done in this build.**
