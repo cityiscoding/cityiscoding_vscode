@@ -36,19 +36,23 @@ final class QEMUEngine {
         let initFailed: Bool
     }
 
-    fileprivate typealias InitFn = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32
-    fileprivate typealias VoidFn = @convention(c) () -> Void
+    // QEMU ≥ 8 (UTM 5 ships QEMU 10): `void qemu_init(int, char **)` (exits on any error, never returns one),
+    // `int qemu_main_loop(void)`, `void qemu_cleanup(int status)`. The extra envp argument is ignored by the callee.
+    // `qemu_init` returns nothing: reading its "result" (x0) would be garbage, so it is not checked.
+    fileprivate typealias InitFn = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Void
+    fileprivate typealias MainLoopFn = @convention(c) () -> Int32
+    fileprivate typealias CleanupFn = @convention(c) (Int32) -> Void
 
     fileprivate final class Run {
         let initFn: InitFn
-        let mainLoop: VoidFn
-        let cleanup: VoidFn
+        let mainLoop: MainLoopFn
+        let cleanup: CleanupFn
         let argv: [UnsafeMutablePointer<CChar>?]
         let envp: [UnsafeMutablePointer<CChar>?]
         let completion: (ExitReport) -> Void
         var initFailed = false
 
-        init(initFn: InitFn, mainLoop: VoidFn, cleanup: VoidFn, arguments: [String], environment: [String],
+        init(initFn: InitFn, mainLoop: MainLoopFn, cleanup: CleanupFn, arguments: [String], environment: [String],
              completion: @escaping (ExitReport) -> Void) {
             self.initFn = initFn
             self.mainLoop = mainLoop
@@ -152,9 +156,13 @@ final class QEMUEngine {
             throw EngineError.symbols
         }
         let run = Run(initFn: unsafeBitCast(initSym, to: InitFn.self),
-                      mainLoop: unsafeBitCast(loopSym, to: VoidFn.self),
-                      cleanup: unsafeBitCast(cleanupSym, to: VoidFn.self),
+                      mainLoop: unsafeBitCast(loopSym, to: MainLoopFn.self),
+                      cleanup: unsafeBitCast(cleanupSym, to: CleanupFn.self),
                       arguments: arguments, environment: environment, completion: completion)
+
+        // QEMU reports every fatal problem on stderr right before exit(): capture it for the user.
+        QEMUStderrCapture.shared.install()
+        QEMUStderrCapture.shared.beginRun()
 
         // Registered per start: handlers run once and are consumed by exit().
         Self.finishedThroughExit = false
@@ -171,8 +179,8 @@ final class QEMUEngine {
         let rc = pthread_create(&thread, &attr, { raw in
             let run = Unmanaged<QEMUEngine.Run>.fromOpaque(raw).takeUnretainedValue()
             QEMUEngine.qemuThread = pthread_self()
-            QEMUEngine.shared.runQEMU(run)
-            QEMUEngine.shared.finish(run, status: 0, viaExit: false)
+            let status = QEMUEngine.shared.runQEMU(run)
+            QEMUEngine.shared.finish(run, status: status, viaExit: false)
             Unmanaged<QEMUEngine.Run>.fromOpaque(raw).release()
             return nil
         }, context)
@@ -184,21 +192,18 @@ final class QEMUEngine {
         current = run
     }
 
-    private func runQEMU(_ run: Run) {
+    private func runQEMU(_ run: Run) -> Int32 {
         var argv = run.argv
         var envp = run.envp
         let argc = Int32(run.argv.count - 1)
-        let rc = argv.withUnsafeMutableBufferPointer { a in
+        argv.withUnsafeMutableBufferPointer { a in
             envp.withUnsafeMutableBufferPointer { e in
                 run.initFn(argc, a.baseAddress, e.baseAddress)
             }
         }
-        if rc != 0 {
-            run.initFailed = true
-            return
-        }
-        run.mainLoop()
-        run.cleanup()
+        let status = run.mainLoop()
+        run.cleanup(status)
+        return status
     }
 
     /// Called on the QEMU thread, either after a normal return or from the atexit handler.
@@ -241,4 +246,88 @@ private func qemuAtExitHandler() {
     QEMUEngine.finishedThroughExit = true
     QEMUEngine.shared.finishFromExit()
     pthread_exit(nil)
+}
+
+/// Captures this process's stderr (fd 2) through a pipe, the way UTM's QEMU logging does: QEMU prints the reason for
+/// every fatal error (bad option, memory, TCG buffer, firmware size…) on stderr right before it calls exit(), and
+/// without this the app only knew "QEMU stopped". Everything is still forwarded to the original stderr.
+final class QEMUStderrCapture: @unchecked Sendable {
+    static let shared = QEMUStderrCapture()
+
+    private let queue = DispatchQueue(label: "3012.qemu.stderr")
+    private var installed = false
+    private var readFD: Int32 = -1
+    private var originalFD: Int32 = -1
+    private var source: DispatchSourceRead?
+    private var runText = Data()
+    private var pending = Data()
+    /// Called on the main thread with each complete line QEMU printed during the current run.
+    var onLine: ((String) -> Void)?
+
+    func install() {
+        queue.sync {
+            guard !installed else { return }
+            var fds: [Int32] = [-1, -1]
+            guard pipe(&fds) == 0 else { return }
+            let original = dup(STDERR_FILENO)
+            guard original >= 0, dup2(fds[1], STDERR_FILENO) >= 0 else {
+                close(fds[0]); close(fds[1])
+                if original >= 0 { close(original) }
+                return
+            }
+            close(fds[1])
+            setvbuf(stderr, nil, _IONBF, 0)
+            let flags = fcntl(fds[0], F_GETFL)
+            _ = fcntl(fds[0], F_SETFL, flags | O_NONBLOCK)
+            readFD = fds[0]
+            originalFD = original
+            installed = true
+            let src = DispatchSource.makeReadSource(fileDescriptor: fds[0], queue: queue)
+            src.setEventHandler { [weak self] in self?.readAvailable() }
+            src.resume()
+            source = src
+        }
+    }
+
+    /// Starts a new run: earlier output is no longer reported.
+    func beginRun() {
+        queue.sync {
+            readAvailable()
+            runText.removeAll()
+            pending.removeAll()
+        }
+    }
+
+    /// Everything QEMU printed during the current run (after reading what is still in the pipe).
+    func runOutput() -> String {
+        queue.sync {
+            readAvailable()
+            return String(decoding: runText, as: UTF8.self)
+        }
+    }
+
+    /// On `queue`.
+    private func readAvailable() {
+        guard readFD >= 0 else { return }
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        while true {
+            let n = read(readFD, &buffer, buffer.count)
+            guard n > 0 else { break }
+            if originalFD >= 0 { _ = buffer.withUnsafeBufferPointer { write(originalFD, $0.baseAddress, n) } }
+            let chunk = Data(buffer[0..<n])
+            runText.append(chunk)
+            if runText.count > 64 * 1024 { runText.removeFirst(runText.count - 48 * 1024) }
+            pending.append(chunk)
+            var lines: [String] = []
+            while let newline = pending.firstIndex(of: 0x0A) {
+                let line = String(decoding: pending[pending.startIndex..<newline], as: UTF8.self)
+                pending.removeSubrange(pending.startIndex...newline)
+                if !line.trimmingCharacters(in: .whitespaces).isEmpty { lines.append(line) }
+            }
+            if pending.count > 4096 { pending.removeAll() }
+            if !lines.isEmpty, let handler = onLine {
+                DispatchQueue.main.async { lines.forEach(handler) }
+            }
+        }
+    }
 }

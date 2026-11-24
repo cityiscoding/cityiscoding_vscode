@@ -125,6 +125,12 @@ public final class VMGuestSetup: ObservableObject {
         task = Task { await self.bootInstalled(vm) }
     }
 
+    /// `message` plus QEMU's own reason when it stopped with an error.
+    private func stopped(_ message: String) -> String {
+        let detail = VirtualMachineService.shared.lastExitDetail
+        return detail.isEmpty ? message : message + "\n" + detail
+    }
+
     private func fail(_ message: String) {
         phase = .failed(message)
         step = message
@@ -144,7 +150,7 @@ public final class VMGuestSetup: ObservableObject {
         }
         if Task.isCancelled { return }
         guard await waitFor(["login:"], timeout: 25 * 60) != nil else {
-            fail(vms.runState.isActive ? "Không thấy dấu nhắc đăng nhập trên console sau 25 phút." : "Máy ảo đã dừng khi đang boot ISO.")
+            fail(vms.runState.isActive ? "Không thấy dấu nhắc đăng nhập trên console sau 25 phút." : stopped("Máy ảo đã dừng khi đang boot ISO."))
             return
         }
         phase = .loggingIn
@@ -161,7 +167,7 @@ public final class VMGuestSetup: ObservableObject {
         phase = .installing
         step = "Đang cài Alpine vào ổ đĩa (setup-alpine, tải gói từ mạng)…"
         guard await upload(Self.installScript(publicKey: VMGuestSSH.shared.publicKeyLine), to: "/tmp/3012-install.sh") else {
-            fail(vms.runState.isActive ? "Không chép được script cài đặt qua console (xem console)." : "Máy ảo đã dừng khi đang cài.")
+            fail(vms.runState.isActive ? "Không chép được script cài đặt qua console (xem console)." : stopped("Máy ảo đã dừng khi đang cài."))
             return
         }
         let runMark = position
@@ -181,7 +187,8 @@ public final class VMGuestSetup: ObservableObject {
         if !(await vms.waitForExit(timeout: 180)) {
             await vms.stop(force: true)
         }
-        var installed = vm
+        // The saved config may have been corrected by the start preflight (SSH port, RAM): build on it.
+        var installed = vms.machines.first { $0.id == vm.id } ?? vm
         installed.installed = true
         vms.update(installed)
         await bootInstalled(installed)

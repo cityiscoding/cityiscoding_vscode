@@ -85,6 +85,11 @@ struct VMSetupView: View {
             }
             .onAppear {
                 jit.refresh()
+                // Keep what the last attempt saved (3012 lowers RAM after an out-of-memory QEMU exit).
+                if let vm = existingPrimary, !vm.installed {
+                    memoryMB = min(vm.memoryMB, VirtualMachineService.maximumMemoryMB)
+                    cpuCount = max(1, vm.cpuCount)
+                }
                 if isoURL == nil, let cached = vms.cachedAlpineISO() {
                     isoURL = cached
                     downloadNote = preferences.tr("Dùng lại ISO đã tải trước đó.", "Reusing the ISO downloaded earlier.")
@@ -280,8 +285,23 @@ struct VMSetupView: View {
                 Button(preferences.tr("Huỷ", "Cancel"), role: .destructive) { setup.cancel() }
             }
             if case .failed = setup.phase, existingPrimary?.installed != true {
-                Button(preferences.tr("Thử lại", "Retry")) { Task { await startInstall() } }
-                    .disabled(isBusy)
+                if QEMUEngine.shared.requiresRelaunch {
+                    Text(preferences.tr("QEMU đã thoát trong phiên này: hãy vuốt tắt hẳn 3012 rồi mở lại, sau đó bấm Cài đặt và khởi động. 3012 đã tự chỉnh cấu hình theo lỗi trên.",
+                                        "QEMU exited in this session: swipe 3012 away, reopen it, then tap Install and boot. 3012 already adjusted the settings for the error above."))
+                        .font(.system(size: 12)).foregroundColor(.orange)
+                } else {
+                    Button(preferences.tr("Thử lại", "Retry")) { Task { await startInstall() } }
+                        .disabled(isBusy)
+                }
+            }
+            if !vms.lastExitDetail.isEmpty {
+                Button {
+                    UIPasteboard.general.string = vms.lastExitDetail
+                } label: {
+                    Label(preferences.tr("Sao chép lỗi QEMU (log đầy đủ: Tệp → 3012 → VMs → qemu-last.log)",
+                                         "Copy the QEMU error (full log: Files → 3012 → VMs → qemu-last.log)"), systemImage: "doc.on.doc")
+                        .font(.system(size: 12))
+                }
             }
         } header: {
             Text(preferences.tr("Tiến trình", "Progress"))

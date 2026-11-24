@@ -107,6 +107,11 @@ public final class VirtualMachineService: ObservableObject {
     private var qmpBuffer = ""
     private var startedProcessCount = false
     @Published public private(set) var startInFlight = false
+    /// What QEMU printed on stderr before it last stopped with an error, plus 3012's reading of it (shown by the
+    /// setup screen; the full text is also in `Documents/VMs/qemu-last.log`).
+    @Published public private(set) var lastExitDetail: String = ""
+    /// Smaller translation cache after QEMU failed to allocate it (kept across launches).
+    private static let reducedTBKey = "3012.vm.reducedTB"
 
     private static let primaryKey = "3012.vm.primary"
 
@@ -544,7 +549,8 @@ public final class VirtualMachineService: ObservableObject {
         var args: [String] = ["qemu-system-\(vm.architecture.rawValue)", "-name", "3012"]
         if let data = QEMUEngine.dataDirectory { args += ["-L", data.path] }
         // TXM: StikDebug prepares the whole RX alias of the code buffer page by page; keep it moderate.
-        let tbSize = JITStatusService.shared.usesScript && jitFromDebugger ? min(128, Self.translationCacheMB) : Self.translationCacheMB
+        var tbSize = JITStatusService.shared.usesScript && jitFromDebugger ? min(128, Self.translationCacheMB) : Self.translationCacheMB
+        if UserDefaults.standard.bool(forKey: Self.reducedTBKey) { tbSize = min(tbSize, 64) }
         var accel = "tcg,thread=multi,tb-size=\(tbSize)"
         // Debugger-granted JIT has no MAP_JIT RWX pages: QEMU maps the code buffer twice (RW + RX), as UTM does.
         if jitFromDebugger { accel += ",split-wx=on" }
@@ -623,6 +629,9 @@ public final class VirtualMachineService: ObservableObject {
         startInFlight = true
         defer { startInFlight = false }
         lastError = ""
+        lastExitDetail = ""
+        // Everything QEMU would reject with exit() (which costs an app restart) is checked and fixed first.
+        let vm = preflight(vm)
         busyMessage = "Đang chuẩn bị JIT…"
         let jit = JITStatusService.shared
         if let problem = await jit.prepareForQEMU(status: { [weak self] note in self?.busyMessage = note }) {
@@ -658,6 +667,8 @@ public final class VirtualMachineService: ObservableObject {
         let args = qemuArguments(vm, bootInstaller: bootInstaller, jitFromDebugger: jit.state == .debugged, shares: shares)
         runState = .starting
         runningID = vm.id
+        QEMUStderrCapture.shared.onLine = { [weak self] line in self?.qemuPrinted(line) }
+        writeLastLog("$ " + args.joined(separator: " ") + "\n")
         do {
             try QEMUEngine.shared.start(arch: arch, arguments: args) { [weak self] report in
                 self?.engineDidExit(report)
@@ -710,9 +721,21 @@ public final class VirtualMachineService: ObservableObject {
         console = nil
         qmp = nil
         let wasStopping = runState == .stopping
-        if report.initFailed || (report.viaExit && !wasStopping && report.status != 0) {
-            let tail = consoleTail.isEmpty ? "" : "\n" + consoleTail.suffix(300)
-            runState = .failed("QEMU dừng (mã \(report.status)).\(tail)")
+        let output = QEMUStderrCapture.shared.runOutput()
+        appendLastLog(output + "\n[exit: status \(report.status), via exit(): \(report.viaExit)]\n")
+        if report.initFailed || (report.viaExit && !wasStopping) || (!wasStopping && report.status != 0) {
+            let diagnosis = diagnoseExit(output)
+            let lines = output.split(separator: "\n").map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            let tail = lines.suffix(6).joined(separator: "\n")
+            var detail = diagnosis
+            if !tail.isEmpty { detail += (detail.isEmpty ? "" : "\n") + "QEMU: " + tail }
+            if detail.isEmpty {
+                detail = consoleTail.isEmpty
+                    ? "QEMU không in lý do. Log: Tệp → 3012 → VMs → qemu-last.log."
+                    : "Console cuối: " + String(consoleTail.suffix(300))
+            }
+            lastExitDetail = detail
+            runState = .failed("QEMU dừng (mã \(report.status)). \(detail)")
         } else {
             runState = .stopped
         }
@@ -774,6 +797,120 @@ public final class VirtualMachineService: ObservableObject {
 
     public func sendToConsole(_ text: String) {
         sendToConsole(Array(text.utf8))
+    }
+
+    // MARK: - Preflight and exit diagnosis
+
+    /// Fixes what would make `qemu_init` call exit(): a host SSH port already taken, an EFI variable store whose size
+    /// does not match the firmware, guest RAM above what this device can map. Returns the (saved) corrected config.
+    private func preflight(_ original: VirtualMachineConfig) -> VirtualMachineConfig {
+        var vm = original
+        var changed = false
+        if !Self.portIsFree(vm.sshPort) {
+            if let port = (22022...22122).first(where: { $0 != vm.sshPort && Self.portIsFree($0) }) {
+                vm.sshPort = port
+                changed = true
+            }
+        }
+        let limit = Self.maximumMemoryMB
+        if vm.memoryMB > limit {
+            vm.memoryMB = limit
+            changed = true
+        }
+        if let code = QEMUEngine.dataDirectory?.appendingPathComponent("edk2-aarch64-code.fd") {
+            let vars = efiVarsURL(for: vm)
+            let size = { (url: URL) -> Int in
+                ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.intValue ?? -1
+            }
+            if FileManager.default.fileExists(atPath: vars.path), size(vars) != size(code) {
+                try? FileManager.default.removeItem(at: vars)
+                prepareEFIVars(for: vm)
+                if FileManager.default.fileExists(atPath: vars.path), size(vars) != size(code) {
+                    // Still not a pflash-sized store: boot with -bios (no persistent boot entries) instead of failing.
+                    try? FileManager.default.removeItem(at: vars)
+                }
+            }
+        }
+        if changed { update(vm) }
+        return vm
+    }
+
+    /// Whether 127.0.0.1:<port> can be bound (QEMU's hostfwd exits when it cannot).
+    nonisolated static func portIsFree(_ port: Int) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return true }
+        defer { Darwin.close(fd) }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(UInt16(port).bigEndian)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        return rc == 0
+    }
+
+    /// Reads QEMU's last words and changes the saved settings so the next start (after the app restart QEMU's
+    /// exit() requires) avoids the same failure. Returns a short explanation, or "" when nothing is recognised.
+    private func diagnoseExit(_ output: String) -> String {
+        let text = output.lowercased()
+        guard !text.isEmpty else { return "" }
+        let vm = runningID.flatMap { id in machines.first { $0.id == id } }
+        if text.contains("translator buffer") || text.contains("code_gen_buffer") || text.contains("tcg") && text.contains("failed to initialize") {
+            UserDefaults.standard.set(true, forKey: Self.reducedTBKey)
+            return "QEMU không cấp được vùng JIT (bộ đệm dịch mã). Lần sau 3012 dùng bộ đệm nhỏ hơn; hãy đóng hẳn 3012, mở lại và bấm Cài đặt để 3012 tự mở StikDebug / StosDebug."
+        }
+        if text.contains("cannot set up guest memory") || text.contains("cannot allocate memory") || text.contains("out of memory") {
+            if var vm {
+                vm.memoryMB = max(512, min(vm.memoryMB / 2, 1024))
+                update(vm)
+                return "Không đủ bộ nhớ cho RAM máy ảo. Đã giảm RAM xuống \(vm.memoryMB) MB cho lần sau."
+            }
+            return "Không đủ bộ nhớ cho RAM máy ảo. Hãy giảm RAM rồi thử lại."
+        }
+        if text.contains("hostfwd") || text.contains("host forwarding") || text.contains("address already in use") {
+            if var vm, let port = (22022...22122).first(where: { $0 != vm.sshPort && Self.portIsFree($0) }) {
+                vm.sshPort = port
+                update(vm)
+            }
+            return "Cổng SSH của máy ảo đang bị chiếm. Đã đổi cổng cho lần sau."
+        }
+        if text.contains("pflash") || text.contains("block backend provides") || text.contains("device requires") {
+            if let vm { try? FileManager.default.removeItem(at: efiVarsURL(for: vm)) }
+            return "File NVRAM (EFI) không hợp lệ. Đã xoá để tạo lại ở lần sau."
+        }
+        if text.contains("could not open") || text.contains("no such file") || text.contains("permission denied") {
+            return "QEMU không mở được ổ đĩa / ISO. Kiểm tra lại file ISO hoặc cài lại máy ảo."
+        }
+        if text.contains("invalid") || text.contains("unsupported") || text.contains("not found") || text.contains("unknown") {
+            return "QEMU từ chối một tuỳ chọn khởi động (xem dòng QEMU bên dưới)."
+        }
+        return ""
+    }
+
+    private var lastLogURL: URL { rootDirectory.appendingPathComponent("qemu-last.log") }
+
+    private func writeLastLog(_ text: String) {
+        try? FileManager.default.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+        try? Data(text.utf8).write(to: lastLogURL, options: .atomic)
+    }
+
+    private func appendLastLog(_ text: String) {
+        guard let handle = try? FileHandle(forWritingTo: lastLogURL) else { return writeLastLog(text) }
+        defer { try? handle.close() }
+        handle.seekToEndOfFile()
+        handle.write(Data(text.utf8))
+    }
+
+    /// A line QEMU printed on stderr while running: shown in the console in yellow.
+    private func qemuPrinted(_ line: String) {
+        guard runState.isActive else { return }
+        consoleReceived(Array("\r\n\u{1B}[33m[QEMU] \(line)\u{1B}[0m\r\n".utf8))
     }
 
     private func consoleReceived(_ bytes: [UInt8]) {
