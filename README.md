@@ -286,27 +286,3 @@ zip -qry Cityiscoding-Unsigned.ipa Payload
 ---
 
 ## Bản quyền, Quyền Tác giả & Giấy phép Mã nguồn (GNU AGPLv3)
-
-**Copyright (c) 2026 Le The Khoi (GitHub: [@userlethekhoi](https://github.com/userlethekhoi) • Telegram: [@coder_009](https://t.me/coder_009)).**
-
-Mã nguồn, kiến trúc hệ thống và bộ nhận diện thương hiệu của dự án **3012** được phát hành theo giấy phép [**GNU Affero General Public License v3.0 (AGPL-3.0)**](LICENSE).
-
-### Các điều khoản bắt buộc khi Fork, Sử dụng hoặc Phát triển Phái sinh
-
-1. **Tôn trọng và Giữ nguyên Quyền Tác giả (`Attribution & Copyright Notice`):**
-   - Bắt buộc giữ nguyên toàn bộ thông báo bản quyền gốc (`Copyright (c) 2026 Le The Khoi`), tệp [`LICENSE`](LICENSE), và ghi nhận rõ nguồn gốc từ [`github.com/userlethekhoi/3012`](https://github.com/userlethekhoi/3012).
-   - Nghiêm cấm hành vi xóa tên tác giả, gỡ bỏ thông tin bản quyền hoặc mạo nhận quyền sở hữu gốc.
-2. **Bắt buộc Công khai Toàn bộ Mã nguồn (`Disclose Full Source`):**
-   - Mọi bản fork, bản sửa đổi, bản đóng gói lại (`.ipa`) hoặc bản triển khai dưới dạng dịch vụ qua mạng (Điều 13 của AGPL-3.0) đều **bắt buộc phải công khai 100% mã nguồn hoàn chỉnh** kèm cấu hình biên dịch miễn phí cho người dùng.
-3. **Kế thừa Cùng Giấy phép (`Same License — AGPL-3.0`):**
-   - Sản phẩm phái sinh phải tiếp tục phát hành dưới giấy phép **GNU AGPLv3**, không được phép đóng nguồn (*Closed-Source / Proprietary*).
-4. **Minh bạch Lịch sử Thay đổi (`State Changes`):**
-   - Mọi tệp mã nguồn có chỉnh sửa so với bản gốc phải ghi rõ nội dung thay đổi.
-
-| Phạm vi | Quy định theo GNU AGPL-3.0 |
-| :--- | :--- |
-| **Được phép** | Nghiên cứu, học tập, fork, chỉnh sửa và đóng góp *Pull Request* cho dự án mở. |
-| **Nghĩa vụ bắt buộc** | Giữ nguyên tên tác giả gốc • Đính kèm [`LICENSE`](LICENSE) • Công khai 100% mã nguồn bản fork/sửa đổi dưới `AGPL-3.0` • Ghi rõ thay đổi. |
-| **Nghiêm cấm** | Đóng nguồn sau khi dùng mã nguồn • Xóa thông tin tác giả • Phân phối `.ipa` hoặc dịch vụ phái sinh mà che giấu mã nguồn thực tế. |
-
-> **Lưu ý về Thương hiệu & Cấp phép Riêng:** Tên gọi **3012** và bộ biểu tượng thương hiệu trong `Resources/Brand/` thuộc quyền sở hữu của tác giả; các bản fork độc lập cần ghi rõ là phiên bản phái sinh từ **3012**. Mọi nhu cầu sử dụng thương mại đóng nguồn ngoài phạm vi `AGPL-3.0` cần có văn bản chấp thuận từ tác giả [@userlethekhoi](https://github.com/userlethekhoi).
