@@ -97,7 +97,8 @@ struct IDEActivityBar: View {
                 }
             }
             .foregroundColor(Color(hex: palette.accent))
-            .frame(width: 44, minHeight: compact ? 34 : 44)
+            .frame(width: 44)
+            .frame(minHeight: compact ? 34 : 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
