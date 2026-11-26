@@ -219,7 +219,11 @@ public final class ClaudeCodeSSHService: ObservableObject {
 
     private enum Scripts {
         /// PATH covers the native installer (~/.local/bin); $D is the scratch folder on the host.
-        static let prelude = "export PATH=\"$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH\"; [ -f /etc/alpine-release ] && export USE_BUILTIN_RIPGREP=0; D=\"$HOME/.3012-claude\"; mkdir -p \"$D\"\n"
+        static let prelude = "export PATH=\"$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH\"; [ -f /etc/alpine-release ] && export USE_BUILTIN_RIPGREP=0; D=\"$HOME/.3012-claude\"; mkdir -p \"$D\"\n" + vmConfigDir
+
+        /// Terminal VM whose /root is the iPhone folder (9p, cache=none): Claude Code's config, lock files and
+        /// credentials go to the VM disk instead (CLAUDE_CONFIG_DIR); file locking and renames on that share stall.
+        static let vmConfigDir = "if [ -f /etc/alpine-release ] && awk '$2==\"/root\" && $3==\"9p\" {f=1} END {exit !f}' /proc/mounts 2>/dev/null; then export CLAUDE_CONFIG_DIR=/var/lib/cityiscoding-home/.claude; mkdir -p \"$CLAUDE_CONFIG_DIR\"; chmod 700 /var/lib/cityiscoding-home \"$CLAUDE_CONFIG_DIR\" 2>/dev/null; fi\n"
 
         /// Runs one prompt (read from $ID.prompt) detached from the SSH session and records its output in files.
         static let run = #"""
@@ -273,7 +277,11 @@ if ! command -v script >/dev/null 2>&1 && [ -f /etc/alpine-release ]; then
   apk --wait 1200 add --no-cache util-linux-misc >> "$D/login.out" 2>&1
 fi
 command -v claude >/dev/null 2>&1 || { echo "3012: không tìm thấy lệnh claude" >> "$D/login.out"; echo "exit:127" > "$D/login.done"; exit 0; }
-export BROWSER=/usr/local/bin/xdg-open
+T=""; command -v timeout >/dev/null 2>&1 && T="timeout 240"
+S0=$(date +%s)
+V=$($T claude --version 2>&1 | head -n 1)
+echo "3012: claude --version → ${V:-không phản hồi} ($(( $(date +%s) - S0 )) s)${CLAUDE_CONFIG_DIR:+, cấu hình: $CLAUDE_CONFIG_DIR}" >> "$D/login.out"
+[ -n "$V" ] || { echo "exit:124" > "$D/login.done"; exit 0; }
 echo "3012: đang khởi động Claude Code (máy ảo giả lập CPU, lần đầu có thể mất 30–90 giây)…" >> "$D/login.out"
 [ -p "$D/login.fifo" ] || mkfifo "$D/login.fifo" || exit 1
 sleep 900 > "$D/login.fifo" &

@@ -57,8 +57,9 @@ export PATH="/usr/local/bin:$PATH"
 export HOME=/var/lib/cityiscoding-home
 mkdir -p "$HOME" /var/cache/xdg /tmp
 export TMPDIR=/tmp XDG_CACHE_HOME=/var/cache/xdg XDG_DATA_HOME=/var/cache/xdg XDG_STATE_HOME=/var/cache/xdg
+for f in .cursor .config/cursor; do [ -e "$HOME/$f" ] || [ ! -e "/root/$f" ] || { mkdir -p "$(dirname "$HOME/$f")"; cp -a "/root/$f" "$HOME/$f" 2>/dev/null; }; done
 D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
-"""
+""" + "\n"
 
 
     public var isInstalled: Bool { if case .installed = status { return true } else { return false } }
@@ -84,6 +85,15 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
         guard await vmReady() else { return }
         status = .checking
         let result = await VMGuestSSH.shared.run(Self.prelude + """
+        if [ -x \(Self.installDir)/current/cursor-agent ] && ! grep -q '\(Self.wrapperMarker)' /usr/local/bin/cursor-agent 2>/dev/null; then
+          cat > /usr/local/bin/cursor-agent <<'EOF'
+        #!/bin/sh
+        # \(Self.wrapperMarker): the official Cursor CLI (glibc build) in the Debian chroot of Cityiscoding.
+        \(Self.wrapperProgram)
+        EOF
+          chmod 755 /usr/local/bin/cursor-agent
+          printf '%s\\n' '#!/bin/sh' 'exec /usr/local/bin/cursor-agent "$@"' > /usr/local/bin/cursor; chmod 755 /usr/local/bin/cursor
+        fi
         if [ -x \(Self.installDir)/current/cursor-agent ] && grep -q '\(Self.wrapperMarker)' /usr/local/bin/cursor-agent 2>/dev/null; then
           printf 'version:%s\\n' "$(cat \(Self.installDir)/VERSION 2>/dev/null)"
         else

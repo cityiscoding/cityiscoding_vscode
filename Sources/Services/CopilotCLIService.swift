@@ -88,8 +88,9 @@ export COPILOT_AUTO_UPDATE=false
 export HOME=/var/lib/cityiscoding-home
 mkdir -p "$HOME" /var/cache/xdg /tmp
 export XDG_CACHE_HOME=/var/cache/xdg XDG_DATA_HOME=/var/cache/xdg XDG_STATE_HOME=/var/cache/xdg TMPDIR=/tmp
+for f in .copilot .config/github-copilot; do [ -e "$HOME/$f" ] || [ ! -e "/root/$f" ] || { mkdir -p "$(dirname "$HOME/$f")"; cp -a "/root/$f" "$HOME/$f" 2>/dev/null; }; done
 D="$HOME/.3012-copilot"; mkdir -p "$D"; chmod 700 "$D"
-"""
+""" + "\n"
 
 
     /// The account token when the CLI accepts its kind: fine-grained PAT, OAuth app token or GitHub App user token.

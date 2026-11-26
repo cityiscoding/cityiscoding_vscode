@@ -262,7 +262,10 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
             if label == "KB" {
                 button.accessibilityLabel = "Ẩn bàn phím"
                 button.configuration?.image = UIImage(systemName: "keyboard.chevron.compact.down")
+                button.configuration?.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
                 button.configuration?.title = nil
+                button.translatesAutoresizingMaskIntoConstraints = false
+                button.widthAnchor.constraint(equalToConstant: 38).isActive = true
                 button.configuration?.baseBackgroundColor = UIColor.systemBlue.withAlphaComponent(0.45)
                 button.addAction(UIAction { [weak self] _ in
                     self?.terminalView.resignFirstResponder()
