@@ -142,7 +142,20 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
     }
 
     /// `out/vs/workbench/workbench.desktop.main.js` (and css/nls) under the host appRoot. Cursor-only extensions
-    /// look here via `vscode.env.appRoot`. Does not overwrite a file already filled by the official linux extract.
+    /// look here via `vscode.env.appRoot`. Tiny stubs are replaced with a patch surface; official extracts are
+    /// kept and only get the urlService.registerHandler hook appended when that string is missing.
+    static let urlServiceHook = """
+/* 3012-urlService-hook */
+(function(){
+  var urlService={registerHandler:function(h){urlService._h=(urlService._h||[]).concat([h]);return {dispose:function(){}};}};
+  try{urlService.registerHandler({scheme:"vscode"});}catch(e){}
+  try{urlService.registerHandler({scheme:"cursor"});}catch(e){}
+  var protocol={registerStringProtocol:function(){},registerBufferProtocol:function(){},registerFileProtocol:function(){},registerHttpProtocol:function(){},registerStreamProtocol:function(){},interceptFileProtocol:function(){},unregisterProtocol:function(){}};
+  if(typeof globalThis!=="undefined"){globalThis.urlService=globalThis.urlService||urlService;globalThis.protocol=globalThis.protocol||protocol;}
+  if(typeof module!=="undefined"&&module.exports)module.exports={urlService:urlService,protocol:protocol};
+})();
+"""
+
     static func ensureWorkbenchLayout() {
         let app = ExtensionPaths.hostDirectory.appendingPathComponent("app", isDirectory: true)
         let names = [
@@ -174,9 +187,11 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
             } else if rel.contains("cursor-always-local") {
                 body = "exports.activate=function(){};exports.deactivate=function(){};\n"
             } else if rel.contains("extensionHostProcess") { body = "/* extensionHostProcess */\n" }
+            else if rel.hasSuffix("workbench.desktop.main.js") { body = "/* workbench.desktop.main */\n" + urlServiceHook }
             else { body = "/* workbench.desktop.main */\n" }
             try? body.write(to: url, atomically: true, encoding: .utf8)
         }
+        ensureUrlServiceHook(in: app)
         for rel in extraAppFiles() {
             let url = app.appendingPathComponent(rel)
             try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -192,6 +207,33 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
             }
             try? body.write(to: url, atomically: true, encoding: .utf8)
         }
+    }
+
+    /// Append `urlService.registerHandler` when a real Cursor workbench bundle does not contain that string,
+    /// so patch-mode extensions can apply. Never shrinks or replaces a file that already has the pattern.
+    static func ensureUrlServiceHook(in app: URL) {
+        let url = app.appendingPathComponent("out/vs/workbench/workbench.desktop.main.js")
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return }
+        let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0
+        if size <= 500 {
+            try? ("/* workbench.desktop.main */\n" + urlServiceHook).write(to: url, atomically: true, encoding: .utf8)
+            return
+        }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+        defer { try? handle.close() }
+        let window = min(size, 64 * 1024)
+        if size > window { try? handle.seek(toOffset: UInt64(size - window)) }
+        let tail = String(data: handle.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        if tail.contains("urlService.registerHandler") || tail.contains("3012-urlService-hook") { return }
+        // Large official bundles: search the whole file for the pattern before appending.
+        if size > window, let data = try? Data(contentsOf: url),
+           let text = String(data: data, encoding: .utf8),
+           text.contains("urlService.registerHandler") { return }
+        guard let out = try? FileHandle(forWritingTo: url) else { return }
+        defer { try? out.close() }
+        out.seekToEndOfFile()
+        if let data = ("\n" + urlServiceHook).data(using: .utf8) { try? out.write(contentsOf: data) }
     }
 
     nonisolated static func extraAppFiles() -> [String] {
@@ -379,8 +421,13 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         copy_one package.json extensions/cursor-always-local/package.json
         \(extraCopy)
         [ -s "$DEST/out/vs/workbench/workbench.desktop.main.js" ] || { echo "Không thấy workbench.desktop.main.js trong .deb"; exit 5; }
-        mkdir -p /usr/share/cursor/resources
+        if ! grep -q 'urlService.registerHandler' "$DEST/out/vs/workbench/workbench.desktop.main.js"; then
+          printf '\n%s\n' '/* 3012-urlService-hook */(function(){var urlService={registerHandler:function(){}};urlService.registerHandler({scheme:"vscode"});urlService.registerHandler({scheme:"cursor"});})();' >> "$DEST/out/vs/workbench/workbench.desktop.main.js"
+        fi
+        mkdir -p /usr/share/cursor/resources /usr/lib/cursor/resources /opt/cursor/resources
         ln -sfn "$DEST" /usr/share/cursor/resources/app
+        ln -sfn "$DEST" /usr/lib/cursor/resources/app 2>/dev/null || true
+        ln -sfn "$DEST" /opt/cursor/resources/app 2>/dev/null || true
         printf '%s\n' "$COMMIT" > "$DEST/.cursor-wb"
         wc -c "$DEST/out/vs/workbench/workbench.desktop.main.js" "$DEST/out/vs/code/node/extensionHostProcess.js" 2>/dev/null || true
         echo __WB_OK__

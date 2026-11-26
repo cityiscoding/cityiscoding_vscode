@@ -175,6 +175,8 @@ public final class ExtensionManagerService: ObservableObject {
     private var lmStreams: [String: (sessionID: String, continuation: AsyncThrowingStream<String, Error>.Continuation)] = [:]
     private var modelsVersion: [String: Int] = [:]
     private var lastWorkspaceRoot: URL?
+    private var lastActiveFile: URL?
+    private var workbenchRelaunchQueued = false
     /// Last automatic repair per extension (one retry per two minutes, so a broken extension cannot loop).
     var autoRepairs: [String: Date] = [:]
     /// System needs (programs, libraries, glibc, Python modules) already handled per extension in this app run.
@@ -502,6 +504,7 @@ public final class ExtensionManagerService: ObservableObject {
         session.activeFile = activeFile
         session.workspaceRoot = workspaceRoot
         lastWorkspaceRoot = workspaceRoot
+        lastActiveFile = activeFile
 
         let ws = alpine.guestPath(for: workspaceRoot)
         var shell = "exec node \(ExtensionPaths.guestMount)/.host/host.js --ext \(ExtensionPaths.guestMount)/\(ext.directoryName)"
@@ -626,8 +629,17 @@ public final class ExtensionManagerService: ObservableObject {
             noteSystemNeeds(in: event["message"] as? String ?? "", session: session, ext: ext)
             handlePrompt(event, session: session, ext: ext)
         case "reload":
-            log("↻ \(ext.displayName) yêu cầu tải lại — khởi động lại các extension đang chạy.")
-            Task { await self.reloadExtensions(nil) }
+            let reason = event["reason"] as? String ?? ""
+            if reason == "workbenchPatched" {
+                log("↻ \(ext.displayName) đã ghi workbench — áp dụng patch rồi mở lại app.")
+                Task { await self.applyWorkbenchPatchAndRelaunch() }
+            } else {
+                log("↻ \(ext.displayName) yêu cầu tải lại — khởi động lại các extension đang chạy.")
+                Task {
+                    await self.reloadExtensions(nil)
+                    if reason == "reloadWindow" { await self.relaunchAppForExtensionPatch() }
+                }
+            }
         case "activated":
             if let vendors = event["lm"] as? [String], !vendors.isEmpty { noteVendors(vendors, ext: ext) }
         case "lmProvider":
@@ -921,8 +933,20 @@ public final class ExtensionManagerService: ObservableObject {
             guard let session = sessions[id], !session.ended else { return nil }
             return (id, session)
         }
-        guard !targets.isEmpty else {
-            message = "Không có extension nào đang chạy để tải lại."
+        if targets.isEmpty {
+            let enabled = installed.filter { $0.enabled && $0.hasMain }
+            guard !enabled.isEmpty else {
+                message = "Không có extension nào đang chạy để tải lại."
+                return
+            }
+            ensureHostScript()
+            ExtensionEnvironmentUpdater.ensureWorkbenchLayout()
+            for ext in enabled {
+                await startHost(ext: ext, command: nil, viewID: nil, activeFile: lastActiveFile,
+                                workspaceRoot: lastWorkspaceRoot ?? AlpineRuntimeService.shared.workspaceHostDirectory,
+                                linger: 6, serve: true)
+            }
+            message = "Đã chạy lại \(enabled.count) extension."
             return
         }
         var plans: [(String, Bool, URL?, URL?)] = []
@@ -939,6 +963,23 @@ public final class ExtensionManagerService: ObservableObject {
                             linger: 6, serve: serve)
         }
         message = "Đã tải lại \(plans.count) extension."
+    }
+
+    /// After a patch-mode write: keep the workbench hook, restart hosts, then relaunch the app so the change sticks.
+    func applyWorkbenchPatchAndRelaunch() async {
+        ExtensionEnvironmentUpdater.ensureWorkbenchLayout()
+        await reloadExtensions(nil)
+        await relaunchAppForExtensionPatch()
+    }
+
+    func relaunchAppForExtensionPatch() async {
+        guard !workbenchRelaunchQueued else { return }
+        workbenchRelaunchQueued = true
+        message = "Đang mở lại Cityiscoding để áp dụng patch workbench…"
+        log("↻ Mở lại app để áp dụng thay đổi extension (patch mode).")
+        _ = await AlpinePersistenceService.shared.saveNow(reason: "extension-workbench-patch")
+        AlpineTerminalManager.shared.persistSessions()
+        JITStatusService.shared.relaunchWithJIT()
     }
 
     // MARK: - Native prompts (showInputBox / showQuickPick / message buttons)
@@ -1517,7 +1558,7 @@ extension ExtensionManagerService {
         let lower = text.lowercased()
         let workbench = lower.contains("workbench") || lower.contains("resources/app/out") || lower.contains("out/vs/")
         let missing = ["未找到", "找不到", "not found", "cannot find", "could not find", "unable to find", "unable to locate",
-                       "no such file", "enoent", "không tìm thấy"].contains { lower.contains($0) }
+                       "no such file", "enoent", "không tìm thấy", "不兼容", "模式", "补丁"].contains { lower.contains($0) }
         return workbench && missing
     }
 
@@ -1569,10 +1610,12 @@ extension ExtensionManagerService {
                     ExtensionEnvironmentUpdater.noteMissingAppFiles(appFiles)
                     return true
                 }
-            } else if Self.needsDesktopWorkbench(text) {
-                autoRepairs[ext.id] = now
-                log("ℹ︎ \(ext.displayName) cần sửa file giao diện (workbench) của bản desktop Cursor / VS Code. Giao diện Cityiscoding là app iOS gốc, không có các file đó, nên extension này không chạy được ở đây (không phải lỗi cài đặt).")
-                return false
+            } else if Self.needsDesktopWorkbench(text) || text.contains("urlService.registerHandler") || text.contains("workbench 补丁") {
+                reason = "workbench patch surface"
+                fix = {
+                    ExtensionEnvironmentUpdater.ensureWorkbenchLayout()
+                    return true
+                }
             }
         }
         guard let fix else { return false }
@@ -1597,6 +1640,13 @@ extension ExtensionManagerService {
         let appFiles = ExtensionEnvironmentUpdater.missingAppPaths(in: text)
         if !appFiles.isEmpty, ExtensionEnvironmentUpdater.noteMissingAppFiles(appFiles) {
             log("⚙︎ \(ext.displayName) thiếu file Cursor appRoot: \(appFiles.joined(separator: ", ")) — đã tạo trên host.")
+            Task { await self.reloadExtensions([ext.id]) }
+        } else if Self.needsDesktopWorkbench(text) || text.contains("urlService.registerHandler") || text.contains("workbench 补丁") {
+            let now = Date()
+            if let last = autoRepairs[ext.id], now.timeIntervalSince(last) < 120 { return }
+            autoRepairs[ext.id] = now
+            ExtensionEnvironmentUpdater.ensureWorkbenchLayout()
+            log("⚙︎ \(ext.displayName): đã gieo urlService.registerHandler trên workbench — tải lại host để patch mode chạy.")
             Task { await self.reloadExtensions([ext.id]) }
         }
         let tried = systemNeedsTried[ext.id] ?? []

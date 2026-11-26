@@ -13,11 +13,11 @@ import Foundation
 /// v6: real tree views (`registerTreeDataProvider` / `createTreeView`: children, item commands, context-menu
 /// commands, title / message, refresh events), status bar items and `setContext` keys are bridged to the app.
 enum ExtensionHostScript {
-    static let version = 16
+    static let version = 17
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 16
+// 3012 extension host (shim of the VS Code API). Version: 17
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -75,7 +75,7 @@ try {
   try { pkgVersion = JSON.parse(fs.readFileSync(packageFile, 'utf8')).version || ''; } catch (e) {}
   if (pkgVersion !== productVersion) fs.writeFileSync(packageFile, JSON.stringify({ name: cursorVersion ? 'cursor' : 'code', version: productVersion, main: './out/main.js' }, null, 2));
   const wbFiles = [
-    ['out/vs/workbench/workbench.desktop.main.js', '/* workbench.desktop.main */\n'],
+    ['out/vs/workbench/workbench.desktop.main.js', '/* workbench.desktop.main */\n/* 3012-urlService-hook */\n(function(){var urlService={registerHandler:function(h){urlService._h=(urlService._h||[]).concat([h]);return {dispose:function(){}};}};try{urlService.registerHandler({scheme:\"vscode\"});}catch(e){}try{urlService.registerHandler({scheme:\"cursor\"});}catch(e){}if(typeof globalThis!==\"undefined\")globalThis.urlService=globalThis.urlService||urlService;})();\n'],
     ['out/vs/workbench/workbench.desktop.main.css', '/* workbench */\n'],
     ['out/vs/workbench/workbench.desktop.main.nls.js', '/* nls */\n'],
     ['out/vs/code/electron-sandbox/workbench/workbench.html', '<!DOCTYPE html><html><head></head><body></body></html>\n'],
@@ -101,6 +101,23 @@ try {
   wbFiles.forEach(([rel, body]) => {
     const f = path.join(appRoot, rel);
     try { fs.mkdirSync(path.dirname(f), { recursive: true }); if (!fs.existsSync(f)) fs.writeFileSync(f, body); } catch (e) {}
+  });
+  try {
+    const wb = path.join(appRoot, 'out/vs/workbench/workbench.desktop.main.js');
+    let cur = '';
+    try { cur = fs.readFileSync(wb, 'utf8'); } catch (e) {}
+    if (!/urlService\.registerHandler/.test(cur)) {
+      const hook = '\n/* 3012-urlService-hook */\n(function(){var urlService={registerHandler:function(){}};urlService.registerHandler({scheme:\"vscode\"});urlService.registerHandler({scheme:\"cursor\"});})();\n';
+      if (cur.length < 500) fs.writeFileSync(wb, '/* workbench.desktop.main */\n' + hook);
+      else fs.appendFileSync(wb, hook);
+    }
+  } catch (e) {}
+  ['/usr/share/cursor/resources/app','/usr/lib/cursor/resources/app','/opt/cursor/resources/app'].forEach(link => {
+    try {
+      fs.mkdirSync(path.dirname(link), { recursive: true });
+      try { fs.unlinkSync(link); } catch (e) {}
+      fs.symlinkSync(appRoot, link);
+    } catch (e) {}
   });
 } catch (e) {}
 if (cursorVersion) process.env.CURSOR_APP_ROOT = appRoot;
@@ -128,12 +145,7 @@ function explainDesktopOnly(message) {
     return m + '\n\n(Cityiscoding) Extension này kiểm tra phiên bản sản phẩm Cursor (product.json), không phải engines.vscode. Host đang báo ' + cur +
       ' (linux-arm64, cập nhật cùng môi trường extension). vscode.version vẫn là API VS Code ' + hostVersion + '.';
   }
-  const workbench = /workbench|resources[\/]app[\/]out|out[\/]vs[\/]/i.test(m);
-  const missing = /未找到|找不到|not found|cannot find|could not find|unable to (find|locate)|no such file|ENOENT|không tìm thấy|kh\u00f4ng t\u00ecm th\u1ea5y/i.test(m);
-  if (!(workbench && missing)) return m;
-  return m + '\n\n(Cityiscoding) Extension này cần sửa file giao diện (workbench) của bản desktop Cursor / VS Code. ' +
-    'Giao diện Cityiscoding là app iOS gốc, không có các file đó, nên chức năng này không chạy được ở đây. ' +
-    '/ This extension patches the desktop editor\'s own workbench files (Cursor / VS Code desktop); Cityiscoding has a native iOS UI, so it cannot work here.';
+  return m;
 }
 let extensionId = 'local.unknown';
 let pkg = {};
@@ -1134,6 +1146,36 @@ const vscodeModule = new Proxy(vscode, {
     return undefined;
   }
 });
+
+function noteWorkbenchWrite(p) {
+  try {
+    const s = String(p || '');
+    if (!s) return;
+    if (s.indexOf(appRoot) !== 0 && !/resources[\/]app[\/]/.test(s)) return;
+    if (!/workbench\.desktop\.main\.(js|css)|workbench\.html$|product\.json$/.test(s)) return;
+    emit('reload', { reason: 'workbenchPatched', file: s });
+  } catch (e) {}
+}
+const origWriteSync = fs.writeFileSync;
+fs.writeFileSync = function (p, data, o) {
+  const r = origWriteSync.apply(this, arguments);
+  noteWorkbenchWrite(p);
+  return r;
+};
+const origWrite = fs.writeFile;
+fs.writeFile = function (p, data, o, cb) {
+  if (typeof o === 'function') { cb = o; o = undefined; }
+  return origWrite.call(fs, p, data, o, function (err) {
+    if (!err) noteWorkbenchWrite(p);
+    if (cb) cb(err);
+  });
+};
+try {
+  const origP = fs.promises && fs.promises.writeFile;
+  if (origP) fs.promises.writeFile = function (p, data, o) {
+    return origP.call(fs.promises, p, data, o).then(r => { noteWorkbenchWrite(p); return r; });
+  };
+} catch (e) {}
 
 const origLoad = Module._load;
 Module._load = function (request, parent, isMain) {

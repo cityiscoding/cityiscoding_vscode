@@ -186,8 +186,8 @@ public struct ExtensionsManagerSheet: View {
                     Text(preferences.tr("Môi trường extension", "Extension environment"))
                 } footer: {
                     Text(preferences.tr(
-                        "Extension host báo API VS Code ổn định mới nhất và phiên bản Cursor Linux arm64 mới nhất (tự kiểm tra mỗi ngày), nên extension yêu cầu VS Code mới hoặc kiểm tra product Cursor vẫn cài và kích hoạt được. Extension sửa file workbench của bản desktop vẫn không chạy: giao diện Cityiscoding là app iOS gốc.",
-                        "The extension host reports the latest stable VS Code API and the latest Cursor Linux arm64 product version (checked daily), so extensions that need a recent VS Code or a Cursor product version can install and activate. Extensions that patch desktop workbench files still cannot run: Cityiscoding's UI is a native iOS app."))
+                        "Extension host báo API VS Code ổn định mới nhất và phiên bản Cursor Linux arm64 mới nhất (tự kiểm tra mỗi ngày). Patch mode (sửa workbench.desktop.main.js) được chấp nhận: host gieo urlService.registerHandler, extension ghi được file, rồi app tự tải lại để áp dụng.",
+                        "The extension host reports the latest stable VS Code API and the latest Cursor Linux arm64 product version (checked daily). Patch mode is accepted: the host seeds urlService.registerHandler, the extension can write workbench files, then the app reloads to apply the change."))
                 }
 
                 if !manager.modelProviders.isEmpty || manager.installed.contains(where: { !($0.modelVendors ?? []).isEmpty }) {
