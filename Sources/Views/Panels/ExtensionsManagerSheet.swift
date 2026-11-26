@@ -162,7 +162,9 @@ public struct ExtensionsManagerSheet: View {
                         if environment.checking { ProgressView() } else {
                             Image(systemName: "shippingbox.fill").foregroundColor(.accentColor)
                         }
-                        Text(preferences.tr("API VS Code \(environment.version)", "VS Code API \(environment.version)"))
+                        Text(environment.cursorVersion.isEmpty
+                             ? preferences.tr("API VS Code \(environment.version)", "VS Code API \(environment.version)")
+                             : preferences.tr("API VS Code \(environment.version) · Cursor \(environment.cursorVersion)", "VS Code API \(environment.version) · Cursor \(environment.cursorVersion)"))
                             .font(.system(size: 12.5))
                     }
                     if let checked = environment.lastChecked {
@@ -184,8 +186,8 @@ public struct ExtensionsManagerSheet: View {
                     Text(preferences.tr("Môi trường extension", "Extension environment"))
                 } footer: {
                     Text(preferences.tr(
-                        "Extension host báo phiên bản API theo bản VS Code ổn định mới nhất, tự kiểm tra mỗi ngày, nên extension yêu cầu VS Code mới vẫn cài và chạy được. Extension chỉ dành cho bản desktop (sửa file workbench, kích hoạt bản quyền Cursor…) không chạy được: Cityiscoding không giả làm Cursor.",
-                        "The extension host reports the latest stable VS Code API version, checked daily, so extensions that require a recent VS Code install and run. Desktop-only extensions (workbench patching, Cursor license activation…) cannot run: Cityiscoding does not impersonate Cursor."))
+                        "Extension host báo API VS Code ổn định mới nhất và phiên bản Cursor Linux arm64 mới nhất (tự kiểm tra mỗi ngày), nên extension yêu cầu VS Code mới hoặc kiểm tra product Cursor vẫn cài và kích hoạt được. Extension sửa file workbench của bản desktop vẫn không chạy: giao diện Cityiscoding là app iOS gốc.",
+                        "The extension host reports the latest stable VS Code API and the latest Cursor Linux arm64 product version (checked daily), so extensions that need a recent VS Code or a Cursor product version can install and activate. Extensions that patch desktop workbench files still cannot run: Cityiscoding's UI is a native iOS app."))
                 }
 
                 if !manager.modelProviders.isEmpty || manager.installed.contains(where: { !($0.modelVendors ?? []).isEmpty }) {

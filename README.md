@@ -3,11 +3,11 @@
     <img src="Resources/Brand/3012-banner.svg" width="680" alt="Cityiscoding — Native Code Editor &amp; Remote Workstation for iOS" />
   </p>
   <p><strong>Native Code Editor, Remote Development Workstation &amp; Agentic IDE for iOS and iPadOS</strong></p>
-  <p>Tác giả: <a href="https://web.facebook.com/cityiscoding1"><strong>Github Cityiscoding</strong></a></p>
+  <p>Author: <a href="https://web.facebook.com/cityiscoding1"><strong>Github Cityiscoding</strong></a></p>
 
   <p>
-    <strong>Tiếng Việt</strong> |
-    <a href="README.en.md">English</a> |
+    <a href="README.md">Tiếng Việt</a> |
+    <strong>English</strong> |
     <a href="README.zh-CN.md">简体中文</a> |
     <a href="README.ja.md">日本語</a> |
     <a href="README.ko.md">한국어</a> |
@@ -35,33 +35,33 @@
 
 ---
 
-## Tổng quan
+## Overview
 
-**3012** (`com.cityiscoding.vscode`) là môi trường phát triển tích hợp (IDE) thuần Native dành cho **iOS 15.0+** và **iPadOS 15.0+**, được thiết kế để mang quy trình làm việc của **VS Code** và **Cursor** lên thiết bị di động mà không đánh đổi hiệu năng qua lớp bọc WebView/Electron.
+**3012** (`com.cityiscoding.vscode`) is a 100% native Integrated Development Environment (IDE) for **iOS 15.0+** and **iPadOS 15.0+**, built with `SwiftUI` and `UIKit` to deliver a desktop-class **VS Code** and **Cursor** workflow on mobile hardware without Electron or WebView overhead.
 
-Vùng soạn thảo được xây dựng trực tiếp trên `UIKit` (`Runestone`) kết hợp **48 bộ phân tích cú pháp C/C++ `Tree-sitter` biên dịch tĩnh**, đảm bảo cuộn mượt 120Hz ProMotion, tích hợp sẵn máy chủ Web `localhost:5500`, hệ thống chạy ngầm **24/7 On-Device Daemon & Telegram Bot**, trình tạo/biên dịch **Theos Tweak** (`.deb`/`.dylib`) và **xtool Studio** (build `.ipa` từ SwiftPM & nhúng `.dylib`), thiết bị đầu cuối **`SwiftTerm`** (`xterm-256color`), kết nối **`SSH/SFTP`** (`Citadel`) và **Coding Agent** hỗ trợ duyệt Diff.
+Its editor core runs directly on `Runestone` backed by **48 statically compiled C/C++ `Tree-sitter` AST parsers** for 120Hz ProMotion scrolling. Out of the box, 3012 ships with a local `localhost:5500` Live Server, an **on-device 24/7 background daemon & Telegram bot runner**, a **Theos Tweak** (`.deb`/`.dylib`) builder, **xtool Studio** (SwiftPM `.ipa` packaging & Mach-O `.dylib` injection), a full `SwiftTerm` (`xterm-256color`) terminal, **SSH/SFTP** remote development via `Citadel`, and an autonomous **Coding Agent** with inline Diff Review.
 
 ---
 
-## Tải xuống & Cài đặt
+## Download & Installation
 
-Mỗi bản cập nhật trên nhánh `main` được hệ thống GitHub Actions biên dịch tự động trên `macos-15` (Xcode 16+) và xuất bản dưới dạng gói **`Cityiscoding-Unsigned.ipa`** tại mục **Releases** (đã kèm chữ ký ad-hoc tương thích trực tiếp với **TrollStore trên iOS 15/16+** và các công cụ ký chứng chỉ `.p12`).
+Every push to `main` is automatically compiled via GitHub Actions on `macos-15` (Xcode 16+) and published as **`Cityiscoding-Unsigned.ipa`** under **Releases** (ad-hoc signed for immediate compatibility with **TrollStore on iOS 15/16+** as well as `.p12` sideloaders).
 
-- **Tải trực tiếp bản mới nhất:** [**Cityiscoding-Unsigned.ipa (Latest Release)**](https://github.com/cityiscoding/cityiscoding_vscode/releases/latest/download/Cityiscoding-Unsigned.ipa)
-- **Danh sách toàn bộ các bản phát hành & mã băm SHA-256:** [GitHub Releases](https://github.com/cityiscoding/cityiscoding_vscode/releases)
+- **Direct Download (Latest):** [**Cityiscoding-Unsigned.ipa**](https://github.com/cityiscoding/cityiscoding_vscode/releases/latest/download/Cityiscoding-Unsigned.ipa)
+- **All Releases & SHA-256 Checksums:** [GitHub Releases](https://github.com/cityiscoding/cityiscoding_vscode/releases)
 
-### Hướng dẫn cài đặt (`.p12` / TrollStore / Sideload)
+### Installation Guide (`.p12` / TrollStore / Sideload)
 
-| Công cụ cài đặt | Yêu cầu | Quy trình thực hiện |
+| Installer | Requirement | Steps |
 | :--- | :--- | :--- |
-| **TrollStore** | iOS 15.0+ – 17.0 hỗ trợ CoreTrust | Mở trực tiếp `Cityiscoding-Unsigned.ipa` bằng TrollStore để cài đặt vĩnh viễn, không cần gia hạn chứng chỉ. |
-| **Feather / ESign / GBox** | Chứng chỉ `.p12` + `.mobileprovision` | Nhập chứng chỉ vào ứng dụng ký trên thiết bị, chọn `Cityiscoding-Unsigned.ipa`, bấm **Sign & Install**. |
-| **AltStore / SideStore** | Apple ID cá nhân (Miễn phí hoặc Trả phí) | Mở `Cityiscoding-Unsigned.ipa` qua mục **My Apps (+)** để tự động ký và gia hạn định kỳ. |
-| **Sideloadly (macOS / Windows)** | Apple ID hoặc chứng chỉ Developer | Kéo thả `Cityiscoding-Unsigned.ipa` vào Sideloadly và cài đặt qua USB hoặc Wi-Fi. |
+| **TrollStore** | CoreTrust-supported iOS 15.0+ – 17.0 | Open `Cityiscoding-Unsigned.ipa` directly in TrollStore for permanent installation without re-signing. |
+| **Feather / ESign / GBox** | Personal `.p12` certificate + `.mobileprovision` | Import your certificate into the signing app, select `Cityiscoding-Unsigned.ipa`, and tap **Sign & Install**. |
+| **AltStore / SideStore** | Personal Apple ID (Free or Paid) | Open `Cityiscoding-Unsigned.ipa` from **My Apps (+)** to automatically sign and schedule refreshes. |
+| **Sideloadly (macOS / Windows)** | Apple ID or Developer Certificate | Drag and drop `Cityiscoding-Unsigned.ipa` into Sideloadly and install over USB or Wi-Fi. |
 
 ---
 
-## Kiến trúc Hệ thống
+## System Architecture
 
 ```mermaid
 flowchart TB
@@ -98,107 +98,107 @@ flowchart TB
 
 ---
 
-## Tính năng Cốt lõi
+## Core Features
 
-### 1. Lõi Soạn thảo 120Hz, 64 Ngôn ngữ & Thanh Tab / Split View Chuẩn Desktop
-- **48 bộ ngữ pháp `Tree-sitter` C/C++ biên dịch gốc** nhận diện 3 tầng (tên tệp cấu hình đặc biệt như `Dockerfile`, `Makefile`, `Package.swift`, `xtool.yml`, `Tweak.x`, hơn **145 phần mở rộng**, và kiểm tra `shebang` nội dung tệp), hiển thị **icon ngôn ngữ chuẩn VS Code Seti** trên cây thư mục và thanh tab.
-- Hỗ trợ 64 ngôn ngữ từ Systems (`C`, `C++`, `Rust`, `Go`, `Zig`, `Objective-C`, `Logos`), Web (`HTML`, `CSS`, `SCSS`, `JS`, `TS`, `TSX`, `Vue`, `Svelte`, `Astro`), Mobile (`Swift`, `Dart`, `Kotlin`, `Java`), Scripting (`Python`, `PHP`, `Ruby`, `Lua`, `Elixir`) đến Config/Infra (`SQL`, `JSON`, `YAML`, `TOML`, `Makefile`, `CMake`, `Terraform`).
-- **Hàng Tab VS Code riêng biệt:** Mở mới đặt bên trái, hỗ trợ ghim tab (`Pin Tab`), mở lại tab vừa đóng (`Cmd + Shift + T`), mở trực tiếp **tệp lẻ bên ngoài hoặc thư mục / file `.zip`** qua ứng dụng Files (tự giải nén dự án và đồng bộ 2 chiều qua `NSFileCoordinator`).
-- **Khung Split View kéo giãn tự do:** Thanh chia có thể kéo điều chỉnh kích thước linh hoạt (nhấn đúp để đặt lại) cho bảng Console/Live Preview dưới đáy, khung Coding Agent bên phải và Markdown + Mermaid Split Preview.
-- **Pro Coding Accessory Bar:** Bàn phím phụ 2 hàng tích hợp **Trackpad** di chuyển con trỏ/bôi đen kèm Haptics, phím mũi tên giữ để lặp, **Flick Keys** nhập nhanh cặp ngoặc/toán tử, phím **Tab** nhận Ghost Text, Undo/Redo/Copy/Paste 1 chạm và cử chỉ **Pinch-to-Zoom**.
+### 1. 120Hz Native Editor, 64 Languages, Tab Strip & Resizable Split Views
+- **48 compiled `Tree-sitter` parsers** with a 3-tier language detector (special filenames like `Dockerfile`, `Makefile`, `Package.swift`, `xtool.yml`, `Tweak.x`; **145+ extensions**; and shebang/header inspection) plus **VS Code Seti language file icons** across the file tree and tabs.
+- Supports 64 languages across Systems (`C`, `C++`, `Rust`, `Go`, `Zig`, `Objective-C`, `Logos`), Web (`HTML`, `CSS`, `SCSS`, `JS`, `TS`, `TSX`, `Vue`, `Svelte`, `Astro`), Mobile (`Swift`, `Dart`, `Kotlin`, `Java`), Scripting (`Python`, `PHP`, `Ruby`, `Lua`, `Elixir`), and Config/Infra (`SQL`, `JSON`, `YAML`, `TOML`, `Makefile`, `CMake`, `Terraform`).
+- **Dedicated VS Code Tab Strip:** Newly opened tabs appear on the left; supports tab pinning (`Pin Tab`), reopen closed tab (`Cmd + Shift + T`), and opening external files, folders, or `.zip` archives directly from the iOS **Files** app with two-way `NSFileCoordinator` sync.
+- **Resizable Split Panes:** Drag-to-resize dividers (double-tap to reset) for the Bottom Console/Live Preview, Right AI Agent Drawer, and Markdown + Mermaid Split View.
+- **Pro Coding Accessory Bar:** Two-row accessory bar with a haptic **Trackpad** for character-accurate cursor/selection control, repeatable arrow keys, **Flick Keys** for brackets/operators, `Tab` for Ghost Text acceptance, one-tap Undo/Redo/Copy/Paste, and **Pinch-to-Zoom** font sizing.
 
-### 2. Smart IntelliSense, Inline Ghost Text, Auto-Format & Báo lỗi Trực tiếp
+### 2. Smart IntelliSense, Inline Ghost Text, Auto-Format & Diagnostics
 - **VS Code-Grade IntelliSense (`CodeIntelligenceService`):**
-  - Chấm điểm **Fuzzy Subsequence** và viết tắt **CamelCase / `snake_case`** (`gEBI` -> `getElementById`, `umap` -> `std::unordered_map`).
-  - Kích hoạt gợi ý tức thì sau `.`, `->`, `::`, `#include <`, hỗ trợ viết code HTML/CSS/JS trong cùng tệp `.html`/`.vue`/`.svelte`, mở rộng **Emmet** (`!`, `div.card`, `ul>li*3`) và hiển thị **Ghost Completion mờ** ngay tại con trỏ (chạm chữ mờ hoặc bấm `Tab` để chèn).
-  - Gợi ý từ khóa **Theos Logos** (`%hook`, `%orig`, `%ctor`, `MSHookFunction`), **`xtool.yml`** và **`Package.swift`**, kèm **Symbol Outline**, Breadcrumbs và **Find & Replace** nội tuyến (`Cmd + F`).
-- **Tự động Format Code (`CodeFormatterService`):** Hỗ trợ **Format-on-Save / Format-on-Run** và `Cmd + Shift + F`, kết hợp trình định dạng công nghiệp trên VPS (`clang-format`, `gofmt`, `rustfmt`, `black`, `prettier`, `swift-format`...) với bộ format nội tuyến bảo toàn `\t` cho `Makefile` và `Go`.
-- **Inline Diagnostics:** Tô màu trực tiếp dòng lỗi ngay trên Editor kèm tab **Problems** và nút chuyển sang Coding Agent.
+  - **Fuzzy Subsequence** & **CamelCase / `snake_case`** matching (`gEBI` -> `getElementById`, `umap` -> `std::unordered_map`).
+  - Zero-character completion triggers after `.`, `->`, `::`, `#include <`; embedded `<style>` CSS & `<script>` JS completion inside HTML/Vue/Svelte; built-in **Emmet** (`!`, `div.card`, `ul>li*3`); dimmed inline **Ghost Completion** (tap ghost text or press `Tab`); and **Signature Help**.
+  - Dedicated autocomplete for **Theos Logos** (`%hook`, `%orig`, `%ctor`, `MSHookFunction`), **`xtool.yml`**, and **`Package.swift`**, plus **Symbol Outline**, Breadcrumbs, and inline **Find & Replace** (`Cmd + F`).
+- **Code Formatting (`CodeFormatterService`):** **Format-on-Save / Format-on-Run** (`Cmd + Shift + F`) using remote VPS formatters (`clang-format`, `gofmt`, `rustfmt`, `black`, `prettier`, `swift-format`...) or the offline comment/string-aware formatter (preserving `\t` indentation in `Makefile` and `Go`).
+- **Inline Diagnostics:** Real-time error/warning highlights directly in `Runestone` linked to the **Problems** tab and one-tap **Fix with Agent**.
 
-### 3. Hệ thống Màu sắc Trạng thái File Chuẩn VS Code (`U` / `A` / `M` / `D`)
-| Nhãn | Trạng thái | Màu hiển thị | Ý nghĩa |
+### 3. VS Code Working-Tree File Status Colors (`U` / `A` / `M` / `D`)
+| Badge | Status | Color | Meaning |
 | :---: | :--- | :--- | :--- |
-| **`U`** | Untracked | Xanh lá (`#73C991`) | Tệp mới tạo trong workspace. |
-| **`A`** | Added Code | Xanh lá (`#73C991`) | Tệp hiện có được bổ sung thêm dòng/khối code mới. |
-| **`M`** | Modified | Vàng hổ phách (`#E2C08D`) | Tệp sửa đổi nội dung tại chỗ. |
-| **`D`** | Deleted | Đỏ (`#F14C4C` + gạch ngang) | Tệp đã xóa — vẫn hiện tại vị trí gốc kèm nút **Khôi phục 1 chạm**. |
+| **`U`** | Untracked | Green (`#73C991`) | Newly created file in the workspace. |
+| **`A`** | Added Code | Green (`#73C991`) | Existing file with newly added lines or code blocks. |
+| **`M`** | Modified | Amber (`#E2C08D`) | Existing file modified in-place. |
+| **`D`** | Deleted | Red (`#F14C4C` + strikethrough) | Deleted file kept visible in its original folder with a **1-Tap Restore** button. |
 
-### 4. Built-in Live Server (`127.0.0.1:5500`) & Treo Bot / Script Ngầm 24/7 Trên Máy
-- **Live Server `:5500` & Mobile Web DevTools (`F12`):** Máy chủ HTTP + WebSocket viết trực tiếp bằng `Network.framework`, tự tiêm Hot-Reload khi lưu `.html`/`.css`/`.js`, xem ngay trên **Safari** hoặc khung **Split Preview** kèm bắt `console.log`/`error` và đổi khung nhìn (`390px`, `768px`, `1280px`).
-- **Treo Bot Telegram & Tiến trình Ngầm 24/7 Trên Thiết bị (`LocalDaemonService`):**
-  - Giữ ứng dụng, cổng `localhost:5500`, kết nối SSH PTY và các script đang chạy **không bị iOS đóng băng khi khóa màn hình hoặc thoát ra Home** (`AVAudioSession` Silent Loop + `beginBackgroundTask` + `NWPathMonitor`).
-  - Khởi tạo nhanh **Bot Telegram 1 chạm** kèm quản lý token trong `.env`, chạy trực tiếp file `.js` (`fetch`, `setInterval`, `fs`, `process.deviceStatus()` đọc % pin/mạng) hoặc chuyển đổi script Bot `.py`, quản lý đa tiến trình theo `PID`, tự khởi động lại khi lỗi mạng và xem log theo thời gian thực.
+### 4. Built-in Live Server (`127.0.0.1:5500`) & 24/7 On-Device Daemon / Bot Runner
+- **Live Server `:5500` & Mobile Web DevTools (`F12`):** `Network.framework` HTTP + WebSocket server with automatic **Hot-Reload** when saving `.html`/`.css`/`.js`, openable in **Safari** or **Split Preview** with live `console.log`/`error` capture, JS Eval, and responsive viewports (`390px`, `768px`, `1280px`).
+- **24/7 On-Device Daemon & Telegram Bot (`LocalDaemonService`):**
+  - Keeps `localhost:5500`, active SSH PTY connections, and background scripts alive when switching apps or turning off the screen (`AVAudioSession` silent playback loop + `beginBackgroundTask` + `NWPathMonitor`).
+  - **1-Tap Telegram Bot Scaffolder** with `.env` token storage, local `.js` daemon execution (`fetch`, `setInterval`, `fs`, `process.deviceStatus()` reading device battery/network), Python bot handler adapter, multi-PID live console logs, and automatic restart on transient errors.
 
-### 5. Phát triển iOS Trên Máy: `xtool` Studio & Build Theos Tweak (`.deb` / `.dylib`)
+### 5. On-Device iOS Development: `xtool` Studio & Theos Tweak Builder (`.deb` / `.dylib`)
 - **xtool Studio (`XtoolBuildService`):**
-  - Tạo nhanh dự án SwiftPM chuẩn `xtool.yml` (`SwiftUI App`, `SwiftUI App + Widget`, `Host App + .dylib`), đồng bộ hai chiều `Package.swift` ⇄ `xtool.yml`, tự nhận diện SDK iOS hoặc build qua SSH VPS / GitHub Actions.
-  - **On-Device Mach-O `.dylib` Injector:** Giải nén bất kỳ file `.ipa` nào ngay trên iPhone/iPad, nhúng `.dylib` vào `Payload/<App>.app/Frameworks/`, vá trực tiếp header Mach-O 64-bit / Fat Binary (`LC_LOAD_DYLIB`), tùy chỉnh `CFBundleIdentifier` / `CFBundleDisplayName` và xuất ra `.ipa` mới không cần máy Mac.
+  - One-tap templates for SwiftPM + `xtool.yml` (`SwiftUI App`, `SwiftUI App + Widget`, `Host App + .dylib`), bi-directional `Package.swift` ⇄ `xtool.yml` sync, and compilation via SSH VPS or GitHub Actions.
+  - **On-Device Mach-O `.dylib` Injector:** Unpacks `.ipa` archives locally, injects `.dylib` binaries into `Payload/<App>.app/Frameworks/`, patches 64-bit / Fat Mach-O headers (`LC_LOAD_DYLIB`), edits `CFBundleIdentifier` / `CFBundleDisplayName`, and repacks unsigned `.ipa` files without a Mac.
 - **Theos Tweak & Mod Menu Builder (`TheosBuildService`):**
-  - Khởi tạo 1 chạm **Logos Tweak** hoặc **Floating Mod Menu HUD**, trợ lý quét tự động danh sách file nguồn điền vào `Makefile` (`_FILES`), hỗ trợ gói **`rootless` / `roothide` / `rootful`**.
-  - Biên dịch ra `.deb` và `.dylib` qua 3 chế độ: Build Server cách ly Docker, SSH VPS cá nhân, hoặc đóng gói `.zip` kèm GitHub Actions workflow.
+  - Scaffolds **Logos Tweaks** or **Floating Mod Menu HUDs**, auto-scans source files into `Makefile` (`_FILES`), and supports **`rootless` / `roothide` / `rootful`** packaging.
+  - Compiles `.deb` and `.dylib` outputs via 3 modes: Docker-isolated Build Server, personal SSH VPS, or offline `.zip` + GitHub Actions export.
 
-### 6. Thực thi Zero-Config, `SwiftTerm` & Remote SSH / SFTP (`Citadel`)
-- **Zero-Config 1-Tap Run (`Cmd + R`):** Chạy hơn **30 ngôn ngữ** (C, C++20, Rust, Go, Java, C#, Python, Swift, Zig, PHP, Ruby, Lua, SQL, Haskell...) trực tiếp trên máy hoặc ưu tiên trình biên dịch thật trên VPS nếu đang nối SSH.
-- **Thiết bị đầu cuối `SwiftTerm` (`xterm-256color`):**
-  - Khi offline: Shell nội bộ hỗ trợ lệnh UNIX & Windows (`ls`/`dir`, `cd`, `cat`, `grep`, `tree`, `git`, `zip`/`unzip`, `curl`, `bg`, `ps`, `logs`, `keepalive`, `xtool`, `claude`, `opencode`).
-  - Khi nối VPS: Tự động chuyển thành **Interactive Linux SSH PTY** (`vim`, `tmux`, `htop`, `pip3`, `gcc`, `gdb`).
-- **SSH, SFTP & Port Forwarding:** Lưu mật khẩu/khóa trong **iOS Keychain** (có bộ nhớ dự phòng an toàn cho môi trường TrollStore), sinh khóa **Ed25519** 1 chạm, duyệt/sửa file SFTP trực tiếp, cài đặt nhanh toolchain VPS và **Port Forwarding (`localhost:<port>` ⇄ `VPS:<port>`)**.
+### 6. Zero-Config Execution, `SwiftTerm` & Remote SSH / SFTP (`Citadel`)
+- **Zero-Config 1-Tap Run (`Cmd + R`):** Runs **30+ languages** (C, C++20, Rust, Go, Java, C#, Python, Swift, Zig, PHP, Ruby, Lua, SQL, Haskell...) or prioritizes remote VPS compilers when connected via SSH.
+- **`SwiftTerm` (`xterm-256color`) Terminal:**
+  - Offline: Built-in shell supporting UNIX & Windows commands (`ls`/`dir`, `cd`, `cat`, `grep`, `tree`, `git`, `zip`/`unzip`, `curl`, `bg`, `ps`, `logs`, `keepalive`, `xtool`, `claude`, `opencode`).
+  - Connected to VPS: Automatically switches to a real **Interactive Linux SSH PTY** (`vim`, `tmux`, `htop`, `pip3`, `gcc`, `gdb`).
+- **SSH, SFTP & Port Forwarding:** Credentials stored in **iOS Keychain** (with sandbox fallback for TrollStore installs without Keychain entitlements), 1-tap **Ed25519** keypair generator, live SFTP browsing/editing, 1-click VPS toolchain installer, and **Local Port Forwarding (`localhost:<port>` ⇄ `VPS:<port>`)**.
 
-### 7. Agentic Coding Assistant, Theme Studio, Open VSX & 7 Ngôn ngữ
-- **AI Coding Agent linh hoạt:** Kết nối trực tiếp qua API Key cá nhân tới OpenAI, Anthropic Claude, Google Gemini, DeepSeek, OpenRouter, xAI Grok, Groq, Mistral, Qwen, Z.ai GLM, Ollama / LM Studio (mạng LAN) hoặc **Apple On-Device** (iOS 26+), hỗ trợ streaming SSE, tự cập nhật danh sách model qua `/models` và áp dụng thay đổi qua bảng **Diff Review (`Accept & Save` / `Reject`)**.
-- **Theme Studio & Open VSX (`.vsix`):** Tích hợp sẵn 14+ bảng màu sáng/tối, trình tự phối màu cú pháp, và cài đặt thêm Color Themes / Snippets trực tiếp từ **Open VSX**.
-- **Giao diện Đa ngôn ngữ:** Hỗ trợ chuyển đổi tức thì 7 ngôn ngữ bên trong ứng dụng (`Tiếng Việt`, `English`, `简体中文`, `日本語`, `한국어`, `Русский`, `Español`).
-
----
-
-## Quyền riêng tư
-
-- **Không thu thập dữ liệu:** 3012 không chứa công cụ theo dõi, phân tích hay quảng cáo và không gửi mã nguồn về máy chủ trung gian ngoài lựa chọn của người dùng.
-- **Lưu trữ thông tin xác thực:** API Key, mật khẩu VPS, khóa SSH và GitHub Token được lưu cục bộ trong **iOS Keychain** (hoặc vùng lưu trữ riêng trong sandbox khi cài qua TrollStore thiếu entitlement).
-- **Dữ liệu AI & Build Server:** Khi dùng Coding Agent online hoặc Build Server Theos cộng đồng, dữ liệu được truyền trực tiếp tới nhà cung cấp / máy chủ bạn chọn (có hộp thoại xác nhận rõ ràng trước lần gửi đầu tiên).
+### 7. Agentic Coding Assistant, Theme Studio, Open VSX & 7 App Languages
+- **User-Configured AI Coding Agent:** Bring your own API keys for OpenAI, Anthropic Claude, Google Gemini, DeepSeek, OpenRouter, xAI Grok, Groq, Mistral, Qwen, Z.ai GLM, local LAN **Ollama / LM Studio**, or **Apple On-Device** (iOS 26+). Supports SSE streaming, live `/models` discovery, and **Diff Preview (`Accept & Save` / `Reject`)**.
+- **Theme Studio & Open VSX (`.vsix`):** Includes 14+ dark/light themes, custom syntax color editor, and direct `.vsix` package installation from **Open VSX** for Color Themes & Snippets.
+- **7 Built-in UI Languages:** Switch seamlessly between `Tiếng Việt`, `English`, `简体中文`, `日本語`, `한국어`, `Русский`, and `Español`.
 
 ---
 
-## Phím tắt Bàn phím Cứng (Magic Keyboard / Bluetooth)
+## Privacy
 
-| Tổ hợp phím | Chức năng |
+- **Zero Telemetry:** 3012 contains no analytics, tracking SDKs, or ads, and operates no intermediary proxy servers.
+- **Credential Storage:** API keys, VPS passwords, SSH private keys, and GitHub tokens remain on-device in **iOS Keychain** (or scoped sandbox storage when sideloaded without Keychain entitlements).
+- **External Requests:** When using online AI providers or the optional community Theos Build Server, requests go directly to your configured provider/server (with explicit consent before the first community build).
+
+---
+
+## Hardware Keyboard Shortcuts (Magic Keyboard / Bluetooth)
+
+| Shortcut | Action |
 | :--- | :--- |
-| `Cmd + S` | Lưu tệp hiện tại, tự động Format (nếu bật) và ghi mốc lịch sử phiên bản |
-| `Cmd + Shift + F` | Định dạng mã nguồn (`Format Document`) theo ngôn ngữ tệp đang mở |
-| `Cmd + R` | Chạy thông minh tệp/dự án hiện tại (`Live Server` / `Sandbox` / `Theos` / `xtool` / `SSH`) |
-| `Cmd + P` | Mở bảng điều khiển lệnh & tìm mở nhanh tệp (`Command Palette`) |
-| `Cmd + F` / `Cmd + G` | Mở thanh Tìm kiếm & Thay thế / Đi tới kết quả kế tiếp (`Ctrl + G`: Đi tới dòng) |
-| `Cmd + /` | Bật hoặc tắt chú thích dòng theo ngôn ngữ |
-| `Cmd + N` / `Cmd + O` | Tạo tệp mới nhanh / Mở tệp từ ứng dụng Files |
-| `Cmd + W` / `Cmd + Shift + T` | Đóng tab đang mở / Mở lại tab vừa đóng |
-| `Cmd + B` / `Cmd + I` / `Cmd + J` | Đóng/mở Sidebar trái / Coding Agent phải / Khay Terminal dưới |
-| `Opt + ↑` / `Opt + ↓` | Đẩy dòng hoặc khối code đang chọn lên trên / xuống dưới |
-| `Tab` | Chấp nhận đề xuất `Smart IntelliSense` hoặc `Ghost Completion` |
+| `Cmd + S` | Save active file, auto-format (if enabled), and create a timeline snapshot |
+| `Cmd + Shift + F` | Format current document according to its language |
+| `Cmd + R` | Smart Run current file/project (`Live Server` / `Sandbox` / `Theos` / `xtool` / `SSH`) |
+| `Cmd + P` | Open Command Palette & Quick Open |
+| `Cmd + F` / `Cmd + G` | Toggle inline Find & Replace / Jump to next match (`Ctrl + G`: Go to Line) |
+| `Cmd + /` | Toggle language-aware line comment |
+| `Cmd + N` / `Cmd + O` | Create new file / Open file from iOS Files |
+| `Cmd + W` / `Cmd + Shift + T` | Close active tab / Reopen last closed tab |
+| `Cmd + B` / `Cmd + I` / `Cmd + J` | Toggle Left Sidebar / Right AI Agent Panel / Bottom Terminal Panel |
+| `Opt + ↑` / `Opt + ↓` | Move current line or selection up / down |
+| `Tab` | Accept top `Smart IntelliSense` or `Ghost Completion` suggestion |
 
 ---
 
-## Tự Biên dịch từ Mã nguồn (Build from Source)
+## Build from Source
 
-Cấu hình target và phụ thuộc Swift Package Manager được quản lý khai báo qua [`project.yml`](project.yml) (**XcodeGen**).
+Targets, frameworks, and SPM packages are declared in [`project.yml`](project.yml) via **XcodeGen**.
 
-### Yêu cầu môi trường
-- macOS 15.0+ đi kèm **Xcode 16.0+**
+### Prerequisites
+- macOS 15.0+ with **Xcode 16.0+**
 - [**XcodeGen**](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`)
 
-### Các bước biên dịch `Cityiscoding-Unsigned.ipa`
+### Building `Cityiscoding-Unsigned.ipa`
 
 ```bash
-# 1. Sao chép mã nguồn
+# 1. Clone the repository
 git clone https://github.com/cityiscoding/cityiscoding_vscode.git
 cd 3012
 
-# 2. Sinh tệp dự án Xcode từ project.yml
+# 2. Generate Xcode project from project.yml
 xcodegen generate
 
-# 3. Tải các gói phụ thuộc Swift Package Manager
+# 3. Resolve Swift Package Manager dependencies
 xcodebuild -resolvePackageDependencies -project App3012.xcodeproj -scheme App3012
 
-# 4. Biên dịch bản Release cho iOS 15.0+ (arm64)
+# 4. Build Release for iOS 15.0+ (arm64)
 xcodebuild build \
   -project App3012.xcodeproj \
   -scheme App3012 \
@@ -211,7 +211,7 @@ xcodebuild build \
   CODE_SIGNING_ALLOWED=NO \
   AD_HOC_CODE_SIGNING_ALLOWED=YES
 
-# 5. Ký ad-hoc (tương thích TrollStore) & đóng gói thành Cityiscoding-Unsigned.ipa
+# 5. Ad-hoc sign (TrollStore compatible) & package Cityiscoding-Unsigned.ipa
 mkdir -p Payload
 cp -R build/Build/Products/Release-iphoneos/Cityiscoding.app Payload/
 codesign --force --deep --sign - --timestamp=none Payload/Cityiscoding.app
@@ -220,70 +220,88 @@ zip -qry Cityiscoding-Unsigned.ipa Payload
 
 ---
 
-## Cấu trúc Thư mục Dự án
+## Project Structure
 
 ```text
 3012/
 ├── .github/workflows/
-│   ├── build-ipa.yml                   # Pipeline CI/CD biên dịch Cityiscoding-Unsigned.ipa & phát hành GitHub Releases
-│   └── build-server.yml                # CI kiểm thử môi trường Docker Build Server cho Theos
-├── BuildServer/                        # Hạ tầng máy chủ biên dịch Theos cách ly bằng Docker (tùy chọn tự host)
+│   ├── build-ipa.yml                   # Automated CI/CD pipeline building Cityiscoding-Unsigned.ipa for Releases
+│   └── build-server.yml                # CI verification for the isolated Docker Theos Build Server
+├── BuildServer/                        # Self-hostable Docker-isolated Theos build server
 ├── Config/
-│   └── AppIcon.svg                     # Nguồn vector gốc của biểu tượng ứng dụng
+│   └── AppIcon.svg                     # Source vector icon
 ├── Resources/
 │   └── Brand/
-│       ├── 3012-banner.svg             # Banner vector ngang cho tài liệu dự án
-│       ├── 3012-icon.svg               # Biểu tượng thương hiệu vector gốc
-│       └── 3012-icon.png               # Biểu tượng squircle độ phân giải cao
+│       ├── 3012-banner.svg             # Horizontal vector banner
+│       ├── 3012-icon.svg               # Master vector brand icon
+│       └── 3012-icon.png               # High-resolution squircle icon
 ├── Sources/
 │   ├── App/
-│   │   └── App3012Main.swift           # Điểm khởi chạy ứng dụng, Tab Strip, Split Bars & điều phối trung tâm
+│   │   └── App3012Main.swift           # App entry point, Tab Strip, resizable split bars & IDE coordinator
 │   ├── Models/
-│   │   ├── AIProviderModels.swift      # Hồ sơ nhà cung cấp AI, preset online/offline & thuật toán chọn model
-│   │   ├── AppLocalization.swift       # Hệ thống 7 ngôn ngữ giao diện & component tương thích iOS 15+
-│   │   ├── EditorThemeModel.swift      # Hệ thống bảng màu cú pháp, trình nhập Theme VS Code & tùy chọn
-│   │   └── WorkspaceModels.swift       # Định nghĩa 64 ngôn ngữ, ánh xạ Tree-sitter & trạng thái Diff U/A/M/D
+│   │   ├── AIProviderModels.swift      # AI provider profiles, presets & model ranking
+│   │   ├── AppLocalization.swift       # 7-language localization & iOS 15+ compatibility wrappers
+│   │   ├── EditorThemeModel.swift      # Syntax palettes, VS Code JSON importer & editor preferences
+│   │   └── WorkspaceModels.swift       # 64 languages, Tree-sitter mapping & U/A/M/D diff status
 │   ├── Resources/
-│   │   └── Assets.xcassets/            # Trọn bộ AppIcon chuẩn iOS/iPadOS (iPhone/iPad/Marketing)
+│   │   └── Assets.xcassets/            # Complete iOS/iPadOS AppIcon set
 │   ├── Services/
-│   │   ├── AIAgentService.swift        # Quản lý hồ sơ AI, CLI agent trong Terminal & luồng áp dụng Diff
-│   │   ├── AIProviderClient.swift      # Khám phá model & streaming SSE (OpenAI, Claude, Gemini, Apple On-Device)
-│   │   ├── CodeFormatterService.swift  # Bộ định dạng mã nguồn theo ngôn ngữ (Offline + SSH VPS)
+│   │   ├── AIAgentService.swift        # Agent profiles, Terminal AI CLI & Diff patch applicator
+│   │   ├── AIProviderClient.swift      # Model discovery & SSE streaming (OpenAI, Claude, Gemini, Apple On-Device)
+│   │   ├── CodeFormatterService.swift  # Multi-language formatter (Offline + remote VPS)
 │   │   ├── CodeIntelligenceService.swift # Smart IntelliSense, Ghost Text, Emmet & Inline Diagnostics
-│   │   ├── CodeRunnerService.swift     # Bộ định tuyến thực thi Zero-Config cho hơn 30 ngôn ngữ
-│   │   ├── ExtensionStoreService.swift # Tích hợp Open VSX API & giải nén gói .vsix (ZIPFoundation)
-│   │   ├── FileTimelineAndArchiveService.swift # Lưu 20 mốc lịch sử tệp & nhập/xuất dự án .zip
-│   │   ├── GitService.swift            # Quản lý phiên bản cục bộ, GitHub REST Clone/Push & Remote Git
-│   │   ├── KeychainVault.swift         # Lưu trữ Keychain + Fallback cho TrollStore & sinh khóa Ed25519
-│   │   ├── LiveServerService.swift     # Máy chủ HTTP + WebSocket (:5500) & Hot-Reload
-│   │   ├── LocalDaemonService.swift    # Bộ chạy ngầm 24/7 trên máy, Keep-Alive & Telegram Bot Adapter
-│   │   ├── SSHWorkspaceService.swift   # Kết nối Citadel SSH/SFTP, cài đặt Toolchain & Port Forwarding
-│   │   ├── TheosBuildService.swift     # Khởi tạo & biên dịch dự án Theos Tweak / Mod Menu (.deb / .dylib)
-│   │   ├── WorkspaceManager.swift      # Quản lý cây tệp, mở file/thư mục ngoài, đa tab, ghim tab & tìm kiếm
-│   │   └── XtoolBuildService.swift     # xtool Studio, đồng bộ Package.swift/xtool.yml & nhúng .dylib vào .ipa
+│   │   ├── CodeRunnerService.swift     # Zero-Config execution router for 30+ languages
+│   │   ├── ExtensionStoreService.swift # Open VSX API client & .vsix installer (ZIPFoundation)
+│   │   ├── FileTimelineAndArchiveService.swift # 20-snapshot local history & .zip import/export
+│   │   ├── GitService.swift            # Local VCS baseline, GitHub REST Clone/Push & Remote Git
+│   │   ├── KeychainVault.swift         # iOS Keychain + TrollStore fallback storage & Ed25519 keygen
+│   │   ├── LiveServerService.swift     # HTTP + WebSocket Live Server (:5500) with Hot-Reload
+│   │   ├── LocalDaemonService.swift    # 24/7 on-device background runtime, Keep-Alive & Telegram Bot Adapter
+│   │   ├── SSHWorkspaceService.swift   # Citadel SSH/SFTP, VPS toolchain setup & Port Forwarding
+│   │   ├── TheosBuildService.swift     # Theos Tweak / Mod Menu scaffolding & .deb/.dylib compilation
+│   │   ├── WorkspaceManager.swift      # File tree, external Files picker, tabs, pinning & search
+│   │   └── XtoolBuildService.swift     # xtool Studio, Package.swift/xtool.yml sync & Mach-O .dylib injector
 │   └── Views/
-│       ├── Components/IDEVectorIcons.swift # Biểu tượng ngôn ngữ file chuẩn VS Code Seti & vector nội bộ
+│       ├── Components/IDEVectorIcons.swift # VS Code Seti language icons & native vector icons
 │       ├── Editor/
-│       │   ├── ProCodingAccessoryBar.swift # Bàn phím phụ 2 hàng, Trackpad, mũi tên lặp & Flick Keys
-│       │   └── RunestoneEditorView.swift   # Cầu nối UIKit TextView 120Hz, Ghost Text & HighlightedRange
+│       │   ├── ProCodingAccessoryBar.swift # Two-row accessory bar, haptic Trackpad & Flick Keys
+│       │   └── RunestoneEditorView.swift   # 120Hz UIKit Runestone bridge, Ghost Text & HighlightedRange
 │       ├── Panels/
-│       │   ├── AIAgentSidePanel.swift      # Khung hội thoại Agent streaming realtime & bảng duyệt Diff
-│       │   ├── AIProviderSettingsSheet.swift # Quản lý nhà cung cấp AI, API Key & danh sách model
-│       │   ├── BottomConsolePreviewPanel.swift # Khung Terminal, Output, Problems & Live Preview DevTools
-│       │   ├── CommandPaletteSheet.swift   # Bảng điều khiển lệnh nhanh & mở tệp tức thì
-│       │   ├── LocalDaemonManagerSheet.swift # Giao diện quản lý tiến trình 24/7 & Bot Telegram trên máy
-│       │   ├── MarkdownMermaidPreviewView.swift # Trình kết xuất Markdown & sơ đồ Mermaid trực tiếp
-│       │   ├── SwiftTermTerminalContainer.swift # Thiết bị đầu cuối Xterm-256color, SSH PTY & Local Shell
-│       │   ├── SymbolAndTimelineSheets.swift # Danh sách hàm, lịch sử tệp, Theme Studio & chọn ngôn ngữ
-│       │   ├── TheosBuilderSheet.swift     # Giao diện tạo & build dự án Theos (.deb / .dylib)
-│       │   └── XtoolBuilderSheet.swift     # Giao diện xtool Studio & nhúng .dylib vào .ipa trên thiết bị
-│       ├── Settings/SettingsAndThemesSheet.swift # Giao diện cài đặt trình soạn thảo, phông chữ & ngôn ngữ
-│       └── Sidebar/LeftExplorerDrawer.swift # Ngăn kéo 5 phân hệ (Explorer, Search, Git, SSH, Open VSX)
-├── LICENSE                             # Toàn văn giấy phép mã nguồn mở GNU AGPLv3
-├── NOTICE                              # Thông báo bản quyền & phụ thuộc mã nguồn mở
-└── project.yml                         # Đặc tả cấu hình dự án XcodeGen & phụ thuộc SPM
+│       │   ├── AIAgentSidePanel.swift      # Streaming AI chat sidebar & Diff preview sheet
+│       │   ├── AIProviderSettingsSheet.swift # Provider profiles, Keychain API keys & model selector
+│       │   ├── BottomConsolePreviewPanel.swift # Terminal, Output, Problems & Live Preview DevTools
+│       │   ├── CommandPaletteSheet.swift   # Command Palette & Quick Open
+│       │   ├── LocalDaemonManagerSheet.swift # 24/7 On-Device Daemon & Telegram Bot manager
+│       │   ├── MarkdownMermaidPreviewView.swift # Live Markdown & Mermaid renderer
+│       │   ├── SwiftTermTerminalContainer.swift # Xterm-256color SwiftTerm, SSH PTY & Local Shell
+│       │   ├── SymbolAndTimelineSheets.swift # Symbol Outline, Timeline, Theme Studio & Language Picker
+│       │   ├── TheosBuilderSheet.swift     # Theos Tweak / Mod Menu UI
+│       │   └── XtoolBuilderSheet.swift     # xtool Studio & on-device .ipa/.dylib injector UI
+│       ├── Settings/SettingsAndThemesSheet.swift # Editor preferences, themes, fonts & app language
+│       └── Sidebar/LeftExplorerDrawer.swift # 5-tab Activity Sidebar (Explorer, Search, Git, SSH, Open VSX)
+├── LICENSE                             # GNU Affero General Public License v3.0
+├── NOTICE                              # Third-party attributions & copyright notice
+└── project.yml                         # XcodeGen project & SPM dependency specification
 ```
 
 ---
 
-## Bản quyền, Quyền Tác giả & Giấy phép Mã nguồn (GNU AGPLv3)
+## Copyright, Authorship & License (GNU AGPLv3)
+
+**Copyright (c) 2026 Le The Khoi (GitHub: [@userlethekhoi](https://github.com/userlethekhoi) • Telegram: [@coder_009](https://t.me/coder_009)).**
+
+The source code, architecture, and brand assets of **3012** are licensed under the [**GNU Affero General Public License v3.0 (AGPL-3.0)**](LICENSE).
+
+### Mandatory Terms for Forks, Redistribution & Derivative Works
+
+1. **Attribution & Copyright Notice:**
+   - Retain all original copyright notices (`Copyright (c) 2026 Le The Khoi`), the [`LICENSE`](LICENSE) file, and clear attribution to [`github.com/userlethekhoi/3012`](https://github.com/userlethekhoi/3012).
+   - Removing author credits or claiming original ownership is strictly prohibited.
+2. **Disclose Full Source Code:**
+   - Anyone who forks, modifies, redistributes binaries (`.ipa`), or operates a modified version over a network (AGPL-3.0 Section 13) **must publicly release the complete corresponding source code** including all modifications and build scripts at no charge.
+3. **Same License (`AGPL-3.0`):**
+   - All forks and derivative works must remain licensed under **GNU AGPLv3**; closed-source/proprietary relicensing is not permitted.
+4. **State Changes:**
+   - Modified source files must carry prominent notices documenting changes made.
+
+> **Trademark & Commercial Licensing:** The **3012** name and brand assets under `Resources/Brand/` belong to the original author; independent forks must clearly state they are derived from **3012**. Proprietary commercial licensing outside `AGPL-3.0` requires written permission from [@userlethekhoi](https://github.com/userlethekhoi).

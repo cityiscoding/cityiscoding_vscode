@@ -559,7 +559,9 @@ public struct MainIDEWorkspaceView: View {
             // Extensions the user marked "activate when the app starts" (their webview tabs open like in VS Code).
             try? await Task.sleep(nanoseconds: 12_000_000_000)
             // Extension environment: report the latest stable VS Code API level (checked at most once a day).
-            _ = await ExtensionEnvironmentUpdater.shared.refreshIfStaleChanged()
+            if await ExtensionEnvironmentUpdater.shared.refreshIfStaleChanged() {
+                await extensionManager.reloadExtensions(nil)
+            }
             // Installed extensions: newer Open VSX versions are installed automatically (once a day).
             await ExtensionMarketplaceService.shared.autoUpdateIfStale(manager: extensionManager, store: extStore, preferences: preferences)
             await extensionManager.autostartMarkedExtensions(activeFile: workspace.activeTab?.fileURL, workspaceRoot: workspace.rootURL)

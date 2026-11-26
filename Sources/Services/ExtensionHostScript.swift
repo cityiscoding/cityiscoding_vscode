@@ -13,11 +13,11 @@ import Foundation
 /// v6: real tree views (`registerTreeDataProvider` / `createTreeView`: children, item commands, context-menu
 /// commands, title / message, refresh events), status bar items and `setContext` keys are bridged to the app.
 enum ExtensionHostScript {
-    static let version = 10
+    static let version = 11
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 10
+// 3012 extension host (shim of the VS Code API). Version: 11
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -41,29 +41,39 @@ const stateDir = extDir ? path.join(extDir, '..', '.state') : '/tmp/3012-ext-sta
 const appRoot = extDir ? path.join(extDir, '..', '.host', 'app') : '/tmp/3012-ext-app';
 // VS Code API level reported to extensions: the latest stable VS Code release, refreshed by the app
 // (ExtensionEnvironmentUpdater writes .state/vscode-release.json); 1.105.0 until the first refresh.
-let hostRelease = { version: '1.105.0', commit: 'cityiscoding', date: '2026-01-01T00:00:00.000Z' };
+let hostRelease = { version: '1.105.0', commit: 'cityiscoding', date: '2026-01-01T00:00:00.000Z', cursorVersion: '', cursorCommit: '' };
 try {
   const rel = JSON.parse(fs.readFileSync(path.join(stateDir, 'vscode-release.json'), 'utf8'));
   if (rel && /^\d+\.\d+\.\d+$/.test(String(rel.version || ''))) hostRelease = Object.assign(hostRelease, rel);
 } catch (e) {}
 const hostVersion = hostRelease.version;
+const cursorVersion = /^\d+\.\d+\.\d+$/.test(String(hostRelease.cursorVersion || '')) ? String(hostRelease.cursorVersion) : '';
+const cursorCommit = String(hostRelease.cursorCommit || hostRelease.commit || 'cityiscoding');
+const productVersion = cursorVersion || hostVersion;
+if (cursorVersion) process.env.CURSOR_VERSION = cursorVersion;
 try {
   fs.mkdirSync(appRoot, { recursive: true });
   const productFile = path.join(appRoot, 'product.json');
-  let currentVersion = '';
-  try { currentVersion = JSON.parse(fs.readFileSync(productFile, 'utf8')).version || ''; } catch (e) {}
-  if (currentVersion !== hostVersion) {
+  let current = {};
+  try { current = JSON.parse(fs.readFileSync(productFile, 'utf8')) || {}; } catch (e) {}
+  if (String(current.version || '') !== productVersion || String(current.nameShort || '') !== (cursorVersion ? 'Cursor' : 'Code')) {
     fs.writeFileSync(productFile, JSON.stringify({
-      nameShort: 'Code', nameLong: 'Visual Studio Code', applicationName: 'code', dataFolderName: '.vscode',
-      quality: 'stable', version: hostVersion, commit: String(hostRelease.commit), date: String(hostRelease.date),
-      urlProtocol: 'vscode', extensionsGallery: { serviceUrl: 'https://open-vsx.org/vscode/gallery', itemUrl: 'https://open-vsx.org/vscode/item' },
+      nameShort: cursorVersion ? 'Cursor' : 'Code',
+      nameLong: cursorVersion ? 'Cursor' : 'Visual Studio Code',
+      applicationName: cursorVersion ? 'cursor' : 'code',
+      dataFolderName: cursorVersion ? '.cursor' : '.vscode',
+      quality: 'stable', version: productVersion, commit: cursorVersion ? cursorCommit : String(hostRelease.commit),
+      date: String(hostRelease.date),
+      vscodeVersion: hostVersion,
+      urlProtocol: cursorVersion ? 'cursor' : 'vscode',
+      extensionsGallery: { serviceUrl: 'https://open-vsx.org/vscode/gallery', itemUrl: 'https://open-vsx.org/vscode/item' },
       embedderIdentifier: 'cityiscoding-ios'
     }, null, 2));
   }
   const packageFile = path.join(appRoot, 'package.json');
   let pkgVersion = '';
   try { pkgVersion = JSON.parse(fs.readFileSync(packageFile, 'utf8')).version || ''; } catch (e) {}
-  if (pkgVersion !== hostVersion) fs.writeFileSync(packageFile, JSON.stringify({ name: 'code', version: hostVersion, main: './out/main.js' }, null, 2));
+  if (pkgVersion !== productVersion) fs.writeFileSync(packageFile, JSON.stringify({ name: cursorVersion ? 'cursor' : 'code', version: productVersion, main: './out/main.js' }, null, 2));
 } catch (e) {}
 let machineId = '';
 try {
@@ -85,8 +95,9 @@ process.env.ELECTRON_RUN_AS_NODE = process.env.ELECTRON_RUN_AS_NODE || '1';
 function explainDesktopOnly(message) {
   const m = String(message);
   if (/cursor version/i.test(m) && /unsupported|not supported|required|recommended/i.test(m)) {
-    return m + '\n\n(Cityiscoding) Extension này kiểm tra phiên bản sản phẩm Cursor desktop (3.20–3.31), không phải API VS Code. ' +
-      'Cityiscoding báo vscode.version của VS Code (1.x) và không giả danh Cursor. Sau khi cài Cursor CLI chính thức, lệnh cursor / cursor-agent có trên PATH của máy ảo; chat model Cursor dùng Cấu hình AI › Cursor. / This extension checks the Cursor desktop product version; Cityiscoding is not Cursor. Use the official Cursor CLI on PATH after install.';
+    const cur = cursorVersion ? ('Cursor ' + cursorVersion) : 'chưa có bản Cursor (mở Extensions › Cập nhật môi trường)';
+    return m + '\n\n(Cityiscoding) Extension này kiểm tra phiên bản sản phẩm Cursor (product.json), không phải engines.vscode. Host đang báo ' + cur +
+      ' (linux-arm64, cập nhật cùng môi trường extension). vscode.version vẫn là API VS Code ' + hostVersion + '.';
   }
   const workbench = /workbench|resources[\/]app[\/]out|out[\/]vs[\/]/i.test(m);
   const missing = /未找到|找不到|not found|cannot find|could not find|unable to (find|locate)|no such file|ENOENT|không tìm thấy|kh\u00f4ng t\u00ecm th\u1ea5y/i.test(m);
@@ -1049,8 +1060,8 @@ const vscode = {
   tests: { createTestController() { return { items: { add() {}, replace() {}, forEach() {}, get() {}, delete() {}, size: 0 }, createRunProfile() { return { dispose() {} }; }, createTestItem(id, label) { return { id: id, label: label, children: { add() {}, replace() {}, forEach() {} } }; }, dispose() {} }; } },
   comments: { createCommentController() { return { createCommentThread() { return { dispose() {} }; }, dispose() {} }; } },
   env: {
-    appName: 'Visual Studio Code', appRoot: appRoot, appHost: 'desktop', language: uiLanguage, machineId: machineId,
-    sessionId: (require('crypto').randomUUID ? require('crypto').randomUUID() : String(Date.now())) + String(Date.now()), uriScheme: 'vscode', shell: '/bin/sh',
+    appName: cursorVersion ? 'Cursor' : 'Visual Studio Code', appRoot: appRoot, appHost: 'desktop', language: uiLanguage, machineId: machineId,
+    sessionId: (require('crypto').randomUUID ? require('crypto').randomUUID() : String(Date.now())) + String(Date.now()), uriScheme: cursorVersion ? 'cursor' : 'vscode', shell: '/bin/sh',
     isTelemetryEnabled: false, isNewAppInstall: false, remoteName: undefined, uiKind: 1, logLevel: 3,
     onDidChangeTelemetryEnabled: noopEvent, onDidChangeLogLevel: noopEvent, onDidChangeShell: noopEvent,
     createTelemetryLogger() { return { logUsage() {}, logError() {}, dispose() {}, onDidChangeEnableStates: noopEvent, isUsageEnabled: false, isErrorsEnabled: false }; },
