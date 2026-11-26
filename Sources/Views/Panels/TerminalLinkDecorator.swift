@@ -209,7 +209,7 @@ enum TerminalLinkActions {
         UIPasteboard.general.string = link
         Task { @MainActor in
             if fromVM { await TerminalLoopbackBridge.prepare(for: url) }
-            UIApplication.shared.open(url)
+            _ = await UIApplication.shared.open(url)
         }
     }
 
