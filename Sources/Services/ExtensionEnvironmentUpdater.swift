@@ -147,10 +147,11 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
     static let urlServiceHook = """
 /* 3012-urlService-hook */
 (function(){
-  var urlService={registerHandler:function(h){urlService._h=(urlService._h||[]).concat([h]);return {dispose:function(){}};}};
-  this.urlService=this.urlService||urlService;
+  var URLService=function(){this.handlers=new Set;};
+  URLService.prototype.registerHandler=function(e){this.handlers.add(e);return{dispose:function(){this.handlers.delete(e);}};};
+  this.urlService=this.urlService||new URLService();
   this.urlService.registerHandler(this);
-  this.urlService.registerHandler({handleURL:function(){return Promise.resolve(!1)}});
+  this.urlService.registerHandler({handleURL:function(){return Promise.resolve(!1);}});
 })();
 """
 
@@ -209,30 +210,34 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         }
     }
 
-    /// Append `urlService.registerHandler` when a real Cursor workbench bundle does not contain that string,
-    /// so patch-mode extensions can apply. Never shrinks or replaces a file that already has the pattern.
+    /// Prepend the VS Code `this.urlService.registerHandler(this)` call site. Patchers scan the start of
+    /// `workbench.desktop.main.js`; appending after a 10 MB Cursor extract is invisible to them.
     static func ensureUrlServiceHook(in app: URL) {
-        let url = app.appendingPathComponent("out/vs/workbench/workbench.desktop.main.js")
+        let rels = [
+            "out/vs/workbench/workbench.desktop.main.js",
+            "out/vs/code/electron-browser/workbench/workbench.desktop.main.js",
+        ]
         let fm = FileManager.default
-        guard fm.fileExists(atPath: url.path) else { return }
-        let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0
-        if size <= 500 {
-            try? ("/* workbench.desktop.main */\n" + urlServiceHook).write(to: url, atomically: true, encoding: .utf8)
-            return
+        for rel in rels {
+            let url = app.appendingPathComponent(rel)
+            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let size = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0
+            if size == 0 {
+                try? ("/* workbench.desktop.main */\n" + urlServiceHook).write(to: url, atomically: true, encoding: .utf8)
+                continue
+            }
+            guard let handle = try? FileHandle(forReadingFrom: url) else { continue }
+            let headSize = min(size, 64 * 1024)
+            let head = String(data: handle.readData(ofLength: headSize), encoding: .utf8) ?? ""
+            try? handle.close()
+            if head.contains(urlServiceNeedle) { continue }
+            if size <= 500 {
+                try? ("/* workbench.desktop.main */\n" + urlServiceHook).write(to: url, atomically: true, encoding: .utf8)
+                continue
+            }
+            guard let rest = try? Data(contentsOf: url), let prefix = ("/* workbench.desktop.main */\n" + urlServiceHook + "\n").data(using: .utf8) else { continue }
+            try? (prefix + rest).write(to: url, options: .atomic)
         }
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
-        defer { try? handle.close() }
-        let window = min(size, 64 * 1024)
-        if size > window { try? handle.seek(toOffset: UInt64(size - window)) }
-        let tail = String(data: handle.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        if tail.contains(urlServiceNeedle) { return }
-        if size > window, let data = try? Data(contentsOf: url),
-           let text = String(data: data, encoding: .utf8),
-           text.contains(urlServiceNeedle) { return }
-        guard let out = try? FileHandle(forWritingTo: url) else { return }
-        defer { try? out.close() }
-        out.seekToEndOfFile()
-        if let data = ("\n" + urlServiceHook).data(using: .utf8) { try? out.write(contentsOf: data) }
     }
 
     /// Write the exact VS Code call site from the guest so 9p readers see it, then sync.
@@ -241,23 +246,36 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         guard AlpineRuntimeService.shared.usesVM else { return }
         let script = """
         set -e
-        APP=/opt/3012-ext/.host/app
+        HOST=/opt/3012-ext/.host
+        APP="$HOST/app"
         WB="$APP/out/vs/workbench/workbench.desktop.main.js"
-        HOOK='/* 3012-urlService-hook */(function(){var urlService={registerHandler:function(h){return {dispose:function(){}};}};this.urlService=this.urlService||urlService;this.urlService.registerHandler(this);this.urlService.registerHandler({handleURL:function(){return Promise.resolve(!1)}});})();'
-        mkdir -p "$(dirname "$WB")" "$APP/out/vs/code/electron-sandbox/workbench"
+        HOOK='/* 3012-urlService-hook */(function(){var URLService=function(){this.handlers=new Set;};URLService.prototype.registerHandler=function(e){this.handlers.add(e);return{dispose:function(){}};};this.urlService=this.urlService||new URLService();this.urlService.registerHandler(this);this.urlService.registerHandler({handleURL:function(){return Promise.resolve(!1);}});})();'
+        mkdir -p "$APP/out/vs/workbench" "$APP/out/vs/code/electron-browser/workbench" "$HOST/resources"
+        ln -sfn "$APP" "$HOST/resources/app"
+        printf '%s\n' '#!/bin/sh' 'exec node "$@"' > "$HOST/cursor"
+        chmod 755 "$HOST/cursor" || true
+        mkdir -p /usr/share/cursor/resources /usr/lib/cursor/resources /opt/cursor/resources
+        ln -sfn "$APP" /usr/share/cursor/resources/app
+        ln -sfn "$HOST/cursor" /usr/share/cursor/cursor 2>/dev/null || true
         write_hook() {
           local f="$1"
           mkdir -p "$(dirname "$f")"
           if [ ! -f "$f" ] || [ "$(wc -c < "$f" 2>/dev/null || echo 0)" -le 500 ]; then
             printf '%s\n' "/* workbench.desktop.main */" "$HOOK" > "$f"
-          elif ! grep -F -q 'this.urlService.registerHandler(this)' "$f"; then
-            printf '\n%s\n' "$HOOK" >> "$f"
+            return
           fi
+          if head -c 65536 "$f" | grep -F -q 'this.urlService.registerHandler(this)'; then
+            return
+          fi
+          tmp="$f.tmp.$$"
+          printf '%s\n' "$HOOK" > "$tmp"
+          cat "$f" >> "$tmp"
+          mv -f "$tmp" "$f"
         }
         write_hook "$WB"
         write_hook "$APP/out/vs/code/electron-browser/workbench/workbench.desktop.main.js"
         sync
-        grep -F -q 'this.urlService.registerHandler(this)' "$WB" && echo __WB_HOOK_OK__
+        head -c 65536 "$WB" | grep -F -q 'this.urlService.registerHandler(this)' && echo __WB_HOOK_OK__
         """
         let result = await VMGuestSSH.shared.run(script, timeout: 45)
         if !result.output.contains("__WB_HOOK_OK__") {

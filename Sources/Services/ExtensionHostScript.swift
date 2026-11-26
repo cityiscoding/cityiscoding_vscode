@@ -13,11 +13,11 @@ import Foundation
 /// v6: real tree views (`registerTreeDataProvider` / `createTreeView`: children, item commands, context-menu
 /// commands, title / message, refresh events), status bar items and `setContext` keys are bridged to the app.
 enum ExtensionHostScript {
-    static let version = 18
+    static let version = 19
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 18
+// 3012 extension host (shim of the VS Code API). Version: 19
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -113,13 +113,26 @@ try {
       try { fs.fsyncSync(fs.openSync(wb, 'r+')); } catch (e) {}
     }
   } catch (e) {}
-  ['/usr/share/cursor/resources/app','/usr/lib/cursor/resources/app','/opt/cursor/resources/app'].forEach(link => {
+  // A Cursor-like install tree so patchers that resolve resources/app from process.execPath (not vscode.env.appRoot)
+  // still land on our seeded workbench. execPath becomes <hostDir>/cursor; <hostDir>/resources/app -> appRoot.
+  const hostDir = path.dirname(appRoot);
+  const execLinks = [
+    path.join(hostDir, 'resources', 'app'),
+    '/usr/share/cursor/resources/app', '/usr/lib/cursor/resources/app', '/opt/cursor/resources/app'
+  ];
+  execLinks.forEach(link => {
     try {
       fs.mkdirSync(path.dirname(link), { recursive: true });
       try { fs.unlinkSync(link); } catch (e) {}
       fs.symlinkSync(appRoot, link);
     } catch (e) {}
   });
+  try {
+    const cursorBin = path.join(hostDir, 'cursor');
+    if (!fs.existsSync(cursorBin)) { fs.writeFileSync(cursorBin, '#!/bin/sh\nexec node "$@"\n'); try { fs.chmodSync(cursorBin, 0o755); } catch (e) {} }
+    try { fs.symlinkSync(cursorBin, '/usr/share/cursor/cursor'); } catch (e) {}
+    if (cursorVersion) { try { process.execPath = cursorBin; } catch (e) {} }
+  } catch (e) {}
 } catch (e) {}
 if (cursorVersion) process.env.CURSOR_APP_ROOT = appRoot;
 let machineId = '';
