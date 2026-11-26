@@ -13,11 +13,11 @@ import Foundation
 /// v6: real tree views (`registerTreeDataProvider` / `createTreeView`: children, item commands, context-menu
 /// commands, title / message, refresh events), status bar items and `setContext` keys are bridged to the app.
 enum ExtensionHostScript {
-    static let version = 25
+    static let version = 26
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 25
+// 3012 extension host (shim of the VS Code API). Version: 26
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -1162,12 +1162,14 @@ const vscodeModule = new Proxy(vscode, {
 });
 
 function noteWorkbenchWrite(p) {
+  // The extension writing the patched workbench is expected and harmless here (the workbench JS is never executed in
+  // this host). Do NOT relaunch the app on it — that interrupts the multi-step patch sequence and the self-heal loop.
   try {
     const s = String(p || '');
     if (!s) return;
     if (s.indexOf(appRoot) !== 0 && !/resources[\/]app[\/]/.test(s)) return;
     if (!/workbench\.desktop\.main\.(js|css)|workbench\.html$|product\.json$/.test(s)) return;
-    emit('reload', { reason: 'workbenchPatched', file: s });
+    emit('terminal', { text: '[patch] extension wrote ' + s.split('/').pop() });
   } catch (e) {}
 }
 const origWriteSync = fs.writeFileSync;
@@ -1274,11 +1276,16 @@ try {
       } catch (e) {}
     }
 
+    const missed = new Set();
     function maybeHeal(re, subject) {
       try {
         if (typeof subject !== 'string' || subject.length < 150 || subject.indexOf('3012-urlService-hook') < 0) return;
         const src = re.source, flags = re.flags || '';
-        if (!src || healed.has(src) || healed.size >= MAX_HEALS) return;
+        if (!src) return;
+        // Surface every distinctive regex that failed on the workbench content, even if we cannot heal it, so the
+        // exact pattern (e.g. the real isPure) is visible once.
+        if (/[A-Za-z]{4,}/.test(src) && !missed.has(src) && missed.size < 60) { missed.add(src); probe('miss', '/' + src.slice(0, 320) + '/' + flags); }
+        if (healed.has(src) || healed.size >= MAX_HEALS) return;
         if (!/[A-Za-z]{4,}/.test(src)) return;          // only distinctive patch patterns, not generic regexes
         if (/\$$/.test(src.replace(/\\./g, ''))) return; // end-anchored ($): cannot be satisfied mid-file
         const sample = synth(src);
