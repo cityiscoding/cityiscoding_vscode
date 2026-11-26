@@ -13,11 +13,11 @@ import Foundation
 /// v6: real tree views (`registerTreeDataProvider` / `createTreeView`: children, item commands, context-menu
 /// commands, title / message, refresh events), status bar items and `setContext` keys are bridged to the app.
 enum ExtensionHostScript {
-    static let version = 15
+    static let version = 16
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 15
+// 3012 extension host (shim of the VS Code API). Version: 16
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -80,6 +80,8 @@ try {
     ['out/vs/workbench/workbench.desktop.main.nls.js', '/* nls */\n'],
     ['out/vs/code/electron-sandbox/workbench/workbench.html', '<!DOCTYPE html><html><head></head><body></body></html>\n'],
     ['out/vs/code/node/extensionHostProcess.js', '/* extensionHostProcess */\n'],
+    ['out/vs/workbench/api/node/extensionHostProcess.js', '/* extensionHostProcess */\n'],
+    ['extensionHostProcess.js', '/* extensionHostProcess */\n'],
     ['out/vs/code/node/cliProcessMain.js', '/* cliProcessMain */\n'],
     ['out/main.js', '/* main */\n'],
     ['out/cli.js', '/* cli */\n'],

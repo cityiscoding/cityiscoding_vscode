@@ -151,6 +151,8 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
             "out/vs/workbench/workbench.desktop.main.nls.js",
             "out/vs/code/electron-sandbox/workbench/workbench.html",
             "out/vs/code/node/extensionHostProcess.js",
+            "out/vs/workbench/api/node/extensionHostProcess.js",
+            "extensionHostProcess.js",
             "out/vs/code/node/cliProcessMain.js",
             "out/main.js",
             "out/cli.js",
@@ -196,36 +198,66 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         (storedRelease()?["extraAppFiles"] as? [String]) ?? []
     }
 
+    /// Bare names Cursor plugins report → every layout they actually probe.
+    nonisolated static func aliasPaths(for raw: String) -> [String] {
+        let base = URL(fileURLWithPath: raw.replacingOccurrences(of: "\\", with: "/")).lastPathComponent.lowercased()
+        switch base {
+        case "extensionhostprocess.js":
+            return [
+                "out/vs/code/node/extensionHostProcess.js",
+                "out/vs/workbench/api/node/extensionHostProcess.js",
+                "extensionHostProcess.js",
+            ]
+        case "workbench.desktop.main.js":
+            return ["out/vs/workbench/workbench.desktop.main.js"]
+        case "cliprocessmain.js":
+            return ["out/vs/code/node/cliProcessMain.js"]
+        default:
+            if raw.contains("cursor-always-local") {
+                return ["extensions/cursor-always-local/dist/main.js", "extensions/cursor-always-local/package.json"]
+            }
+            return []
+        }
+    }
+
     /// Paths under Cursor `resources/app` that an extension said were missing. Safe relative only.
     nonisolated static func missingAppPaths(in text: String) -> [String] {
         var raw: [String] = []
         let patterns = [
-            #"无法找到\s+([A-Za-z0-9._/\\-]+)\s+文件"#,
-            #"找不到\s+([A-Za-z0-9._/\\-]+)"#,
-            #"未找到\s+([A-Za-z0-9._/\\-]+)"#,
-            #"(?:cannot find|could not find|unable to (?:find|locate)|no such file)[^\n]{0,80}?([A-Za-z0-9._/\\-]*(?:cursor-always-local|workbench\.desktop|extensionHostProcess|extensions/cursor)[A-Za-z0-9._/\\-]*)"#,
+            #"无法找到\s+([A-Za-z0-9._/\-]+)\s+文件"#,
+            #"找不到\s+([A-Za-z0-9._/\-]+)"#,
+            #"未找到\s+([A-Za-z0-9._/\-]+)"#,
+            #"文件路径"#,
         ]
-        for pat in patterns {
+        for pat in patterns where pat != #"文件路径"# {
             guard let re = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) else { continue }
             let ns = text as NSString
             for m in re.matches(in: text, range: NSRange(location: 0, length: ns.length)) where m.numberOfRanges > 1 {
                 raw.append(ns.substring(with: m.range(at: 1)))
             }
         }
-        if text.contains("cursor-always-local") { raw.append("extensions/cursor-always-local/dist/main.js") }
-        if text.lowercased().contains("workbench.desktop.main.js") { raw.append("out/vs/workbench/workbench.desktop.main.js") }
-        if text.lowercased().contains("extensionhostprocess.js") { raw.append("out/vs/code/node/extensionHostProcess.js") }
-        return Array(Set(raw.compactMap(sanitizeAppRel)))
+        if text.contains("cursor-always-local") { raw.append("cursor-always-local/dist/main.js") }
+        if text.lowercased().contains("workbench.desktop.main") { raw.append("workbench.desktop.main.js") }
+        if text.lowercased().contains("extensionhostprocess") { raw.append("extensionHostProcess.js") }
+        var out: [String] = []
+        for item in raw {
+            let aliases = aliasPaths(for: item)
+            if !aliases.isEmpty { out.append(contentsOf: aliases) }
+            else if let one = sanitizeAppRel(item) { out.append(one) }
+        }
+        return Array(Set(out))
     }
 
     nonisolated static func sanitizeAppRel(_ raw: String) -> String? {
         var s = raw.replacingOccurrences(of: "\\", with: "/")
         if let r = s.range(of: "resources/app/") { s = String(s[r.upperBound...]) }
         s = s.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        let aliases = aliasPaths(for: s)
+        if s == URL(fileURLWithPath: s).lastPathComponent, !aliases.isEmpty { return aliases.first }
         if s.contains("cursor-always-local"), !s.hasPrefix("extensions/") {
             if let r = s.range(of: "cursor-always-local") { s = "extensions/" + String(s[r.lowerBound...]) }
         }
-        guard s.hasPrefix("out/") || s.hasPrefix("extensions/") else { return nil }
+        guard s.hasPrefix("out/") || s.hasPrefix("extensions/") || s == "extensionHostProcess.js" else { return nil }
         if s.contains("..") { return nil }
         guard s.range(of: #"^[A-Za-z0-9._/\-]+$"#, options: .regularExpression) != nil else { return nil }
         return s
@@ -336,6 +368,8 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         copy_one workbench.desktop.main.nls.js out/vs/workbench/workbench.desktop.main.nls.js
         copy_one workbench.html out/vs/code/electron-sandbox/workbench/workbench.html
         copy_one extensionHostProcess.js out/vs/code/node/extensionHostProcess.js
+        copy_one extensionHostProcess.js out/vs/workbench/api/node/extensionHostProcess.js
+        copy_one extensionHostProcess.js extensionHostProcess.js
         copy_one cliProcessMain.js out/vs/code/node/cliProcessMain.js
         copy_one main.js out/main.js
         copy_one cli.js out/cli.js
