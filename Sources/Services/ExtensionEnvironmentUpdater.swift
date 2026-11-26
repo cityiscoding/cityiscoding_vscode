@@ -39,6 +39,7 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
 
     /// Called at launch: refreshes when the last check is older than a day. True when the version changed.
     func refreshIfStaleChanged() async -> Bool {
+        Self.ensureWorkbenchLayout()
         if let lastChecked, Date().timeIntervalSince(lastChecked) < Self.interval,
            FileManager.default.fileExists(atPath: Self.releaseFile.path) { return false }
         return await refresh()
@@ -80,6 +81,7 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
 
         var cursorVer = cursorVersion
         var cursorCommit = Self.storedRelease()?["cursorCommit"] as? String ?? ""
+        var cursorDebUrl = Self.storedRelease()?["cursorDebUrl"] as? String ?? ""
         var cursorOk = false
         if let url = URL(string: "https://www.cursor.com/api/download?platform=linux-arm64&releaseTrack=stable") {
             var request = URLRequest(url: url, timeoutInterval: 20)
@@ -92,6 +94,7 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
                    ver.range(of: #"^\d+\.\d+\.\d+$"#, options: .regularExpression) != nil {
                     cursorVer = ver
                     cursorCommit = json["commitSha"] as? String ?? cursorCommit
+                    if let deb = json["debUrl"] as? String, deb.hasPrefix("https://") { cursorDebUrl = deb }
                     cursorOk = true
                 }
             } catch {
@@ -109,6 +112,7 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         var release: [String: Any] = ["version": product, "commit": commit, "date": date]
         if !cursorVer.isEmpty { release["cursorVersion"] = cursorVer }
         if !cursorCommit.isEmpty { release["cursorCommit"] = cursorCommit }
+        if !cursorDebUrl.isEmpty { release["cursorDebUrl"] = cursorDebUrl }
         let file = Self.releaseFile
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let out = try? JSONSerialization.data(withJSONObject: release, options: [.prettyPrinted, .sortedKeys]) {
@@ -126,6 +130,103 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         message = changed
             ? "Môi trường extension cập nhật: " + parts.joined(separator: ", ") + "."
             : "Môi trường extension đã ở " + parts.joined(separator: ", ") + " (mới nhất)."
+        Self.ensureWorkbenchLayout()
+        if cursorOk, AlpineRuntimeService.shared.usesVM {
+            let deb = cursorDebUrl
+            let commit = cursorCommit
+            Task.detached { await Self.extractOfficialWorkbench(debUrl: deb, commit: commit) }
+        }
         return changed
+    }
+
+    /// `out/vs/workbench/workbench.desktop.main.js` (and css/nls) under the host appRoot. Cursor-only extensions
+    /// look here via `vscode.env.appRoot`. Does not overwrite a file already filled by the official linux extract.
+    static func ensureWorkbenchLayout() {
+        let app = ExtensionPaths.hostDirectory.appendingPathComponent("app", isDirectory: true)
+        let names = [
+            "out/vs/workbench/workbench.desktop.main.js",
+            "out/vs/workbench/workbench.desktop.main.css",
+            "out/vs/workbench/workbench.desktop.main.nls.js",
+            "out/vs/code/electron-sandbox/workbench/workbench.html",
+        ]
+        let fm = FileManager.default
+        for rel in names {
+            let url = app.appendingPathComponent(rel)
+            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: url.path) { continue }
+            let body: String
+            if rel.hasSuffix(".css") { body = "/* workbench */\n" }
+            else if rel.hasSuffix(".html") { body = "<!DOCTYPE html><html><head></head><body></body></html>\n" }
+            else { body = "/* workbench.desktop.main */\n" }
+            try? body.write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
+
+    /// Pulls `workbench.desktop.main.*` out of the official Cursor linux-arm64 .deb (URL from Cursor's download API,
+    /// stored in vscode-release.json). Writes onto the 9p share. Skips when the stamp already matches `commit`.
+    nonisolated private static func extractOfficialWorkbench(debUrl: String, commit: String) async {
+        guard !debUrl.isEmpty, !commit.isEmpty else { return }
+        let stamp = ExtensionPaths.hostDirectory.appendingPathComponent("app/.cursor-wb")
+        let js = ExtensionPaths.hostDirectory.appendingPathComponent("app/out/vs/workbench/workbench.desktop.main.js")
+        if (try? String(contentsOf: stamp, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) == commit {
+            let size = (try? FileManager.default.attributesOfItem(atPath: js.path)[.size] as? NSNumber)?.intValue ?? 0
+            if size > 10_000 { return }
+        }
+        let dest = "/opt/3012-ext/.host/app"
+        let quotedDeb = SSHWorkspaceService.shellQuote(debUrl)
+        let quotedCommit = SSHWorkspaceService.shellQuote(commit)
+        let script = """
+        set -e
+        DEST=\(dest)
+        COMMIT=\(quotedCommit)
+        DEB=\(quotedDeb)
+        mkdir -p "$DEST/out/vs/workbench"
+        if [ -f "$DEST/.cursor-wb" ] && [ "$(cat "$DEST/.cursor-wb")" = "$COMMIT" ] && [ -s "$DEST/out/vs/workbench/workbench.desktop.main.js" ] && [ "$(wc -c < "$DEST/out/vs/workbench/workbench.desktop.main.js")" -gt 10000 ]; then
+          echo __WB_OK__
+          exit 0
+        fi
+        n=0
+        until apk --wait 600 add --no-cache curl tar xz zstd binutils >/tmp/3012-apk-wb.log 2>&1; do
+          n=$((n+1)); [ $n -ge 3 ] && { tail -n 4 /tmp/3012-apk-wb.log; exit 6; }; sleep 8
+        done
+        TMP=$(mktemp -d)
+        echo "Tải Cursor linux-arm64 .deb (workbench)…"
+        curl -fSL --retry 3 -o "$TMP/c.deb" "$DEB" || { echo "Tải .deb thất bại"; rm -rf "$TMP"; exit 5; }
+        cd "$TMP"
+        ar x c.deb
+        DATA=
+        [ -f data.tar.zst ] && DATA=data.tar.zst
+        [ -f data.tar.xz ] && DATA=data.tar.xz
+        [ -f data.tar.gz ] && DATA=data.tar.gz
+        [ -n "$DATA" ] || { echo "Gói .deb không có data.tar"; rm -rf "$TMP"; exit 5; }
+        mkdir extract
+        case "$DATA" in
+          *.zst) tar --zstd -xf "$DATA" -C extract --wildcards --no-anchored 'workbench.desktop.main.js' 'workbench.desktop.main.css' 'workbench.desktop.main.nls.js' 'workbench.html' 2>/dev/null || tar --zstd -xf "$DATA" -C extract ;;
+          *.xz) tar -xJf "$DATA" -C extract --wildcards --no-anchored 'workbench.desktop.main.js' 'workbench.desktop.main.css' 'workbench.desktop.main.nls.js' 'workbench.html' 2>/dev/null || tar -xJf "$DATA" -C extract ;;
+          *) tar -xzf "$DATA" -C extract --wildcards --no-anchored 'workbench.desktop.main.js' 2>/dev/null || tar -xzf "$DATA" -C extract ;;
+        esac
+        JS=$(find extract -name workbench.desktop.main.js | head -n 1)
+        [ -n "$JS" ] || { echo "Không thấy workbench.desktop.main.js trong .deb"; rm -rf "$TMP"; exit 5; }
+        WB=$(dirname "$JS")
+        mkdir -p "$DEST/out/vs/workbench"
+        cp -f "$WB"/workbench.desktop.main.js "$DEST/out/vs/workbench/" 2>/dev/null || true
+        cp -f "$WB"/workbench.desktop.main.css "$DEST/out/vs/workbench/" 2>/dev/null || true
+        cp -f "$WB"/workbench.desktop.main.nls.js "$DEST/out/vs/workbench/" 2>/dev/null || true
+        HTML=$(find extract -name workbench.html | head -n 1)
+        if [ -n "$HTML" ]; then
+          mkdir -p "$DEST/out/vs/code/electron-sandbox/workbench"
+          cp -f "$HTML" "$DEST/out/vs/code/electron-sandbox/workbench/workbench.html"
+        fi
+        mkdir -p /usr/share/cursor/resources
+        ln -sfn "$DEST" /usr/share/cursor/resources/app
+        printf '%s\n' "$COMMIT" > "$DEST/.cursor-wb"
+        rm -rf "$TMP"
+        wc -c "$DEST/out/vs/workbench/workbench.desktop.main.js"
+        echo __WB_OK__
+        """
+        let result = await VMGuestSSH.shared.run(script, timeout: 20 * 60)
+        if result.output.contains("__WB_OK__") {
+            await MainActor.run { ExtensionEnvironmentUpdater.shared.message += " Workbench Cursor linux đã có trên host." }
+        }
     }
 }

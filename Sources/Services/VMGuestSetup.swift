@@ -305,6 +305,10 @@ public final class VMGuestSetup: ObservableObject {
       mkdir -p "$dir"
       mountpoint -q "$dir" || mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=none "$tag" "$dir" 2>/dev/null
     done
+    if [ -d /opt/3012-ext/.host/app ]; then
+      mkdir -p /usr/share/cursor/resources
+      ln -sfn /opt/3012-ext/.host/app /usr/share/cursor/resources/app
+    fi
     # Files made in /workspace or /documents while the shares did not work stayed on the VM disk, hidden under the
     # mount now: copy them into the shared folder (subfolder "tu-may-ao-<time>", visible in the Files app), then free
     # the disk copy. Runs in the background once per boot; a failed copy keeps the originals and is not retried.

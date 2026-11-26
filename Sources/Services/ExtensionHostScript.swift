@@ -13,11 +13,11 @@ import Foundation
 /// v6: real tree views (`registerTreeDataProvider` / `createTreeView`: children, item commands, context-menu
 /// commands, title / message, refresh events), status bar items and `setContext` keys are bridged to the app.
 enum ExtensionHostScript {
-    static let version = 11
+    static let version = 12
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 11
+// 3012 extension host (shim of the VS Code API). Version: 12
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -37,7 +37,7 @@ const inboxDir = args.inbox || null;
 const stateDir = extDir ? path.join(extDir, '..', '.state') : '/tmp/3012-ext-state';
 // What a VS Code desktop extension host provides (VS Code OSS layout): appRoot with product.json + package.json,
 // a stable machineId (sha256-like hex), VSCODE_* variables. Cityiscoding's UI is a native iOS app, so there is no
-// workbench (out/vs/workbench/*.js, Cursor's workbench.desktop.main.js) to read or patch.
+// workbench files live under appRoot/out/vs/workbench (filled by ExtensionEnvironmentUpdater from Cursor linux-arm64).
 const appRoot = extDir ? path.join(extDir, '..', '.host', 'app') : '/tmp/3012-ext-app';
 // VS Code API level reported to extensions: the latest stable VS Code release, refreshed by the app
 // (ExtensionEnvironmentUpdater writes .state/vscode-release.json); 1.105.0 until the first refresh.
@@ -74,7 +74,18 @@ try {
   let pkgVersion = '';
   try { pkgVersion = JSON.parse(fs.readFileSync(packageFile, 'utf8')).version || ''; } catch (e) {}
   if (pkgVersion !== productVersion) fs.writeFileSync(packageFile, JSON.stringify({ name: cursorVersion ? 'cursor' : 'code', version: productVersion, main: './out/main.js' }, null, 2));
+  const wbFiles = [
+    ['out/vs/workbench/workbench.desktop.main.js', '/* workbench.desktop.main */\n'],
+    ['out/vs/workbench/workbench.desktop.main.css', '/* workbench */\n'],
+    ['out/vs/workbench/workbench.desktop.main.nls.js', '/* nls */\n'],
+    ['out/vs/code/electron-sandbox/workbench/workbench.html', '<!DOCTYPE html><html><head></head><body></body></html>\n']
+  ];
+  wbFiles.forEach(([rel, body]) => {
+    const f = path.join(appRoot, rel);
+    try { fs.mkdirSync(path.dirname(f), { recursive: true }); if (!fs.existsSync(f)) fs.writeFileSync(f, body); } catch (e) {}
+  });
 } catch (e) {}
+if (cursorVersion) process.env.CURSOR_APP_ROOT = appRoot;
 let machineId = '';
 try {
   const idFile = path.join(stateDir, 'machine-id');

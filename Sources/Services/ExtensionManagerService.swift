@@ -224,6 +224,7 @@ public final class ExtensionManagerService: ObservableObject {
         try? fm.createDirectory(at: ExtensionPaths.hostDirectory, withIntermediateDirectories: true)
         let file = ExtensionPaths.hostDirectory.appendingPathComponent("host.js")
         try? ExtensionHostScript.source.write(to: file, atomically: true, encoding: .utf8)
+        ExtensionEnvironmentUpdater.ensureWorkbenchLayout()
         var root = ExtensionPaths.root
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
