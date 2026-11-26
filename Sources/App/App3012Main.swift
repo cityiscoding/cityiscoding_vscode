@@ -107,6 +107,8 @@ public struct MainIDEWorkspaceView: View {
     @State private var showExtensionsSheet: Bool = false
     /// Extension activity-bar buttons (re-read when extensions change).
     @State private var activityContainers: [ExtensionActivityContainer] = []
+    /// Right panel tab: nil = Agent, otherwise an extension container id (Cursor-style secondary side bar).
+    @State private var rightSidebarSelection: String? = nil
     @State private var activityTreeTarget: ActivityTreeTarget?
     @State private var showClaudeCodeSheet: Bool = false
     @State private var showLiveShareSheet: Bool = false
@@ -378,21 +380,7 @@ public struct MainIDEWorkspaceView: View {
                     if showRightAIPanel && !isWideLayout {
                         HStack(spacing: 0) {
                             Spacer()
-                            AIAgentSidePanel(
-                                aiService: aiService,
-                                workspace: workspace,
-                                runner: runner,
-                                preferences: preferences,
-                                intelligence: intelligence,
-                                gitService: gitService,
-                                sshService: sshService,
-                                onOpenClaudeAccount: { showClaudeCodeSheet = true },
-                                onClose: {
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        showRightAIPanel = false
-                                    }
-                                }
-                            )
+                            rightSecondarySidebar(palette: preferences.activePalette)
                             .frame(width: min(overlayGeo.size.width * 0.88, 360))
                             .shadow(color: .black.opacity(0.45), radius: 14, x: -4, y: 0)
                         }
@@ -946,22 +934,89 @@ public struct MainIDEWorkspaceView: View {
                 rightAIPanelRatio = 0.38
             }
         )
-        AIAgentSidePanel(
-            aiService: aiService,
-            workspace: workspace,
-            runner: runner,
-            preferences: preferences,
-            intelligence: intelligence,
-            gitService: gitService,
-            sshService: sshService,
-            onOpenClaudeAccount: { showClaudeCodeSheet = true },
-            onClose: {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    showRightAIPanel = false
-                }
-            }
-        )
+        rightSecondarySidebar(palette: palette)
         .frame(width: activeAIW)
+    }
+
+    /// The right panel: Agent plus the extensions' view containers as tabs on top (Cursor desktop's secondary side
+    /// bar). An extension's webview view is shown here, not as an editor tab or a bottom-bar button.
+    @ViewBuilder
+    private func rightSecondarySidebar(palette: IDEColorPalette) -> some View {
+        let selected = rightSidebarSelection.flatMap { id in activityContainers.first { $0.id == id } }
+        VStack(spacing: 0) {
+            if !activityContainers.isEmpty {
+                RightSidebarTabStrip(
+                    items: activityContainers,
+                    selection: $rightSidebarSelection,
+                    palette: palette,
+                    onSelect: { item in selectRightSidebar(item) },
+                    onClose: { withAnimation(.easeInOut(duration: 0.2)) { showRightAIPanel = false } }
+                )
+            }
+            if let item = selected {
+                if let panel = extensionManager.webviewPanels.last(where: { $0.extensionID == item.extensionID }) {
+                    ExtensionWebviewTabView(panel: panel, palette: palette)
+                } else {
+                    VStack(spacing: 10) {
+                        ProgressView()
+                        Text(preferences.tr("Đang mở \(item.title)…", "Opening \(item.title)…"))
+                            .font(.system(size: 12))
+                            .foregroundColor(Color(hex: palette.gutterForeground))
+                        if !extensionManager.message.isEmpty {
+                            Text(extensionManager.message)
+                                .font(.system(size: 11))
+                                .foregroundColor(Color(hex: palette.gutterForeground))
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 16)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(hex: palette.editorBackground))
+                }
+            } else {
+                AIAgentSidePanel(
+                    aiService: aiService,
+                    workspace: workspace,
+                    runner: runner,
+                    preferences: preferences,
+                    intelligence: intelligence,
+                    gitService: gitService,
+                    sshService: sshService,
+                    onOpenClaudeAccount: { showClaudeCodeSheet = true },
+                    onClose: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showRightAIPanel = false
+                        }
+                    }
+                )
+            }
+        }
+        .onChange(of: extensionManager.activeWebviewPanelID) { _ in keepSidebarViewOutOfEditor() }
+        .onChange(of: activityContainers) { items in
+            if let id = rightSidebarSelection, !items.contains(where: { $0.id == id }) { rightSidebarSelection = nil }
+        }
+    }
+
+    private func selectRightSidebar(_ item: ExtensionActivityContainer) {
+        guard let ext = extensionManager.installed.first(where: { $0.id == item.extensionID }) else { return }
+        if let view = item.webviewViews.first {
+            rightSidebarSelection = item.id
+            keepSidebarViewOutOfEditor()
+            if !extensionManager.webviewPanels.contains(where: { $0.extensionID == item.extensionID }) {
+                let file = workspace.activeTab?.fileURL
+                let root = workspace.rootURL
+                Task { await extensionManager.openView(view, of: ext, activeFile: file, workspaceRoot: root) }
+            }
+        } else if let view = item.treeViews.first {
+            activityTreeTarget = ActivityTreeTarget(ext: ext, view: view)
+        }
+    }
+
+    /// A webview the right panel shows must not also take over the editor area.
+    private func keepSidebarViewOutOfEditor() {
+        guard let id = rightSidebarSelection, let item = activityContainers.first(where: { $0.id == id }),
+              let active = extensionManager.activeWebviewPanel, active.extensionID == item.extensionID else { return }
+        extensionManager.activeWebviewPanelID = nil
     }
 
     @ViewBuilder
@@ -1807,7 +1862,7 @@ public struct MainIDEWorkspaceView: View {
                 }
             },
             onSelect: { item in handleActivity(item) },
-            extensionItems: activityContainers,
+            extensionItems: vertical ? activityContainers : [],
             onSelectExtension: { item in openActivityContainer(item) }
         )
     }
@@ -1816,10 +1871,10 @@ public struct MainIDEWorkspaceView: View {
     private func openActivityContainer(_ item: ExtensionActivityContainer) {
         guard let ext = extensionManager.installed.first(where: { $0.id == item.extensionID }) else { return }
         showLeftExplorer = false
-        if let view = item.webviewViews.first {
-            let file = workspace.activeTab?.fileURL
-            let root = workspace.rootURL
-            Task { await extensionManager.openView(view, of: ext, activeFile: file, workspaceRoot: root) }
+        if !item.webviewViews.isEmpty {
+            // Webview views live in the right panel (Cursor-style secondary side bar).
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { showRightAIPanel = true }
+            selectRightSidebar(item)
         } else if let view = item.treeViews.first {
             activityTreeTarget = ActivityTreeTarget(ext: ext, view: view)
         }

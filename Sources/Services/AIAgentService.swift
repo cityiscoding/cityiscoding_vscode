@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 public struct AgentSkill: Identifiable, Codable, Equatable {
     public let id: String
@@ -1566,7 +1567,7 @@ public final class AIAgentService: ObservableObject {
 
     /// Context every model gets, whatever it is and whenever it joined the chat (see `AgentMemoryStore`).
     private func buildSharedContext(userText: String, skillInstructions: inout String) async -> [String] {
-        var sections: [String] = []
+        var sections: [String] = [environmentSection(), handoffSection()].filter { !$0.isEmpty }
         let root = projectRootProvider?()
         if let root {
             let instructions = AgentMemoryStore.readProjectInstructions(root: root)
@@ -2061,6 +2062,63 @@ public final class AIAgentService: ObservableObject {
         commandRounds += 1
         messages.append(AIChatMessage(role: .user, text: report))
         await launchGeneration(profileID: run.profileID, apiKey: run.apiKey, context: run.context, reader: run.reader)
+    }
+
+    /// What this Cityiscoding install has right now, so every model (API, Copilot CLI, Cursor CLI, Claude Code)
+    /// starts from the same picture instead of guessing.
+    private func environmentSection() -> String {
+        var lines: [String] = ["Cityiscoding environment (live, \(Date().formatted(date: .abbreviated, time: .shortened))):"]
+        let device = UIDevice.current
+        let app = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "?"
+        lines.append("- Device: \(device.model), \(device.systemName) \(device.systemVersion); Cityiscoding \(app) (native SwiftUI editor, not VS Code / Cursor desktop).")
+        if let active = activeProfile {
+            lines.append("- You are answering as: \(active.name) · model \(active.resolvedModelID.isEmpty ? "default" : active.resolvedModelID) (\(active.format.displayName)).")
+        }
+        let others = profiles.filter { $0.id != activeProfile?.id }.map { $0.name }
+        if !others.isEmpty { lines.append("- Other agents the user can switch to: " + others.prefix(12).joined(separator: ", ") + ".") }
+        let alpine = AlpineRuntimeService.shared
+        if alpine.isAvailable {
+            var vm = alpine.usesVM ? "Alpine Linux VM (aarch64, QEMU)" : "Alpine (iSH)"
+            switch alpine.state {
+            case .ready: vm += ", running"
+            case .failed: vm += ", failed to start"
+            default: vm += ", boots on first command"
+            }
+            if alpine.usesVM { vm += VirtualMachineService.shared.runningWithoutJIT ? ", no JIT (slow)" : ", JIT" }
+            lines.append("- Terminal: " + vm + "; project at /workspace.")
+        }
+        let copilot = CopilotCLIService.shared
+        if case .installed(let v) = copilot.status {
+            lines.append("- GitHub Copilot CLI \(v): " + (copilot.canAnswer ? "signed in" : "not signed in") + (copilot.models.isEmpty ? "" : ", \(copilot.models.count) models"))
+        }
+        let cursor = CursorCLIService.shared
+        if case .installed(let v) = cursor.status {
+            lines.append("- Cursor CLI \(v): " + (cursor.signedIn ? "signed in" : "not signed in") + (cursor.models.isEmpty ? "" : ", \(cursor.models.count) models"))
+        }
+        let claude = ClaudeCodeSSHService.vm
+        lines.append("- Claude Code in the VM: " + (claude.isReady ? "signed in" : "not signed in"))
+        if let ext = ExtensionManagerService.current?.installed.filter({ $0.enabled }), !ext.isEmpty {
+            lines.append("- VS Code extensions: " + ext.prefix(15).map { "\($0.displayName) \($0.version)" }.joined(separator: ", "))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// When the user switched model mid-chat: who answered before, so the new model continues their work.
+    private func handoffSection() -> String {
+        let replies = messages.filter { $0.role == .assistant && !$0.isStreaming && !$0.text.isEmpty }
+        guard let active = activeProfile else { return "" }
+        let current = active.resolvedModelID.isEmpty ? "default" : active.resolvedModelID
+        let earlier = replies.compactMap { $0.modelLabel }.filter { $0 != current }
+        guard let previous = replies.last?.modelLabel, previous != current, !earlier.isEmpty else { return "" }
+        var counts: [String: Int] = [:]
+        for label in earlier { counts[label, default: 0] += 1 }
+        let who = counts.sorted { $0.value > $1.value }.prefix(5).map { "\($0.key) (\($0.value))" }.joined(separator: ", ")
+        let lastText = String((replies.last?.text ?? "").suffix(1200))
+        return """
+        Handoff: earlier replies in this chat came from \(who); the last one was \(previous). You (\(current)) take over now: read the work log and recent turns, continue that work without redoing it, and keep the same conventions.
+        Last reply from \(previous):
+        \(lastText)
+        """
     }
 
     /// Tells the model that the Alpine terminal exists so it can detect and use it on its own.

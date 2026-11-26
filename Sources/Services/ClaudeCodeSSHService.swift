@@ -573,7 +573,12 @@ exit 0
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 continue
             }
-            if let url = Self.findLoginURL(in: text), loginURL != url {
+            // The VM's xdg-open shim hands the sign-in page to the terminal as OSC 777 (stripped from `text`), and
+            // Claude Code then prints no URL of its own: read those requests from the raw output first.
+            if let url = Self.openRequestURLs(in: output).compactMap({ Self.findLoginURL(in: $0) }).last
+                ?? Self.findLoginURL(in: text), loginURL != url {
+                // A localhost callback (redirect_uri=http://localhost:PORT/callback) must reach the CLI in the VM.
+                if isVM { await TerminalLoopbackBridge.prepare(for: url) }
                 loginURL = url
             }
             let visible = (text.components(separatedBy: doneMarker).first ?? text)
@@ -936,6 +941,14 @@ exit 0
             result = result.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
         }
         return result.replacingOccurrences(of: "\r", with: "")
+    }
+
+    /// URLs a program asked the guest's `xdg-open` shim to open (OSC 777 `cityiscoding-open`, possibly inside tmux
+    /// passthrough), in order.
+    nonisolated static func openRequestURLs(in raw: String) -> [String] {
+        guard let regex = try? NSRegularExpression(pattern: #"\u001B\]777;cityiscoding-open;([^\u0007\u001B]+)"#) else { return [] }
+        let ns = raw as NSString
+        return regex.matches(in: raw, range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range(at: 1)) }
     }
 
     /// The sign-in page the CLI prints (claude.ai / claude.com / anthropic.com OAuth link).

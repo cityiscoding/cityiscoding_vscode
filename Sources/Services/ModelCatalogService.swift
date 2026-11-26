@@ -85,19 +85,16 @@ public final class ModelCatalogService: ObservableObject {
         defer { isUpdating = false }
         var updated = 0
         var failed = 0
-        for profile in aiService.profiles where profile.format != .customPost && !profile.format.isAgentHosted {
+        // API providers plus the official Copilot / Cursor CLIs (their lists come from GitHub / Cursor for the account).
+        for profile in aiService.profiles where profile.format != .customPost
+            && (!profile.format.isAgentHosted || profile.format == .copilotCLI || profile.format == .cursorCLI) {
             if profile.requiresAPIKey && aiService.apiKey(for: profile).isEmpty { continue }
             let ok = await aiService.refreshModels(for: profile.id, announceChanges: announce)
             if ok { updated += 1 } else { failed += 1 }
         }
-        var cursorNote = ""
-        if hasCursorKey {
-            let ok = await fetchCursorCatalog()
-            cursorNote = ok ? ", Cursor: \(cursorModels.count) model" : ", Cursor: lỗi"
-        }
         lastAllUpdate = Date()
         UserDefaults.standard.set(lastAllUpdate, forKey: Keys.lastAll)
-        message = "Đã cập nhật \(updated) nhà cung cấp" + (failed > 0 ? " (\(failed) lỗi)" : "") + cursorNote
+        message = "Đã cập nhật \(updated) nhà cung cấp" + (failed > 0 ? " (\(failed) lỗi)" : "")
     }
 
     /// Downloads the Cursor catalogue only.

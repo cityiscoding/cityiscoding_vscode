@@ -321,6 +321,11 @@ struct AgentKnowledgeSection: View {
 enum ClaudeLoginOpener {
     @MainActor
     static func open(_ url: URL, completion: ((Bool) -> Void)? = nil) {
+        // A localhost callback has to come back through Safari (bridged to the VM); the Claude app cannot return it.
+        if TerminalLoopbackBridge.callbackPort(in: url) != nil {
+            UIApplication.shared.open(url, options: [:]) { _ in completion?(false) }
+            return
+        }
         UIApplication.shared.open(url, options: [.universalLinksOnly: true]) { openedInApp in
             if openedInApp {
                 completion?(true)

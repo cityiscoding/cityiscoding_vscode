@@ -545,6 +545,7 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         // A model the server never listed (old seeded IDs) falls back to the account default.
         var model = model
         if model != "default", !service.models.isEmpty, !service.models.contains(model) { model = "default" }
+        if case .installed = service.status {} else { await service.refreshStatus() }
         guard case .installed = service.status else {
             throw NSError(domain: "Copilot", code: 2, userInfo: [NSLocalizedDescriptionKey: "Chưa cài GitHub Copilot CLI. Mở Cấu hình AI › GitHub Copilot để cài và đăng nhập."])
         }
@@ -597,8 +598,15 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         if let start = lines.firstIndex(where: { line in
             let t = line.trimmingCharacters(in: .whitespaces).lowercased()
             return t.hasPrefix("total usage est") || t.hasPrefix("total duration") || t.hasPrefix("usage by model")
+                || t.hasPrefix("ai credits")
         }) {
-            lines.removeSubrange(start...)
+            // The usage block starts one line earlier with "Changes  +N -M" (newer CLIs).
+            var cut = start
+            if cut > 0 {
+                let prev = lines[cut - 1].trimmingCharacters(in: .whitespaces).lowercased()
+                if prev.hasPrefix("changes") && prev.contains("+") { cut -= 1 }
+            }
+            lines.removeSubrange(cut...)
         }
         return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }

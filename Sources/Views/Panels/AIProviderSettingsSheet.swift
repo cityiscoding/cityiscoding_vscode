@@ -43,10 +43,10 @@ public struct AIProviderSettingsSheet: View {
                     Button {
                         showCatalogSheet = true
                     } label: {
-                        Label("Cập nhật & danh mục model (Cursor)…", systemImage: "arrow.triangle.2.circlepath")
+                        Label("Cập nhật danh sách model…", systemImage: "arrow.triangle.2.circlepath")
                     }
                 } footer: {
-                    Text("Bật tự động cập nhật hoặc cập nhật thủ công danh sách model, và tải danh mục model của Cursor.")
+                    Text("Bật tự động cập nhật hoặc cập nhật thủ công danh sách model của mọi nhà cung cấp (kể cả Copilot CLI và Cursor CLI).")
                 }
 
                 Section {
