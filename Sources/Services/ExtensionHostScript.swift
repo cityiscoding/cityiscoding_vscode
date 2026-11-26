@@ -13,11 +13,11 @@ import Foundation
 /// v6: real tree views (`registerTreeDataProvider` / `createTreeView`: children, item commands, context-menu
 /// commands, title / message, refresh events), status bar items and `setContext` keys are bridged to the app.
 enum ExtensionHostScript {
-    static let version = 22
+    static let version = 23
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 22
+// 3012 extension host (shim of the VS Code API). Version: 23
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -1198,27 +1198,31 @@ try {
   try {
     const seenPath = new Set(), seenRe = new Set();
     const PATHRE = /workbench\.desktop\.main|storage\.json|state\.vscdb|product\.json|argv\.json|globalStorage|machineid|resources[\/\\]app/i;
-    const RERE = /registerHandler|urlService|workbench\.desktop|resources[\/\\]app|cursorAuth/i;
+    // A string is "workbench content" when it is the file the patcher loaded (carries our marker or VS Code head).
+    const SUBJ = /3012-urlService-hook|workbench\.desktop\.main|registerHandler|urlService/;
     const probe = (tag, s) => { try { emit('terminal', { text: '[patch-probe] ' + tag + ' ' + s }); } catch (e) {} };
     const oExec = RegExp.prototype.exec;
     let armed = false, disarmTimer = null;
-    const logRe = (re) => {
+    // Log every RegExp the patcher runs against the workbench content, so all patch steps (registerHandler, isPure, ...)
+    // show up in one pass, not one rebuild each.
+    const logRe = (re, subject) => {
       try {
+        if (typeof subject !== 'string' || subject.length < 40 || !SUBJ.test(subject)) return;
         const src = re && re.source;
-        if (!src || !RERE.test(src)) return;
-        const key = src.slice(0, 160);
-        if (seenRe.has(key) || seenRe.size > 40) return;
+        if (!src) return;
+        const key = src.slice(0, 200);
+        if (seenRe.has(key) || seenRe.size > 120) return;
         seenRe.add(key);
-        probe('RegExp', '/' + src.slice(0, 300) + '/' + (re.flags || ''));
+        probe('RegExp', '/' + src.slice(0, 400) + '/' + (re.flags || ''));
       } catch (e) {}
     };
     const disarm = () => { armed = false; RegExp.prototype.exec = oExec; };
     const arm = () => {
-      if (armed) return;
+      if (armed) { if (disarmTimer) clearTimeout(disarmTimer); disarmTimer = setTimeout(disarm, 8000); return; }
       armed = true;
-      RegExp.prototype.exec = function () { logRe(this); return oExec.apply(this, arguments); };
+      RegExp.prototype.exec = function (s) { logRe(this, s); return oExec.apply(this, arguments); };
       if (disarmTimer) clearTimeout(disarmTimer);
-      disarmTimer = setTimeout(disarm, 5000);
+      disarmTimer = setTimeout(disarm, 8000);
     };
     const wrapRead = (name) => {
       const orig = fs[name];
