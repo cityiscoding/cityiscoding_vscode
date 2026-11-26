@@ -150,12 +150,11 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
   var URLService=function(){this.handlers=new Set;};
   URLService.prototype.registerHandler=function(e){this.handlers.add(e);return{dispose:function(){this.handlers.delete(e);}};};
   this.urlService=this.urlService||new URLService();
-  this.urlService.registerHandler(this);
-  this.urlService.registerHandler({handleURL:function(){return Promise.resolve(!1);}});
+  this.urlService.registerHandler({handleURL:async(e,t)=>{return Promise.resolve(false);}});
 })();
 """
 
-    static let urlServiceNeedle = "this.urlService.registerHandler(this)"
+    static let urlServiceNeedle = "urlService.registerHandler({handleURL:async("
 
     static func ensureWorkbenchLayout() {
         let app = ExtensionPaths.hostDirectory.appendingPathComponent("app", isDirectory: true)
@@ -210,7 +209,7 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         }
     }
 
-    /// Prepend the VS Code `this.urlService.registerHandler(this)` call site. Patchers scan the start of
+    /// Prepend the exact call site patchers scan for: this.urlService.registerHandler({handleURL:async(e,t)=>{ ... Start of
     /// `workbench.desktop.main.js`; appending after a 10 MB Cursor extract is invisible to them.
     static func ensureUrlServiceHook(in app: URL) {
         let rels = [
@@ -249,7 +248,7 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         HOST=/opt/3012-ext/.host
         APP="$HOST/app"
         WB="$APP/out/vs/workbench/workbench.desktop.main.js"
-        HOOK='/* 3012-urlService-hook */(function(){var URLService=function(){this.handlers=new Set;};URLService.prototype.registerHandler=function(e){this.handlers.add(e);return{dispose:function(){}};};this.urlService=this.urlService||new URLService();this.urlService.registerHandler(this);this.urlService.registerHandler({handleURL:function(){return Promise.resolve(!1);}});})();'
+        HOOK='/* 3012-urlService-hook */(function(){var URLService=function(){this.handlers=new Set;};URLService.prototype.registerHandler=function(e){this.handlers.add(e);return{dispose:function(){}};};this.urlService=this.urlService||new URLService();this.urlService.registerHandler({handleURL:async(e,t)=>{return Promise.resolve(false);}});})();'
         mkdir -p "$APP/out/vs/workbench" "$APP/out/vs/code/electron-browser/workbench" "$HOST/resources"
         ln -sfn "$APP" "$HOST/resources/app"
         printf '%s\n' '#!/bin/sh' 'exec node "$@"' > "$HOST/cursor"
@@ -264,7 +263,7 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
             printf '%s\n' "/* workbench.desktop.main */" "$HOOK" > "$f"
             return
           fi
-          if head -c 65536 "$f" | grep -F -q 'this.urlService.registerHandler(this)'; then
+          if head -c 65536 "$f" | grep -F -q 'urlService.registerHandler({handleURL:async('; then
             return
           fi
           tmp="$f.tmp.$$"
@@ -302,7 +301,7 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         fi
         set -e
         sync
-        head -c 65536 "$WB" | grep -F -q 'this.urlService.registerHandler(this)' && echo __WB_HOOK_OK__
+        head -c 65536 "$WB" | grep -F -q 'urlService.registerHandler({handleURL:async(' && echo __WB_HOOK_OK__
         [ -f "$GS/storage.json" ] && echo __CURSOR_UD_OK__
         """
         let result = await VMGuestSSH.shared.run(script, timeout: 45)
@@ -499,8 +498,8 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         copy_one package.json extensions/cursor-always-local/package.json
         \(extraCopy)
         [ -s "$DEST/out/vs/workbench/workbench.desktop.main.js" ] || { echo "Không thấy workbench.desktop.main.js trong .deb"; exit 5; }
-        if ! grep -F -q 'this.urlService.registerHandler(this)' "$DEST/out/vs/workbench/workbench.desktop.main.js"; then
-          printf '\n%s\n' '/* 3012-urlService-hook */(function(){this.urlService=this.urlService||{registerHandler:function(){}};this.urlService.registerHandler(this);})();' >> "$DEST/out/vs/workbench/workbench.desktop.main.js"
+        if ! grep -F -q 'urlService.registerHandler({handleURL:async(' "$DEST/out/vs/workbench/workbench.desktop.main.js"; then
+          printf '\n%s\n' '/* 3012-urlService-hook */(function(){this.urlService=this.urlService||{registerHandler:function(){}};this.urlService.registerHandler({handleURL:async(e,t)=>{return Promise.resolve(false);}});})();' >> "$DEST/out/vs/workbench/workbench.desktop.main.js"
         fi
         mkdir -p /usr/share/cursor/resources /usr/lib/cursor/resources /opt/cursor/resources
         ln -sfn "$DEST" /usr/share/cursor/resources/app
