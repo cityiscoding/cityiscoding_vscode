@@ -270,7 +270,7 @@ cd "$HOME" || exit 1
 echo "3012: chuẩn bị claude auth login…" >> "$D/login.out"
 if ! command -v script >/dev/null 2>&1 && [ -f /etc/alpine-release ]; then
   echo "3012: cài 'script' (util-linux-misc)…" >> "$D/login.out"
-  apk --wait 120 add --no-cache util-linux-misc >> "$D/login.out" 2>&1
+  apk --wait 1200 add --no-cache util-linux-misc >> "$D/login.out" 2>&1
 fi
 command -v claude >/dev/null 2>&1 || { echo "3012: không tìm thấy lệnh claude" >> "$D/login.out"; echo "exit:127" > "$D/login.done"; exit 0; }
 echo "3012: đang khởi động Claude Code (máy ảo giả lập CPU, lần đầu có thể mất 30–90 giây)…" >> "$D/login.out"
@@ -547,9 +547,10 @@ exit 0
     }
 
     private func pollLogin(ssh: any ClaudeShellHost) async {
-        var iterations = 0
-        while !Task.isCancelled, iterations < 400 {
-            iterations += 1
+        let startedAt = Date()
+        var lastVisible = ""
+        var lastChange = Date()
+        while !Task.isCancelled, Date().timeIntervalSince(startedAt) < 15 * 60 {
             let command = Scripts.prelude + "tail -c 8000 \"$D/login.out\" 2>/dev/null\nprintf '\\n__CC_LOGIN_DONE__:%s\\n' \"$(cat \"$D/login.done\" 2>/dev/null)\"\n"
             let output = await ssh.executeCommandOnVPS(command)
             let doneMarker = "__CC_LOGIN_DONE__:"
@@ -575,12 +576,17 @@ exit 0
                 let lastLine = visible.components(separatedBy: .newlines)
                     .map { $0.trimmingCharacters(in: .whitespaces) }
                     .last { !$0.isEmpty } ?? ""
-                let seconds = Int(Double(iterations) * 1.5)
+                let seconds = Int(Date().timeIntervalSince(startedAt))
                 loginMessage = (lastLine.isEmpty ? "Đang chờ Claude Code…" : String(lastLine.prefix(200))) + " (\(seconds) s)"
-                if iterations >= 80 {
-                    // ~2 minutes without a sign-in link: show what the CLI printed and stop pretending to wait.
+                // Keep waiting while the VM makes progress (apk waiting for its lock, npm installing, node starting
+                // on an emulated CPU); give up only after a long silence with no sign-in link.
+                if visible != lastVisible { lastVisible = visible; lastChange = Date() }
+                let slow = AlpineRuntimeService.shared.usesVM && VirtualMachineService.shared.runningWithoutJIT
+                let silenceLimit: TimeInterval = slow ? 420 : 240
+                let busy = visible.contains("Waiting for repository lock") || visible.contains("Installing") || visible.contains("npm")
+                if Date().timeIntervalSince(lastChange) > (busy ? silenceLimit * 2 : silenceLimit) {
                     let tail = visible.trimmingCharacters(in: .whitespacesAndNewlines).suffix(400)
-                    loginPhase = .failed("Claude Code chưa đưa ra liên kết đăng nhập sau 2 phút. Máy ảo báo: " + (tail.isEmpty ? "(không có nội dung)" : String(tail)) + "\nThử: mở terminal, gõ claude rồi /login.")
+                    loginPhase = .failed("Claude Code chưa đưa ra liên kết đăng nhập (\(seconds / 60) phút, \(Int(silenceLimit / 60)) phút không có tiến triển). Máy ảo báo: " + (tail.isEmpty ? "(không có nội dung)" : String(tail)) + "\nThử: mở terminal, gõ claude rồi /login.")
                     return
                 }
             }
@@ -613,7 +619,7 @@ exit 0
             try? await Task.sleep(nanoseconds: 1_500_000_000)
         }
         if !Task.isCancelled {
-            loginPhase = .failed("Hết thời gian chờ đăng nhập (10 phút).")
+            loginPhase = .failed("Hết thời gian chờ đăng nhập (15 phút).")
         }
     }
 

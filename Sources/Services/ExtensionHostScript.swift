@@ -13,11 +13,11 @@ import Foundation
 /// v6: real tree views (`registerTreeDataProvider` / `createTreeView`: children, item commands, context-menu
 /// commands, title / message, refresh events), status bar items and `setContext` keys are bridged to the app.
 enum ExtensionHostScript {
-    static let version = 8
+    static let version = 9
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 8
+// 3012 extension host (shim of the VS Code API). Version: 9
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -84,6 +84,11 @@ process.env.ELECTRON_RUN_AS_NODE = process.env.ELECTRON_RUN_AS_NODE || '1';
 // Extensions that patch the desktop editor's own UI files report "workbench … not found"; say why instead.
 function explainDesktopOnly(message) {
   const m = String(message);
+  if (/cursor version/i.test(m) && /unsupported|not supported|required|recommended/i.test(m)) {
+    return m + '\n\n(Cityiscoding) Extension này chỉ chạy bên trong trình soạn thảo Cursor desktop (kiểm tra phiên bản Cursor). ' +
+      'Cityiscoding là app iOS riêng, không phải Cursor và không giả danh Cursor. Để chat với model Cursor bằng tài khoản thật, dùng ' +
+      '“Cursor CLI chính thức” trong Cấu hình AI. / This extension only runs inside the Cursor desktop editor; use the official Cursor CLI in AI settings instead.';
+  }
   const workbench = /workbench|resources[\/]app[\/]out|out[\/]vs[\/]/i.test(m);
   const missing = /未找到|找不到|not found|cannot find|could not find|unable to (find|locate)|no such file|ENOENT|không tìm thấy|kh\u00f4ng t\u00ecm th\u1ea5y/i.test(m);
   if (!(workbench && missing)) return m;

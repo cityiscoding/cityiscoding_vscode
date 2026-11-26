@@ -264,9 +264,16 @@ public final class AlpineRuntimeService: ObservableObject {
             AlpinePersistenceService.shared.start()
             Task {
                 await VMGuestSetup.refreshGuestHooks()
+                // Proves iPhone ↔ Linux sharing works (token written in the guest, read on the iPhone).
+                await VirtualMachineService.shared.checkShares()
                 await self.refreshEnvironmentSummary(force: true)
                 await ClaudeCodeSSHService.vm.syncAfterConnect(ssh: VMGuestSSH.shared)
                 try? await Task.sleep(nanoseconds: 4_000_000_000)
+                // Official Cursor CLI: daily update check once it is installed (in parallel with provisioning).
+                Task { @MainActor in
+                    await CursorCLIService.shared.refreshStatus()
+                    await CursorCLIService.shared.updateIfStale()
+                }
                 await AlpineProvisioner.shared.runIfNeeded()
             }
         }

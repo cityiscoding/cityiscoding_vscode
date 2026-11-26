@@ -1652,3 +1652,76 @@ extension ExtensionManagerService {
         return parts.first.map(String.init)
     }
 }
+
+/// A VS Code activity-bar entry an extension contributes (`contributes.viewsContainers.activitybar`): one button in
+/// Cityiscoding's activity bar that opens the container's first view (webview as an editor tab, tree as a sheet).
+public struct ExtensionActivityContainer: Identifiable, Equatable {
+    public var id: String { extensionID + "/" + containerID }
+    public let extensionID: String
+    public let containerID: String
+    public let title: String
+    /// PNG/JPEG icon on disk (SVG icons fall back to `symbol` / the title's first letter).
+    public let iconFile: URL?
+    public let symbol: String?
+    public let webviewViews: [ExtensionWebviewView]
+    public let treeViews: [ExtensionWebviewView]
+
+    public var monogram: String { String(title.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased() }
+}
+
+extension ExtensionManagerService {
+    /// Codicon names that have a close SF Symbol.
+    private static let codiconSymbols: [String: String] = [
+        "sparkle": "sparkles", "copilot": "sparkles", "hubot": "sparkles", "comment-discussion": "bubble.left.and.bubble.right",
+        "comment": "bubble.left", "robot": "cpu", "beaker": "testtube.2", "database": "cylinder.split.1x2", "server": "server.rack",
+        "cloud": "cloud", "book": "book", "rocket": "paperplane", "tools": "wrench.and.screwdriver", "list-tree": "list.bullet.indent",
+        "checklist": "checklist", "debug": "ant", "git-branch": "arrow.triangle.branch", "graph": "chart.xyaxis.line", "globe": "globe",
+        "terminal": "terminal", "package": "shippingbox", "search": "magnifyingglass", "bug": "ant", "extensions": "square.grid.2x2",
+    ]
+
+    /// Activity-bar containers of all enabled extensions (read from their package.json on disk).
+    public func loadActivityContainers() -> [ExtensionActivityContainer] {
+        var result: [ExtensionActivityContainer] = []
+        for ext in installed where ext.enabled {
+            let root = ExtensionPaths.root.appendingPathComponent(ext.directoryName, isDirectory: true)
+            guard let raw = try? Data(contentsOf: root.appendingPathComponent("package.json")),
+                  let cleaned = ExtensionStoreService.stripJSONComments(from: raw),
+                  let pkg = try? JSONSerialization.jsonObject(with: cleaned) as? [String: Any],
+                  let contributes = pkg["contributes"] as? [String: Any],
+                  let containers = (contributes["viewsContainers"] as? [String: Any])?["activitybar"] as? [[String: Any]],
+                  !containers.isEmpty else { continue }
+            let nls = Self.loadNLS(at: root)
+            let views = (contributes["views"] as? [String: Any]) ?? [:]
+            for container in containers {
+                guard let containerID = container["id"] as? String else { continue }
+                var webviews: [ExtensionWebviewView] = []
+                var trees: [ExtensionWebviewView] = []
+                for entry in (views[containerID] as? [[String: Any]]) ?? [] {
+                    guard let viewID = entry["id"] as? String else { continue }
+                    let name = Self.localize(entry["name"] as? String, nls: nls) ?? viewID
+                    if (entry["type"] as? String) == "webview" {
+                        webviews.append(ExtensionWebviewView(id: viewID, name: name))
+                    } else {
+                        trees.append(ExtensionWebviewView(id: viewID, name: name))
+                    }
+                }
+                guard !webviews.isEmpty || !trees.isEmpty else { continue }
+                let title = Self.localize(container["title"] as? String, nls: nls) ?? ext.displayName
+                var iconFile: URL?
+                var symbol: String?
+                if let icon = container["icon"] as? String {
+                    if icon.hasPrefix("$(") {
+                        symbol = Self.codiconSymbols[String(icon.dropFirst(2).dropLast()).components(separatedBy: "~").first ?? ""]
+                    } else {
+                        let file = root.appendingPathComponent(icon)
+                        let ext = file.pathExtension.lowercased()
+                        if ["png", "jpg", "jpeg"].contains(ext), FileManager.default.fileExists(atPath: file.path) { iconFile = file }
+                    }
+                }
+                result.append(ExtensionActivityContainer(extensionID: ext.id, containerID: containerID, title: title,
+                                                         iconFile: iconFile, symbol: symbol, webviewViews: webviews, treeViews: trees))
+            }
+        }
+        return result
+    }
+}

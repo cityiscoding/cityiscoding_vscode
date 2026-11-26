@@ -135,6 +135,102 @@ public final class VirtualMachineService: ObservableObject {
     }
     /// The running (or last started) VM uses the interpreter build.
     @Published public private(set) var runningWithoutJIT = false
+    // MARK: Shared folders (iPhone ↔ Linux)
+
+    public enum ShareStatus: Equatable {
+        case unknown, checking
+        case ok([String])
+        /// QEMU runs without virtio-9p: nothing is shared until the VM is restarted with a build that has it.
+        case notShared(String)
+        case failed(String)
+    }
+    @Published public private(set) var shareStatus: ShareStatus = .unknown
+    /// The guest hooks (share mounts, profile) ran after this boot; terminal shells wait for it so their working
+    /// folder is the shared folder and not the disk directory hidden under the mount.
+    @Published public private(set) var guestHooksReady = false
+    @Published public private(set) var runningWithShares = false
+
+    public func markGuestHooksReady() { guestHooksReady = true }
+
+    /// Guest folder of each share tag.
+    static let shareGuestPaths: [String: String] = [
+        "workspace": "/workspace", "documents": "/documents", "ext3012": "/opt/3012-ext", "lroot": "/root", "lhome": "/home",
+    ]
+
+    /// Proves the sharing works end to end: the guest writes a token into every shared folder and the app reads it
+    /// from the matching iPhone folder. A failed mount is retried once by re-running the guest hooks.
+    public func checkShares(retry: Bool = true) async {
+        guard runState.isActive, let id = runningID, let vm = machines.first(where: { $0.id == id }) else { return }
+        guard runningWithShares else {
+            shareStatus = .notShared("Engine QEMU của bản build này không có virtio-9p, nên thư mục Linux và iPhone không được nối. File chỉ nằm trong disk.img của máy ảo.")
+            return
+        }
+        shareStatus = .checking
+        let token = UUID().uuidString
+        let folders = sharedFolders(for: vm).filter { Self.shareGuestPaths[$0.tag] != nil }
+        var script = "tags=$(cat /sys/bus/virtio/drivers/9pnet_virtio/*/mount_tag 2>/dev/null | tr '\\000' ' ')\necho \"tags:$tags\"\n"
+        for folder in folders {
+            let dir = Self.shareGuestPaths[folder.tag] ?? ""
+            script += "if mountpoint -q \(dir) && printf %s '\(token)' > \(dir)/.cityiscoding-sync-check 2>/dev/null; then echo 'ok:\(folder.tag)'; else echo 'bad:\(folder.tag)'; fi\n"
+        }
+        let result = await VMGuestSSH.shared.run(script, timeout: 60)
+        var good: [String] = []
+        var bad: [String] = []
+        for folder in folders {
+            let file = folder.url.appendingPathComponent(".cityiscoding-sync-check")
+            let seen = (try? String(contentsOf: file, encoding: .utf8)) == token
+            try? FileManager.default.removeItem(at: file)
+            if result.output.contains("ok:\(folder.tag)") && seen { good.append(Self.shareGuestPaths[folder.tag] ?? folder.tag) } else { bad.append(folder.tag) }
+        }
+        _ = await VMGuestSSH.shared.run("rm -f /workspace/.cityiscoding-sync-check /documents/.cityiscoding-sync-check /opt/3012-ext/.cityiscoding-sync-check /root/.cityiscoding-sync-check /home/.cityiscoding-sync-check", timeout: 30)
+        if bad.isEmpty {
+            shareStatus = .ok(good)
+            return
+        }
+        if retry {
+            await VMGuestSetup.refreshGuestHooks()
+            await checkShares(retry: false)
+            return
+        }
+        let tags = result.output.components(separatedBy: "\n").first { $0.hasPrefix("tags:") }.map { String($0.dropFirst(5)) } ?? ""
+        let missing = bad.map { Self.shareGuestPaths[$0] ?? $0 }.joined(separator: ", ")
+        if tags.trimmingCharacters(in: .whitespaces).isEmpty {
+            shareStatus = .failed("Máy ảo không thấy thiết bị chia sẻ 9p (\(missing)). Hãy khởi động lại máy ảo (đóng hẳn app rồi mở lại).")
+        } else {
+            shareStatus = .failed("Chưa gắn được thư mục chia sẻ: \(missing). Bấm “Gắn lại”.")
+        }
+    }
+
+    /// JIT turned on while the VM keeps running with the interpreter (an engine is loaded once per process).
+    @Published public private(set) var jitUpgradeAvailable = false
+    @Published public private(set) var switchingToJIT = false
+
+    /// Called when JIT becomes active (launch, StikDebug/StosDebug attach, TrollStore). The next start uses JIT:
+    /// an old JIT failure is forgotten and a "Không JIT" choice made while JIT was missing goes back to automatic.
+    public func jitBecameAvailable() {
+        UserDefaults.standard.removeObject(forKey: Self.jitFailedKey)
+        if cpuMode == .interpreter { cpuMode = .automatic }
+        jitUpgradeAvailable = runState.isActive && runningWithoutJIT
+    }
+
+    /// Stops the interpreter VM cleanly and relaunches the app so the VM boots with the JIT engine (the same disk).
+    /// QEMU cannot swap engines inside one process, so the app has to start again: StikDebug / StosDebug relaunch
+    /// it with JIT; otherwise the user reopens it.
+    public func switchToJIT() async {
+        guard !switchingToJIT else { return }
+        switchingToJIT = true
+        cpuMode = .automatic
+        UserDefaults.standard.removeObject(forKey: Self.jitFailedKey)
+        AlpineTerminalManager.shared.persistSessions()
+        _ = await AlpinePersistenceService.shared.saveNow(reason: "switch-to-jit")
+        if runState.isActive {
+            busyMessage = "Đang tắt máy ảo (lưu dữ liệu) để chuyển sang JIT…"
+            await flushGuest()
+            await stop()
+        }
+        busyMessage = "Đang mở lại Cityiscoding với JIT…"
+        JITStatusService.shared.relaunchWithJIT()
+    }
 
     /// This build embeds the no-JIT engine for `arch`.
     public func interpreterAvailable(_ arch: VirtualMachineConfig.Architecture = .aarch64) -> Bool {
@@ -152,7 +248,8 @@ public final class VirtualMachineService: ObservableObject {
             let jit = JITStatusService.shared
             jit.refresh()
             if jit.state == .entitled { return false }
-            if !jit.usesScript, jit.isEnabled { return false }
+            // JIT active now (also TXM: prepareForQEMU asks for the fresh attach and falls back if it fails).
+            if jit.isEnabled { return false }
             guard jit.activeEnabler != nil else { return true }
             let failed = UserDefaults.standard.double(forKey: Self.jitFailedKey)
             return failed > 0 && Date().timeIntervalSince1970 - failed < 12 * 3600
@@ -898,7 +995,11 @@ public final class VirtualMachineService: ObservableObject {
         consoleTail = ""
         jit.refresh()
         let args = qemuArguments(vm, bootInstaller: bootInstaller, jitFromDebugger: jit.state == .debugged, shares: shares, interpreter: interpreter)
+        runningWithShares = shares
+        guestHooksReady = false
+        shareStatus = .unknown
         runningWithoutJIT = interpreter
+        jitUpgradeAvailable = false
         runState = .starting
         runningID = vm.id
         QEMUStderrCapture.shared.onLine = { [weak self] line in self?.qemuPrinted(line) }

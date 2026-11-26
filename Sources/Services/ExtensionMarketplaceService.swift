@@ -46,6 +46,11 @@ public final class ExtensionMarketplaceService: ObservableObject {
     @Published public private(set) var updates: [String: String] = [:]
     @Published public private(set) var checkingUpdates = false
     @Published public var message = ""
+    /// Install newer Open VSX versions of installed extensions automatically (checked at most once a day).
+    @Published public var autoUpdate: Bool = UserDefaults.standard.object(forKey: "3012.ext.autoUpdate") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoUpdate, forKey: "3012.ext.autoUpdate") }
+    }
+    private static let autoCheckedKey = "3012.ext.autoUpdateCheckedAt"
 
     private let api = URL(string: "https://open-vsx.org/api")!
     private var searchTask: Task<Void, Never>?
@@ -198,6 +203,23 @@ public final class ExtensionMarketplaceService: ObservableObject {
         } catch {
             message = "Không cài được \(namespace).\(name): \(error.localizedDescription)"
         }
+    }
+
+    /// Launch / daily: checks Open VSX and installs every newer version (running hosts restart with it).
+    public func autoUpdateIfStale(manager: ExtensionManagerService, store: ExtensionStoreService, preferences: EditorPreferences) async {
+        guard autoUpdate, !manager.installed.isEmpty else { return }
+        let last = UserDefaults.standard.double(forKey: Self.autoCheckedKey)
+        if last > 0, Date().timeIntervalSince1970 - last < 24 * 3600 { return }
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.autoCheckedKey)
+        await checkUpdates(manager.installed)
+        guard !updates.isEmpty else { return }
+        var done: [String] = []
+        for ext in manager.installed where updates[ext.id] != nil {
+            if manager.isBusy { break }
+            await install(namespace: ext.publisher, name: ext.name, manager: manager, store: store, preferences: preferences)
+            if updates[ext.id] == nil { done.append(ext.displayName) }
+        }
+        if !done.isEmpty { message = "Đã tự cập nhật: " + done.joined(separator: ", ") }
     }
 
     /// Compares every installed extension with its latest Open VSX version.

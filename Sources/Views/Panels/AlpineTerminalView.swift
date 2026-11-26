@@ -528,6 +528,8 @@ struct TerminalTabsHost<SSHView: View>: View {
     let onOpenSSH: () -> Void
     let sshView: SSHView
     @ObservedObject var provisioner = AlpineProvisioner.shared
+    @ObservedObject var vms = VirtualMachineService.shared
+    @State private var confirmJITSwitch = false
     @State private var showStorageSheet = false
     @State private var showProvisionSheet = false
     @State private var showVMSheet = false
@@ -541,6 +543,48 @@ struct TerminalTabsHost<SSHView: View>: View {
     }
 
     private var showingSSH: Bool { sshConnected && manager.selectedID == nil }
+
+    /// iPhone ↔ Linux folder sharing is broken (checked after every boot).
+    private var shareProblem: String? {
+        switch vms.shareStatus {
+        case .failed(let reason), .notShared(let reason): return reason
+        default: return nil
+        }
+    }
+
+    /// JIT came on while the VM still runs the interpreter engine: one tap restarts it with JIT (same disk).
+    @ViewBuilder
+    private func jitUpgradeBar(palette: IDEColorPalette) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "bolt.fill").foregroundColor(.yellow)
+            Text(vms.switchingToJIT
+                 ? (vms.busyMessage.isEmpty ? preferences.tr("Đang chuyển sang JIT…", "Switching to JIT…") : vms.busyMessage)
+                 : preferences.tr("JIT đã bật nhưng máy ảo vẫn chạy chế độ không JIT. Khởi động lại máy ảo với JIT để nhanh hơn nhiều lần.",
+                                  "JIT is on but the VM still runs without it. Restart the VM with JIT for a large speed-up."))
+                .font(.system(size: 11))
+                .foregroundColor(Color(hex: palette.foreground))
+                .lineLimit(3)
+            Spacer(minLength: 4)
+            if vms.switchingToJIT {
+                ProgressView().scaleEffect(0.7)
+            } else {
+                Button(preferences.tr("Chuyển sang JIT", "Use JIT")) { confirmJITSwitch = true }
+                    .font(.system(size: 11, weight: .semibold))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.yellow.opacity(0.12))
+        .alert(preferences.tr("Khởi động lại với JIT?", "Restart with JIT?"), isPresented: $confirmJITSwitch) {
+            Button(preferences.tr("Khởi động lại", "Restart")) { Task { await vms.switchToJIT() } }
+            Button(preferences.tr("Để sau", "Later"), role: .cancel) {}
+        } message: {
+            Text(preferences.tr("Máy ảo sẽ tắt an toàn (lưu ổ đĩa, giữ tab terminal), rồi Cityiscoding mở lại qua StikDebug / StosDebug để chạy engine JIT. Các lệnh đang chạy trong terminal sẽ dừng. Nếu app chỉ đóng lại, hãy mở lại Cityiscoding.",
+                                "The VM shuts down safely (disk saved, terminal tabs kept), then Cityiscoding reopens through StikDebug / StosDebug with the JIT engine. Running commands stop. If the app just closes, open it again."))
+        }
+    }
 
     var body: some View {
         let palette = preferences.activePalette
@@ -636,6 +680,45 @@ struct TerminalTabsHost<SSHView: View>: View {
                 .padding(.vertical, 4)
             }
             .background(Color(hex: palette.headerBackground))
+            if alpine.usesVM, let problem = shareProblem {
+                HStack(spacing: 8) {
+                    Image(systemName: "folder.badge.questionmark").foregroundColor(.orange)
+                    Text(problem)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(Color(hex: palette.foreground))
+                        .lineLimit(3)
+                    Spacer(minLength: 4)
+                    if case .failed = vms.shareStatus {
+                        Button(preferences.tr("Gắn lại", "Remount")) {
+                            Task {
+                                await VMGuestSetup.refreshGuestHooks()
+                                await vms.checkShares(retry: false)
+                            }
+                        }
+                        .font(.system(size: 11, weight: .semibold))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.orange.opacity(0.12))
+            }
+            if vms.jitUpgradeAvailable || vms.switchingToJIT {
+                jitUpgradeBar(palette: palette)
+            } else if alpine.usesVM, vms.runningWithoutJIT, vms.runState.isActive {
+                HStack(spacing: 6) {
+                    Image(systemName: "tortoise.fill")
+                    Text(preferences.tr("Máy ảo đang chạy không JIT (chậm). Bật JIT bằng StikDebug / StosDebug để nhanh hơn nhiều lần.",
+                                        "The VM runs without JIT (slow). Enable JIT with StikDebug / StosDebug for a large speed-up."))
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                }
+                .font(.system(size: 10.5))
+                .foregroundColor(.orange)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+            }
             Divider().overlay(Color.white.opacity(0.08))
             ZStack {
                 if sshConnected {

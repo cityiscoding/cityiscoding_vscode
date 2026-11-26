@@ -76,6 +76,8 @@ public struct AIProviderSettingsSheet: View {
 
                 CopilotCLISection()
 
+                CursorCLISection()
+
                 AgentKnowledgeSection()
 
                 Section("Thêm nhà cung cấp — Online") {

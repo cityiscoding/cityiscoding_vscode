@@ -1,0 +1,350 @@
+import Foundation
+import UIKit
+
+/// Cursor's models through the **official Cursor CLI** (`cursor-agent`, cursor.com/cli) in the terminal VM, signed
+/// in with the user's own Cursor account by the CLI itself (it prints a cursor.com sign-in page and polls Cursor's
+/// server; Cityiscoding only opens that page). The model list comes from `cursor-agent models` (Cursor's server for
+/// that account). Cursor publishes only glibc Linux builds, so on Alpine it runs in the Debian chroot
+/// (`GlibcChroot`). The app never reads the CLI's credentials and does not imitate the Cursor editor.
+@MainActor
+public final class CursorCLIService: ObservableObject {
+    public static let shared = CursorCLIService()
+
+    public enum Status: Equatable {
+        case unknown, checking, vmNotReady, notInstalled
+        case installed(version: String)
+        case failed(String)
+    }
+
+    @Published public private(set) var status: Status = .unknown
+    @Published public private(set) var log = ""
+    @Published public private(set) var busy = false
+    @Published public private(set) var models: [String] = []
+    @Published public private(set) var modelNames: [String: String] = [:]
+    @Published public private(set) var loginURL: URL?
+    @Published public private(set) var loginMessage = ""
+    @Published public private(set) var loggingIn = false
+    @Published public private(set) var signedIn: Bool = UserDefaults.standard.bool(forKey: "3012.cursor.signedIn") {
+        didSet { UserDefaults.standard.set(signedIn, forKey: "3012.cursor.signedIn") }
+    }
+    /// Install the newest CLI release automatically (checked at most once a day while the VM runs).
+    @Published public var autoUpdate: Bool = UserDefaults.standard.object(forKey: "3012.cursor.autoUpdate") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoUpdate, forKey: "3012.cursor.autoUpdate") }
+    }
+
+    private var loginTask: Task<Void, Never>?
+    private var loginWake = false
+    private static let modelsKey = "3012.cursor.models"
+    private static let namesKey = "3012.cursor.modelNames"
+    private static let checkedKey = "3012.cursor.updateCheckedAt"
+    static let wrapperMarker = "cityiscoding-cursor-agent v1"
+    static let installDir = "/opt/cityiscoding-glibc/opt/cursor-agent"
+    /// The chroot wrapper body, running the CLI's own launcher inside the rootfs.
+    static var wrapperProgram: String {
+        GlibcChroot.wrapperBody.replacingOccurrences(of: "PROG=\"$1\"; shift", with: "PROG=/opt/cursor-agent/current/cursor-agent")
+    }
+
+    private init() {
+        models = UserDefaults.standard.stringArray(forKey: Self.modelsKey) ?? []
+        modelNames = (UserDefaults.standard.dictionary(forKey: Self.namesKey) as? [String: String]) ?? [:]
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.loginWake = true }
+        }
+    }
+
+    nonisolated static let prelude = "export PATH=\"/usr/local/bin:$PATH\"; D=\"$HOME/.3012-cursor\"; mkdir -p \"$D\"; chmod 700 \"$D\"\n"
+
+    public var isInstalled: Bool { if case .installed = status { return true } else { return false } }
+
+    public var suggestedModels: [String] { ["auto"] + models.filter { $0 != "auto" } }
+
+    public func displayName(for id: String) -> String {
+        if let name = modelNames[id], !name.isEmpty { return name }
+        return id == "auto" ? "Auto (Cursor tự chọn)" : id
+    }
+
+    private func vmReady() async -> Bool {
+        guard await AlpineRuntimeService.shared.prepare(), VMGuestSSH.shared.isConnected else {
+            status = .vmNotReady
+            return false
+        }
+        return true
+    }
+
+    // MARK: - Status / install / update
+
+    public func refreshStatus() async {
+        guard await vmReady() else { return }
+        status = .checking
+        let result = await VMGuestSSH.shared.run(Self.prelude + """
+        if [ -x \(Self.installDir)/current/cursor-agent ] && grep -q '\(Self.wrapperMarker)' /usr/local/bin/cursor-agent 2>/dev/null; then
+          printf 'version:%s\\n' "$(cat \(Self.installDir)/VERSION 2>/dev/null)"
+        else
+          echo missing
+        fi
+        """, timeout: 60)
+        if result.code != 0, result.output.hasPrefix("[SSH]") || result.output.isEmpty {
+            status = .failed("Không đọc được trạng thái Cursor CLI (mất kết nối máy ảo).")
+            return
+        }
+        guard let line = result.output.components(separatedBy: "\n").first(where: { $0.hasPrefix("version:") }) else {
+            status = .notInstalled
+            return
+        }
+        status = .installed(version: String(line.dropFirst(8)).trimmingCharacters(in: .whitespaces))
+        if signedIn && models.isEmpty { await fetchModels() }
+    }
+
+    /// The release the official installer (cursor.com/install) currently points at: (version, download prefix).
+    nonisolated static func latestRelease() async -> (version: String, url: String)? {
+        guard let url = URL(string: "https://cursor.com/install") else { return nil }
+        var request = URLRequest(url: url, timeoutInterval: 20)
+        request.setValue("Cityiscoding", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return parseInstaller(String(decoding: data, as: UTF8.self))
+    }
+
+    /// `DOWNLOAD_URL="https://downloads.cursor.com/lab/<version>/${OS}/${ARCH}/agent-cli-package.tar.gz"`.
+    nonisolated static func parseInstaller(_ text: String) -> (version: String, url: String)? {
+        guard let regex = try? NSRegularExpression(pattern: #"https://downloads\.cursor\.com/lab/([0-9A-Za-z.\-]+)/\$\{OS\}/\$\{ARCH\}/agent-cli-package\.tar\.gz"#) else { return nil }
+        let ns = text as NSString
+        guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        let version = ns.substring(with: match.range(at: 1))
+        return (version, "https://downloads.cursor.com/lab/\(version)")
+    }
+
+    /// Installs (or updates to) the release cursor.com/install points at, in the Debian chroot.
+    public func install() async {
+        guard !busy, await vmReady() else { return }
+        busy = true
+        defer { busy = false }
+        log = "Đang tìm bản Cursor CLI mới nhất (cursor.com/install)…\n"
+        guard let release = await Self.latestRelease() else {
+            log += "Không đọc được bản mới nhất từ cursor.com/install.\n"
+            return
+        }
+        log += "Bản \(release.version). Đang tải và cài vào máy ảo (gói ~150 MB, máy ảo giả lập nên có thể mất vài phút)…\n"
+        let script = Self.prelude + """
+        V='\(release.version)'; BASE='\(release.url)'
+        n=0
+        until apk --wait 600 add --no-cache curl tar util-linux-misc ca-certificates >/tmp/3012-apk.log 2>&1; do
+          n=$((n+1)); [ $n -ge 3 ] && { tail -n 4 /tmp/3012-apk.log; break; }; sleep 10
+        done
+        case "$(uname -m)" in aarch64|arm64) ARCH=arm64 ;; x86_64|amd64) ARCH=x64 ;; *) echo "Kiến trúc không hỗ trợ"; exit 4 ;; esac
+        \(GlibcChroot.ensureScript)
+        I=\(Self.installDir)
+        mkdir -p "$I/versions"
+        rm -rf "$I/versions/.part"; mkdir -p "$I/versions/.part"
+        echo "Tải $BASE/linux/$ARCH/agent-cli-package.tar.gz…"
+        curl -fSL --retry 3 -s "$BASE/linux/$ARCH/agent-cli-package.tar.gz" | tar --strip-components=1 -xzf - -C "$I/versions/.part" || { echo "Tải / giải nén Cursor CLI thất bại"; rm -rf "$I/versions/.part"; exit 5; }
+        [ -x "$I/versions/.part/cursor-agent" ] || { echo "Gói Cursor CLI thiếu cursor-agent"; exit 5; }
+        rm -rf "$I/versions/$V"; mv "$I/versions/.part" "$I/versions/$V"
+        ln -sfn "versions/$V" "$I/current"
+        echo "$V" > "$I/VERSION"
+        for old in "$I"/versions/*; do [ "$old" = "$I/versions/$V" ] || rm -rf "$old"; done
+        cat > /usr/local/bin/cursor-agent <<'EOF'
+        #!/bin/sh
+        # \(Self.wrapperMarker): the official Cursor CLI (glibc build) in the Debian chroot of Cityiscoding.
+        \(Self.wrapperProgram)
+        EOF
+        chmod 755 /usr/local/bin/cursor-agent
+        T=""; command -v timeout >/dev/null 2>&1 && T="timeout 300"
+        $T /usr/local/bin/cursor-agent --version 2>&1 | tail -n 2
+        echo "__CURSOR_INSTALLED__ $V"
+        """
+        let result = await VMGuestSSH.shared.run(script, timeout: 45 * 60)
+        log += String(result.output.suffix(1500)) + "\n"
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.checkedKey)
+        await refreshStatus()
+    }
+
+    /// Daily: installs a newer official release when auto-update is on (the CLI's own updater is not used: it
+    /// writes to ~/.local, outside the chroot).
+    public func updateIfStale() async {
+        guard autoUpdate, case .installed(let current) = status else { return }
+        let last = UserDefaults.standard.double(forKey: Self.checkedKey)
+        if last > 0, Date().timeIntervalSince1970 - last < 24 * 3600 { return }
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.checkedKey)
+        guard let release = await Self.latestRelease(), release.version != current else { return }
+        await install()
+    }
+
+    // MARK: - Sign-in (the CLI's own browser login)
+
+    public func beginLogin() async {
+        guard !loggingIn, await vmReady() else { return }
+        if !isInstalled { await refreshStatus() }
+        if !isInstalled { await install() }
+        guard isInstalled else { loginMessage = "Chưa cài được Cursor CLI."; return }
+        loggingIn = true
+        loginURL = nil
+        loginMessage = "Đang khởi động cursor-agent login…"
+        let script = Self.prelude + """
+        : > "$D/login.out"; : > "$D/login.done"
+        S=""; command -v setsid >/dev/null 2>&1 && S=setsid
+        nohup $S sh -c 'NO_OPEN_BROWSER=1 script -qfc "cursor-agent login" /dev/null >> "$HOME/.3012-cursor/login.out" 2>&1 </dev/null; echo "exit:$?" > "$HOME/.3012-cursor/login.done"' </dev/null >/dev/null 2>&1 &
+        echo started
+        """
+        let started = await VMGuestSSH.shared.run(script, timeout: 30)
+        guard started.output.contains("started") else {
+            loginMessage = "Không khởi động được cursor-agent login: " + String(started.output.prefix(200))
+            loggingIn = false
+            return
+        }
+        loginTask?.cancel()
+        loginTask = Task { await self.pollLogin() }
+    }
+
+    private func pollLogin() async {
+        let startedAt = Date()
+        var failures = 0
+        while !Task.isCancelled, Date().timeIntervalSince(startedAt) < 15 * 60 {
+            let result = await VMGuestSSH.shared.run(Self.prelude + "tail -c 6000 \"$D/login.out\"; printf '\\n__DONE__:%s' \"$(cat \"$D/login.done\" 2>/dev/null)\"", timeout: 30)
+            let text = ClaudeCodeSSHService.stripANSI(result.output)
+            if !text.contains("__DONE__:") {
+                failures += 1
+                if failures >= 20 { loginMessage = "Mất kết nối tới máy ảo khi chờ đăng nhập."; loggingIn = false; return }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                continue
+            }
+            failures = 0
+            if loginURL == nil, let url = Self.findLoginURL(in: text) {
+                loginURL = url
+                UIPasteboard.general.string = url.absoluteString
+                loginMessage = "Đăng nhập Cursor trong Safari (liên kết đã được sao chép). Cityiscoding chờ CLI xác nhận…"
+                UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            } else if loginURL == nil {
+                let last = text.components(separatedBy: "__DONE__:").first?.components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }.last { !$0.isEmpty } ?? ""
+                loginMessage = (last.isEmpty ? "Đang chờ cursor-agent…" : String(last.prefix(160))) + " (\(Int(Date().timeIntervalSince(startedAt))) s)"
+            }
+            let done = text.components(separatedBy: "__DONE__:").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !done.isEmpty {
+                let ok = done == "exit:0"
+                signedIn = ok || signedIn
+                loggingIn = false
+                if ok {
+                    loginMessage = "Đã đăng nhập Cursor. Đang lấy danh sách model…"
+                    await fetchModels()
+                    loginMessage = "Đã đăng nhập Cursor. " + (models.isEmpty ? "" : "\(models.count) model từ Cursor.")
+                } else {
+                    loginMessage = "cursor-agent login kết thúc: " + String(text.components(separatedBy: "__DONE__:").first?.suffix(300) ?? "")
+                }
+                return
+            }
+            loginWake = false
+            for _ in 0..<5 {
+                if loginWake || Task.isCancelled { break }
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+        }
+        loggingIn = false
+    }
+
+    public func cancelLogin() {
+        loginTask?.cancel()
+        loggingIn = false
+        Task { _ = await VMGuestSSH.shared.run("pkill -f 'cursor-agent login' 2>/dev/null; true", timeout: 20) }
+    }
+
+    public func logout() async {
+        guard await vmReady() else { return }
+        _ = await VMGuestSSH.shared.run(Self.prelude + "cursor-agent logout 2>&1 | tail -n 2", timeout: 120)
+        signedIn = false
+    }
+
+    nonisolated static func findLoginURL(in text: String) -> URL? {
+        guard let regex = try? NSRegularExpression(pattern: #"https://(?:www\.)?cursor\.com/loginDeepControl\S+"#) else { return nil }
+        let ns = text as NSString
+        guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        return URL(string: ns.substring(with: match.range))
+    }
+
+    // MARK: - Models (`cursor-agent models` = Cursor's list for this account)
+
+    @discardableResult
+    public func fetchModels() async -> Bool {
+        guard await vmReady() else { return false }
+        let result = await VMGuestSSH.shared.run(Self.prelude + "cd /root 2>/dev/null; NO_COLOR=1 cursor-agent models 2>&1", timeout: 300)
+        let text = ClaudeCodeSSHService.stripANSI(result.output)
+        let parsed = Self.parseModels(text)
+        guard !parsed.isEmpty else {
+            if text.contains("Authentication required") { signedIn = false }
+            log += "cursor-agent models: " + String(text.suffix(400)) + "\n"
+            return false
+        }
+        signedIn = true
+        models = parsed.map { $0.id }
+        modelNames = Dictionary(parsed.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
+        UserDefaults.standard.set(models, forKey: Self.modelsKey)
+        UserDefaults.standard.set(modelNames, forKey: Self.namesKey)
+        AIAgentService.current?.upsertCursorProfile(models: suggestedModels)
+        return true
+    }
+
+    /// Lines after "Available models": `<id> - <name> (current, default)`, until the "Tip:" line.
+    nonisolated static func parseModels(_ text: String) -> [(id: String, name: String)] {
+        guard let start = text.range(of: "Available models") else { return [] }
+        var result: [(String, String)] = []
+        for raw in text[start.upperBound...].components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.hasPrefix("Tip:") { break }
+            var id = line
+            var name = ""
+            if let dash = line.range(of: " - ") {
+                id = String(line[..<dash.lowerBound])
+                name = String(line[dash.upperBound...])
+            }
+            id = id.components(separatedBy: " (").first?.trimmingCharacters(in: .whitespaces) ?? id
+            if let paren = name.range(of: " (", options: .backwards) { name = String(name[..<paren.lowerBound]) }
+            guard id.range(of: #"^[A-Za-z0-9][A-Za-z0-9._:\-\[\]=,]*$"#, options: .regularExpression) != nil else { continue }
+            result.append((id, name))
+        }
+        return result
+    }
+
+    // MARK: - Agent
+
+    /// One answer from `cursor-agent -p --mode ask` (read-only: edits come back as the app's reviewed blocks).
+    public static func answerForAgent(system: String, history: [AIChatTurn], model: String) async throws -> String {
+        let service = CursorCLIService.shared
+        guard await service.vmReady() else {
+            throw NSError(domain: "Cursor", code: 1, userInfo: [NSLocalizedDescriptionKey: "Máy ảo terminal chưa sẵn sàng."])
+        }
+        if !service.isInstalled { await service.refreshStatus() }
+        guard service.isInstalled else {
+            throw NSError(domain: "Cursor", code: 2, userInfo: [NSLocalizedDescriptionKey: "Chưa cài Cursor CLI. Mở Cấu hình AI › Cursor để cài và đăng nhập."])
+        }
+        var transcript: [String] = []
+        if !system.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { transcript.append(system) }
+        for turn in history { transcript.append((turn.role == .user ? "User: " : "Assistant: ") + turn.text) }
+        let prompt = String(transcript.joined(separator: "\n\n").suffix(180_000))
+        let b64 = Data(prompt.utf8).base64EncodedString()
+        var chosen = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if chosen == "default" || (!service.models.isEmpty && !service.suggestedModels.contains(chosen)) { chosen = "auto" }
+        let modelArg = chosen.isEmpty ? "" : " --model " + SSHWorkspaceService.shellQuote(chosen)
+        let id = "q" + String(UUID().uuidString.prefix(8)).lowercased()
+        let script = prelude + """
+        printf %s '\(b64)' | base64 -d > "$D/\(id).prompt"
+        cd /workspace 2>/dev/null || cd "$HOME"
+        NO_COLOR=1 cursor-agent -p --output-format text --mode ask --trust\(modelArg) "$(cat "$D/\(id).prompt")" 2>&1
+        RC=$?; rm -f "$D/\(id).prompt"; exit $RC
+        """
+        let result = await VMGuestSSH.shared.run(script, timeout: 30 * 60)
+        let text = ClaudeCodeSSHService.stripANSI(result.output).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard result.code == 0 else {
+            var hint = ""
+            if text.contains("Authentication required") {
+                service.signedIn = false
+                hint = "\n\nCursor CLI chưa đăng nhập: mở Cấu hình AI › Cursor › Đăng nhập."
+            } else if text.lowercased().contains("model") {
+                hint = "\n\nModel `\(chosen)` không dùng được với tài khoản này: đã làm mới danh sách model từ Cursor."
+                Task { @MainActor in await service.fetchModels() }
+            }
+            throw NSError(domain: "Cursor", code: Int(result.code), userInfo: [NSLocalizedDescriptionKey: String(text.suffix(900)) + hint])
+        }
+        return text
+    }
+}

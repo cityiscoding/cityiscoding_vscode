@@ -71,7 +71,8 @@ public final class AlpineProvisioner: ObservableObject {
         AlpineToolGroup(id: "base", viTitle: "Công cụ nền (git, curl, ripgrep, jq, vim…)", enTitle: "Base tools (git, curl, ripgrep, jq, vim…)",
                         packages: ["bash", "coreutils", "findutils", "grep", "sed", "gawk", "diffutils", "patch", "less", "tar", "gzip",
                                    "bzip2", "xz", "zip", "unzip", "curl", "wget", "ca-certificates", "openssl", "git", "openssh-client",
-                                   "rsync", "jq", "ripgrep", "fd", "tree", "file", "nano", "vim", "sqlite", "make", "bind-tools", "tzdata"],
+                                   "rsync", "jq", "ripgrep", "fd", "tree", "file", "nano", "vim", "sqlite", "make", "bind-tools", "tzdata",
+                                   "tmux", "socat", "util-linux-misc"],
                         minProfile: .minimal),
         AlpineToolGroup(id: "python", viTitle: "Python 3 + pip + pytest", enTitle: "Python 3 + pip + pytest",
                         packages: ["python3", "py3-pip", "python3-dev", "py3-setuptools", "py3-wheel", "py3-virtualenv",
@@ -147,7 +148,9 @@ public final class AlpineProvisioner: ObservableObject {
     private init() {
         let defaults = UserDefaults.standard
         autoProvision = (defaults.object(forKey: Keys.auto) as? Bool) ?? true
-        profile = AlpineProvisionProfile(rawValue: defaults.string(forKey: Keys.profile) ?? "") ?? .full
+        // "Cân bằng" by default: "Đầy đủ" pulled ~2 GB (Rust, Java, OCaml…) through an emulated CPU. Heavier
+        // toolchains are installed when chosen here or when an extension asks for them.
+        profile = AlpineProvisionProfile(rawValue: defaults.string(forKey: Keys.profile) ?? "") ?? .recommended
         // Toolchains are installed as soon as any network is up (Wi-Fi or cellular); the user can still switch to
         // Wi-Fi only. Earlier builds defaulted to Wi-Fi only, which left a fresh VM without node/python on 4G/5G.
         if !defaults.bool(forKey: "3012.alpine.provision.anyNetworkMigrated") {
@@ -279,9 +282,24 @@ public final class AlpineProvisioner: ObservableObject {
         var combined: [String] = []
         for group in pending { for package in missing[group.id] ?? [] where !combined.contains(package) { combined.append(package) } }
         for group in pending { groupStates[group.id] = .installing }
-        phase = .installing("Đang cài \(combined.count) gói (\(pending.count) nhóm) trong một lần…")
-        progress = 0.05
-        let all = await install(combined, alpine: alpine, groupIndex: 0, groupCount: 1)
+        // Wave 1: what a terminal needs right away (git, node, python, a compiler, tmux); wave 2: everything else.
+        // Each wave is one apk transaction; the lock is released in between, so a login or another apk can run.
+        let firstWave = combined.filter { Self.firstWave.contains($0) }
+        let secondWave = combined.filter { !Self.firstWave.contains($0) }
+        var all = InstallOutcome()
+        for (index, wave) in [firstWave, secondWave].enumerated() where !wave.isEmpty {
+            phase = .installing(index == 0 ? "Đang cài công cụ chính (git, node, python…): \(wave.count) gói…"
+                                           : "Đang cài thêm \(wave.count) gói (\(pending.count) nhóm)…")
+            progress = index == 0 ? 0.05 : 0.4
+            let outcome = await install(wave, alpine: alpine, groupIndex: index, groupCount: 2)
+            all.unavailable += outcome.unavailable
+            if let error = outcome.error {
+                all.error = error
+                all.networkProblem = outcome.networkProblem
+                break
+            }
+            if index == 0 { await alpine.refreshEnvironmentSummary(force: true) }
+        }
         if all.error == nil {
             newlyUnavailable += all.unavailable
             for group in pending {
@@ -338,6 +356,12 @@ public final class AlpineProvisioner: ObservableObject {
     }
 
     // MARK: - Steps
+
+    /// Installed first, in their own transaction.
+    static let firstWave: Set<String> = [
+        "bash", "curl", "ca-certificates", "git", "openssh-client", "ripgrep", "jq", "make", "tmux", "socat",
+        "util-linux-misc", "python3", "py3-pip", "npm", "build-base", "nano", "less", "tar", "unzip",
+    ]
 
     /// Packages that pull in `nodejs` as a dependency.
     private static let nodeDependentPackages: Set<String> = ["npm", "yarn", "typescript"]

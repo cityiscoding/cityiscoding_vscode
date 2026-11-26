@@ -273,10 +273,19 @@ public enum AIProviderClient {
         case .claudeCode:
             return ["default", "sonnet", "opus", "haiku"].map { AIModelInfo(id: $0, displayName: $0) }
         case .copilotCLI:
-            let needsRefresh = await MainActor.run { CopilotCLIService.shared.models.isEmpty }
-            if needsRefresh { await CopilotCLIService.shared.refreshStatus() }
-            let suggested = await MainActor.run { CopilotCLIService.shared.suggestedModels }
-            return suggested.map { AIModelInfo(id: $0, displayName: $0) }
+            // Exactly what GitHub lists for the account (models.list through the official CLI), plus "default".
+            _ = await CopilotCLIService.shared.fetchServerModels()
+            return await MainActor.run {
+                let service = CopilotCLIService.shared
+                return service.suggestedModels.map { AIModelInfo(id: $0, displayName: service.displayName(for: $0)) }
+            }
+        case .cursorCLI:
+            // `cursor-agent models`: Cursor's list for the signed-in account, plus "auto".
+            _ = await CursorCLIService.shared.fetchModels()
+            return await MainActor.run {
+                let service = CursorCLIService.shared
+                return service.suggestedModels.map { AIModelInfo(id: $0, displayName: service.displayName(for: $0)) }
+            }
         }
     }
 
@@ -439,6 +448,9 @@ public enum AIProviderClient {
                         emit(text)
                     case .copilotCLI:
                         let text = try await CopilotCLIService.answerForAgent(system: systemPrompt, history: history, model: model)
+                        emit(text)
+                    case .cursorCLI:
+                        let text = try await CursorCLIService.answerForAgent(system: systemPrompt, history: history, model: model)
                         emit(text)
                     }
                     continuation.finish()

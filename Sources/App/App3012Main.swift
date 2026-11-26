@@ -105,6 +105,9 @@ public struct MainIDEWorkspaceView: View {
     @State private var showDaemonManagerSheet: Bool = false
     @State private var showPCSyncSheet: Bool = false
     @State private var showExtensionsSheet: Bool = false
+    /// Extension activity-bar buttons (re-read when extensions change).
+    @State private var activityContainers: [ExtensionActivityContainer] = []
+    @State private var activityTreeTarget: ActivityTreeTarget?
     @State private var showClaudeCodeSheet: Bool = false
     @State private var showLiveShareSheet: Bool = false
     @State private var showPowerToolsSheet: Bool = false
@@ -535,6 +538,12 @@ public struct MainIDEWorkspaceView: View {
         .sheet(isPresented: $showExtensionsSheet) {
             ExtensionsManagerSheet(manager: extensionManager, store: extStore, preferences: preferences, workspace: workspace)
         }
+        .sheet(item: $activityTreeTarget) { target in
+            ExtensionTreeViewSheet(ext: target.ext, view: target.view, manager: extensionManager, preferences: preferences)
+        }
+        .onReceive(extensionManager.$installed) { _ in
+            activityContainers = extensionManager.loadActivityContainers()
+        }
         .sheet(isPresented: $showClaudeCodeSheet) {
             ClaudeCodeSheet(sshService: sshService, workspace: workspace, preferences: preferences)
         }
@@ -558,6 +567,8 @@ public struct MainIDEWorkspaceView: View {
             try? await Task.sleep(nanoseconds: 12_000_000_000)
             // Extension environment: report the latest stable VS Code API level (checked at most once a day).
             _ = await ExtensionEnvironmentUpdater.shared.refreshIfStaleChanged()
+            // Installed extensions: newer Open VSX versions are installed automatically (once a day).
+            await ExtensionMarketplaceService.shared.autoUpdateIfStale(manager: extensionManager, store: extStore, preferences: preferences)
             await extensionManager.autostartMarkedExtensions(activeFile: workspace.activeTab?.fileURL, workspaceRoot: workspace.rootURL)
         }
         .onReceive(NotificationCenter.default.publisher(for: .alpineStorageRelocated)) { note in
@@ -1789,8 +1800,23 @@ public struct MainIDEWorkspaceView: View {
                 default: return false
                 }
             },
-            onSelect: { item in handleActivity(item) }
+            onSelect: { item in handleActivity(item) },
+            extensionItems: activityContainers,
+            onSelectExtension: { item in openActivityContainer(item) }
         )
+    }
+
+    /// An extension's activity-bar button: its webview view opens as an editor tab, a tree view as a sheet.
+    private func openActivityContainer(_ item: ExtensionActivityContainer) {
+        guard let ext = extensionManager.installed.first(where: { $0.id == item.extensionID }) else { return }
+        showLeftExplorer = false
+        if let view = item.webviewViews.first {
+            let file = workspace.activeTab?.fileURL
+            let root = workspace.rootURL
+            Task { await extensionManager.openView(view, of: ext, activeFile: file, workspaceRoot: root) }
+        } else if let view = item.treeViews.first {
+            activityTreeTarget = ActivityTreeTarget(ext: ext, view: view)
+        }
     }
 
     private func handleActivity(_ item: IDEActivityItem) {
@@ -3583,4 +3609,11 @@ private struct HeaderToolsMenuView: View, Equatable {
                 .frame(width: 28, height: 30)
         }
     }
+}
+
+/// Tree view opened from an extension's activity-bar button.
+struct ActivityTreeTarget: Identifiable {
+    let ext: InstalledExtension
+    let view: ExtensionWebviewView
+    var id: String { ext.id + "/" + view.id }
 }

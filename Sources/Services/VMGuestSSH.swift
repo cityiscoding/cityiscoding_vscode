@@ -129,6 +129,16 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
                 backend.fail("\r\n[Không kết nối được máy ảo: \(self?.status ?? "")]\r\n")
                 return
             }
+            // Wait for the share mounts of this boot: a shell started before them works in the disk folder hidden
+            // under /workspace or /root, so its files never reach the iPhone.
+            let hooksReady = await MainActor.run { VirtualMachineService.shared.guestHooksReady }
+            if !hooksReady {
+                await backend.deliver(Array("\u{1B}[2m[Cityiscoding] Đang gắn thư mục chia sẻ iPhone ↔ Linux…\u{1B}[0m\r\n".utf8))
+                for _ in 0..<240 {
+                    if await MainActor.run(body: { VirtualMachineService.shared.guestHooksReady }) { break }
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+            }
             let request = SSHChannelRequestEvent.PseudoTerminalRequest(
                 wantReply: true, term: "xterm-256color",
                 terminalCharacterWidth: max(cols, 20), terminalRowHeight: max(rows, 5),

@@ -178,9 +178,27 @@ struct CopilotCLISection: View {
                     .foregroundColor(.orange)
             }
             loginRows
-            if !copilot.models.isEmpty || !copilot.suggestedModels.isEmpty {
-                Text("Model: " + copilot.suggestedModels.prefix(12).joined(separator: ", "))
+            Button {
+                Task { await copilot.fetchServerModels() }
+            } label: {
+                HStack {
+                    Label("Lấy danh sách model từ GitHub", systemImage: "arrow.clockwise")
+                    if copilot.fetchingModels { Spacer(); ProgressView() }
+                }
+            }
+            .disabled(copilot.fetchingModels)
+            if copilot.models.isEmpty {
+                Text("Chưa có danh sách model từ GitHub: agent dùng model mặc định của tài khoản (“default”). Cityiscoding không tự đặt tên model.")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            } else {
+                Text("Model GitHub cho tài khoản này: " + copilot.models.prefix(16).map { copilot.displayName(for: $0) }.joined(separator: ", "))
                     .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(.secondary)
+            }
+            if !copilot.modelsMessage.isEmpty {
+                Text(copilot.modelsMessage)
+                    .font(.footnote)
                     .foregroundColor(.secondary)
             }
             Button {
@@ -195,7 +213,7 @@ struct CopilotCLISection: View {
                     .lineLimit(8)
             }
         } header: {
-            Text("GitHub Copilot (Grok, GPT, Claude, Gemini…)")
+            Text("GitHub Copilot (model theo tài khoản GitHub)")
         } footer: {
             Text("Chạy bản Copilot CLI chính thức (github/copilot-cli) trong máy ảo terminal. Trên Alpine, bản musl chính thức bị lỗi module native (Node-API), nên Cityiscoding cài bản glibc chính thức trong một Debian tối giản (chroot, ~28 MB) dùng chung /root, /workspace với máy ảo. Đăng nhập bằng mã thiết bị của chính CLI; gói Copilot Free có model miễn phí giới hạn lượt. Chưa kiểm chứng trên máy.")
         }
@@ -310,5 +328,78 @@ enum ClaudeLoginOpener {
                 UIApplication.shared.open(url, options: [:]) { _ in completion?(false) }
             }
         }
+    }
+}
+
+/// Cursor through the **official** Cursor CLI (`cursor-agent`) in the terminal VM: the user's own Cursor account,
+/// signed in by the CLI on cursor.com, and the model list Cursor returns for that account.
+struct CursorCLISection: View {
+    @ObservedObject private var cursor = CursorCLIService.shared
+
+    var body: some View {
+        Section {
+            HStack {
+                switch cursor.status {
+                case .installed(let version):
+                    Label("Cursor CLI \(version) · \(cursor.signedIn ? "đã đăng nhập" : "chưa đăng nhập")", systemImage: cursor.signedIn ? "checkmark.seal.fill" : "person.crop.circle.badge.questionmark")
+                        .foregroundColor(cursor.signedIn ? .green : .orange)
+                case .notInstalled: Label("Chưa cài Cursor CLI", systemImage: "arrow.down.circle")
+                case .vmNotReady: Label("Máy ảo terminal chưa sẵn sàng", systemImage: "desktopcomputer.trianglebadge.exclamationmark")
+                case .checking: Label("Đang kiểm tra…", systemImage: "hourglass")
+                case .failed(let reason): Label(reason, systemImage: "exclamationmark.triangle").foregroundColor(.orange)
+                case .unknown: Label("Chưa kiểm tra", systemImage: "questionmark.circle")
+                }
+                Spacer()
+                if cursor.busy { ProgressView() }
+            }
+            Button(cursor.isInstalled ? "Cập nhật Cursor CLI (bản mới nhất)" : "Cài Cursor CLI chính thức") {
+                Task { await cursor.install() }
+            }
+            .disabled(cursor.busy)
+            Toggle("Tự động cập nhật Cursor CLI mỗi ngày", isOn: $cursor.autoUpdate)
+            if cursor.loggingIn {
+                if let url = cursor.loginURL {
+                    Button { UIApplication.shared.open(url) } label: { Label("Mở trang đăng nhập Cursor", systemImage: "safari") }
+                }
+                Button("Huỷ", role: .destructive) { cursor.cancelLogin() }
+            } else {
+                Button {
+                    Task { await cursor.beginLogin() }
+                } label: {
+                    Label(cursor.signedIn ? "Đăng nhập lại tài khoản Cursor" : "Đăng nhập tài khoản Cursor", systemImage: "person.badge.key")
+                }
+                .disabled(cursor.busy)
+            }
+            if !cursor.loginMessage.isEmpty {
+                Text(cursor.loginMessage).font(.footnote).foregroundColor(.secondary)
+            }
+            Button {
+                Task { await cursor.fetchModels() }
+            } label: {
+                Label("Lấy danh sách model từ Cursor", systemImage: "arrow.clockwise")
+            }
+            .disabled(!cursor.isInstalled)
+            if !cursor.models.isEmpty {
+                Text("Model Cursor cho tài khoản này: " + cursor.models.prefix(16).map { cursor.displayName(for: $0) }.joined(separator: ", "))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(.secondary)
+            }
+            Button {
+                AIAgentService.current?.upsertCursorProfile(models: cursor.suggestedModels)
+            } label: {
+                Label("Thêm / cập nhật agent “Cursor”", systemImage: "plus.circle")
+            }
+            if !cursor.log.isEmpty {
+                Text(String(cursor.log.suffix(600)))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .lineLimit(8)
+            }
+        } header: {
+            Text("Cursor (CLI chính thức, tài khoản Cursor)")
+        } footer: {
+            Text("Chạy Cursor CLI chính thức (cursor-agent, cursor.com/cli) trong máy ảo terminal, bản glibc trong Debian tối giản. CLI tự đăng nhập trên cursor.com bằng tài khoản Cursor của bạn; lượt dùng/model theo gói Cursor của tài khoản. Agent chạy chế độ ask (chỉ đọc), sửa file qua khung duyệt của Cityiscoding. App không đọc thông tin đăng nhập và không giả lập trình soạn thảo Cursor. Chưa kiểm chứng trên máy.")
+        }
+        .task { if VMGuestSSH.shared.isConnected, case .unknown = cursor.status { await cursor.refreshStatus() } }
     }
 }

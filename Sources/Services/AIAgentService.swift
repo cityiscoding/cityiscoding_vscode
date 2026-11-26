@@ -479,17 +479,18 @@ public final class AIAgentService: ObservableObject {
         return profile.id
     }
 
-    /// GitHub's models through the official Copilot CLI (created after a GitHub sign-in; Grok listed first).
+    /// GitHub's models through the official Copilot CLI: "default" plus the models GitHub lists for the account.
     @discardableResult
     public func upsertCopilotProfile(models ids: [String]) -> UUID {
         let base = "copilot-cli://vm"
-        let models = ids.map { AIModelInfo(id: $0, displayName: $0) }
+        let models = ids.map { AIModelInfo(id: $0, displayName: CopilotCLIService.shared.displayName(for: $0)) }
         let plan = CopilotCLIService.shared.plan.title
         if let index = profiles.firstIndex(where: { $0.format == .copilotCLI }) {
             var profile = profiles[index]
             profile.name = "GitHub Copilot · " + plan
             if !models.isEmpty {
                 profile.cachedModels = models
+                // A model the server does not list for this account (e.g. an old guess) is never kept.
                 if profile.fixedModelID.isEmpty || !ids.contains(profile.fixedModelID) { profile.fixedModelID = ids[0] }
             }
             profile.lastModelRefresh = Date()
@@ -504,6 +505,35 @@ public final class AIAgentService: ObservableObject {
         profile.name = "GitHub Copilot · " + plan
         profile.selectionMode = .fixed
         profile.fixedModelID = ids.first ?? ""
+        profile.cachedModels = models
+        profile.lastModelRefresh = Date()
+        profiles.append(profile)
+        persistProfiles()
+        return profile.id
+    }
+
+    /// Cursor's models through the official Cursor CLI (the user's own Cursor account).
+    @discardableResult
+    public func upsertCursorProfile(models ids: [String]) -> UUID {
+        let models = ids.map { AIModelInfo(id: $0, displayName: CursorCLIService.shared.displayName(for: $0)) }
+        if let index = profiles.firstIndex(where: { $0.format == .cursorCLI }) {
+            var profile = profiles[index]
+            if !models.isEmpty {
+                profile.cachedModels = models
+                if profile.fixedModelID.isEmpty || !ids.contains(profile.fixedModelID) { profile.fixedModelID = ids[0] }
+            }
+            profile.lastModelRefresh = Date()
+            profiles[index] = profile
+            persistProfiles()
+            return profile.id
+        }
+        let preset = AIProviderPreset(id: "cursor-cli", name: "Cursor", format: .cursorCLI, baseURL: "cursor-cli://vm",
+                                      requiresAPIKey: false, isLocal: false, symbol: "cursorarrow.rays",
+                                      defaultModelFilter: "", note: "Cursor CLI (cursor-agent)")
+        var profile = AIProviderProfile(preset: preset)
+        profile.name = "Cursor (tài khoản Cursor)"
+        profile.selectionMode = .fixed
+        profile.fixedModelID = ids.first ?? "auto"
         profile.cachedModels = models
         profile.lastModelRefresh = Date()
         profiles.append(profile)

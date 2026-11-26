@@ -20,12 +20,15 @@ public enum AIAPIFormat: String, Codable, CaseIterable, Identifiable {
     /// GitHub's models (Grok, GPT, Claude… per the user's Copilot plan) through the official GitHub Copilot CLI in
     /// the terminal VM. `baseURL` is `copilot-cli://vm`. The CLI signs in by itself.
     case copilotCLI
+    /// Cursor's models through the official Cursor CLI (`cursor-agent`) in the terminal VM, signed in by the CLI
+    /// with the user's Cursor account. `baseURL` is `cursor-cli://vm`.
+    case cursorCLI
 
     public var id: String { rawValue }
 
     /// Formats driven by a local CLI / extension / on-device model instead of an HTTP API with a key.
     public var isAgentHosted: Bool {
-        self == .appleOnDevice || self == .vscodeExtension || self == .claudeCode || self == .copilotCLI
+        self == .appleOnDevice || self == .vscodeExtension || self == .claudeCode || self == .copilotCLI || self == .cursorCLI
     }
 
     public var displayName: String {
@@ -39,6 +42,7 @@ public enum AIAPIFormat: String, Codable, CaseIterable, Identifiable {
         case .vscodeExtension: return "VS Code extension (vscode.lm)"
         case .claudeCode: return "Claude Code (CLI chính thức)"
         case .copilotCLI: return "GitHub Copilot CLI (chính thức)"
+        case .cursorCLI: return "Cursor CLI (chính thức)"
         }
     }
 }

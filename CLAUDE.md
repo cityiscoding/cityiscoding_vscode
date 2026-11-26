@@ -192,3 +192,24 @@ All app code is in `Sources/` (single target, ~28k lines), organized as `App/` (
   - `No module named X`, which tries apk `py3-*`, then pip.
   
   Commands are mapped to packages (`commandPackages`, else apk `cmd:X`) and libraries to `so:X`. Missing items are collected for 2 s, installed, and then the host is reloaded (or relaunched if it exited). Each need is tried once per extension per app run (`systemNeedsTried`). `autoRepair` on exit uses the same parser. Desktop-only programs (`code`, `cursor`, `docker`, `sudo`…) are never installed.
+
+## JIT upgrade, server-listed Copilot models, Cursor CLI, extension activity bar + auto-update, share check
+
+- **JIT after a no-JIT install**: `plannedInterpreter` (automatic) now uses JIT whenever JIT is active. `JITStatusService.announceIfNeeded` calls `VirtualMachineService.jitBecameAvailable()`: it clears `jitFailedAt`, turns a pinned "Không JIT" back to automatic, and sets `jitUpgradeAvailable` when the VM is running the interpreter. `TerminalTabsHost` then shows a "Chuyển sang JIT" bar. `switchToJIT()` saves the tabs, flushes, stops the VM, and `JITStatusService.relaunchWithJIT()` relaunches the app: StosDebug with `relaunchApp=true`, StikDebug `enable-jit?bundle-id=` (no pid), then `exit(0)`. There is one QEMU engine per process. A slow (no-JIT) VM shows a note bar.
+- **Provisioning**: the default profile is `.recommended` (`.full` was about 2 GB). Two waves: `firstWave` (git, curl, node/npm, python, build-base, tmux, socat, util-linux-misc…) installs first, then the rest. `tmux socat util-linux-misc` are added to the base group.
+- **Copilot models come from GitHub only**:
+  - `fetchServerModels()` runs `copilot --headless --stdio` and sends one Content-Length framed JSON-RPC `models.list` request. This is the documented SDK method ("Lists Copilot models available to the authenticated user"). Models whose `policy.state` is not `enabled` are dropped.
+  - No seeds and no `--help` list anymore. `suggestedModels` = `default` + the server list. An unlisted saved model falls back to `default` (the account default, no `--model`).
+  - Login completes when the CLI prints "Signed in successfully as", and polling speeds up on `didBecomeActive`.
+- **Claude login**: the wait is progress-based (gives up after 4 min of silence, 7 min without JIT, doubled while apk or npm is busy; 15 min cap). `login.sh` `apk --wait 1200`.
+- **Cursor CLI** (`CursorCLIService`, `AIAPIFormat.cursorCLI`, `cursor-cli://vm`):
+  - Cursor's official `cursor-agent`. Version and URL are parsed from `cursor.com/install` (`downloads.cursor.com/lab/<v>/linux/<arch>/agent-cli-package.tar.gz`). It is a glibc build, installed to `/opt/cityiscoding-glibc/opt/cursor-agent/versions/<v>` and run via the `/usr/local/bin/cursor-agent` chroot wrapper (`cityiscoding-cursor-agent v1`).
+  - Login: `NO_OPEN_BROWSER=1 cursor-agent login` prints a `cursor.com/loginDeepControl` link (PKCE + poll). The app opens it; it never reads credentials.
+  - Models: `cursor-agent models` ("Available models" lines `<id> - <name>`), plus `auto`.
+  - Answers: `cursor-agent -p --output-format text --mode ask --trust`.
+  - Daily auto-update (`updateIfStale`, after VM boot).
+  - The debian bootstrap is shared in `GlibcChroot` (`ensureScript`, `wrapperBody`).
+  - Cityiscoding still does not imitate the Cursor editor. Host v9 explains "Cursor version is unsupported" checks and points to the CLI.
+- **Extension activity bar**: `ExtensionManagerService.loadActivityContainers()` reads `contributes.viewsContainers.activitybar` and its views. `IDEActivityBar` shows them: up to 8 on the rail, 2 on the phone bar. Icons are PNG, a codicon mapped to an SF Symbol, or a monogram. A tap opens the first webview view as a tab, or the tree view (`ActivityTreeTarget`) as a sheet.
+- **Extension auto-update**: `ExtensionMarketplaceService.autoUpdateIfStale` runs at launch, at most daily (toggle `3012.ext.autoUpdate`, default on). It installs newer Open VSX versions.
+- **iPhone ↔ Linux sharing**: terminal shells started before the share mounts ran in the disk folder hidden under the mount (`~` = disk `/root`), so their files never reached the iPhone. `VMGuestSSH.startShell` now waits (up to 2 min) for `guestHooksReady`, which `refreshGuestHooks` sets and `start()` resets. `checkShares()` writes a token into every shared guest folder and reads it from the matching iPhone folder; on failure it re-runs the hooks once. Then `shareStatus` (`.failed` / `.notShared` when QEMU started without 9p) shows an orange bar with "Gắn lại".

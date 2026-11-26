@@ -455,5 +455,6 @@ public final class VMGuestSetup: ObservableObject {
 
     public static func refreshGuestHooks() async {
         _ = await VMGuestSSH.shared.run(guestHooks, timeout: 180)
+        VirtualMachineService.shared.markGuestHooksReady()
     }
 }

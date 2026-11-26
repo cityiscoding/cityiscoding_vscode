@@ -61,13 +61,22 @@ public final class CopilotCLIService: ObservableObject {
     }
 
     private var loginTask: Task<Void, Never>?
-    private static let modelsKey = "3012.copilot.models"
-    /// Grok first: what the user asked for after signing in to GitHub. Replaced by the CLI's own `--model` choices
-    /// as soon as it is installed (these IDs follow GitHub's naming and may differ per account).
-    static let seedModels = ["grok-4.7", "grok-4.6", "grok-4.5", "grok-code-fast-1"]
+    private static let modelsKey = "3012.copilot.serverModels"
+    private static let modelNamesKey = "3012.copilot.serverModelNames"
+    /// Display names of the server's models (id → name).
+    @Published public private(set) var modelNames: [String: String] = [:]
+    @Published public private(set) var modelsMessage = ""
+    @Published public private(set) var fetchingModels = false
+    private var loginWake = false
 
     private init() {
+        // Only models GitHub returned for this account are kept (the old seeded / --help lists are dropped).
         models = UserDefaults.standard.stringArray(forKey: Self.modelsKey) ?? []
+        modelNames = (UserDefaults.standard.dictionary(forKey: Self.modelNamesKey) as? [String: String]) ?? [:]
+        UserDefaults.standard.removeObject(forKey: "3012.copilot.models")
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.loginWake = true }
+        }
     }
 
     /// The standalone binary is installed and upgraded by the app (button "Cài / cập nhật"); the CLI's own
@@ -94,16 +103,14 @@ public final class CopilotCLIService: ObservableObject {
         return false
     }
 
-    /// Models in the order the plan makes sense: Grok first, then the rest; Free only suggests the included ones.
+    /// "default" (the account's default model, chosen by the CLI) followed by exactly the models GitHub's server
+    /// lists for this account (`models.list`). Nothing is invented: before the list arrives only "default" exists.
     public var suggestedModels: [String] {
-        var list = models.isEmpty ? Self.seedModels : models
-        if plan == .free {
-            let included = ["mini", "haiku", "grok-code-fast", "gpt-4.1", "gpt-4o", "flash"]
-            let filtered = list.filter { id in included.contains { id.lowercased().contains($0) } }
-            if !filtered.isEmpty { list = filtered }
-        }
-        let grok = list.filter { $0.lowercased().contains("grok") }
-        return grok + list.filter { !$0.lowercased().contains("grok") }
+        ["default"] + models.filter { $0 != "default" }
+    }
+
+    public func displayName(for id: String) -> String {
+        id == "default" ? "Mặc định của tài khoản (Copilot tự chọn)" : (modelNames[id] ?? id)
     }
 
     // MARK: - Status / install
@@ -128,7 +135,6 @@ public final class CopilotCLIService: ObservableObject {
             grep -q 'cityiscoding-copilot-glibc' "$(command -v copilot)" 2>/dev/null && echo "mode:glibc" || echo "mode:musl"
           fi
           printf 'version:%s\\n' "$($T copilot --version 2>&1 | head -n 1)"
-          $T copilot --help 2>/dev/null | tr '\\n' ' ' | grep -o -- '--model[^)]*)' | head -n 1
         else
           echo missing
         fi
@@ -159,12 +165,87 @@ public final class CopilotCLIService: ObservableObject {
             return
         }
         status = .installed(version: version.trimmingCharacters(in: .whitespaces))
-        let found = Self.parseModelChoices(output)
-        if !found.isEmpty {
-            models = found
-            UserDefaults.standard.set(found, forKey: Self.modelsKey)
-            AIAgentService.current?.upsertCopilotProfile(models: suggestedModels)
+        if models.isEmpty, signedInByCLI || (useAccountToken && accountTokenKind != nil) {
+            await fetchServerModels()
         }
+    }
+
+    /// Asks GitHub (through the official CLI's headless JSON-RPC server, `models.list` = "Lists Copilot models
+    /// available to the authenticated user") which models this account may use. The CLI does the request with
+    /// its own sign-in; the app only reads the list.
+    @discardableResult
+    public func fetchServerModels() async -> Bool {
+        guard !fetchingModels, await vmReady() else { return false }
+        fetchingModels = true
+        defer { fetchingModels = false }
+        modelsMessage = "Đang lấy danh sách model từ GitHub…"
+        let export = await tokenExport()
+        let request = #"{"jsonrpc":"2.0","id":1,"method":"models.list","params":{}}"#
+        let script = Self.prelude + export + """
+        OUT="$D/models.out"; : > "$OUT"
+        REQ='\(request)'
+        LEN=$(printf %s "$REQ" | wc -c | tr -d ' ')
+        ( { printf 'Content-Length: %s\\r\\n\\r\\n%s' "$LEN" "$REQ"; sleep 170; } | copilot --headless --stdio >> "$OUT" 2>"$D/models.err" ) </dev/null >/dev/null 2>&1 &
+        P=$!
+        i=0
+        while [ $i -lt 170 ]; do
+          grep -q '"id":1' "$OUT" 2>/dev/null && grep -q '"models"\\|"error"' "$OUT" 2>/dev/null && break
+          kill -0 $P 2>/dev/null || break
+          sleep 1; i=$((i+1))
+        done
+        sleep 1
+        pkill -f 'copilot --headless --stdio' 2>/dev/null; kill $P 2>/dev/null; pkill -f 'sleep 170' 2>/dev/null
+        echo "__MODELS_BEGIN__"; cat "$OUT"; echo; echo "__MODELS_END__"
+        tail -c 600 "$D/models.err" 2>/dev/null
+        """
+        let result = await VMGuestSSH.shared.run(script, timeout: 240)
+        let body = result.output.components(separatedBy: "__MODELS_BEGIN__").last?.components(separatedBy: "__MODELS_END__").first ?? ""
+        guard let list = Self.parseModelsList(body) else {
+            let err = result.output.components(separatedBy: "__MODELS_END__").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            modelsMessage = "GitHub chưa trả danh sách model" + (err.isEmpty ? "." : ": " + String(err.suffix(300)))
+            return false
+        }
+        models = list.map(\.id)
+        modelNames = Dictionary(list.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
+        UserDefaults.standard.set(models, forKey: Self.modelsKey)
+        UserDefaults.standard.set(modelNames, forKey: Self.modelNamesKey)
+        modelsMessage = list.isEmpty ? "GitHub trả về 0 model cho tài khoản này." : "GitHub trả về \(list.count) model cho tài khoản này."
+        AIAgentService.current?.upsertCopilotProfile(models: suggestedModels)
+        return true
+    }
+
+    struct ServerModel { let id: String; let name: String }
+
+    /// The `models.list` result in the server's output (Content-Length framed JSON-RPC, or one JSON per line).
+    /// Models whose policy is not enabled for the account are left out. nil when no result was found.
+    nonisolated static func parseModelsList(_ output: String) -> [ServerModel]? {
+        var bodies: [String] = []
+        let parts = output.components(separatedBy: "Content-Length:")
+        if parts.count > 1 {
+            for part in parts.dropFirst() {
+                if let start = part.firstIndex(of: "{") { bodies.append(String(part[start...])) }
+            }
+        } else {
+            bodies = output.components(separatedBy: "\n").filter { $0.contains("\"jsonrpc\"") }
+        }
+        for raw in bodies {
+            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            // A body ends where its JSON ends; cut at the last brace if more text follows.
+            let candidates = [text, text.lastIndex(of: "}").map { String(text[...$0]) } ?? text]
+            for candidate in candidates {
+                guard let data = candidate.data(using: .utf8),
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      (json["id"] as? Int) == 1 else { continue }
+                guard let result = json["result"] as? [String: Any], let models = result["models"] as? [[String: Any]] else { return nil }
+                return models.compactMap { model in
+                    guard let id = model["id"] as? String, !id.isEmpty else { return nil }
+                    if let policy = model["policy"] as? [String: Any], let state = policy["state"] as? String,
+                       state.lowercased() != "enabled" { return nil }
+                    return ServerModel(id: id, name: (model["name"] as? String) ?? id)
+                }
+            }
+        }
+        return nil
     }
 
     /// An older chroot wrapper (or a Debian userland without CA certificates) is fixed in place, without reinstalling.
@@ -182,18 +263,6 @@ public final class CopilotCLIService: ObservableObject {
         installLog += "Cập nhật wrapper Copilot (thêm chứng chỉ CA cho Debian)…\n"
         let result = await VMGuestSSH.shared.run(Self.prelude + Self.wrapperInstall + "\necho wrapper-ok\n", timeout: 180)
         installLog += result.output.contains("wrapper-ok") ? "Đã cập nhật wrapper.\n" : String(result.output.suffix(300)) + "\n"
-    }
-
-    /// `--model <model>  … (choices: "a", "b", …)` from `copilot --help`.
-    nonisolated static func parseModelChoices(_ help: String) -> [String] {
-        guard let range = help.range(of: "choices:") else { return [] }
-        let tail = help[range.upperBound...].prefix(4000)
-        let end = tail.firstIndex(of: ")") ?? tail.endIndex
-        let list = tail[..<end]
-        guard let regex = try? NSRegularExpression(pattern: #""([A-Za-z0-9._:/-]+)""#) else { return [] }
-        let text = String(list)
-        let ns = text as NSString
-        return regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range(at: 1)) }
     }
 
     /// The official standalone binary from github/copilot-cli releases (what install.sh does), checked against the
@@ -285,19 +354,8 @@ if [ "$MUSL" = 0 ]; then
   tar -xz -C /usr/local/bin -f "$TMP/$NAME" && chmod +x /usr/local/bin/copilot
 else
   R=/opt/cityiscoding-glibc
-  if [ ! -x "$R/bin/bash" ]; then
-    echo "Alpine dùng musl: bản Copilot musl chính thức bị lỗi Node-API, nên cài bản glibc chính thức trong Debian tối giản (bookworm-slim, ~28 MB)…"
-    RB="https://raw.githubusercontent.com/debuerreotype/docker-debian-artifacts/$DEB/bookworm/slim/oci/blobs"
-    curl -fsL --retry 3 -o "$TMP/manifest.json" "$RB/image-manifest.json" || { echo "Không tải được manifest Debian"; exit 8; }
-    DIG=$(tr -d '\n' < "$TMP/manifest.json" | sed 's/.*"layers":\[//' | grep -o 'sha256:[0-9a-f]\{64\}' | head -n 1 | cut -d: -f2)
-    [ -n "$DIG" ] || { echo "Không đọc được digest rootfs Debian"; exit 8; }
-    curl -fL --retry 3 -s -o "$TMP/rootfs.tar.gz" "$RB/rootfs.tar.gz" || { echo "Không tải được rootfs Debian"; exit 8; }
-    echo "$DIG  $TMP/rootfs.tar.gz" | sha256sum -c - >/dev/null 2>&1 || { echo "Sai SHA256 rootfs Debian, huỷ cài."; exit 8; }
-    echo "Rootfs Debian khớp SHA256."
-    rm -rf "$R.part"; mkdir -p "$R.part"
-    tar -xzf "$TMP/rootfs.tar.gz" -C "$R.part" 2>/dev/null || { echo "Giải nén rootfs Debian thất bại"; rm -rf "$R.part"; exit 8; }
-    rm -rf "$R"; mv "$R.part" "$R"
-  fi
+  echo "Alpine dùng musl: bản Copilot musl chính thức bị lỗi Node-API, nên dùng bản glibc chính thức trong Debian tối giản."
+\#(GlibcChroot.ensureScript)
   mkdir -p "$R/usr/local/bin"
   rm -f "$R/usr/local/bin/copilot"
   tar -xz -C "$R/usr/local/bin" -f "$TMP/$NAME" && chmod +x "$R/usr/local/bin/copilot"
@@ -361,19 +419,34 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
                 loginCode = code
                 UIPasteboard.general.string = code
             }
-            let done = text.components(separatedBy: "__DONE__:").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            var done = text.components(separatedBy: "__DONE__:").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            // The CLI prints this as soon as GitHub accepted the code; do not wait for the process to wind down.
+            if done.isEmpty, text.contains("Signed in successfully as") || text.contains("Successfully authenticated") {
+                done = "exit:0"
+                _ = await VMGuestSSH.shared.run("sleep 3; pkill -f 'copilot login' 2>/dev/null; true", timeout: 20)
+            }
             if !done.isEmpty {
                 let ok = done == "exit:0" && !text.lowercased().contains("error")
                 signedInByCLI = ok || signedInByCLI
                 loginMessage = ok ? "Đã đăng nhập GitHub Copilot." : "copilot login kết thúc: " + String(text.components(separatedBy: "__DONE__:").first?.suffix(300) ?? "")
                 loggingIn = false
-                if ok { AIAgentService.current?.upsertCopilotProfile(models: suggestedModels) }
+                if ok {
+                    AIAgentService.current?.upsertCopilotProfile(models: suggestedModels)
+                    loginMessage = "Đã đăng nhập GitHub Copilot. Đang lấy danh sách model từ GitHub…"
+                    await fetchServerModels()
+                    loginMessage = "Đã đăng nhập GitHub Copilot. " + modelsMessage
+                }
                 return
             }
             if rounds == 12, loginURL == nil {
                 loginMessage = "Chưa thấy mã thiết bị từ Copilot CLI. CLI báo: " + String(text.suffix(300))
             }
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            // Poll faster right after the user comes back from GitHub's page.
+            loginWake = false
+            for _ in 0..<5 {
+                if loginWake || Task.isCancelled { break }
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
         }
         loggingIn = false
     }
@@ -419,6 +492,9 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
             throw NSError(domain: "Copilot", code: 1, userInfo: [NSLocalizedDescriptionKey: "Máy ảo terminal chưa sẵn sàng."])
         }
         if case .installed = service.status { await service.upgradeWrapperIfNeeded() } else { await service.refreshStatus() }
+        // A model the server never listed (old seeded IDs) falls back to the account default.
+        var model = model
+        if model != "default", !service.models.isEmpty, !service.models.contains(model) { model = "default" }
         guard case .installed = service.status else {
             throw NSError(domain: "Copilot", code: 2, userInfo: [NSLocalizedDescriptionKey: "Chưa cài GitHub Copilot CLI. Mở Cấu hình AI › GitHub Copilot để cài và đăng nhập."])
         }
@@ -457,7 +533,8 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
             if lower.contains("login") || lower.contains("authenticat") || lower.contains("unauthorized") {
                 hint = "\n\nCopilot CLI chưa đăng nhập: mở Cấu hình AI › GitHub Copilot › Đăng nhập (hoặc dùng fine-grained PAT có quyền Copilot Requests)."
             } else if lower.contains("model") && (lower.contains("not available") || lower.contains("not supported") || lower.contains("invalid")) {
-                hint = "\n\nGói Copilot của bạn không có model `\(trimmed)`. Chọn model khác hoặc đổi gói trong Cấu hình AI."
+                hint = "\n\nTài khoản Copilot của bạn không dùng được model `\(trimmed)`. Đã làm mới danh sách model từ GitHub: chọn model khác (hoặc “default”)."
+                Task { @MainActor in await CopilotCLIService.shared.fetchServerModels() }
             }
             throw NSError(domain: "Copilot", code: Int(result.code), userInfo: [NSLocalizedDescriptionKey: String(text.suffix(900)) + hint])
         }
@@ -476,9 +553,10 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Called after a GitHub sign-in in the app: GitHub's models (Grok first) show up as an agent right away.
+    /// Called after a GitHub sign-in in the app: the agent appears at once (model "default"), then the server list.
     public func githubAccountSignedIn() {
         AIAgentService.current?.upsertCopilotProfile(models: suggestedModels)
+        Task { if VMGuestSSH.shared.isConnected, models.isEmpty { await fetchServerModels() } }
         Task { if VMGuestSSH.shared.isConnected { await refreshStatus() } }
     }
 }

@@ -67,6 +67,8 @@ public struct ExtensionsManagerSheet: View {
                         }
                     }
                     .disabled(market.checkingUpdates || manager.installed.isEmpty)
+                    Toggle(preferences.tr("Tự động cập nhật extension mỗi ngày", "Update extensions automatically every day"), isOn: $market.autoUpdate)
+                        .font(.system(size: 13))
                     if !market.updates.isEmpty {
                         Button {
                             Task {

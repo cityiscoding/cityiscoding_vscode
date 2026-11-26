@@ -42,6 +42,9 @@ struct IDEActivityBar: View {
     let isActive: (IDEActivityItem) -> Bool
     let badge: (IDEActivityItem) -> Bool
     let onSelect: (IDEActivityItem) -> Void
+    /// Buttons contributed by extensions (`viewsContainers.activitybar`).
+    var extensionItems: [ExtensionActivityContainer] = []
+    var onSelectExtension: (ExtensionActivityContainer) -> Void = { _ in }
 
     private var topItems: [IDEActivityItem] { [.explorer, .search, .git, .extensions] }
 
@@ -49,6 +52,7 @@ struct IDEActivityBar: View {
         if vertical {
             VStack(spacing: 4) {
                 ForEach(topItems) { item in railButton(item) }
+                ForEach(extensionItems.prefix(8)) { item in extensionRailButton(item) }
                 Spacer(minLength: 8)
                 railButton(.terminal)
                 railButton(.agent)
@@ -61,9 +65,12 @@ struct IDEActivityBar: View {
             .overlay(Rectangle().fill(Color.white.opacity(0.06)).frame(width: 1), alignment: .trailing)
         } else {
             HStack(spacing: 0) {
-                ForEach([IDEActivityItem.explorer, .search, .git, .terminal, .extensions, .agent]) { item in
+                ForEach([IDEActivityItem.explorer, .search, .git, .terminal, .extensions]) { item in
                     barButton(item)
                 }
+                // Phone width: the first two extension buttons, the rest stay reachable from Extensions.
+                ForEach(extensionItems.prefix(2)) { item in extensionBarButton(item) }
+                barButton(.agent)
             }
             .padding(.horizontal, 4)
             .padding(.top, 3)
@@ -71,6 +78,58 @@ struct IDEActivityBar: View {
             .background(Color(hex: palette.headerBackground).ignoresSafeArea(edges: .bottom))
             .overlay(Rectangle().fill(Color.white.opacity(0.07)).frame(height: 1), alignment: .top)
         }
+    }
+
+    @ViewBuilder
+    private func extensionIcon(_ item: ExtensionActivityContainer, size: CGFloat) -> some View {
+        if let file = item.iconFile, let image = UIImage(contentsOfFile: file.path) {
+            Image(uiImage: image)
+                .renderingMode(.template)
+                .resizable()
+                .scaledToFit()
+                .frame(width: size, height: size)
+        } else if let symbol = item.symbol {
+            Image(systemName: symbol).font(.system(size: size * 0.9))
+        } else {
+            Text(item.monogram)
+                .font(.system(size: size * 0.62, weight: .bold, design: .rounded))
+                .frame(width: size + 2, height: size + 2)
+                .overlay(RoundedRectangle(cornerRadius: 5).stroke(lineWidth: 1.4))
+        }
+    }
+
+    private func extensionRailButton(_ item: ExtensionActivityContainer) -> some View {
+        Button {
+            onSelectExtension(item)
+        } label: {
+            extensionIcon(item, size: 19)
+                .foregroundColor(Color(hex: palette.gutterForeground))
+                .frame(width: 50, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(item.title)
+    }
+
+    private func extensionBarButton(_ item: ExtensionActivityContainer) -> some View {
+        Button {
+            onSelectExtension(item)
+        } label: {
+            VStack(spacing: 2) {
+                extensionIcon(item, size: 17).frame(height: 22)
+                if !compact {
+                    Text(item.title)
+                        .font(.system(size: 9.5))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+            }
+            .foregroundColor(Color(hex: palette.gutterForeground))
+            .frame(maxWidth: .infinity, minHeight: compact ? 34 : 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(item.title)
     }
 
     private func railButton(_ item: IDEActivityItem) -> some View {

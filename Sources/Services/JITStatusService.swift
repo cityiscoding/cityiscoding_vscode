@@ -46,6 +46,7 @@ public final class JITStatusService: ObservableObject {
         }
         guard !announced else { return }
         announced = true
+        VirtualMachineService.shared.jitBecameAvailable()
         let shown = Banner(state: state)
         banner = shown
         UINotificationFeedbackGenerator().notificationOccurred(.success)
@@ -151,6 +152,24 @@ public final class JITStatusService: ObservableObject {
         var query = [("bundleId", bundleID), ("appName", AppBrand.name), ("pid", String(getpid())), ("relaunchApp", "false")]
         if usesScript { query.append(("script", StikDebugJITScript.base64)) }
         return Self.url(scheme: "stosdebug", host: "enableJIT", query: query)
+    }
+
+    /// Starts Cityiscoding again with JIT (used to move a running no-JIT VM to the JIT engine). StosDebug relaunches
+    /// the app itself (`relaunchApp=true`); StikDebug launches it by bundle id once this process has ended. Without
+    /// an enabler (TrollStore JIT) the app just closes and the user opens it again.
+    public func relaunchWithJIT() {
+        var url: URL?
+        switch activeEnabler {
+        case .stosDebug?:
+            url = Self.url(scheme: "stosdebug", host: "enableJIT",
+                           query: [("bundleId", bundleID), ("appName", AppBrand.name), ("relaunchApp", "true")])
+        case .some:
+            url = Self.url(scheme: "stikdebug", host: "enable-jit", query: [("bundle-id", bundleID)])
+        case nil:
+            url = nil
+        }
+        if let url { UIApplication.shared.open(url) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (url == nil ? 0.3 : 1.5)) { exit(0) }
     }
 
     private static func installed(_ scheme: String) -> Bool {
