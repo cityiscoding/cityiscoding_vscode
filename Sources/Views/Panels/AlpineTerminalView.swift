@@ -239,7 +239,7 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
             stack.heightAnchor.constraint(equalTo: bar.frameLayoutGuide.heightAnchor)
         ])
         let keys: [(String, [UInt8])] = [
-            ("ESC", [0x1B]), ("TAB", [0x09]), ("CTRL", []),
+            ("KB", []), ("ESC", [0x1B]), ("TAB", [0x09]), ("CTRL", []),
             ("↑", [0x1B, 0x5B, 0x41]), ("↓", [0x1B, 0x5B, 0x42]), ("←", [0x1B, 0x5B, 0x44]), ("→", [0x1B, 0x5B, 0x43]),
             ("^C", [0x03]), ("^V", []), ("LINK", []), ("COPY", []), ("^D", [0x04]), ("^L", [0x0C]), ("^Z", [0x1A]),
             ("-", Array("-".utf8)), ("/", Array("/".utf8)), ("|", Array("|".utf8)), ("~", Array("~".utf8)),
@@ -259,7 +259,15 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
                 return outgoing
             }
             let button = UIButton(configuration: config)
-            if label == "CTRL" {
+            if label == "KB" {
+                button.accessibilityLabel = "Ẩn bàn phím"
+                button.configuration?.image = UIImage(systemName: "keyboard.chevron.compact.down")
+                button.configuration?.title = nil
+                button.configuration?.baseBackgroundColor = UIColor.systemBlue.withAlphaComponent(0.45)
+                button.addAction(UIAction { [weak self] _ in
+                    self?.terminalView.resignFirstResponder()
+                }, for: .touchUpInside)
+            } else if label == "CTRL" {
                 ctrlButton = button
                 button.addAction(UIAction { [weak self] _ in self?.setCtrlSticky(!(self?.ctrlSticky ?? false)) }, for: .touchUpInside)
             } else if label == "^V" {

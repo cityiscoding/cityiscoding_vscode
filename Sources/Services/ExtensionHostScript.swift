@@ -13,11 +13,11 @@ import Foundation
 /// v6: real tree views (`registerTreeDataProvider` / `createTreeView`: children, item commands, context-menu
 /// commands, title / message, refresh events), status bar items and `setContext` keys are bridged to the app.
 enum ExtensionHostScript {
-    static let version = 9
+    static let version = 10
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 9
+// 3012 extension host (shim of the VS Code API). Version: 10
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -85,9 +85,8 @@ process.env.ELECTRON_RUN_AS_NODE = process.env.ELECTRON_RUN_AS_NODE || '1';
 function explainDesktopOnly(message) {
   const m = String(message);
   if (/cursor version/i.test(m) && /unsupported|not supported|required|recommended/i.test(m)) {
-    return m + '\n\n(Cityiscoding) Extension này chỉ chạy bên trong trình soạn thảo Cursor desktop (kiểm tra phiên bản Cursor). ' +
-      'Cityiscoding là app iOS riêng, không phải Cursor và không giả danh Cursor. Để chat với model Cursor bằng tài khoản thật, dùng ' +
-      '“Cursor CLI chính thức” trong Cấu hình AI. / This extension only runs inside the Cursor desktop editor; use the official Cursor CLI in AI settings instead.';
+    return m + '\n\n(Cityiscoding) Extension này kiểm tra phiên bản sản phẩm Cursor desktop (3.20–3.31), không phải API VS Code. ' +
+      'Cityiscoding báo vscode.version của VS Code (1.x) và không giả danh Cursor. Sau khi cài Cursor CLI chính thức, lệnh cursor / cursor-agent có trên PATH của máy ảo; chat model Cursor dùng Cấu hình AI › Cursor. / This extension checks the Cursor desktop product version; Cityiscoding is not Cursor. Use the official Cursor CLI on PATH after install.';
   }
   const workbench = /workbench|resources[\/]app[\/]out|out[\/]vs[\/]/i.test(m);
   const missing = /未找到|找不到|not found|cannot find|could not find|unable to (find|locate)|no such file|ENOENT|không tìm thấy|kh\u00f4ng t\u00ecm th\u1ea5y/i.test(m);

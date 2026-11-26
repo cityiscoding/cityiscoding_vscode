@@ -37,7 +37,7 @@ public final class CursorCLIService: ObservableObject {
     private static let modelsKey = "3012.cursor.models"
     private static let namesKey = "3012.cursor.modelNames"
     private static let checkedKey = "3012.cursor.updateCheckedAt"
-    static let wrapperMarker = "cityiscoding-cursor-agent v1"
+    static let wrapperMarker = "cityiscoding-cursor-agent v2"
     static let installDir = "/opt/cityiscoding-glibc/opt/cursor-agent"
     /// The chroot wrapper body, running the CLI's own launcher inside the rootfs.
     static var wrapperProgram: String {
@@ -52,7 +52,14 @@ public final class CursorCLIService: ObservableObject {
         }
     }
 
-    nonisolated static let prelude = "export PATH=\"/usr/local/bin:$PATH\"; D=\"$HOME/.3012-cursor\"; mkdir -p \"$D\"; chmod 700 \"$D\"\n"
+    nonisolated static let prelude = """
+export PATH="/usr/local/bin:$PATH"
+export HOME=/var/lib/cityiscoding-home
+mkdir -p "$HOME" /var/cache/xdg /tmp
+export TMPDIR=/tmp XDG_CACHE_HOME=/var/cache/xdg XDG_DATA_HOME=/var/cache/xdg XDG_STATE_HOME=/var/cache/xdg
+D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
+"""
+
 
     public var isInstalled: Bool { if case .installed = status { return true } else { return false } }
 
@@ -149,6 +156,8 @@ public final class CursorCLIService: ObservableObject {
         \(Self.wrapperProgram)
         EOF
         chmod 755 /usr/local/bin/cursor-agent
+        printf '%s\n' '#!/bin/sh' 'exec /usr/local/bin/cursor-agent "$@"' > /usr/local/bin/cursor
+        chmod 755 /usr/local/bin/cursor
         T=""; command -v timeout >/dev/null 2>&1 && T="timeout 300"
         $T /usr/local/bin/cursor-agent --version 2>&1 | tail -n 2
         echo "__CURSOR_INSTALLED__ $V"
@@ -266,7 +275,7 @@ public final class CursorCLIService: ObservableObject {
     @discardableResult
     public func fetchModels() async -> Bool {
         guard await vmReady() else { return false }
-        let result = await VMGuestSSH.shared.run(Self.prelude + "cd /root 2>/dev/null; NO_COLOR=1 cursor-agent models 2>&1", timeout: 300)
+        let result = await VMGuestSSH.shared.run(Self.prelude + "NO_COLOR=1 cursor-agent models 2>&1", timeout: 300)
         let text = ClaudeCodeSSHService.stripANSI(result.output)
         let parsed = Self.parseModels(text)
         guard !parsed.isEmpty else {
@@ -328,7 +337,7 @@ public final class CursorCLIService: ObservableObject {
         let id = "q" + String(UUID().uuidString.prefix(8)).lowercased()
         let script = prelude + """
         printf %s '\(b64)' | base64 -d > "$D/\(id).prompt"
-        cd /workspace 2>/dev/null || cd "$HOME"
+        cd "$HOME"
         NO_COLOR=1 cursor-agent -p --output-format text --mode ask --trust\(modelArg) "$(cat "$D/\(id).prompt")" 2>&1
         RC=$?; rm -f "$D/\(id).prompt"; exit $RC
         """

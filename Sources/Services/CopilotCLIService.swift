@@ -82,7 +82,15 @@ public final class CopilotCLIService: ObservableObject {
     /// The standalone binary is installed and upgraded by the app (button "Cài / cập nhật"); the CLI's own
     /// auto-update is off because on Alpine it drops packages into ~/.cache/copilot/pkg that fail to load
     /// (github/copilot-cli#3696, and the Node-API errors seen with the npm package on Alpine).
-    nonisolated static let prelude = "export PATH=\"/usr/local/bin:$HOME/.local/bin:$PATH\"; export COPILOT_AUTO_UPDATE=false; D=\"$HOME/.3012-copilot\"; mkdir -p \"$D\"; chmod 700 \"$D\"\n"
+    nonisolated static let prelude = """
+export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
+export COPILOT_AUTO_UPDATE=false
+export HOME=/var/lib/cityiscoding-home
+mkdir -p "$HOME" /var/cache/xdg /tmp
+export XDG_CACHE_HOME=/var/cache/xdg XDG_DATA_HOME=/var/cache/xdg XDG_STATE_HOME=/var/cache/xdg TMPDIR=/tmp
+D="$HOME/.3012-copilot"; mkdir -p "$D"; chmod 700 "$D"
+"""
+
 
     /// The account token when the CLI accepts its kind: fine-grained PAT, OAuth app token or GitHub App user token.
     public var accountTokenKind: String? {
@@ -165,6 +173,7 @@ public final class CopilotCLIService: ObservableObject {
             return
         }
         status = .installed(version: version.trimmingCharacters(in: .whitespaces))
+        if !signedInByCLI, await probeSignedIn() { signedInByCLI = true }
         if models.isEmpty, signedInByCLI || (useAccountToken && accountTokenKind != nil) {
             await fetchServerModels()
         }
@@ -283,7 +292,7 @@ public final class CopilotCLIService: ObservableObject {
         await refreshStatus()
     }
 
-    nonisolated static let wrapperMarker = "cityiscoding-copilot-glibc v2"
+    nonisolated static let wrapperMarker = "cityiscoding-copilot-glibc v3"
 
     /// Writes the chroot wrapper and gives the Debian userland the VM's CA bundle (bookworm-slim has no
     /// ca-certificates; without it every HTTPS call failed with "native trust store read was incomplete and
@@ -296,7 +305,7 @@ mkdir -p "$R/etc/ssl/certs"
 cp -f /etc/ssl/certs/ca-certificates.crt "$R/etc/ssl/certs/ca-certificates.crt" 2>/dev/null
 cat > /usr/local/bin/copilot <<'EOF'
 #!/bin/sh
-# cityiscoding-copilot-glibc v2: the official glibc Copilot CLI in a minimal Debian userland (chroot), seeing the
+# cityiscoding-copilot-glibc v3: the official glibc Copilot CLI in a minimal Debian userland (chroot), seeing the
 # VM's /root, /home, /workspace, /documents and /tmp, with the VM's CA certificates.
 R=/opt/cityiscoding-glibc
 bind() {
@@ -307,7 +316,9 @@ bind() {
   mount --bind "$1" "$R$1" 2>/dev/null
 }
 mountpoint -q "$R/proc" 2>/dev/null || { mkdir -p "$R/proc"; mount -t proc proc "$R/proc" 2>/dev/null; }
-for p in /sys /dev /dev/pts /dev/shm /tmp /root /home /workspace /documents; do bind "$p"; done
+for p in /sys /dev /dev/pts /dev/shm /tmp /root /home /workspace /documents /var/cache /var/lib/cityiscoding-home; do bind "$p"; done
+mkdir -p /var/lib/cityiscoding-home /var/cache/xdg
+export HOME=/var/lib/cityiscoding-home TMPDIR=/tmp XDG_CACHE_HOME=/var/cache/xdg XDG_DATA_HOME=/var/cache/xdg XDG_STATE_HOME=/var/cache/xdg
 cp -f /etc/resolv.conf "$R/etc/resolv.conf" 2>/dev/null
 cp -f /etc/hosts "$R/etc/hosts" 2>/dev/null
 mkdir -p "$R/etc/ssl/certs"
@@ -378,8 +389,9 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         loginMessage = ""
         let script = Self.prelude + """
         : > "$D/login.out"; : > "$D/login.done"
+        rm -f /tmp/3012-copilot-login.fifo; mkfifo /tmp/3012-copilot-login.fifo
         S=""; command -v setsid >/dev/null 2>&1 && S=setsid
-        nohup $S sh -c 'script -qfc "copilot login" /dev/null >> "$HOME/.3012-copilot/login.out" 2>&1 </dev/null; echo "exit:$?" > "$HOME/.3012-copilot/login.done"' </dev/null >/dev/null 2>&1 &
+        nohup $S sh -c 'sleep 900 > /tmp/3012-copilot-login.fifo & HOLD=$!; script -qfc "copilot login" /dev/null < /tmp/3012-copilot-login.fifo >> "$HOME/.3012-copilot/login.out" 2>&1; echo "exit:$?" > "$HOME/.3012-copilot/login.done"; kill $HOLD 2>/dev/null' </dev/null >/dev/null 2>&1 &
         echo started
         """
         let started = await VMGuestSSH.shared.run(script, timeout: 30)
@@ -419,15 +431,31 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
                 loginCode = code
                 UIPasteboard.general.string = code
             }
+            if loginWake {
+                loginWake = false
+                _ = await VMGuestSSH.shared.run(Self.prelude + """
+                if [ -p /tmp/3012-copilot-login.fifo ]; then printf '\n' > /tmp/3012-copilot-login.fifo; fi
+                true
+                """, timeout: 15)
+                if await probeSignedIn() {
+                    signedInByCLI = true
+                    loggingIn = false
+                    loginMessage = "Đã đăng nhập GitHub Copilot. Đang lấy danh sách model từ GitHub…"
+                    await fetchServerModels()
+                    loginMessage = "Đã đăng nhập GitHub Copilot. " + modelsMessage
+                    _ = await VMGuestSSH.shared.run("pkill -f 'copilot login' 2>/dev/null; true", timeout: 20)
+                    return
+                }
+            }
             var done = text.components(separatedBy: "__DONE__:").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             // The CLI prints this as soon as GitHub accepted the code; do not wait for the process to wind down.
-            if done.isEmpty, text.contains("Signed in successfully as") || text.contains("Successfully authenticated") {
+            if done.isEmpty, Self.loginLooksSucceeded(text) {
                 done = "exit:0"
-                _ = await VMGuestSSH.shared.run("sleep 3; pkill -f 'copilot login' 2>/dev/null; true", timeout: 20)
+                _ = await VMGuestSSH.shared.run("sleep 2; pkill -f 'copilot login' 2>/dev/null; true", timeout: 20)
             }
             if !done.isEmpty {
-                let ok = done == "exit:0" && !text.lowercased().contains("error")
-                signedInByCLI = ok || signedInByCLI
+                let ok = done == "exit:0" || Self.loginLooksSucceeded(text)
+                if ok { signedInByCLI = true }
                 loginMessage = ok ? "Đã đăng nhập GitHub Copilot." : "copilot login kết thúc: " + String(text.components(separatedBy: "__DONE__:").first?.suffix(300) ?? "")
                 loggingIn = false
                 if ok {
@@ -471,6 +499,27 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         return ns.substring(with: match.range(at: 1))
     }
 
+    nonisolated static func loginLooksSucceeded(_ text: String) -> Bool {
+        let t = text.lowercased()
+        for needle in ["signed in successfully", "successfully authenticated", "logged in as", "already logged in", "you're all set", "you are all set", "authentication complete"] {
+            if t.contains(needle) { return true }
+        }
+        return false
+    }
+
+    /// Files the official CLI writes after device login (on the VM disk, not the 9p /root share).
+    func probeSignedIn() async -> Bool {
+        let result = await VMGuestSSH.shared.run(Self.prelude + """
+        for f in "$HOME/.copilot/config.json" "$HOME/.config/github-copilot/apps.json" "$HOME/.config/github-copilot/hosts.yml" "$HOME/.local/share/copilot"; do
+          [ -e "$f" ] && echo HAS_CREDS && break
+        done
+        T=""; command -v timeout >/dev/null 2>&1 && T="timeout 25"
+        $T copilot --help 2>/dev/null | head -n 1 >/dev/null
+        true
+        """, timeout: 40)
+        return result.output.contains("HAS_CREDS") || Self.loginLooksSucceeded(result.output)
+    }
+
     // MARK: - Agent
 
     /// Writes the account token for the CLI (0600, inside the user's own VM) when it is a supported kind.
@@ -511,7 +560,7 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         let id = "q" + String(UUID().uuidString.prefix(8)).lowercased()
         let script = prelude + export + """
         printf %s '\(b64)' | base64 -d > "$D/\(id).prompt"
-        cd /workspace 2>/dev/null || cd "$HOME"
+        cd "$HOME"
         copilot -p "$(cat "$D/\(id).prompt")"\(modelArg) --no-color 2>&1
         RC=$?; rm -f "$D/\(id).prompt"; exit $RC
         """
@@ -524,7 +573,7 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
                 // Older CLI without --no-color: retry plain.
                 let retry = await VMGuestSSH.shared.run(prelude + export + """
                 printf %s '\(b64)' | base64 -d > "$D/\(id).prompt"
-                cd /workspace 2>/dev/null || cd "$HOME"
+                cd "$HOME"
                 copilot -p "$(cat "$D/\(id).prompt")"\(modelArg) 2>&1
                 RC=$?; rm -f "$D/\(id).prompt"; exit $RC
                 """, timeout: 30 * 60)

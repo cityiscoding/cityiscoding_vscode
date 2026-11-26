@@ -254,15 +254,41 @@ public struct AIAgentSidePanel: View {
                     if !aiService.profiles.isEmpty {
                         Section(preferences.tr("Nhà cung cấp", "Providers")) {
                             ForEach(aiService.profiles) { profile in
-                                Button {
-                                    claudeSSH.useAsAgent = false
-                                    claudeVM.useAsAgent = false
-                                    aiService.setActiveProfile(profile.id)
-                                } label: {
-                                    if aiService.activeProfile?.id == profile.id && (!claudeActive || profile.format == .claudeCode) {
-                                        Label(profile.name, systemImage: "checkmark")
-                                    } else {
-                                        Text(profile.name)
+                                let models = profile.cachedModels
+                                if models.count > 1 {
+                                    Menu {
+                                        ForEach(models.prefix(40)) { model in
+                                            Button {
+                                                claudeSSH.useAsAgent = false
+                                                claudeVM.useAsAgent = false
+                                                aiService.setActiveProfile(profile.id)
+                                                aiService.selectFixedModel(model.id, for: profile.id)
+                                            } label: {
+                                                if aiService.activeProfile?.id == profile.id && profile.resolvedModelID == model.id && !claudeActive {
+                                                    Label(model.displayName, systemImage: "checkmark")
+                                                } else {
+                                                    Text(model.displayName)
+                                                }
+                                            }
+                                        }
+                                    } label: {
+                                        if aiService.activeProfile?.id == profile.id && (!claudeActive || profile.format == .claudeCode) {
+                                            Label(profile.name, systemImage: "checkmark")
+                                        } else {
+                                            Text(profile.name)
+                                        }
+                                    }
+                                } else {
+                                    Button {
+                                        claudeSSH.useAsAgent = false
+                                        claudeVM.useAsAgent = false
+                                        aiService.setActiveProfile(profile.id)
+                                    } label: {
+                                        if aiService.activeProfile?.id == profile.id && (!claudeActive || profile.format == .claudeCode) {
+                                            Label(profile.name, systemImage: "checkmark")
+                                        } else {
+                                            Text(profile.name)
+                                        }
                                     }
                                 }
                             }

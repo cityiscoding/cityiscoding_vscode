@@ -35,8 +35,10 @@ public enum IDEActivityItem: String, CaseIterable, Identifiable {
 
 struct IDEActivityBar: View {
     let vertical: Bool
-    /// Icons only and lower (while the terminal has the keyboard).
+    /// Icons only and lower (while the software keyboard is up).
     var compact: Bool = false
+    /// Extra key that dismisses the software keyboard.
+    var showHideKeyboard: Bool = false
     let palette: IDEColorPalette
     @ObservedObject var preferences: EditorPreferences
     let isActive: (IDEActivityItem) -> Bool
@@ -69,8 +71,9 @@ struct IDEActivityBar: View {
                     barButton(item)
                 }
                 // Phone width: the first two extension buttons, the rest stay reachable from Extensions.
-                ForEach(extensionItems.prefix(2)) { item in extensionBarButton(item) }
+                ForEach(extensionItems.prefix(showHideKeyboard ? 1 : 2)) { item in extensionBarButton(item) }
                 barButton(.agent)
+                if showHideKeyboard { hideKeyboardButton }
             }
             .padding(.horizontal, 4)
             .padding(.top, 3)
@@ -78,6 +81,27 @@ struct IDEActivityBar: View {
             .background(Color(hex: palette.headerBackground).ignoresSafeArea(edges: .bottom))
             .overlay(Rectangle().fill(Color.white.opacity(0.07)).frame(height: 1), alignment: .top)
         }
+    }
+
+    private var hideKeyboardButton: some View {
+        Button {
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        } label: {
+            VStack(spacing: 2) {
+                Image(systemName: "keyboard.chevron.compact.down")
+                    .font(.system(size: 17, weight: .semibold))
+                    .frame(height: 22)
+                if !compact {
+                    Text("KB")
+                        .font(.system(size: 9.5, weight: .semibold))
+                }
+            }
+            .foregroundColor(Color(hex: palette.accent))
+            .frame(width: 44, minHeight: compact ? 34 : 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Hide keyboard")
     }
 
     @ViewBuilder

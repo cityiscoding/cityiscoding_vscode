@@ -34,6 +34,8 @@ final class TerminalKeyboardFocus: ObservableObject {
         // With a hardware keyboard only the accessory row (~40 pt) is on screen: nothing to make room for.
         let softKeyboard = overlap > 90 && keyboardFrame.minY < screen.maxY
         let typingInTerminal = FirstResponderProbe.current() is TerminalView
+        // Height is tracked for any software keyboard so the iPhone activity bar can sit above it
+        // (GeometryReader does not shrink for the keyboard; without this the tab bar is under it).
         set(active: softKeyboard && typingInTerminal, height: softKeyboard ? overlap : 0)
     }
 

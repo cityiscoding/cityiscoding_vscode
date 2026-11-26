@@ -273,6 +273,7 @@ if ! command -v script >/dev/null 2>&1 && [ -f /etc/alpine-release ]; then
   apk --wait 1200 add --no-cache util-linux-misc >> "$D/login.out" 2>&1
 fi
 command -v claude >/dev/null 2>&1 || { echo "3012: không tìm thấy lệnh claude" >> "$D/login.out"; echo "exit:127" > "$D/login.done"; exit 0; }
+export BROWSER=/usr/local/bin/xdg-open
 echo "3012: đang khởi động Claude Code (máy ảo giả lập CPU, lần đầu có thể mất 30–90 giây)…" >> "$D/login.out"
 [ -p "$D/login.fifo" ] || mkfifo "$D/login.fifo" || exit 1
 sleep 900 > "$D/login.fifo" &
@@ -582,8 +583,8 @@ exit 0
                 // on an emulated CPU); give up only after a long silence with no sign-in link.
                 if visible != lastVisible { lastVisible = visible; lastChange = Date() }
                 let slow = AlpineRuntimeService.shared.usesVM && VirtualMachineService.shared.runningWithoutJIT
-                let silenceLimit: TimeInterval = slow ? 420 : 240
-                let busy = visible.contains("Waiting for repository lock") || visible.contains("Installing") || visible.contains("npm")
+                let silenceLimit: TimeInterval = slow ? 600 : 360
+                let busy = visible.contains("Waiting for repository lock") || visible.contains("Installing") || visible.contains("npm") || visible.contains("đang khởi động") || visible.contains("chuẩn bị")
                 if Date().timeIntervalSince(lastChange) > (busy ? silenceLimit * 2 : silenceLimit) {
                     let tail = visible.trimmingCharacters(in: .whitespacesAndNewlines).suffix(400)
                     loginPhase = .failed("Claude Code chưa đưa ra liên kết đăng nhập (\(seconds / 60) phút, \(Int(silenceLimit / 60)) phút không có tiến triển). Máy ảo báo: " + (tail.isEmpty ? "(không có nội dung)" : String(tail)) + "\nThử: mở terminal, gõ claude rồi /login.")
@@ -937,8 +938,8 @@ exit 0
         for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
             let raw = ns.substring(with: match.range)
             guard let url = URL(string: raw), let host = url.host?.lowercased() else { continue }
-            let trustedHost = ["claude.ai", "claude.com", "anthropic.com"].contains { host == $0 || host.hasSuffix("." + $0) }
-            if trustedHost && (raw.contains("oauth") || raw.contains("authorize")) { best = url }
+            let trustedHost = ["claude.ai", "claude.com", "anthropic.com", "console.anthropic.com"].contains { host == $0 || host.hasSuffix("." + $0) }
+            if trustedHost { best = url }
         }
         return best
     }

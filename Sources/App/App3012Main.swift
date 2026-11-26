@@ -216,13 +216,18 @@ public struct MainIDEWorkspaceView: View {
                             }
                         }
 
-                        // VS Code activity bar at the bottom on iPhone. While typing in the terminal it stays visible as a slim
-                        // icon row right above the keyboard (the layout already ends at the keyboard); it only steps aside
-                        // while the editor has the keyboard.
-                        if !isFullScreenZenMode && horizontalSizeClass != .regular && (terminalTakesOver || terminalFocus.keyboardHeight < 1) {
-                            activityBar(vertical: false, palette: palette, compact: terminalTakesOver)
+                        // iPhone activity bar stays on screen with the software keyboard (GeometryReader does not
+                        // shrink for it). Compact while the keyboard is up; hide-keyboard lives on the bar.
+                        if !isFullScreenZenMode && horizontalSizeClass != .regular {
+                            activityBar(
+                                vertical: false,
+                                palette: palette,
+                                compact: terminalFocus.keyboardHeight > 1,
+                                showHideKeyboard: terminalFocus.keyboardHeight > 1
+                            )
                         }
                     }
+                    .padding(.bottom, horizontalSizeClass != .regular ? terminalFocus.keyboardHeight : 0)
                     .background(Color(hex: palette.editorBackground))
                     .background(
                         // Ctrl+` toggles the terminal like VS Code (hardware keyboard).
@@ -1777,10 +1782,11 @@ public struct MainIDEWorkspaceView: View {
     // MARK: - Top Header Bar (Workspace + Quick Undo/Redo/Copy/Paste + Run + Agent)
     // MARK: - Activity bar (VS Code)
 
-    private func activityBar(vertical: Bool, palette: IDEColorPalette, compact: Bool = false) -> some View {
+    private func activityBar(vertical: Bool, palette: IDEColorPalette, compact: Bool = false, showHideKeyboard: Bool = false) -> some View {
         IDEActivityBar(
             vertical: vertical,
             compact: compact,
+            showHideKeyboard: showHideKeyboard,
             palette: palette,
             preferences: preferences,
             isActive: { item in
