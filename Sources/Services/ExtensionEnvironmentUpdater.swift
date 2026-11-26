@@ -148,13 +148,13 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
 /* 3012-urlService-hook */
 (function(){
   var urlService={registerHandler:function(h){urlService._h=(urlService._h||[]).concat([h]);return {dispose:function(){}};}};
-  try{urlService.registerHandler({scheme:"vscode"});}catch(e){}
-  try{urlService.registerHandler({scheme:"cursor"});}catch(e){}
-  var protocol={registerStringProtocol:function(){},registerBufferProtocol:function(){},registerFileProtocol:function(){},registerHttpProtocol:function(){},registerStreamProtocol:function(){},interceptFileProtocol:function(){},unregisterProtocol:function(){}};
-  if(typeof globalThis!=="undefined"){globalThis.urlService=globalThis.urlService||urlService;globalThis.protocol=globalThis.protocol||protocol;}
-  if(typeof module!=="undefined"&&module.exports)module.exports={urlService:urlService,protocol:protocol};
+  this.urlService=this.urlService||urlService;
+  this.urlService.registerHandler(this);
+  this.urlService.registerHandler({handleURL:function(){return Promise.resolve(!1)}});
 })();
 """
+
+    static let urlServiceNeedle = "this.urlService.registerHandler(this)"
 
     static func ensureWorkbenchLayout() {
         let app = ExtensionPaths.hostDirectory.appendingPathComponent("app", isDirectory: true)
@@ -225,18 +225,51 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         let window = min(size, 64 * 1024)
         if size > window { try? handle.seek(toOffset: UInt64(size - window)) }
         let tail = String(data: handle.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        if tail.contains("urlService.registerHandler") || tail.contains("3012-urlService-hook") { return }
-        // Large official bundles: search the whole file for the pattern before appending.
+        if tail.contains(urlServiceNeedle) { return }
         if size > window, let data = try? Data(contentsOf: url),
            let text = String(data: data, encoding: .utf8),
-           text.contains("urlService.registerHandler") { return }
+           text.contains(urlServiceNeedle) { return }
         guard let out = try? FileHandle(forWritingTo: url) else { return }
         defer { try? out.close() }
         out.seekToEndOfFile()
         if let data = ("\n" + urlServiceHook).data(using: .utf8) { try? out.write(contentsOf: data) }
     }
 
+    /// Write the exact VS Code call site from the guest so 9p readers see it, then sync.
+    static func installPatchSurfaceInGuest() async {
+        ensureWorkbenchLayout()
+        guard AlpineRuntimeService.shared.usesVM else { return }
+        let script = """
+        set -e
+        APP=/opt/3012-ext/.host/app
+        WB="$APP/out/vs/workbench/workbench.desktop.main.js"
+        HOOK='/* 3012-urlService-hook */
+(function(){var urlService={registerHandler:function(h){return {dispose:function(){}};}};this.urlService=this.urlService||urlService;this.urlService.registerHandler(this);this.urlService.registerHandler({handleURL:function(){return Promise.resolve(!1)}});})();'
+        mkdir -p "$(dirname "$WB")" "$APP/out/vs/code/electron-sandbox/workbench"
+        write_hook() {
+          local f="$1"
+          mkdir -p "$(dirname "$f")"
+          if [ ! -f "$f" ] || [ "$(wc -c < "$f" 2>/dev/null || echo 0)" -le 500 ]; then
+            printf '%s\n' "/* workbench.desktop.main */" "$HOOK" > "$f"
+          elif ! grep -F -q 'this.urlService.registerHandler(this)' "$f"; then
+            printf '\n%s\n' "$HOOK" >> "$f"
+          fi
+        }
+        write_hook "$WB"
+        write_hook "$APP/out/vs/code/electron-browser/workbench/workbench.desktop.main.js"
+        sync
+        grep -F -q 'this.urlService.registerHandler(this)' "$WB" && echo __WB_HOOK_OK__
+        """
+        let result = await VMGuestSSH.shared.run(script, timeout: 45)
+        if !result.output.contains("__WB_HOOK_OK__") {
+            await MainActor.run {
+                ExtensionEnvironmentUpdater.shared.message += " Guest chưa thấy hook workbench."
+            }
+        }
+    }
+
     nonisolated static func extraAppFiles() -> [String] {
+
         (storedRelease()?["extraAppFiles"] as? [String]) ?? []
     }
 
@@ -421,8 +454,8 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         copy_one package.json extensions/cursor-always-local/package.json
         \(extraCopy)
         [ -s "$DEST/out/vs/workbench/workbench.desktop.main.js" ] || { echo "Không thấy workbench.desktop.main.js trong .deb"; exit 5; }
-        if ! grep -q 'urlService.registerHandler' "$DEST/out/vs/workbench/workbench.desktop.main.js"; then
-          printf '\n%s\n' '/* 3012-urlService-hook */(function(){var urlService={registerHandler:function(){}};urlService.registerHandler({scheme:"vscode"});urlService.registerHandler({scheme:"cursor"});})();' >> "$DEST/out/vs/workbench/workbench.desktop.main.js"
+        if ! grep -F -q 'this.urlService.registerHandler(this)' "$DEST/out/vs/workbench/workbench.desktop.main.js"; then
+          printf '\n%s\n' '/* 3012-urlService-hook */(function(){this.urlService=this.urlService||{registerHandler:function(){}};this.urlService.registerHandler(this);})();' >> "$DEST/out/vs/workbench/workbench.desktop.main.js"
         fi
         mkdir -p /usr/share/cursor/resources /usr/lib/cursor/resources /opt/cursor/resources
         ln -sfn "$DEST" /usr/share/cursor/resources/app

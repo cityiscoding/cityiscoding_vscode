@@ -1613,7 +1613,7 @@ extension ExtensionManagerService {
             } else if Self.needsDesktopWorkbench(text) || text.contains("urlService.registerHandler") || text.contains("workbench 补丁") {
                 reason = "workbench patch surface"
                 fix = {
-                    ExtensionEnvironmentUpdater.ensureWorkbenchLayout()
+                    await ExtensionEnvironmentUpdater.installPatchSurfaceInGuest()
                     return true
                 }
             }
@@ -1643,11 +1643,17 @@ extension ExtensionManagerService {
             Task { await self.reloadExtensions([ext.id]) }
         } else if Self.needsDesktopWorkbench(text) || text.contains("urlService.registerHandler") || text.contains("workbench 补丁") {
             let now = Date()
-            if let last = autoRepairs[ext.id], now.timeIntervalSince(last) < 120 { return }
+            if let last = autoRepairs[ext.id], now.timeIntervalSince(last) < 45 { return }
             autoRepairs[ext.id] = now
-            ExtensionEnvironmentUpdater.ensureWorkbenchLayout()
-            log("⚙︎ \(ext.displayName): đã gieo urlService.registerHandler trên workbench — tải lại host để patch mode chạy.")
-            Task { await self.reloadExtensions([ext.id]) }
+            let extID = ext.id
+            let name = ext.displayName
+            log("⚙︎ \(name): gieo this.urlService.registerHandler(this) rồi tải lại host.")
+            Task { @MainActor in
+                await ExtensionEnvironmentUpdater.installPatchSurfaceInGuest()
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                self.log("↻ Đã ghi workbench trên guest — khởi động lại \(name)…")
+                await self.reloadExtensions([extID])
+            }
         }
         let tried = systemNeedsTried[ext.id] ?? []
         var needs = ExtensionSystemNeeds.parse(text).filter { !tried.contains($0) }

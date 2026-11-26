@@ -13,11 +13,11 @@ import Foundation
 /// v6: real tree views (`registerTreeDataProvider` / `createTreeView`: children, item commands, context-menu
 /// commands, title / message, refresh events), status bar items and `setContext` keys are bridged to the app.
 enum ExtensionHostScript {
-    static let version = 17
+    static let version = 18
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 17
+// 3012 extension host (shim of the VS Code API). Version: 18
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -75,7 +75,7 @@ try {
   try { pkgVersion = JSON.parse(fs.readFileSync(packageFile, 'utf8')).version || ''; } catch (e) {}
   if (pkgVersion !== productVersion) fs.writeFileSync(packageFile, JSON.stringify({ name: cursorVersion ? 'cursor' : 'code', version: productVersion, main: './out/main.js' }, null, 2));
   const wbFiles = [
-    ['out/vs/workbench/workbench.desktop.main.js', '/* workbench.desktop.main */\n/* 3012-urlService-hook */\n(function(){var urlService={registerHandler:function(h){urlService._h=(urlService._h||[]).concat([h]);return {dispose:function(){}};}};try{urlService.registerHandler({scheme:\"vscode\"});}catch(e){}try{urlService.registerHandler({scheme:\"cursor\"});}catch(e){}if(typeof globalThis!==\"undefined\")globalThis.urlService=globalThis.urlService||urlService;})();\n'],
+    ['out/vs/workbench/workbench.desktop.main.js', '/* workbench.desktop.main */\n/* 3012-urlService-hook */\n(function(){var urlService={registerHandler:function(h){return {dispose:function(){}};}};this.urlService=this.urlService||urlService;this.urlService.registerHandler(this);this.urlService.registerHandler({handleURL:function(){return Promise.resolve(!1)}});})();\n'],
     ['out/vs/workbench/workbench.desktop.main.css', '/* workbench */\n'],
     ['out/vs/workbench/workbench.desktop.main.nls.js', '/* nls */\n'],
     ['out/vs/code/electron-sandbox/workbench/workbench.html', '<!DOCTYPE html><html><head></head><body></body></html>\n'],
@@ -106,10 +106,11 @@ try {
     const wb = path.join(appRoot, 'out/vs/workbench/workbench.desktop.main.js');
     let cur = '';
     try { cur = fs.readFileSync(wb, 'utf8'); } catch (e) {}
-    if (!/urlService\.registerHandler/.test(cur)) {
-      const hook = '\n/* 3012-urlService-hook */\n(function(){var urlService={registerHandler:function(){}};urlService.registerHandler({scheme:\"vscode\"});urlService.registerHandler({scheme:\"cursor\"});})();\n';
+    if (cur.indexOf('this.urlService.registerHandler(this)') < 0) {
+      const hook = '\n/* 3012-urlService-hook */\n(function(){var urlService={registerHandler:function(){}};this.urlService=this.urlService||urlService;this.urlService.registerHandler(this);this.urlService.registerHandler({handleURL:function(){return Promise.resolve(!1)}});})();\n';
       if (cur.length < 500) fs.writeFileSync(wb, '/* workbench.desktop.main */\n' + hook);
       else fs.appendFileSync(wb, hook);
+      try { fs.fsyncSync(fs.openSync(wb, 'r+')); } catch (e) {}
     }
   } catch (e) {}
   ['/usr/share/cursor/resources/app','/usr/lib/cursor/resources/app','/opt/cursor/resources/app'].forEach(link => {
