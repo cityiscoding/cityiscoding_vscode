@@ -151,6 +151,9 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
             "out/vs/code/node/extensionHostProcess.js",
             "out/vs/code/node/cliProcessMain.js",
             "out/main.js",
+            "out/cli.js",
+            "out/bootstrap-fork.js",
+            "out/nls.messages.json",
         ]
         let fm = FileManager.default
         for rel in names {
@@ -197,48 +200,57 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         until apk --wait 600 add --no-cache curl tar xz zstd binutils >/tmp/3012-apk-wb.log 2>&1; do
           n=$((n+1)); [ $n -ge 3 ] && { tail -n 4 /tmp/3012-apk-wb.log; exit 6; }; sleep 8
         done
-        TMP=$(mktemp -d)
-        echo "Tải Cursor linux-arm64 .deb (workbench)…"
-        curl -fSL --retry 3 -o "$TMP/c.deb" "$DEB" || { echo "Tải .deb thất bại"; rm -rf "$TMP"; exit 5; }
+        # 9p share (iPhone), never VM disk.img /tmp — a full Cursor .deb unpack fills the guest disk.
+        TMP="$DEST/../.extract-tmp"
+        rm -rf "$TMP"
+        mkdir -p "$TMP"
+        trap 'rm -rf "$TMP"' EXIT
+        echo "Tải Cursor linux-arm64 .deb (chỉ lấy file VS Code/Cursor appRoot)…"
+        curl -fSL --retry 3 -o "$TMP/c.deb" "$DEB" || { echo "Tải .deb thất bại"; df -h / /opt/3012-ext 2>/dev/null; exit 5; }
         cd "$TMP"
         ar x c.deb
+        rm -f c.deb
         DATA=
         [ -f data.tar.zst ] && DATA=data.tar.zst
         [ -f data.tar.xz ] && DATA=data.tar.xz
         [ -f data.tar.gz ] && DATA=data.tar.gz
-        [ -n "$DATA" ] || { echo "Gói .deb không có data.tar"; rm -rf "$TMP"; exit 5; }
+        [ -n "$DATA" ] || { echo "Gói .deb không có data.tar"; exit 5; }
         mkdir extract
+        # Never fall back to extracting the whole archive (that is the ENOSPC).
+        WILD='workbench.desktop.main.js workbench.desktop.main.css workbench.desktop.main.nls.js workbench.html extensionHostProcess.js cliProcessMain.js main.js cli.js bootstrap-fork.js nls.messages.json'
+        set +e
         case "$DATA" in
-          *.zst) tar --zstd -xf "$DATA" -C extract --wildcards --no-anchored 'workbench.desktop.main.js' 'workbench.desktop.main.css' 'workbench.desktop.main.nls.js' 'workbench.html' 'extensionHostProcess.js' 'cliProcessMain.js' 2>/dev/null || tar --zstd -xf "$DATA" -C extract ;;
-          *.xz) tar -xJf "$DATA" -C extract --wildcards --no-anchored 'workbench.desktop.main.js' 'workbench.desktop.main.css' 'workbench.desktop.main.nls.js' 'workbench.html' 'extensionHostProcess.js' 'cliProcessMain.js' 2>/dev/null || tar -xJf "$DATA" -C extract ;;
-          *) tar -xzf "$DATA" -C extract --wildcards --no-anchored 'workbench.desktop.main.js' 'extensionHostProcess.js' 2>/dev/null || tar -xzf "$DATA" -C extract ;;
+          *.zst) tar --zstd -xf "$DATA" -C extract --wildcards --no-anchored --ignore-failed-read $WILD ;;
+          *.xz) tar -xJf "$DATA" -C extract --wildcards --no-anchored --ignore-failed-read $WILD ;;
+          *) tar -xzf "$DATA" -C extract --wildcards --no-anchored --ignore-failed-read $WILD ;;
         esac
-        JS=$(find extract -name workbench.desktop.main.js | head -n 1)
-        [ -n "$JS" ] || { echo "Không thấy workbench.desktop.main.js trong .deb"; rm -rf "$TMP"; exit 5; }
-        WB=$(dirname "$JS")
-        mkdir -p "$DEST/out/vs/workbench"
-        cp -f "$WB"/workbench.desktop.main.js "$DEST/out/vs/workbench/" 2>/dev/null || true
-        cp -f "$WB"/workbench.desktop.main.css "$DEST/out/vs/workbench/" 2>/dev/null || true
-        cp -f "$WB"/workbench.desktop.main.nls.js "$DEST/out/vs/workbench/" 2>/dev/null || true
-        HTML=$(find extract -name workbench.html | head -n 1)
-        if [ -n "$HTML" ]; then
-          mkdir -p "$DEST/out/vs/code/electron-sandbox/workbench"
-          cp -f "$HTML" "$DEST/out/vs/code/electron-sandbox/workbench/workbench.html"
-        fi
-        EH=$(find extract -name extensionHostProcess.js | head -n 1)
-        if [ -n "$EH" ]; then
-          mkdir -p "$DEST/out/vs/code/node"
-          cp -f "$EH" "$DEST/out/vs/code/node/extensionHostProcess.js"
-          EHD=$(dirname "$EH")
-          cp -f "$EHD"/cliProcessMain.js "$DEST/out/vs/code/node/" 2>/dev/null || true
-        fi
-        MAIN=$(find extract -path '*/resources/app/out/main.js' | head -n 1)
-        [ -n "$MAIN" ] && cp -f "$MAIN" "$DEST/out/main.js"
+        TAR=$?
+        set -e
+        rm -f "$DATA" control.tar.* debian-binary
+        [ "$TAR" -eq 0 ] || [ "$TAR" -eq 1 ] || { echo "tar extract failed ($TAR)"; df -h / /opt/3012-ext 2>/dev/null; exit 5; }
+        copy_one() {
+          local name="$1" destrel="$2"
+          local f
+          f=$(find extract -name "$name" | head -n 1)
+          [ -n "$f" ] || return 0
+          mkdir -p "$DEST/$(dirname "$destrel")"
+          cp -f "$f" "$DEST/$destrel"
+        }
+        copy_one workbench.desktop.main.js out/vs/workbench/workbench.desktop.main.js
+        copy_one workbench.desktop.main.css out/vs/workbench/workbench.desktop.main.css
+        copy_one workbench.desktop.main.nls.js out/vs/workbench/workbench.desktop.main.nls.js
+        copy_one workbench.html out/vs/code/electron-sandbox/workbench/workbench.html
+        copy_one extensionHostProcess.js out/vs/code/node/extensionHostProcess.js
+        copy_one cliProcessMain.js out/vs/code/node/cliProcessMain.js
+        copy_one main.js out/main.js
+        copy_one cli.js out/cli.js
+        copy_one bootstrap-fork.js out/bootstrap-fork.js
+        copy_one nls.messages.json out/nls.messages.json
+        [ -s "$DEST/out/vs/workbench/workbench.desktop.main.js" ] || { echo "Không thấy workbench.desktop.main.js trong .deb"; exit 5; }
         mkdir -p /usr/share/cursor/resources
         ln -sfn "$DEST" /usr/share/cursor/resources/app
         printf '%s\n' "$COMMIT" > "$DEST/.cursor-wb"
-        rm -rf "$TMP"
-        wc -c "$DEST/out/vs/workbench/workbench.desktop.main.js"
+        wc -c "$DEST/out/vs/workbench/workbench.desktop.main.js" "$DEST/out/vs/code/node/extensionHostProcess.js" 2>/dev/null || true
         echo __WB_OK__
         """
         let result = await VMGuestSSH.shared.run(script, timeout: 20 * 60)
