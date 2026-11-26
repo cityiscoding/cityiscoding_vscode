@@ -148,6 +148,9 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
             "out/vs/workbench/workbench.desktop.main.css",
             "out/vs/workbench/workbench.desktop.main.nls.js",
             "out/vs/code/electron-sandbox/workbench/workbench.html",
+            "out/vs/code/node/extensionHostProcess.js",
+            "out/vs/code/node/cliProcessMain.js",
+            "out/main.js",
         ]
         let fm = FileManager.default
         for rel in names {
@@ -157,6 +160,7 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
             let body: String
             if rel.hasSuffix(".css") { body = "/* workbench */\n" }
             else if rel.hasSuffix(".html") { body = "<!DOCTYPE html><html><head></head><body></body></html>\n" }
+            else if rel.contains("extensionHostProcess") { body = "/* extensionHostProcess */\n" }
             else { body = "/* workbench.desktop.main */\n" }
             try? body.write(to: url, atomically: true, encoding: .utf8)
         }
@@ -168,9 +172,11 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         guard !debUrl.isEmpty, !commit.isEmpty else { return }
         let stamp = ExtensionPaths.hostDirectory.appendingPathComponent("app/.cursor-wb")
         let js = ExtensionPaths.hostDirectory.appendingPathComponent("app/out/vs/workbench/workbench.desktop.main.js")
+        let eh = ExtensionPaths.hostDirectory.appendingPathComponent("app/out/vs/code/node/extensionHostProcess.js")
         if (try? String(contentsOf: stamp, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) == commit {
-            let size = (try? FileManager.default.attributesOfItem(atPath: js.path)[.size] as? NSNumber)?.intValue ?? 0
-            if size > 10_000 { return }
+            let jsSize = (try? FileManager.default.attributesOfItem(atPath: js.path)[.size] as? NSNumber)?.intValue ?? 0
+            let ehSize = (try? FileManager.default.attributesOfItem(atPath: eh.path)[.size] as? NSNumber)?.intValue ?? 0
+            if jsSize > 10_000 && ehSize > 1_000 { return }
         }
         let dest = "/opt/3012-ext/.host/app"
         let quotedDeb = SSHWorkspaceService.shellQuote(debUrl)
@@ -180,8 +186,10 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         DEST=\(dest)
         COMMIT=\(quotedCommit)
         DEB=\(quotedDeb)
-        mkdir -p "$DEST/out/vs/workbench"
-        if [ -f "$DEST/.cursor-wb" ] && [ "$(cat "$DEST/.cursor-wb")" = "$COMMIT" ] && [ -s "$DEST/out/vs/workbench/workbench.desktop.main.js" ] && [ "$(wc -c < "$DEST/out/vs/workbench/workbench.desktop.main.js")" -gt 10000 ]; then
+        mkdir -p "$DEST/out/vs/workbench" "$DEST/out/vs/code/node"
+        JSZ=$(wc -c < "$DEST/out/vs/workbench/workbench.desktop.main.js" 2>/dev/null || echo 0)
+        EHZ=$(wc -c < "$DEST/out/vs/code/node/extensionHostProcess.js" 2>/dev/null || echo 0)
+        if [ -f "$DEST/.cursor-wb" ] && [ "$(cat "$DEST/.cursor-wb")" = "$COMMIT" ] && [ "${JSZ:-0}" -gt 10000 ] && [ "${EHZ:-0}" -gt 1000 ]; then
           echo __WB_OK__
           exit 0
         fi
@@ -201,9 +209,9 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         [ -n "$DATA" ] || { echo "Gói .deb không có data.tar"; rm -rf "$TMP"; exit 5; }
         mkdir extract
         case "$DATA" in
-          *.zst) tar --zstd -xf "$DATA" -C extract --wildcards --no-anchored 'workbench.desktop.main.js' 'workbench.desktop.main.css' 'workbench.desktop.main.nls.js' 'workbench.html' 2>/dev/null || tar --zstd -xf "$DATA" -C extract ;;
-          *.xz) tar -xJf "$DATA" -C extract --wildcards --no-anchored 'workbench.desktop.main.js' 'workbench.desktop.main.css' 'workbench.desktop.main.nls.js' 'workbench.html' 2>/dev/null || tar -xJf "$DATA" -C extract ;;
-          *) tar -xzf "$DATA" -C extract --wildcards --no-anchored 'workbench.desktop.main.js' 2>/dev/null || tar -xzf "$DATA" -C extract ;;
+          *.zst) tar --zstd -xf "$DATA" -C extract --wildcards --no-anchored 'workbench.desktop.main.js' 'workbench.desktop.main.css' 'workbench.desktop.main.nls.js' 'workbench.html' 'extensionHostProcess.js' 'cliProcessMain.js' 2>/dev/null || tar --zstd -xf "$DATA" -C extract ;;
+          *.xz) tar -xJf "$DATA" -C extract --wildcards --no-anchored 'workbench.desktop.main.js' 'workbench.desktop.main.css' 'workbench.desktop.main.nls.js' 'workbench.html' 'extensionHostProcess.js' 'cliProcessMain.js' 2>/dev/null || tar -xJf "$DATA" -C extract ;;
+          *) tar -xzf "$DATA" -C extract --wildcards --no-anchored 'workbench.desktop.main.js' 'extensionHostProcess.js' 2>/dev/null || tar -xzf "$DATA" -C extract ;;
         esac
         JS=$(find extract -name workbench.desktop.main.js | head -n 1)
         [ -n "$JS" ] || { echo "Không thấy workbench.desktop.main.js trong .deb"; rm -rf "$TMP"; exit 5; }
@@ -217,6 +225,15 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
           mkdir -p "$DEST/out/vs/code/electron-sandbox/workbench"
           cp -f "$HTML" "$DEST/out/vs/code/electron-sandbox/workbench/workbench.html"
         fi
+        EH=$(find extract -name extensionHostProcess.js | head -n 1)
+        if [ -n "$EH" ]; then
+          mkdir -p "$DEST/out/vs/code/node"
+          cp -f "$EH" "$DEST/out/vs/code/node/extensionHostProcess.js"
+          EHD=$(dirname "$EH")
+          cp -f "$EHD"/cliProcessMain.js "$DEST/out/vs/code/node/" 2>/dev/null || true
+        fi
+        MAIN=$(find extract -path '*/resources/app/out/main.js' | head -n 1)
+        [ -n "$MAIN" ] && cp -f "$MAIN" "$DEST/out/main.js"
         mkdir -p /usr/share/cursor/resources
         ln -sfn "$DEST" /usr/share/cursor/resources/app
         printf '%s\n' "$COMMIT" > "$DEST/.cursor-wb"

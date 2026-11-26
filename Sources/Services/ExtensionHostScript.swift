@@ -13,11 +13,11 @@ import Foundation
 /// v6: real tree views (`registerTreeDataProvider` / `createTreeView`: children, item commands, context-menu
 /// commands, title / message, refresh events), status bar items and `setContext` keys are bridged to the app.
 enum ExtensionHostScript {
-    static let version = 12
+    static let version = 13
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 12
+// 3012 extension host (shim of the VS Code API). Version: 13
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -78,7 +78,10 @@ try {
     ['out/vs/workbench/workbench.desktop.main.js', '/* workbench.desktop.main */\n'],
     ['out/vs/workbench/workbench.desktop.main.css', '/* workbench */\n'],
     ['out/vs/workbench/workbench.desktop.main.nls.js', '/* nls */\n'],
-    ['out/vs/code/electron-sandbox/workbench/workbench.html', '<!DOCTYPE html><html><head></head><body></body></html>\n']
+    ['out/vs/code/electron-sandbox/workbench/workbench.html', '<!DOCTYPE html><html><head></head><body></body></html>\n'],
+    ['out/vs/code/node/extensionHostProcess.js', '/* extensionHostProcess */\n'],
+    ['out/vs/code/node/cliProcessMain.js', '/* cliProcessMain */\n'],
+    ['out/main.js', '/* main */\n']
   ];
   wbFiles.forEach(([rel, body]) => {
     const f = path.join(appRoot, rel);
