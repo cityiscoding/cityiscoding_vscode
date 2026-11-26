@@ -15,6 +15,8 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
     private weak var ctrlButton: UIButton?
     /// Wraps plain URLs in OSC 8 hyperlinks so they are underlined inline and tappable (copy / open).
     private let linkDecorator = TerminalLinkDecorator()
+    /// Links this tab printed (for the LINK key) and browser-open requests from the guest's xdg-open shim.
+    private var linkHarvester = TerminalLinkHarvester()
     private var started = false
     /// Last folder the shell reported (OSC 7 from the prompt); saved so the tab re-opens in the same place.
     public private(set) var lastKnownCwd: String = "/workspace"
@@ -88,6 +90,10 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
             p.onOutput = { [weak self, weak tv] bytes in
                 guard let tv else { return }
                 guard let self else { tv.feed(byteArray: bytes[...]); return }
+                // A CLI asked to open a browser (xdg-open / $BROWSER shim in the VM): open Safari right away.
+                for url in self.linkHarvester.feed(bytes) {
+                    TerminalLinkActions.open(url, from: tv, fromVM: AlpineRuntimeService.shared.usesVM)
+                }
                 let alternate = tv.getTerminal().isCurrentBufferAlternate
                 let out = self.linkDecorator.process(bytes, alternateScreen: alternate) { [weak tv] rest in
                     tv?.feed(byteArray: rest[...])
@@ -235,7 +241,7 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
         let keys: [(String, [UInt8])] = [
             ("ESC", [0x1B]), ("TAB", [0x09]), ("CTRL", []),
             ("↑", [0x1B, 0x5B, 0x41]), ("↓", [0x1B, 0x5B, 0x42]), ("←", [0x1B, 0x5B, 0x44]), ("→", [0x1B, 0x5B, 0x43]),
-            ("^C", [0x03]), ("^V", []), ("^D", [0x04]), ("^L", [0x0C]), ("^Z", [0x1A]),
+            ("^C", [0x03]), ("^V", []), ("LINK", []), ("COPY", []), ("^D", [0x04]), ("^L", [0x0C]), ("^Z", [0x1A]),
             ("-", Array("-".utf8)), ("/", Array("/".utf8)), ("|", Array("|".utf8)), ("~", Array("~".utf8)),
             ("&&", Array(" && ".utf8)), (">", Array(" > ".utf8))
         ]
@@ -259,12 +265,74 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
             } else if label == "^V" {
                 button.accessibilityLabel = "Dán"
                 button.addAction(UIAction { [weak self] _ in self?.pasteClipboard() }, for: .touchUpInside)
+            } else if label == "LINK" {
+                button.accessibilityLabel = "Liên kết gần đây"
+                button.configuration?.baseBackgroundColor = UIColor.systemBlue.withAlphaComponent(0.45)
+                button.addAction(UIAction { [weak self, weak button] _ in
+                    guard let self, let button else { return }
+                    self.showRecentLinks(from: button)
+                }, for: .touchUpInside)
+            } else if label == "COPY" {
+                button.accessibilityLabel = "Sao chép"
+                button.addAction(UIAction { [weak self, weak button] _ in
+                    guard let self, let button else { return }
+                    self.showCopyMenu(from: button)
+                }, for: .touchUpInside)
             } else {
                 button.addAction(UIAction { [weak self] _ in self?.process?.write(seq) }, for: .touchUpInside)
             }
             stack.addArrangedSubview(button)
         }
         return bar
+    }
+
+    /// LINK key: the links this tab printed, newest first. A tap opens Safari (and copies the link).
+    private func showRecentLinks(from view: UIView) {
+        let links = Array(linkHarvester.links.suffix(6).reversed())
+        let alert = UIAlertController(title: links.isEmpty ? "Chưa có liên kết nào trong terminal này" : "Liên kết gần đây",
+                                      message: links.isEmpty ? nil : "Chạm để mở Safari (liên kết cũng được sao chép).",
+                                      preferredStyle: .actionSheet)
+        for link in links {
+            let title = link.count > 60 ? String(link.prefix(57)) + "…" : link
+            alert.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
+                TerminalLinkActions.open(link, from: self?.terminalView, fromVM: AlpineRuntimeService.shared.usesVM)
+            })
+        }
+        if let newest = links.first {
+            alert.addAction(UIAlertAction(title: "Sao chép liên kết mới nhất", style: .default) { _ in
+                UIPasteboard.general.string = newest
+            })
+        }
+        alert.addAction(UIAlertAction(title: "Huỷ", style: .cancel))
+        TerminalLinkActions.show(alert, from: view)
+    }
+
+    /// COPY key: copy without having to select text by hand (selection with a long press still works).
+    private func showCopyMenu(from view: UIView) {
+        let alert = UIAlertController(title: "Sao chép", message: nil, preferredStyle: .actionSheet)
+        if let newest = linkHarvester.links.last {
+            alert.addAction(UIAlertAction(title: "Liên kết mới nhất", style: .default) { _ in
+                UIPasteboard.general.string = newest
+            })
+        }
+        alert.addAction(UIAlertAction(title: "Màn hình hiện tại", style: .default) { [weak self] _ in
+            guard let self else { return }
+            let terminal = self.terminalView.getTerminal()
+            let data = terminal.getBufferAsData(kind: .active, encoding: .utf8)
+            var lines = String(decoding: data, as: UTF8.self).components(separatedBy: "\n")
+            while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty { lines.removeLast() }
+            let visible = lines.suffix(max(terminal.rows, 1)).map { $0.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression) }
+            UIPasteboard.general.string = visible.joined(separator: "\n")
+        })
+        alert.addAction(UIAlertAction(title: "200 dòng cuối", style: .default) { [weak self] _ in
+            guard let self else { return }
+            UIPasteboard.general.string = self.transcriptTail(maxLines: 200)
+        })
+        alert.addAction(UIAlertAction(title: "Dán vào terminal", style: .default) { [weak self] _ in
+            self?.pasteClipboard()
+        })
+        alert.addAction(UIAlertAction(title: "Huỷ", style: .cancel))
+        TerminalLinkActions.show(alert, from: view)
     }
 
     /// Pastes the clipboard into the shell (bracketed paste when the program asked for it, like a desktop terminal).
@@ -314,7 +382,7 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
     }
     public func scrolled(source: TerminalView, position: Double) {}
     public func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
-        TerminalLinkActions.present(link, from: source)
+        TerminalLinkActions.open(link, from: source, fromVM: AlpineRuntimeService.shared.usesVM)
     }
     public func bell(source: TerminalView) {}
     public func clipboardCopy(source: TerminalView, content: Data) {

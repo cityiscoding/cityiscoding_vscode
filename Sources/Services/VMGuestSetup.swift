@@ -377,6 +377,8 @@ public final class VMGuestSetup: ObservableObject {
     export USE_BUILTIN_RIPGREP=0
     # Caches stay on the VM disk (fast) even when /root is a folder on the iPhone.
     export npm_config_cache=/var/cache/npm PIP_CACHE_DIR=/var/cache/pip XDG_CACHE_HOME=/var/cache/xdg
+    # CLIs that open a browser (sign-in pages) ask the Cityiscoding terminal to open Safari on the iPhone.
+    export BROWSER=/usr/local/bin/xdg-open
     # Terminal tabs live in tmux sessions named by the app: their processes survive a dropped SSH connection,
     # the app going to the background and closing/reopening the tab view; closing the tab ends the session.
     if [ -n "${A3012_TMUX:-}" ] && [ -z "${TMUX:-}" ] && [ -t 0 ] && command -v tmux >/dev/null 2>&1; then
@@ -394,7 +396,25 @@ public final class VMGuestSetup: ObservableObject {
     set -g destroy-unattached off
     setw -g aggressive-resize on
     set -ga terminal-overrides ',xterm*:smcup@:rmcup@'
+    # Let "open in browser" requests (OSC 777) and clipboard copies (OSC 52) reach the app's terminal.
+    set -g allow-passthrough on
+    set -g set-clipboard on
     EOF
+    cat > /usr/local/bin/xdg-open <<'EOF'
+    #!/bin/sh
+    # cityiscoding-open v1: asks the Cityiscoding terminal (on the iPhone) to open the URL in Safari.
+    url="$1"
+    [ -n "$url" ] || exit 1
+    seq=$(printf '\033]777;cityiscoding-open;%s\007' "$url")
+    [ -n "${TMUX:-}" ] && seq=$(printf '\033Ptmux;\033%s\033\\' "$seq")
+    for t in /dev/tty "/proc/$PPID/fd/1" "/proc/$PPID/fd/2"; do
+      if [ -w "$t" ] && { printf '%s' "$seq" > "$t"; } 2>/dev/null; then exit 0; fi
+    done
+    printf '%s' "$seq"
+    EOF
+    chmod 755 /usr/local/bin/xdg-open
+    ln -sf /usr/local/bin/xdg-open /usr/local/bin/sensible-browser
+    ln -sf /usr/local/bin/xdg-open /usr/local/bin/www-browser
     command -v tmux >/dev/null 2>&1 || ( apk add --no-cache tmux </dev/null >/dev/null 2>&1 & )
     # Near real-time disk: dirty pages leave the guest after ~1 s (default 30 s) and ext4 commits every second, so a
     # killed app loses at most the last moment of writes. Data then sits in the disk image on the iPhone.

@@ -148,7 +148,13 @@ public final class AlpineProvisioner: ObservableObject {
         let defaults = UserDefaults.standard
         autoProvision = (defaults.object(forKey: Keys.auto) as? Bool) ?? true
         profile = AlpineProvisionProfile(rawValue: defaults.string(forKey: Keys.profile) ?? "") ?? .full
-        wifiOnly = (defaults.object(forKey: Keys.wifiOnly) as? Bool) ?? true
+        // Toolchains are installed as soon as any network is up (Wi-Fi or cellular); the user can still switch to
+        // Wi-Fi only. Earlier builds defaulted to Wi-Fi only, which left a fresh VM without node/python on 4G/5G.
+        if !defaults.bool(forKey: "3012.alpine.provision.anyNetworkMigrated") {
+            defaults.set(true, forKey: "3012.alpine.provision.anyNetworkMigrated")
+            defaults.set(false, forKey: Keys.wifiOnly)
+        }
+        wifiOnly = (defaults.object(forKey: Keys.wifiOnly) as? Bool) ?? false
         startNetworkMonitor()
     }
 
@@ -175,11 +181,14 @@ public final class AlpineProvisioner: ObservableObject {
             let expensive = path.isExpensive
             Task { @MainActor in
                 guard let self else { return }
+                let cameOnline = satisfied && !self.hasNetwork
                 self.hasNetwork = satisfied
                 self.isExpensive = expensive
-                if satisfied, !(expensive && self.wifiOnly), self.phase == .waitingForWiFi {
-                    await self.run(force: false)
-                }
+                guard satisfied, !(expensive && self.wifiOnly), self.autoProvision, !self.isRunning else { return }
+                // The moment a usable network appears: resume a wait, retry a failure, or do the first check.
+                var shouldRun = self.phase == .waitingForWiFi || (cameOnline && self.lastCheck == nil)
+                if case .failed = self.phase, cameOnline { shouldRun = true }
+                if shouldRun { await self.runIfNeeded() }
             }
         }
         monitor.start(queue: DispatchQueue(label: "3012.provision.network"))
@@ -190,9 +199,8 @@ public final class AlpineProvisioner: ObservableObject {
     /// Called after Alpine has booted: installs whatever is missing, silently does nothing when complete.
     public func runIfNeeded() async {
         guard autoProvision else { return }
-        // Without JIT every apk install competes with the terminal for an interpreted CPU: the toolchains are then
-        // installed only on request (terminal menu › "Bộ công cụ lập trình…"), so the shell stays responsive.
-        if AlpineRuntimeService.shared.usesVM, VirtualMachineService.shared.runningWithoutJIT { return }
+        // Without JIT the install still runs (a fresh VM without node/python is useless), but at the lowest CPU
+        // priority (`nice` in `install`), so the shell stays responsive while apk works in the background.
         await run(force: false)
     }
 
@@ -266,24 +274,46 @@ public final class AlpineProvisioner: ObservableObject {
         var anyFailure: String?
         var newlyUnavailable: [String] = []
 
-        for (index, group) in pending.enumerated() {
-            let packages = missing[group.id] ?? []
-            groupStates[group.id] = .installing
-            phase = .installing("Đang cài \(group.viTitle) (\(index + 1)/\(pending.count))")
-            progress = Double(index) / Double(pending.count)
-            let outcome = await install(packages, alpine: alpine, groupIndex: index, groupCount: pending.count)
-            newlyUnavailable += outcome.unavailable
-            if let error = outcome.error {
-                groupStates[group.id] = .failed(error)
-                anyFailure = error
-                appendLog("✗ \(group.id): \(error)")
-                if outcome.networkProblem { break }
-            } else if outcome.unavailable.isEmpty {
-                groupStates[group.id] = .ok
-                appendLog("✓ \(group.id)")
-            } else {
-                groupStates[group.id] = .partial(outcome.unavailable)
-                appendLog("✓ \(group.id) (bỏ qua: \(outcome.unavailable.joined(separator: ", ")))")
+        // One apk transaction for everything missing: one index download and one dependency solve instead of one
+        // per group (each `--no-cache` call fetched the indexes again). Falls back to per-group installs on errors.
+        var combined: [String] = []
+        for group in pending { for package in missing[group.id] ?? [] where !combined.contains(package) { combined.append(package) } }
+        for group in pending { groupStates[group.id] = .installing }
+        phase = .installing("Đang cài \(combined.count) gói (\(pending.count) nhóm) trong một lần…")
+        progress = 0.05
+        let all = await install(combined, alpine: alpine, groupIndex: 0, groupCount: 1)
+        if all.error == nil {
+            newlyUnavailable += all.unavailable
+            for group in pending {
+                let skipped = (missing[group.id] ?? []).filter { all.unavailable.contains($0) }
+                groupStates[group.id] = skipped.isEmpty ? .ok : .partial(skipped)
+                appendLog(skipped.isEmpty ? "✓ \(group.id)" : "✓ \(group.id) (bỏ qua: \(skipped.joined(separator: ", ")))")
+            }
+        } else if all.networkProblem {
+            for group in pending { groupStates[group.id] = .failed(all.error ?? "") }
+            anyFailure = all.error
+            appendLog("✗ " + (all.error ?? ""))
+        } else {
+            appendLog("Cài gộp lỗi (\(all.error ?? "")) — cài lại từng nhóm.")
+            for (index, group) in pending.enumerated() {
+                let packages = missing[group.id] ?? []
+                groupStates[group.id] = .installing
+                phase = .installing("Đang cài \(group.viTitle) (\(index + 1)/\(pending.count))")
+                progress = Double(index) / Double(pending.count)
+                let outcome = await install(packages, alpine: alpine, groupIndex: index, groupCount: pending.count)
+                newlyUnavailable += outcome.unavailable
+                if let error = outcome.error {
+                    groupStates[group.id] = .failed(error)
+                    anyFailure = error
+                    appendLog("✗ \(group.id): \(error)")
+                    if outcome.networkProblem { break }
+                } else if outcome.unavailable.isEmpty {
+                    groupStates[group.id] = .ok
+                    appendLog("✓ \(group.id)")
+                } else {
+                    groupStates[group.id] = .partial(outcome.unavailable)
+                    appendLog("✓ \(group.id) (bỏ qua: \(outcome.unavailable.joined(separator: ", ")))")
+                }
             }
         }
 
@@ -367,10 +397,11 @@ public final class AlpineProvisioner: ObservableObject {
     private func install(_ packages: [String], alpine: AlpineRuntimeService, groupIndex: Int, groupCount: Int) async -> InstallOutcome {
         var remaining = packages
         var outcome = InstallOutcome()
-        for _ in 0..<4 {
+        for _ in 0..<6 {
             if remaining.isEmpty { break }
             var tail = ""
-            let command = "apk add --no-cache --no-progress " + remaining.joined(separator: " ")
+            let slow = AlpineRuntimeService.shared.usesVM && VirtualMachineService.shared.runningWithoutJIT
+            let command = (slow ? "nice -n 19 " : "") + "apk --wait 300 add --no-cache --no-progress " + remaining.joined(separator: " ")
             let result = await alpine.exec(command, cwd: "/", timeout: 3 * 3600, maxBytes: 4096) { [weak self] bytes in
                 let text = String(decoding: bytes, as: UTF8.self)
                 tail = String((tail + text).suffix(8000))

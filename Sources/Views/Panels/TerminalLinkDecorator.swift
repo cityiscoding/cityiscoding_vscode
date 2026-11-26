@@ -195,9 +195,25 @@ final class TerminalLinkDecorator {
     }
 }
 
-/// What a tap on a terminal link does: copy it (the main use on a phone) or open it in Safari.
+/// What a tap on a terminal link does. A web link opens in Safari right away (and is copied, so it can be pasted
+/// elsewhere); other links get a small menu. Long URLs printed by CLIs (OAuth sign-in pages) are the main case.
 @MainActor
 enum TerminalLinkActions {
+    /// Tap on a link. `fromVM`: the link was printed inside the terminal VM, so a loopback OAuth callback
+    /// (`redirect_uri=http://127.0.0.1:PORT/…`) is bridged into the VM before Safari opens.
+    static func open(_ link: String, from view: UIView?, fromVM: Bool) {
+        guard let url = URL(string: link), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+            if let view { present(link, from: view) }
+            return
+        }
+        UIPasteboard.general.string = link
+        Task { @MainActor in
+            if fromVM { await TerminalLoopbackBridge.prepare(for: url) }
+            UIApplication.shared.open(url)
+        }
+    }
+
+    /// Copy / open menu (non-web links, and the "Link" key's list).
     static func present(_ link: String, from view: UIView) {
         let alert = UIAlertController(title: nil, message: link, preferredStyle: .actionSheet)
         alert.addAction(UIAlertAction(title: "Sao chép liên kết / Copy link", style: .default) { _ in
@@ -209,6 +225,10 @@ enum TerminalLinkActions {
             })
         }
         alert.addAction(UIAlertAction(title: "Huỷ / Cancel", style: .cancel))
+        show(alert, from: view)
+    }
+
+    static func show(_ alert: UIAlertController, from view: UIView) {
         if let popover = alert.popoverPresentationController {
             popover.sourceView = view
             popover.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
@@ -216,5 +236,71 @@ enum TerminalLinkActions {
         var top = view.window?.rootViewController
         while let presented = top?.presentedViewController, !presented.isBeingDismissed { top = presented }
         top?.present(alert, animated: true)
+    }
+}
+
+/// CLIs in the VM that sign in through the browser (copilot `/login`, gh, gcloud…) listen on the VM's own
+/// 127.0.0.1:PORT and send Safari there after the login. Safari runs on the iPhone, so that address would be the
+/// iPhone. This forwards iPhone 127.0.0.1:PORT → the VM (QEMU `hostfwd_add` over QMP) and starts a short-lived
+/// relay in the guest from its network address to its loopback, so the callback reaches the CLI.
+@MainActor
+enum TerminalLoopbackBridge {
+    static func callbackPort(in url: URL) -> Int? {
+        guard let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
+        for item in items where ["redirect_uri", "redirect_url", "callback", "callback_url"].contains(item.name.lowercased()) {
+            guard let value = item.value, let target = URL(string: value), let host = target.host?.lowercased(),
+                  ["127.0.0.1", "localhost", "[::1]", "::1"].contains(host), let port = target.port else { continue }
+            return port
+        }
+        return nil
+    }
+
+    static func prepare(for url: URL) async {
+        guard let port = callbackPort(in: url), AlpineRuntimeService.shared.usesVM else { return }
+        _ = await VirtualMachineService.shared.bridgeLoopbackPort(port)
+    }
+}
+
+/// Collects the links a terminal printed (plain URLs and OSC 8 hyperlinks, newest last) for the "Link" key, and
+/// the URLs programs asked to open through the guest's `xdg-open` / `$BROWSER` shim (OSC 777 `cityiscoding-open`).
+struct TerminalLinkHarvester {
+    private(set) var links: [String] = []
+    private var tail = ""
+    private static let urlRegex = try? NSRegularExpression(pattern: #"https?://[^\s\u001B\u0007"'<>`]+"#)
+    private static let openRegex = try? NSRegularExpression(pattern: #"\u001B\]777;cityiscoding-open;([^\u0007\u001B]+)(?:\u0007|\u001B\\)"#)
+
+    /// Returns the URLs a program asked to open in this chunk.
+    mutating func feed(_ bytes: [UInt8]) -> [String] {
+        let chunk = String(decoding: bytes, as: UTF8.self)
+        let interesting = chunk.contains("http") || chunk.contains("777;") || tail.hasSuffix("\u{1B}") || !tail.isEmpty
+        guard interesting else { return [] }
+        var text = tail + chunk
+        var opens: [String] = []
+        if let regex = Self.openRegex {
+            let ns = text as NSString
+            for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+                opens.append(ns.substring(with: match.range(at: 1)))
+            }
+            if !opens.isEmpty {
+                text = regex.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: "")
+            }
+        }
+        if chunk.contains("http") || !opens.isEmpty, let regex = Self.urlRegex {
+            let ns = text as NSString
+            for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+                var link = ns.substring(with: match.range)
+                while let last = link.last, ".,;:)]}>".contains(last) { link.removeLast() }
+                guard link.count > 10 else { continue }
+                // A URL cut by the chunk end grows in the next scan: replace its shorter prefix.
+                links.removeAll { $0 == link || link.hasPrefix($0) }
+                links.append(link)
+            }
+            if links.count > 20 { links.removeFirst(links.count - 20) }
+        }
+        for link in opens where !links.contains(link) { links.append(link) }
+        // Keep only the end (a URL or escape sequence may continue in the next chunk).
+        tail = String(text.suffix(4096))
+        if !tail.contains("http") && !tail.contains("\u{1B}]") { tail = "" }
+        return opens
     }
 }

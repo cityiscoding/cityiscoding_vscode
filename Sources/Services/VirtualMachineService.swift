@@ -789,7 +789,10 @@ public final class VirtualMachineService: ObservableObject {
                  "-smp", "\(max(1, vm.cpuCount))", "-m", "\(max(256, vm.memoryMB))",
                  "-rtc", "base=utc",
                  "-device", "virtio-rng-pci",
-                 "-drive", "if=none,id=hd0,file=\(disk),format=raw,cache=writeback,aio=threads,discard=unmap,detect-zeroes=unmap",
+                 // During the first install the guest's flushes are ignored (cache=unsafe): setup-alpine, mkfs and apk
+                 // flush constantly and each flush costs a full round trip through the emulator. A failed install is
+                 // simply redone; the installed system always runs with write-back + real flushes.
+                 "-drive", "if=none,id=hd0,file=\(disk),format=raw,cache=\(bootInstaller && vm.hasInstaller ? "unsafe" : "writeback"),aio=threads,discard=unmap,detect-zeroes=unmap",
                  "-device", "virtio-blk-pci,drive=hd0,bootindex=1"]
         if bootInstaller && vm.hasInstaller {
             args += ["-device", "virtio-scsi-pci,id=scsi0",
@@ -951,6 +954,7 @@ public final class VirtualMachineService: ObservableObject {
         qmp?.close()
         console = nil
         qmp = nil
+        bridgedPorts.removeAll()
         let wasStopping = runState == .stopping
         let output = QEMUStderrCapture.shared.runOutput()
         appendLastLog(output + "\n[exit: status \(report.status), via exit(): \(report.viaExit)]\n")
@@ -999,6 +1003,32 @@ public final class VirtualMachineService: ObservableObject {
         }
         sendQMP("quit")
         _ = await waitForExit(timeout: 10)
+    }
+
+    /// Ports already forwarded with `hostfwd_add` in this QEMU run.
+    private var bridgedPorts: Set<Int> = []
+
+    /// Makes iPhone 127.0.0.1:`port` reach the CLI listening on the VM's own 127.0.0.1:`port` (browser OAuth
+    /// callbacks): QEMU forwards the host port to the guest's network address, where a relay (socat, ~10 minutes)
+    /// passes it on to the guest's loopback. Returns false when the VM is not running or the port is reserved.
+    @discardableResult
+    public func bridgeLoopbackPort(_ port: Int) async -> Bool {
+        guard runState.isActive, (1024...65535).contains(port), port != primary?.sshPort else { return false }
+        if !bridgedPorts.contains(port) {
+            let command = "hostfwd_add net0 tcp:127.0.0.1:\(port)-:\(port)"
+            qmp?.send(Array("{\"execute\":\"human-monitor-command\",\"arguments\":{\"command-line\":\"\(command)\"}}\n".utf8))
+            bridgedPorts.insert(port)
+        }
+        let relay = """
+        command -v socat >/dev/null 2>&1 || apk --wait 60 add --no-cache socat >/dev/null 2>&1
+        IP=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1)
+        [ -n "$IP" ] || IP=10.0.2.15
+        pkill -f "socat TCP-LISTEN:\(port),bind=" 2>/dev/null
+        nohup timeout 600 socat TCP-LISTEN:\(port),bind=$IP,reuseaddr,fork TCP:127.0.0.1:\(port) >/dev/null 2>&1 &
+        echo relay-ok
+        """
+        let result = await VMGuestSSH.shared.run(relay, timeout: 90)
+        return result.output.contains("relay-ok")
     }
 
     private func sendQMP(_ command: String) {

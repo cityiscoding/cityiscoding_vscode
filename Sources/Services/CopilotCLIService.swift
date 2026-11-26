@@ -119,6 +119,7 @@ public final class CopilotCLIService: ObservableObject {
     public func refreshStatus() async {
         guard await vmReady() else { return }
         status = .checking
+        await upgradeWrapperIfNeeded()
         let result = await VMGuestSSH.shared.run(Self.prelude + """
         T=""; command -v timeout >/dev/null 2>&1 && T="timeout 40"
         if command -v copilot >/dev/null 2>&1; then
@@ -166,6 +167,23 @@ public final class CopilotCLIService: ObservableObject {
         }
     }
 
+    /// An older chroot wrapper (or a Debian userland without CA certificates) is fixed in place, without reinstalling.
+    private var wrapperChecked = false
+
+    fileprivate func upgradeWrapperIfNeeded() async {
+        if wrapperChecked { return }
+        let check = await VMGuestSSH.shared.run(Self.prelude + """
+        if [ -d /opt/cityiscoding-glibc ] && grep -q 'cityiscoding-copilot-glibc' /usr/local/bin/copilot 2>/dev/null; then
+          if ! grep -q '\(Self.wrapperMarker)' /usr/local/bin/copilot || [ ! -s /opt/cityiscoding-glibc/etc/ssl/certs/ca-certificates.crt ]; then echo upgrade; fi
+        fi
+        """, timeout: 30)
+        if check.code == 0 { wrapperChecked = true }
+        guard check.output.contains("upgrade") else { return }
+        installLog += "Cập nhật wrapper Copilot (thêm chứng chỉ CA cho Debian)…\n"
+        let result = await VMGuestSSH.shared.run(Self.prelude + Self.wrapperInstall + "\necho wrapper-ok\n", timeout: 180)
+        installLog += result.output.contains("wrapper-ok") ? "Đã cập nhật wrapper.\n" : String(result.output.suffix(300)) + "\n"
+    }
+
     /// `--model <model>  … (choices: "a", "b", …)` from `copilot --help`.
     nonisolated static func parseModelChoices(_ help: String) -> [String] {
         guard let range = help.range(of: "choices:") else { return [] }
@@ -196,7 +214,44 @@ public final class CopilotCLIService: ObservableObject {
         await refreshStatus()
     }
 
-    nonisolated static let wrapperMarker = "cityiscoding-copilot-glibc v1"
+    nonisolated static let wrapperMarker = "cityiscoding-copilot-glibc v2"
+
+    /// Writes the chroot wrapper and gives the Debian userland the VM's CA bundle (bookworm-slim has no
+    /// ca-certificates; without it every HTTPS call failed with "native trust store read was incomplete and
+    /// provided no usable roots"). Used by `install()` and to upgrade an older wrapper in place.
+    nonisolated static let wrapperInstall = #"""
+R=/opt/cityiscoding-glibc
+[ -s /etc/ssl/certs/ca-certificates.crt ] || apk --wait 120 add --no-cache ca-certificates >/dev/null 2>&1
+update-ca-certificates >/dev/null 2>&1
+mkdir -p "$R/etc/ssl/certs"
+cp -f /etc/ssl/certs/ca-certificates.crt "$R/etc/ssl/certs/ca-certificates.crt" 2>/dev/null
+cat > /usr/local/bin/copilot <<'EOF'
+#!/bin/sh
+# cityiscoding-copilot-glibc v2: the official glibc Copilot CLI in a minimal Debian userland (chroot), seeing the
+# VM's /root, /home, /workspace, /documents and /tmp, with the VM's CA certificates.
+R=/opt/cityiscoding-glibc
+bind() {
+  [ -e "$1" ] || return 0
+  mkdir -p "$R$1"
+  mountpoint -q "$R$1" 2>/dev/null && ls "$R$1" >/dev/null 2>&1 && return 0
+  umount -l "$R$1" 2>/dev/null
+  mount --bind "$1" "$R$1" 2>/dev/null
+}
+mountpoint -q "$R/proc" 2>/dev/null || { mkdir -p "$R/proc"; mount -t proc proc "$R/proc" 2>/dev/null; }
+for p in /sys /dev /dev/pts /dev/shm /tmp /root /home /workspace /documents; do bind "$p"; done
+cp -f /etc/resolv.conf "$R/etc/resolv.conf" 2>/dev/null
+cp -f /etc/hosts "$R/etc/hosts" 2>/dev/null
+mkdir -p "$R/etc/ssl/certs"
+[ /etc/ssl/certs/ca-certificates.crt -nt "$R/etc/ssl/certs/ca-certificates.crt" ] && cp -f /etc/ssl/certs/ca-certificates.crt "$R/etc/ssl/certs/ca-certificates.crt" 2>/dev/null
+[ -x /usr/local/bin/xdg-open ] && { mkdir -p "$R/usr/local/bin"; cp -f /usr/local/bin/xdg-open "$R/usr/local/bin/xdg-open" 2>/dev/null; }
+WD="$(pwd)"
+export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt SSL_CERT_DIR=/etc/ssl/certs NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt
+[ -x "$R/usr/local/bin/xdg-open" ] && export BROWSER=/usr/local/bin/xdg-open
+exec chroot "$R" /bin/sh -c 'cd "$1" 2>/dev/null || cd "${HOME:-/root}"; shift; exec /usr/local/bin/copilot "$@"' copilot "$WD" "$@"
+EOF
+chmod 755 /usr/local/bin/copilot
+"""#
 
     nonisolated static let installScript = #"""
 # apk may be busy (toolchain provisioning): wait for its lock instead of failing.
@@ -246,27 +301,7 @@ else
   mkdir -p "$R/usr/local/bin"
   rm -f "$R/usr/local/bin/copilot"
   tar -xz -C "$R/usr/local/bin" -f "$TMP/$NAME" && chmod +x "$R/usr/local/bin/copilot"
-  cat > /usr/local/bin/copilot <<'EOF'
-#!/bin/sh
-# cityiscoding-copilot-glibc v1: the official glibc Copilot CLI in a minimal Debian userland (chroot), seeing the
-# VM's /root, /home, /workspace, /documents and /tmp.
-R=/opt/cityiscoding-glibc
-bind() {
-  [ -e "$1" ] || return 0
-  mkdir -p "$R$1"
-  mountpoint -q "$R$1" 2>/dev/null && ls "$R$1" >/dev/null 2>&1 && return 0
-  umount -l "$R$1" 2>/dev/null
-  mount --bind "$1" "$R$1" 2>/dev/null
-}
-mountpoint -q "$R/proc" 2>/dev/null || { mkdir -p "$R/proc"; mount -t proc proc "$R/proc" 2>/dev/null; }
-for p in /sys /dev /dev/pts /dev/shm /tmp /root /home /workspace /documents; do bind "$p"; done
-cp -f /etc/resolv.conf "$R/etc/resolv.conf" 2>/dev/null
-cp -f /etc/hosts "$R/etc/hosts" 2>/dev/null
-WD="$(pwd)"
-export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-exec chroot "$R" /bin/sh -c 'cd "$1" 2>/dev/null || cd "${HOME:-/root}"; shift; exec /usr/local/bin/copilot "$@"' copilot "$WD" "$@"
-EOF
-  chmod 755 /usr/local/bin/copilot
+\#(wrapperInstall)
 fi
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout 120"
 $T /usr/local/bin/copilot --version 2>&1 | head -n 3
@@ -383,7 +418,7 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         guard await service.vmReady() else {
             throw NSError(domain: "Copilot", code: 1, userInfo: [NSLocalizedDescriptionKey: "Máy ảo terminal chưa sẵn sàng."])
         }
-        if case .installed = service.status {} else { await service.refreshStatus() }
+        if case .installed = service.status { await service.upgradeWrapperIfNeeded() } else { await service.refreshStatus() }
         guard case .installed = service.status else {
             throw NSError(domain: "Copilot", code: 2, userInfo: [NSLocalizedDescriptionKey: "Chưa cài GitHub Copilot CLI. Mở Cấu hình AI › GitHub Copilot để cài và đăng nhập."])
         }

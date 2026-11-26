@@ -311,7 +311,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
         public func scrolled(source: TerminalView, position: Double) {}
 
         public func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
-            Task { @MainActor in TerminalLinkActions.present(link, from: source) }
+            Task { @MainActor in TerminalLinkActions.open(link, from: source, fromVM: false) }
         }
 
         public func bell(source: TerminalView) {}

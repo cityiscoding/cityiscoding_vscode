@@ -177,6 +177,10 @@ public final class ExtensionManagerService: ObservableObject {
     private var lastWorkspaceRoot: URL?
     /// Last automatic repair per extension (one retry per two minutes, so a broken extension cannot loop).
     var autoRepairs: [String: Date] = [:]
+    /// System needs (programs, libraries, glibc, Python modules) already handled per extension in this app run.
+    var systemNeedsTried: [String: Set<ExtensionSystemNeed>] = [:]
+    var systemNeedsPending: [String: [ExtensionSystemNeed]] = [:]
+    var systemNeedsInFlight: Set<String> = []
     private var didAutostart = false
     private var filesChangedPending = false
     fileprivate var treeRequests: [String: (sessionID: String, continuation: CheckedContinuation<ExtensionTreePage, Error>)] = [:]
@@ -578,14 +582,21 @@ public final class ExtensionManagerService: ObservableObject {
             session.rawTail.append(trimmed)
             if session.rawTail.count > 60 { session.rawTail.removeFirst(session.rawTail.count - 60) }
             log(trimmed)
+            noteSystemNeeds(in: trimmed, session: session, ext: ext)
             return
         }
         switch type {
         case "info": log("ℹ︎ " + (event["message"] as? String ?? ""))
-        case "warn": log("⚠︎ " + (event["message"] as? String ?? ""))
-        case "error": log("✖︎ " + (event["message"] as? String ?? ""))
+        case "warn":
+            log("⚠︎ " + (event["message"] as? String ?? ""))
+            noteSystemNeeds(in: event["message"] as? String ?? "", session: session, ext: ext)
+        case "error":
+            log("✖︎ " + (event["message"] as? String ?? ""))
+            noteSystemNeeds(in: event["message"] as? String ?? "", session: session, ext: ext)
         case "note": log("· " + (event["message"] as? String ?? ""))
-        case "output": log("[\(event["channel"] as? String ?? "output")] " + (event["text"] as? String ?? "").trimmingCharacters(in: .newlines))
+        case "output":
+            log("[\(event["channel"] as? String ?? "output")] " + (event["text"] as? String ?? "").trimmingCharacters(in: .newlines))
+            noteSystemNeeds(in: event["text"] as? String ?? "", session: session, ext: ext)
         case "result": log("= " + (event["value"] as? String ?? ""))
         case "terminal": log("$ " + (event["text"] as? String ?? ""))
         case "openExternal":
@@ -611,6 +622,7 @@ public final class ExtensionManagerService: ObservableObject {
         case "settingChanged":
             log("⚙︎ \(ext.displayName) đổi cài đặt \(event["key"] as? String ?? "").")
         case "uiRequest":
+            noteSystemNeeds(in: event["message"] as? String ?? "", session: session, ext: ext)
             handlePrompt(event, session: session, ext: ext)
         case "reload":
             log("↻ \(ext.displayName) yêu cầu tải lại — khởi động lại các extension đang chạy.")
@@ -1533,6 +1545,14 @@ extension ExtensionManagerService {
                 }
                 return false
             }
+        } else if case let needs = ExtensionSystemNeeds.parse(text).filter({ !(systemNeedsTried[ext.id] ?? []).contains($0) }),
+                  !needs.isEmpty, !systemNeedsInFlight.contains(ext.id) {
+            reason = "hệ thống thiếu " + needs.map(\.label).joined(separator: ", ")
+            systemNeedsTried[ext.id, default: []].formUnion(needs)
+            fix = { [weak self] in
+                guard let self else { return false }
+                return await self.installSystemNeeds(needs, ext: ext)
+            }
         } else if code == 132 || code == 139 {
             reason = "node bị dừng đột ngột (exit \(code))"
             fix = {
@@ -1557,6 +1577,66 @@ extension ExtensionManagerService {
             }
         }
         return true
+    }
+
+    /// An extension said it needs a program / library / glibc / Python module (while it runs: `spawn rg ENOENT`,
+    /// "sh: clangd: not found", an error notification…). Collected for a moment, installed with apk (pip for Python
+    /// modules), then the extension is restarted so it finds them. Each need is tried once per extension per app run.
+    func noteSystemNeeds(in text: String, session: ExtensionHostSession, ext: InstalledExtension) {
+        guard !text.isEmpty, AlpineRuntimeService.shared.state == .ready || AlpineRuntimeService.shared.usesVM else { return }
+        let tried = systemNeedsTried[ext.id] ?? []
+        var needs = ExtensionSystemNeeds.parse(text).filter { !tried.contains($0) }
+        if !AlpineRuntimeService.shared.usesVM {
+            // iSH: node comes from AlpineNodeCompat, never from apk's crashing build.
+            needs.removeAll { $0 == .command("node") || $0 == .command("npm") || $0 == .command("npx") }
+        }
+        guard !needs.isEmpty else { return }
+        systemNeedsTried[ext.id, default: []].formUnion(needs)
+        let first = (systemNeedsPending[ext.id] ?? []).isEmpty
+        systemNeedsPending[ext.id, default: []].append(contentsOf: needs)
+        guard first else { return }
+        Task { @MainActor [weak self] in
+            // Gather the other messages of the same failure first (one install, one restart).
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard let self else { return }
+            let batch = self.systemNeedsPending[ext.id] ?? []
+            self.systemNeedsPending[ext.id] = nil
+            guard !batch.isEmpty else { return }
+            self.log("⚙︎ \(ext.displayName) báo thiếu: \(batch.map(\.label).joined(separator: ", ")) — đang tự cài vào Linux…")
+            guard await self.installSystemNeeds(batch, ext: ext) else { return }
+            if let running = self.sessions[ext.id], !running.ended {
+                self.log("↻ Khởi động lại \(ext.displayName) để dùng phần vừa cài…")
+                await self.reloadExtensions([ext.id])
+            } else if session.ended, let relaunch = session.relaunch {
+                self.log("↻ Chạy lại \(ext.displayName)…")
+                relaunch()
+            }
+        }
+    }
+
+    /// Installs `needs` in Alpine. True when at least one of them is now available.
+    func installSystemNeeds(_ needs: [ExtensionSystemNeed], ext: InstalledExtension) async -> Bool {
+        systemNeedsInFlight.insert(ext.id)
+        defer { systemNeedsInFlight.remove(ext.id) }
+        hostStatus = "\(ext.displayName): đang cài " + needs.map(\.label).joined(separator: ", ") + "…"
+        defer { hostStatus = "" }
+        let result = await AlpineRuntimeService.shared.exec(ExtensionSystemNeeds.installScript(for: needs), cwd: "/",
+                                                            timeout: 1800, maxBytes: 16 * 1024)
+        var installed: [String] = []
+        var failed: [String] = []
+        for line in result.output.split(whereSeparator: \.isNewline) {
+            if line.hasPrefix("__3012_NEED_OK__ ") { installed.append(String(line.dropFirst(17))) }
+            if line.hasPrefix("__3012_NEED_FAIL__ ") { failed.append(String(line.dropFirst(19))) }
+        }
+        if !installed.isEmpty { log("✓ Đã có: " + installed.joined(separator: ", ")) }
+        if !failed.isEmpty {
+            log("✖︎ Không tìm thấy gói Alpine cho: " + failed.joined(separator: ", ") + " (cài tay trong terminal nếu extension vẫn cần).")
+        }
+        if installed.isEmpty && failed.isEmpty {
+            log("✖︎ Không chạy được lệnh cài: " + String(result.output.suffix(200)))
+        }
+        if !installed.isEmpty { await AlpineRuntimeService.shared.refreshEnvironmentSummary(force: true) }
+        return !installed.isEmpty
     }
 
     /// `Cannot find module 'name'` for a package (not a path) in node's output.

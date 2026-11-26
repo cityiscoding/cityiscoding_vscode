@@ -177,3 +177,18 @@ All app code is in `Sources/` (single target, ~28k lines), organized as `App/` (
   - Host v8 reports that version (`vscode.version`, appRoot `product.json`/`package.json` rewritten on change).
   - The Extensions sheet has an "update now" button that reloads running hosts.
   - The host still never claims to be Cursor: there is no Cursor version, workbench or license state.
+
+## Terminal links/copy, Copilot CA certificates, faster install, provisioning on any network, extension self-repair
+
+- **Terminal links**: a tap on an http(s) link opens Safari at once and copies the link (`TerminalLinkActions.open`); other schemes get the copy/open sheet. `TerminalLinkHarvester` keeps the last 20 links per tab. The key row has **LINK** (recent links) and **COPY** (newest link / visible screen / last 200 lines / paste). The guest has `/usr/local/bin/xdg-open` (`cityiscoding-open v1`, also `sensible-browser`/`www-browser`, `BROWSER` exported). It prints OSC 777 `cityiscoding-open;<url>` (wrapped in tmux DCS passthrough; `/etc/tmux.conf` sets `allow-passthrough on`, `set-clipboard on`), and the app opens Safari.
+- **Loopback OAuth callbacks** (`TerminalLoopbackBridge`): when a tapped/opened URL has `redirect_uri=http://127.0.0.1:PORT/…` (copilot `/login`, gh…), `VirtualMachineService.bridgeLoopbackPort` adds a QMP `hostfwd_add net0 tcp:127.0.0.1:PORT-:PORT` and starts a 10-minute `socat` relay in the guest (guest IP:PORT → 127.0.0.1:PORT). Unverified on device (it needs the app kept alive while Safari is in front).
+- **Copilot TLS**: Debian bookworm-slim has no CA certificates ("native trust store read was incomplete and provided no usable roots"). `CopilotCLIService.wrapperInstall` (wrapper marker `cityiscoding-copilot-glibc v2`) copies Alpine's `/etc/ssl/certs/ca-certificates.crt` into the chroot, refreshes it on every run, and exports `SSL_CERT_FILE`/`SSL_CERT_DIR`/`NODE_EXTRA_CA_CERTS`. A v1 wrapper is upgraded in place (`upgradeWrapperIfNeeded`, from `refreshStatus` and before agent calls).
+- **Install speed**: the installer boot uses `cache=unsafe` on `disk.img` (guest flushes ignored); the installed system keeps `cache=writeback`.
+- **Provisioning**: `wifiOnly` now defaults to off (migrated once, `3012.alpine.provision.anyNetworkMigrated`). The NWPathMonitor starts a run as soon as a usable network appears (waiting, failed, or never checked). All missing packages go into one `apk --wait 300 add` (per-group fallback on a non-network error). Without JIT it still runs, under `nice -n 19`.
+- **Extension self-repair** (`ExtensionSystemNeeds`): host output, `warn`/`error`/`output` events and notification text are scanned for things the system is missing:
+  - `spawn X ENOENT`, `sh: X: not found`, `command not found: X`, `could not find 'X'`;
+  - `Error loading shared library libX.so`;
+  - glibc markers, which install `gcompat libstdc++ libgcc`;
+  - `No module named X`, which tries apk `py3-*`, then pip.
+  
+  Commands are mapped to packages (`commandPackages`, else apk `cmd:X`) and libraries to `so:X`. Missing items are collected for 2 s, installed, and then the host is reloaded (or relaunched if it exited). Each need is tried once per extension per app run (`systemNeedsTried`). `autoRepair` on exit uses the same parser. Desktop-only programs (`code`, `cursor`, `docker`, `sudo`…) are never installed.
