@@ -274,8 +274,36 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         }
         write_hook "$WB"
         write_hook "$APP/out/vs/code/electron-browser/workbench/workbench.desktop.main.js"
+        # Cursor / VS Code desktop user-data layout so the account storage the extension reads/writes exists.
+        set +e
+        HOME_DIR="${HOME:-/root}"
+        CFG="${XDG_CONFIG_HOME:-$HOME_DIR/.config}"
+        UD="$CFG/Cursor"
+        GS="$UD/User/globalStorage"
+        mkdir -p "$GS" "$HOME_DIR/.cursor"
+        rnd_hex() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \\n'; }
+        rnd_guid() { cat /proc/sys/kernel/random/uuid 2>/dev/null || python3 -c 'import uuid;print(uuid.uuid4())'; }
+        IDS="$GS/.3012-ids"
+        [ -f "$IDS" ] && . "$IDS"
+        : "${MACHINE_ID:=$(rnd_hex)}"
+        : "${DEV_DEVICE_ID:=$(rnd_guid)}"
+        : "${MAC_MACHINE_ID:=$(rnd_hex)}"
+        : "${SQM_ID:={$(rnd_guid | tr 'a-f' 'A-F')}}"
+        : "${SERVICE_MID:=$(rnd_guid)}"
+        printf 'MACHINE_ID=%s\\nDEV_DEVICE_ID=%s\\nMAC_MACHINE_ID=%s\\nSQM_ID=%s\\nSERVICE_MID=%s\\n' "$MACHINE_ID" "$DEV_DEVICE_ID" "$MAC_MACHINE_ID" "$SQM_ID" "$SERVICE_MID" > "$IDS"
+        if [ ! -f "$GS/storage.json" ]; then
+          printf '{\\n  "telemetry.machineId": "%s",\\n  "telemetry.devDeviceId": "%s",\\n  "telemetry.macMachineId": "%s",\\n  "telemetry.sqmId": "%s",\\n  "storage.serviceMachineId": "%s"\\n}\\n' "$MACHINE_ID" "$DEV_DEVICE_ID" "$MAC_MACHINE_ID" "$SQM_ID" "$SERVICE_MID" > "$GS/storage.json"
+        fi
+        printf '%s' "$MACHINE_ID" > "$UD/machineid"
+        DB="$GS/state.vscdb"
+        if [ ! -f "$DB" ]; then
+          command -v sqlite3 >/dev/null 2>&1 || apk add --no-cache --no-progress sqlite >/dev/null 2>&1
+          command -v sqlite3 >/dev/null 2>&1 && sqlite3 "$DB" 'CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB); CREATE TABLE IF NOT EXISTS cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);'
+        fi
+        set -e
         sync
         head -c 65536 "$WB" | grep -F -q 'this.urlService.registerHandler(this)' && echo __WB_HOOK_OK__
+        [ -f "$GS/storage.json" ] && echo __CURSOR_UD_OK__
         """
         let result = await VMGuestSSH.shared.run(script, timeout: 45)
         if !result.output.contains("__WB_HOOK_OK__") {
