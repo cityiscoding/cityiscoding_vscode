@@ -243,8 +243,7 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         set -e
         APP=/opt/3012-ext/.host/app
         WB="$APP/out/vs/workbench/workbench.desktop.main.js"
-        HOOK='/* 3012-urlService-hook */
-(function(){var urlService={registerHandler:function(h){return {dispose:function(){}};}};this.urlService=this.urlService||urlService;this.urlService.registerHandler(this);this.urlService.registerHandler({handleURL:function(){return Promise.resolve(!1)}});})();'
+        HOOK='/* 3012-urlService-hook */(function(){var urlService={registerHandler:function(h){return {dispose:function(){}};}};this.urlService=this.urlService||urlService;this.urlService.registerHandler(this);this.urlService.registerHandler({handleURL:function(){return Promise.resolve(!1)}});})();'
         mkdir -p "$(dirname "$WB")" "$APP/out/vs/code/electron-sandbox/workbench"
         write_hook() {
           local f="$1"
