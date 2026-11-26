@@ -630,7 +630,12 @@ public final class ExtensionManagerService: ObservableObject {
             handlePrompt(event, session: session, ext: ext)
         case "reload":
             let reason = event["reason"] as? String ?? ""
-            if reason == "workbenchPatched" {
+            if reason == "healWorkbench" {
+                // Self-heal: host appended a missing patch pattern; restart the extension host only (no app relaunch).
+                let extID = ext.id
+                log("↻ \(ext.displayName): đã tự thêm pattern workbench còn thiếu — khởi động lại extension.")
+                Task { await self.reloadExtensions([extID]) }
+            } else if reason == "workbenchPatched" {
                 log("↻ \(ext.displayName) đã ghi workbench — áp dụng patch rồi mở lại app.")
                 Task { await self.applyWorkbenchPatchAndRelaunch() }
             } else {

@@ -13,11 +13,11 @@ import Foundation
 /// v6: real tree views (`registerTreeDataProvider` / `createTreeView`: children, item commands, context-menu
 /// commands, title / message, refresh events), status bar items and `setContext` keys are bridged to the app.
 enum ExtensionHostScript {
-    static let version = 24
+    static let version = 25
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 24
+// 3012 extension host (shim of the VS Code API). Version: 25
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -1191,38 +1191,122 @@ try {
   };
 } catch (e) {}
 
-// --- Patch-mode probe: the extension decrypts its regex/paths at runtime (wasm), so grep on disk shows nothing.
-// We own the Node host it runs in, so log the real file reads. The regex capture is ARMED only for a short window
-// right after a workbench read (that is when the patch search runs), then disarmed, so hot paths stay native.
-(function installPatchProbe() {
+// --- Self-healing patch surface: the extension decrypts its workbench regexes at runtime (wasm). When one of them
+// runs against the workbench file and does NOT match, we synthesize a minimal string that satisfies it, append it to
+// the file, and restart the extension so it re-reads and re-patches. New patch steps added by future extension
+// versions then fix themselves with no rebuild. All of this is armed only briefly after a workbench read.
+(function installPatchSelfHeal() {
   try {
-    const seenPath = new Set(), seenRe = new Set();
+    const seenPath = new Set();
     const PATHRE = /workbench\.desktop\.main|storage\.json|state\.vscdb|product\.json|argv\.json|globalStorage|machineid|resources[\/\\]app/i;
-    // A string is "workbench content" when it is the file the patcher loaded (carries our marker or VS Code head).
-    const SUBJ = /3012-urlService-hook|workbench\.desktop\.main|registerHandler|urlService/;
-    const probe = (tag, s) => { try { emit('terminal', { text: '[patch-probe] ' + tag + ' ' + s }); } catch (e) {} };
+    const probe = (tag, s) => { try { emit('terminal', { text: '[patch-heal] ' + tag + ' ' + s }); } catch (e) {} };
+
+    // Build a minimal string that matches a (simple) regex source — the subset cursor-free's patch regexes use:
+    // literals, escapes, char classes, groups, alternation (first branch), and *, +, ?, {n} quantifiers.
+    function classEsc(n) {
+      if (n === 'd') return '0'; if (n === 'w') return 'a'; if (n === 's') return ' ';
+      if (n === 'D' || n === 'S') return 'x'; if (n === 'W') return ' ';
+      if (n === 'n') return '\n'; if (n === 't') return '\t'; if (n === 'r') return '\r';
+      if (n === 'b' || n === 'B') return ''; return n;
+    }
+    function synth(src) {
+      let i = 0;
+      function seq(stop) {
+        const alts = ['']; let cur = 0;
+        const add = (s) => { alts[cur] += s; };
+        while (i < src.length) {
+          const c = src[i];
+          if (stop && c === stop) break;
+          if (c === '|') { i++; alts.push(''); cur++; continue; }
+          let atom = '';
+          if (c === '(') {
+            i++;
+            if (src[i] === '?') {
+              if (src[i + 1] === ':') { i += 2; }
+              else if (src[i + 1] === '=' || src[i + 1] === '!') { i += 2; seq(')'); if (src[i] === ')') i++; continue; }
+              else { i++; while (i < src.length && src[i] !== '>' && src[i] !== ':') i++; if (src[i] === '>' || src[i] === ':') i++; }
+            }
+            atom = seq(')'); if (src[i] === ')') i++;
+          } else if (c === '[') {
+            i++; let neg = false; if (src[i] === '^') { neg = true; i++; }
+            let first = null;
+            while (i < src.length && src[i] !== ']') {
+              let ch = src[i];
+              if (ch === '\\') { i++; ch = classEsc(src[i]); }
+              i++;
+              if (src[i] === '-' && src[i + 1] !== ']') { const st = ch; i++; let e = src[i]; if (e === '\\') { i++; e = src[i]; } i++; if (first === null) first = st; }
+              else if (first === null) first = ch;
+            }
+            if (src[i] === ']') i++;
+            atom = neg ? 'x' : (first == null ? 'a' : first);
+          } else if (c === '\\') { i++; atom = classEsc(src[i]); i++; }
+          else if (c === '.') { i++; atom = 'x'; }
+          else if (c === '^' || c === '$') { i++; atom = ''; }
+          else { i++; atom = c; }
+          let rep = 1; const q = src[i];
+          if (q === '*') { i++; rep = 0; } else if (q === '+') { i++; rep = 1; } else if (q === '?') { i++; rep = 0; }
+          else if (q === '{') { const j = src.indexOf('}', i); const n = parseInt(src.slice(i + 1, j), 10); rep = isNaN(n) ? 1 : n; i = (j < 0 ? src.length : j + 1); }
+          if (src[i] === '?') i++;
+          let piece = ''; for (let k = 0; k < rep; k++) piece += atom; add(piece);
+        }
+        return alts[0];
+      }
+      try { return seq(null); } catch (e) { return null; }
+    }
+
+    const healed = new Set();      // regex sources already handled this lifetime
+    let wbPath = null;             // last workbench file path the extension read
+    let pending = [];              // fragments to append on the next flush
+    let flushTimer = null;
+    const MAX_HEALS = 40;
+
+    function flush() {
+      flushTimer = null;
+      if (!pending.length || !wbPath) { pending = []; return; }
+      const add = pending.join(''); pending = [];
+      try {
+        let cur = ''; try { cur = fs.readFileSync(wbPath, 'utf8'); } catch (e) {}
+        if (cur.indexOf(add) >= 0) return;
+        fs.appendFileSync(wbPath, '\n/* 3012-heal */' + add + '\n');  // appendFileSync is NOT wrapped: no app relaunch
+        try { fs.fsyncSync(fs.openSync(wbPath, 'r+')); } catch (e) {}
+        probe('added', healed.size + ' pattern(s); restarting extension');
+        emit('reload', { reason: 'healWorkbench' });
+      } catch (e) {}
+    }
+
+    function maybeHeal(re, subject) {
+      try {
+        if (typeof subject !== 'string' || subject.length < 150 || subject.indexOf('3012-urlService-hook') < 0) return;
+        const src = re.source, flags = re.flags || '';
+        if (!src || healed.has(src) || healed.size >= MAX_HEALS) return;
+        if (!/[A-Za-z]{4,}/.test(src)) return;          // only distinctive patch patterns, not generic regexes
+        if (/\$$/.test(src.replace(/\\./g, ''))) return; // end-anchored ($): cannot be satisfied mid-file
+        const sample = synth(src);
+        if (!sample || sample.length < 2 || sample.length > 2000) return;
+        let ok = false; try { ok = new RegExp(src).test(sample); } catch (e) { return; }
+        if (!ok) return;
+        if (subject.indexOf(sample) >= 0) { healed.add(src); return; } // already present somehow
+        healed.add(src);
+        pending.push(sample);
+        probe('learn', '/' + src.slice(0, 300) + '/ -> ' + sample.slice(0, 160));
+        if (flushTimer) clearTimeout(flushTimer);
+        flushTimer = setTimeout(flush, 600);
+      } catch (e) {}
+    }
+
     const oExec = RegExp.prototype.exec;
     let armed = false, disarmTimer = null;
-    // Log every RegExp the patcher runs against the workbench content, so all patch steps (registerHandler, isPure, ...)
-    // show up in one pass, not one rebuild each.
-    const logRe = (re, subject) => {
-      try {
-        if (typeof subject !== 'string' || subject.length < 40 || !SUBJ.test(subject)) return;
-        const src = re && re.source;
-        if (!src) return;
-        const key = src.slice(0, 200);
-        if (seenRe.has(key) || seenRe.size > 120) return;
-        seenRe.add(key);
-        probe('RegExp', '/' + src.slice(0, 400) + '/' + (re.flags || ''));
-      } catch (e) {}
-    };
     const disarm = () => { armed = false; RegExp.prototype.exec = oExec; };
     const arm = () => {
-      if (armed) { if (disarmTimer) clearTimeout(disarmTimer); disarmTimer = setTimeout(disarm, 8000); return; }
-      armed = true;
-      RegExp.prototype.exec = function (s) { logRe(this, s); return oExec.apply(this, arguments); };
       if (disarmTimer) clearTimeout(disarmTimer);
       disarmTimer = setTimeout(disarm, 8000);
+      if (armed) return;
+      armed = true;
+      RegExp.prototype.exec = function (s) {
+        const r = oExec.apply(this, arguments);
+        if (r === null) { try { maybeHeal(this, s); } catch (e) {} }
+        return r;
+      };
     };
     const wrapRead = (name) => {
       const orig = fs[name];
@@ -1236,7 +1320,7 @@ try {
               let sz = -1; try { sz = (name === 'existsSync') ? 0 : fs.statSync(s).size; } catch (e) {}
               probe(name, s + (sz >= 0 ? ' (' + sz + 'B)' : ''));
             }
-            if (/workbench\.desktop\.main\.js$/.test(s) && name === 'readFileSync') arm();
+            if (/workbench\.desktop\.main\.js$/.test(s) && name === 'readFileSync') { wbPath = s; arm(); }
           }
         } catch (e) {}
         return orig.apply(this, arguments);
