@@ -13,11 +13,11 @@ import Foundation
 /// v6: real tree views (`registerTreeDataProvider` / `createTreeView`: children, item commands, context-menu
 /// commands, title / message, refresh events), status bar items and `setContext` keys are bridged to the app.
 enum ExtensionHostScript {
-    static let version = 20
+    static let version = 21
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 20
+// 3012 extension host (shim of the VS Code API). Version: 21
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -1192,29 +1192,16 @@ try {
 } catch (e) {}
 
 // --- Patch-mode probe: the extension decrypts its regex/paths at runtime (wasm), so grep on disk shows nothing.
-// We own the Node host it runs in, so log the real file reads and the real RegExp it tests. Capped to avoid spam.
+// We own the Node host it runs in, so log the real file reads. The regex capture is ARMED only for a short window
+// right after a workbench read (that is when the patch search runs), then disarmed, so hot paths stay native.
 (function installPatchProbe() {
   try {
     const seenPath = new Set(), seenRe = new Set();
     const PATHRE = /workbench\.desktop\.main|storage\.json|state\.vscdb|product\.json|argv\.json|globalStorage|machineid|resources[\/\\]app/i;
     const RERE = /registerHandler|urlService|workbench\.desktop|resources[\/\\]app|cursorAuth/i;
     const probe = (tag, s) => { try { emit('terminal', { text: '[patch-probe] ' + tag + ' ' + s }); } catch (e) {} };
-    const wrapRead = (name) => {
-      const orig = fs[name];
-      if (typeof orig !== 'function') return;
-      fs[name] = function (p) {
-        try {
-          const s = String(p || '');
-          if (s && PATHRE.test(s) && !seenPath.has(name + s) && seenPath.size < 60) {
-            seenPath.add(name + s);
-            let sz = -1; try { sz = orig === fs.existsSync ? 0 : (fs.statSync(s).size); } catch (e) {}
-            probe(name, s + (sz >= 0 ? ' (' + sz + 'B)' : ''));
-          }
-        } catch (e) {}
-        return orig.apply(this, arguments);
-      };
-    };
-    ['readFileSync', 'existsSync', 'statSync', 'readdirSync'].forEach(wrapRead);
+    const oExec = RegExp.prototype.exec;
+    let armed = false, disarmTimer = null;
     const logRe = (re) => {
       try {
         const src = re && re.source;
@@ -1225,12 +1212,33 @@ try {
         probe('RegExp', '/' + src.slice(0, 300) + '/' + (re.flags || ''));
       } catch (e) {}
     };
-    const oTest = RegExp.prototype.test, oExec = RegExp.prototype.exec;
-    RegExp.prototype.test = function (s) { logRe(this); return oTest.apply(this, arguments); };
-    RegExp.prototype.exec = function (s) { logRe(this); return oExec.apply(this, arguments); };
-    const oMatch = String.prototype.match, oReplace = String.prototype.replace;
-    String.prototype.match = function (re) { if (re instanceof RegExp) logRe(re); return oMatch.apply(this, arguments); };
-    String.prototype.replace = function (re) { if (re instanceof RegExp) logRe(re); return oReplace.apply(this, arguments); };
+    const disarm = () => { armed = false; RegExp.prototype.exec = oExec; };
+    const arm = () => {
+      if (armed) return;
+      armed = true;
+      RegExp.prototype.exec = function () { logRe(this); return oExec.apply(this, arguments); };
+      if (disarmTimer) clearTimeout(disarmTimer);
+      disarmTimer = setTimeout(disarm, 5000);
+    };
+    const wrapRead = (name) => {
+      const orig = fs[name];
+      if (typeof orig !== 'function') return;
+      fs[name] = function (p) {
+        try {
+          const s = String(p || '');
+          if (s && PATHRE.test(s)) {
+            if (!seenPath.has(name + s) && seenPath.size < 60) {
+              seenPath.add(name + s);
+              let sz = -1; try { sz = (name === 'existsSync') ? 0 : fs.statSync(s).size; } catch (e) {}
+              probe(name, s + (sz >= 0 ? ' (' + sz + 'B)' : ''));
+            }
+            if (/workbench\.desktop\.main\.js$/.test(s) && name === 'readFileSync') arm();
+          }
+        } catch (e) {}
+        return orig.apply(this, arguments);
+      };
+    };
+    ['readFileSync', 'existsSync', 'statSync', 'readdirSync'].forEach(wrapRead);
   } catch (e) {}
 })();
 
