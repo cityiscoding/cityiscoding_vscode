@@ -13,11 +13,11 @@ import Foundation
 /// v6: real tree views (`registerTreeDataProvider` / `createTreeView`: children, item commands, context-menu
 /// commands, title / message, refresh events), status bar items and `setContext` keys are bridged to the app.
 enum ExtensionHostScript {
-    static let version = 7
+    static let version = 8
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 7
+// 3012 extension host (shim of the VS Code API). Version: 8
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -39,20 +39,31 @@ const stateDir = extDir ? path.join(extDir, '..', '.state') : '/tmp/3012-ext-sta
 // a stable machineId (sha256-like hex), VSCODE_* variables. Cityiscoding's UI is a native iOS app, so there is no
 // workbench (out/vs/workbench/*.js, Cursor's workbench.desktop.main.js) to read or patch.
 const appRoot = extDir ? path.join(extDir, '..', '.host', 'app') : '/tmp/3012-ext-app';
-const hostVersion = '1.105.0';
+// VS Code API level reported to extensions: the latest stable VS Code release, refreshed by the app
+// (ExtensionEnvironmentUpdater writes .state/vscode-release.json); 1.105.0 until the first refresh.
+let hostRelease = { version: '1.105.0', commit: 'cityiscoding', date: '2026-01-01T00:00:00.000Z' };
+try {
+  const rel = JSON.parse(fs.readFileSync(path.join(stateDir, 'vscode-release.json'), 'utf8'));
+  if (rel && /^\d+\.\d+\.\d+$/.test(String(rel.version || ''))) hostRelease = Object.assign(hostRelease, rel);
+} catch (e) {}
+const hostVersion = hostRelease.version;
 try {
   fs.mkdirSync(appRoot, { recursive: true });
   const productFile = path.join(appRoot, 'product.json');
-  if (!fs.existsSync(productFile)) {
+  let currentVersion = '';
+  try { currentVersion = JSON.parse(fs.readFileSync(productFile, 'utf8')).version || ''; } catch (e) {}
+  if (currentVersion !== hostVersion) {
     fs.writeFileSync(productFile, JSON.stringify({
       nameShort: 'Code', nameLong: 'Visual Studio Code', applicationName: 'code', dataFolderName: '.vscode',
-      quality: 'stable', version: hostVersion, commit: 'cityiscoding', date: '2026-01-01T00:00:00.000Z',
+      quality: 'stable', version: hostVersion, commit: String(hostRelease.commit), date: String(hostRelease.date),
       urlProtocol: 'vscode', extensionsGallery: { serviceUrl: 'https://open-vsx.org/vscode/gallery', itemUrl: 'https://open-vsx.org/vscode/item' },
       embedderIdentifier: 'cityiscoding-ios'
     }, null, 2));
   }
   const packageFile = path.join(appRoot, 'package.json');
-  if (!fs.existsSync(packageFile)) fs.writeFileSync(packageFile, JSON.stringify({ name: 'code', version: hostVersion, main: './out/main.js' }, null, 2));
+  let pkgVersion = '';
+  try { pkgVersion = JSON.parse(fs.readFileSync(packageFile, 'utf8')).version || ''; } catch (e) {}
+  if (pkgVersion !== hostVersion) fs.writeFileSync(packageFile, JSON.stringify({ name: 'code', version: hostVersion, main: './out/main.js' }, null, 2));
 } catch (e) {}
 let machineId = '';
 try {

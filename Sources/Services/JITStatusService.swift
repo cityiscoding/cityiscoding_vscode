@@ -253,7 +253,8 @@ public final class JITStatusService: ObservableObject {
         // Returning from StikDebug before it finished attaching must not open it a second time.
         if let last = lastRequestAt, Date().timeIntervalSince(last) < 60 { return }
         guard autoEnable, !isEnabled, attempts < 2,
-              AlpineRuntimeService.shared.usesVM, VirtualMachineService.shared.primary != nil else { return }
+              AlpineRuntimeService.shared.usesVM, VirtualMachineService.shared.primary != nil,
+              VirtualMachineService.shared.cpuMode != .interpreter else { return }
         requestEnable()
     }
 

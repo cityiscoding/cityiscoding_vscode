@@ -110,7 +110,8 @@ struct VMSetupView: View {
     }
 
     private var canSkip: Bool {
-        !engineReady || isFailed || setup.phase == .needsRelaunch || (!jit.isEnabled && !setup.phase.isWorking)
+        !engineReady || isFailed || setup.phase == .needsRelaunch
+            || (!jit.isEnabled && !vms.interpreterAvailable() && !setup.phase.isWorking)
     }
 
     private static var isoTypes: [UTType] {
@@ -226,6 +227,15 @@ struct VMSetupView: View {
 
     private var jitSection: some View {
         Section {
+            if vms.interpreterAvailable() {
+                Picker(preferences.tr("Chế độ CPU", "CPU mode"), selection: $vms.cpuMode) {
+                    ForEach(VirtualMachineService.CPUMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .font(.system(size: 13))
+                Text(vms.cpuSummary).font(.system(size: 12)).foregroundColor(.secondary)
+            }
             Label(jit.isEnabled ? preferences.tr("JIT đang bật", "JIT is on") : preferences.tr("JIT đang tắt", "JIT is off"),
                   systemImage: jit.isEnabled ? "bolt.fill" : "bolt.slash")
                 .foregroundColor(jit.isEnabled ? .green : .orange)
@@ -261,10 +271,13 @@ struct VMSetupView: View {
         } header: {
             Text("JIT")
         } footer: {
-            Text(preferences.tr(
-                "QEMU dịch mã máy ảo bằng JIT. Không có JIT (StikDebug, StosDebug, SideStore, AltStore hoặc TrollStore) máy ảo không chạy được. Bấm Cài đặt sẽ tự yêu cầu JIT nếu cần.",
-                "QEMU translates guest code with JIT. Without JIT (StikDebug, StosDebug, SideStore, AltStore or TrollStore) the VM cannot run. Install asks for JIT when needed."
-            ))
+            Text(vms.interpreterAvailable()
+                 ? preferences.tr(
+                    "Có JIT (StikDebug, StosDebug, SideStore, AltStore, TrollStore) QEMU dịch mã máy ảo sang mã máy thật nên nhanh nhất. Không có JIT, Cityiscoding chạy cùng máy ảo bằng trình thông dịch (engine của UTM SE): cài đặt và khởi động lâu hơn, lệnh nặng (apk, npm, biên dịch) chậm hơn nhiều lần, nhưng gõ lệnh thường vẫn dùng được. Ổ đĩa giữ nguyên, nên bật JIT sau này chỉ làm máy ảo nhanh hơn. Khi không JIT, bộ công cụ lập trình không tự cài nền (cài từ menu terminal khi cần).",
+                    "With JIT (StikDebug, StosDebug, SideStore, AltStore, TrollStore) QEMU translates guest code to real machine code, the fastest mode. Without JIT, Cityiscoding runs the same VM with an interpreter (UTM SE's engine): setup and boot take longer and heavy commands (apk, npm, compilers) are several times slower, but everyday shell use works. The disk stays the same, so enabling JIT later only makes the VM faster. Without JIT, toolchains are not installed in the background (install them from the terminal menu).")
+                 : preferences.tr(
+                    "QEMU dịch mã máy ảo bằng JIT. Không có JIT (StikDebug, StosDebug, SideStore, AltStore hoặc TrollStore) máy ảo không chạy được. Bấm Cài đặt sẽ tự yêu cầu JIT nếu cần.",
+                    "QEMU translates guest code with JIT. Without JIT (StikDebug, StosDebug, SideStore, AltStore or TrollStore) the VM cannot run. Install asks for JIT when needed."))
         }
     }
 

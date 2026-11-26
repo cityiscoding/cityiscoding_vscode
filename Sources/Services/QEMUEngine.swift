@@ -85,12 +85,30 @@ final class QEMUEngine {
         return current != nil
     }
 
-    /// `<app>/Frameworks/qemu-<arch>-softmmu.framework/qemu-<arch>-softmmu`, when this build embeds it.
-    static func frameworkBinary(arch: String) -> String? {
+    /// `<app>/Frameworks/qemu-<arch>-softmmu.framework/qemu-<arch>-softmmu` (UTM's JIT/TCG build), or with
+    /// `interpreter` `qemu-tci-<arch>.framework/qemu-tci-<arch>` (UTM SE's threaded interpreter, runs without JIT;
+    /// same QEMU version and the same dependency frameworks), when this build embeds it.
+    static func frameworkBinary(arch: String, interpreter: Bool = false) -> String? {
         guard let frameworks = Bundle.main.privateFrameworksPath else { return nil }
-        let name = "qemu-\(arch)-softmmu"
+        let name = interpreter ? "qemu-tci-\(arch)" : "qemu-\(arch)-softmmu"
         let path = "\(frameworks)/\(name).framework/\(name)"
         return FileManager.default.fileExists(atPath: path) ? path : nil
+    }
+
+    /// The emulator image loaded in this process (QEMU's globals allow only one per process).
+    private var loadedBinary: String?
+
+    private func load(_ binary: String) throws {
+        if let loadedBinary, loadedBinary != binary, handle != nil {
+            throw EngineError.load("Engine QEMU khác (JIT / không JIT) đã nạp trong phiên này. Hãy đóng hẳn Cityiscoding rồi mở lại để đổi chế độ CPU.")
+        }
+        if handle == nil {
+            guard let h = dlopen(binary, RTLD_LOCAL | RTLD_NOW) else {
+                throw EngineError.load(dlerror().map { String(cString: $0) } ?? "dlopen")
+            }
+            handle = h
+            loadedBinary = binary
+        }
     }
 
     /// Firmware folder passed to QEMU with `-L` (edk2-aarch64-code.fd, edk2-arm-vars.fd).
@@ -104,10 +122,10 @@ final class QEMUEngine {
     /// `qemu_init` call exit(), which costs an app restart, so this is checked first. UTM's build keeps the 9p
     /// functions local (not exported), so `dlsym` cannot see them: the QOM type name `virtio-9p-pci` and the `local`
     /// fs driver are looked up in the binary itself instead (read once, cached).
-    func supportsVirtFS(arch: String) -> Bool {
-        guard let binary = Self.frameworkBinary(arch: arch) else { return false }
+    func supportsVirtFS(arch: String, interpreter: Bool = false) -> Bool {
+        guard let binary = Self.frameworkBinary(arch: arch, interpreter: interpreter) else { return false }
         lock.lock()
-        if let cached = virtFSCache[arch] { lock.unlock(); return cached }
+        if let cached = virtFSCache[binary] { lock.unlock(); return cached }
         lock.unlock()
         var supported = false
         if let data = try? Data(contentsOf: URL(fileURLWithPath: binary), options: .alwaysMapped) {
@@ -116,7 +134,7 @@ final class QEMUEngine {
             supported = data.range(of: device) != nil && data.range(of: fsdev) != nil
         }
         lock.lock()
-        virtFSCache[arch] = supported
+        virtFSCache[binary] = supported
         lock.unlock()
         return supported
     }
@@ -124,23 +142,18 @@ final class QEMUEngine {
 
     /// Loads the framework and its ~25 dependencies (dyld, signature checks, constructors) ahead of `start`, from a
     /// background thread, so the UI never stalls on it.
-    func preload(arch: String) throws {
-        guard let binary = Self.frameworkBinary(arch: arch) else { throw EngineError.missing(arch) }
+    func preload(arch: String, interpreter: Bool = false) throws {
+        guard let binary = Self.frameworkBinary(arch: arch, interpreter: interpreter) else { throw EngineError.missing(arch) }
         lock.lock()
         defer { lock.unlock() }
         guard !requiresRelaunch else {
             throw EngineError.load("QEMU vừa dừng đột ngột trong phiên này; hãy đóng hẳn Cityiscoding rồi mở lại để chạy máy ảo.")
         }
-        if handle == nil {
-            guard let h = dlopen(binary, RTLD_LOCAL | RTLD_NOW) else {
-                throw EngineError.load(dlerror().map { String(cString: $0) } ?? "dlopen")
-            }
-            handle = h
-        }
+        try load(binary)
     }
 
     /// Starts QEMU with `arguments` (argv[0] included). `completion` runs on the main thread when QEMU ends.
-    func start(arch: String, arguments: [String], environment: [String] = [],
+    func start(arch: String, interpreter: Bool = false, arguments: [String], environment: [String] = [],
                completion: @escaping (ExitReport) -> Void) throws {
         lock.lock()
         defer { lock.unlock() }
@@ -148,14 +161,8 @@ final class QEMUEngine {
         guard !requiresRelaunch else {
             throw EngineError.load("QEMU vừa dừng đột ngột trong phiên này; hãy đóng hẳn Cityiscoding rồi mở lại để chạy máy ảo.")
         }
-        guard let binary = Self.frameworkBinary(arch: arch) else { throw EngineError.missing(arch) }
-
-        if handle == nil {
-            guard let h = dlopen(binary, RTLD_LOCAL | RTLD_NOW) else {
-                throw EngineError.load(dlerror().map { String(cString: $0) } ?? "dlopen")
-            }
-            handle = h
-        }
+        guard let binary = Self.frameworkBinary(arch: arch, interpreter: interpreter) else { throw EngineError.missing(arch) }
+        try load(binary)
         guard let h = handle,
               let initSym = dlsym(h, "qemu_init"),
               let loopSym = dlsym(h, "qemu_main_loop"),
@@ -239,6 +246,7 @@ final class QEMUEngine {
         if let h = handle {
             dlclose(h)
             handle = nil
+            loadedBinary = nil
         }
     }
 

@@ -10,6 +10,7 @@ public struct ExtensionsManagerSheet: View {
     @ObservedObject private var alpine = AlpineRuntimeService.shared
     @ObservedObject private var node = AlpineNodeCompat.shared
     @ObservedObject private var market = ExtensionMarketplaceService.shared
+    @ObservedObject private var environment = ExtensionEnvironmentUpdater.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var showImporter = false
@@ -152,6 +153,37 @@ public struct ExtensionsManagerSheet: View {
                          : preferences.tr(
                             "Node 20.15 của Alpine 3.19 bị lỗi “Illegal instruction” (mã 132) trên trình giả lập iSH nên extension không chạy được. Cityiscoding tự cài bản Node 20.8.1 + ICU 73 từ kho Alpine 3.18 (cần Wi-Fi, ~40 MB) rồi chạy extension host bằng bản đó.",
                             "Node 20.15 from Alpine 3.19 crashes with “Illegal instruction” (code 132) on the iSH emulator, so extensions could not start. Cityiscoding installs Node 20.8.1 + ICU 73 from the Alpine 3.18 repositories (needs Wi-Fi, ~40 MB) and runs the extension host with it."))
+                }
+
+                Section {
+                    HStack(spacing: 8) {
+                        if environment.checking { ProgressView() } else {
+                            Image(systemName: "shippingbox.fill").foregroundColor(.accentColor)
+                        }
+                        Text(preferences.tr("API VS Code \(environment.version)", "VS Code API \(environment.version)"))
+                            .font(.system(size: 12.5))
+                    }
+                    if let checked = environment.lastChecked {
+                        Text(preferences.tr("Kiểm tra lần cuối: ", "Last checked: ") + checked.formatted(date: .abbreviated, time: .shortened))
+                            .font(.system(size: 11)).foregroundColor(.secondary)
+                    }
+                    Button {
+                        Task {
+                            if await environment.refresh() { await manager.reloadExtensions(nil) }
+                        }
+                    } label: {
+                        Label(preferences.tr("Cập nhật môi trường extension ngay", "Update the extension environment now"), systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .disabled(environment.checking)
+                    if !environment.message.isEmpty {
+                        Text(environment.message).font(.system(size: 11)).foregroundColor(.secondary)
+                    }
+                } header: {
+                    Text(preferences.tr("Môi trường extension", "Extension environment"))
+                } footer: {
+                    Text(preferences.tr(
+                        "Extension host báo phiên bản API theo bản VS Code ổn định mới nhất, tự kiểm tra mỗi ngày, nên extension yêu cầu VS Code mới vẫn cài và chạy được. Extension chỉ dành cho bản desktop (sửa file workbench, kích hoạt bản quyền Cursor…) không chạy được: Cityiscoding không giả làm Cursor.",
+                        "The extension host reports the latest stable VS Code API version, checked daily, so extensions that require a recent VS Code install and run. Desktop-only extensions (workbench patching, Cursor license activation…) cannot run: Cityiscoding does not impersonate Cursor."))
                 }
 
                 if !manager.modelProviders.isEmpty || manager.installed.contains(where: { !($0.modelVendors ?? []).isEmpty }) {

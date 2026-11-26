@@ -59,8 +59,38 @@ mkdir -p "$APP/qemu"
 for F in edk2-aarch64-code.fd edk2-arm-vars.fd; do
   if [ -f "$UTM_APP/qemu/$F" ]; then cp "$UTM_APP/qemu/$F" "$APP/qemu/"; else echo "::warning::firmware $F not found in UTM"; fi
 done
+# No-JIT engine: UTM SE's aarch64 emulator (QEMU with the threaded TCG interpreter, same QEMU version and the
+# same dependency versions as the JIT build; every symbol it imports is exported by the frameworks copied above).
+# It is renamed qemu-tci-aarch64 (install name and bundle id too) so the two images never share an identity; the
+# app loads one of them per process. QEMU_TCI=0 leaves it out.
+TCI_EMBEDDED=""
+if [ "${QEMU_TCI:-1}" = "1" ] && echo " $ARCHS " | grep -q " aarch64 "; then
+  SE_IPA="$CACHE/UTM-SE-${UTM_TAG}.ipa"
+  if [ ! -f "$SE_IPA" ] || ! echo "${UTM_SE_SHA256}  $SE_IPA" | shasum -a 256 -c - >/dev/null 2>&1; then
+    echo "Downloading UTM ${UTM_TAG} (${UTM_SE_ASSET})"
+    curl -fsSL --retry 3 -o "$SE_IPA.part" "https://github.com/utmapp/UTM/releases/download/${UTM_TAG}/${UTM_SE_ASSET}"
+    echo "${UTM_SE_SHA256}  $SE_IPA.part" | shasum -a 256 -c -
+    mv "$SE_IPA.part" "$SE_IPA"
+  fi
+  mkdir -p "$WORK/se"
+  unzip -q "$SE_IPA" 'Payload/*/Frameworks/qemu-aarch64-softmmu.framework/*' -d "$WORK/se"
+  SE_FW="$(ls -d "$WORK"/se/Payload/*.app/Frameworks/qemu-aarch64-softmmu.framework | head -n 1)"
+  DEST="$APP/Frameworks/qemu-tci-aarch64.framework"
+  rm -rf "$DEST"
+  mkdir -p "$DEST"
+  cp "$SE_FW/qemu-aarch64-softmmu" "$DEST/qemu-tci-aarch64"
+  cp "$SE_FW/Info.plist" "$DEST/Info.plist"
+  plutil -replace CFBundleExecutable -string qemu-tci-aarch64 "$DEST/Info.plist"
+  plutil -replace CFBundleIdentifier -string com.cityiscoding.qemu-tci-aarch64 "$DEST/Info.plist"
+  plutil -replace CFBundleName -string qemu-tci-aarch64 "$DEST/Info.plist" 2>/dev/null || true
+  codesign --remove-signature "$DEST/qemu-tci-aarch64" 2>/dev/null || true
+  install_name_tool -id @rpath/qemu-tci-aarch64.framework/qemu-tci-aarch64 "$DEST/qemu-tci-aarch64"
+  codesign --force --sign - --timestamp=none "$DEST"
+  TCI_EMBEDDED=" + qemu-tci-aarch64 (UTM SE, no JIT)"
+fi
+
 {
-  echo "QEMU system emulators ($ARCHS) from UTM ${UTM_TAG} (JIT build)."
+  echo "QEMU system emulators ($ARCHS) from UTM ${UTM_TAG} (JIT build)${TCI_EMBEDDED}."
   echo "QEMU is licensed under the GNU GPL v2. Source: https://github.com/utmapp/qemu (the branch used by UTM ${UTM_TAG})."
   echo "UTM (Apache-2.0): https://github.com/utmapp/UTM/tree/${UTM_TAG}"
 } > "$APP/qemu/SOURCE.txt"
@@ -75,4 +105,4 @@ for NAME in $LIST; do
 done
 
 du -sh "$APP/Frameworks" "$APP/qemu"
-echo "Embedded: $(echo $LIST | tr '\n' ' ')"
+echo "Embedded: $(echo $LIST | tr '\n' ' ')${TCI_EMBEDDED}"

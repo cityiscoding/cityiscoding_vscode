@@ -250,8 +250,9 @@ public final class AlpineRuntimeService: ObservableObject {
                 return false
             }
         }
-        progress?("Đang chờ máy ảo khởi động xong (SSH)…")
-        guard await VMGuestSSH.shared.connect(timeout: 300) != nil else {
+        let noJIT = VirtualMachineService.shared.runningWithoutJIT
+        progress?(noJIT ? "Đang chờ máy ảo khởi động xong (SSH, chạy không JIT nên lâu hơn)…" : "Đang chờ máy ảo khởi động xong (SSH)…")
+        guard await VMGuestSSH.shared.connect(timeout: noJIT ? 1200 : 300) != nil else {
             let message = VMGuestSSH.shared.status
             state = .failed(message)
             progress?(message)

@@ -190,6 +190,9 @@ public final class AlpineProvisioner: ObservableObject {
     /// Called after Alpine has booted: installs whatever is missing, silently does nothing when complete.
     public func runIfNeeded() async {
         guard autoProvision else { return }
+        // Without JIT every apk install competes with the terminal for an interpreted CPU: the toolchains are then
+        // installed only on request (terminal menu › "Bộ công cụ lập trình…"), so the shell stays responsive.
+        if AlpineRuntimeService.shared.usesVM, VirtualMachineService.shared.runningWithoutJIT { return }
         await run(force: false)
     }
 

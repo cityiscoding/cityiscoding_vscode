@@ -113,6 +113,68 @@ public final class VirtualMachineService: ObservableObject {
     /// Smaller translation cache after QEMU failed to allocate it (kept across launches).
     private static let reducedTBKey = "3012.vm.reducedTB"
 
+    // MARK: CPU mode (JIT / no JIT)
+
+    /// How the terminal VM executes guest code. JIT (UTM's TCG build, via StikDebug / StosDebug / TrollStore) is
+    /// fastest; without JIT the interpreter build (UTM SE's threaded interpreter) runs the same VM and disk, slower.
+    public enum CPUMode: String, CaseIterable, Identifiable {
+        case automatic, jit, interpreter
+        public var id: String { rawValue }
+        public var title: String {
+            switch self {
+            case .automatic: return "Tự động"
+            case .jit: return "Luôn dùng JIT"
+            case .interpreter: return "Không JIT"
+            }
+        }
+    }
+    private static let cpuModeKey = "3012.vm.cpuMode"
+    private static let jitFailedKey = "3012.vm.jitFailedAt"
+    @Published public var cpuMode: CPUMode = CPUMode(rawValue: UserDefaults.standard.string(forKey: "3012.vm.cpuMode") ?? "") ?? .automatic {
+        didSet { UserDefaults.standard.set(cpuMode.rawValue, forKey: Self.cpuModeKey) }
+    }
+    /// The running (or last started) VM uses the interpreter build.
+    @Published public private(set) var runningWithoutJIT = false
+
+    /// This build embeds the no-JIT engine for `arch`.
+    public func interpreterAvailable(_ arch: VirtualMachineConfig.Architecture = .aarch64) -> Bool {
+        QEMUEngine.frameworkBinary(arch: arch.rawValue, interpreter: true) != nil
+    }
+
+    /// Whether the next start should skip JIT. Automatic: JIT when it is on already, or when StikDebug / StosDebug
+    /// is installed and no JIT request failed in the last 12 hours; otherwise the interpreter, without waiting.
+    func plannedInterpreter(for arch: VirtualMachineConfig.Architecture) -> Bool {
+        guard interpreterAvailable(arch) else { return false }
+        switch cpuMode {
+        case .interpreter: return true
+        case .jit: return false
+        case .automatic:
+            let jit = JITStatusService.shared
+            jit.refresh()
+            if jit.state == .entitled { return false }
+            if !jit.usesScript, jit.isEnabled { return false }
+            guard jit.activeEnabler != nil else { return true }
+            let failed = UserDefaults.standard.double(forKey: Self.jitFailedKey)
+            return failed > 0 && Date().timeIntervalSince1970 - failed < 12 * 3600
+        }
+    }
+
+    /// Engines the VM can start with right now (for the setup screen).
+    public var cpuSummary: String {
+        let interpreter = interpreterAvailable()
+        let jit = JITStatusService.shared
+        if jit.state == .entitled || (!jit.usesScript && jit.isEnabled) { return "JIT đang bật: máy ảo chạy nhanh nhất." }
+        if !interpreter { return "Bản build này chỉ có engine JIT: cần StikDebug / StosDebug / TrollStore." }
+        switch cpuMode {
+        case .interpreter: return "Chạy không JIT (trình thông dịch): chậm hơn JIT nhiều lần, nhưng không cần StikDebug. Khi có JIT, đổi sang Tự động để nhanh hơn với cùng máy ảo."
+        case .jit: return "Luôn xin JIT qua StikDebug / StosDebug trước khi khởi động."
+        case .automatic:
+            return jit.activeEnabler == nil
+                ? "Không thấy StikDebug / StosDebug: máy ảo chạy không JIT. Cài và bật JIT sau này, cùng máy ảo sẽ chạy nhanh hơn."
+                : "Có \(jit.activeEnabler?.title ?? "StikDebug"): Cityiscoding xin JIT trước; nếu không được sẽ tự chạy không JIT."
+        }
+    }
+
     private static let primaryKey = "3012.vm.primary"
 
     private init() {
@@ -698,7 +760,7 @@ public final class VirtualMachineService: ObservableObject {
     /// Tuned for TCG on iPhone: aarch64 guest on the arm64 host, a Cortex-A72 CPU model (no pointer-auth / SVE
     /// emulation, which are slow in TCG), multi-threaded TCG, virtio everywhere, and a write-back disk cache whose
     /// flushes the guest controls (the data is on the disk image, not in RAM).
-    public func qemuArguments(_ vm: VirtualMachineConfig, bootInstaller: Bool, jitFromDebugger: Bool, shares: Bool) -> [String] {
+    public func qemuArguments(_ vm: VirtualMachineConfig, bootInstaller: Bool, jitFromDebugger: Bool, shares: Bool, interpreter: Bool = false) -> [String] {
         let disk = Self.escape(diskURL(for: vm).path)
         var args: [String] = ["qemu-system-\(vm.architecture.rawValue)", "-name", "3012"]
         if let data = QEMUEngine.dataDirectory { args += ["-L", data.path] }
@@ -707,7 +769,8 @@ public final class VirtualMachineService: ObservableObject {
         if UserDefaults.standard.bool(forKey: Self.reducedTBKey) { tbSize = min(tbSize, 64) }
         var accel = "tcg,thread=multi,tb-size=\(tbSize)"
         // Debugger-granted JIT has no MAP_JIT RWX pages: QEMU maps the code buffer twice (RW + RX), as UTM does.
-        if jitFromDebugger { accel += ",split-wx=on" }
+        // The interpreter build keeps translated code in plain memory (no executable pages at all).
+        if jitFromDebugger && !interpreter { accel += ",split-wx=on" }
         switch vm.architecture {
         case .aarch64:
             args += ["-machine", "virt,gic-version=3", "-cpu", "cortex-a72"]
@@ -786,11 +849,23 @@ public final class VirtualMachineService: ObservableObject {
         lastExitDetail = ""
         // Everything QEMU would reject with exit() (which costs an app restart) is checked and fixed first.
         let vm = preflight(vm)
-        busyMessage = "Đang chuẩn bị JIT…"
         let jit = JITStatusService.shared
-        if let problem = await jit.prepareForQEMU(status: { [weak self] note in self?.busyMessage = note }) {
-            busyMessage = ""
-            throw failure(3, problem)
+        var interpreter = plannedInterpreter(for: vm.architecture)
+        if !interpreter {
+            busyMessage = "Đang chuẩn bị JIT…"
+            if let problem = await jit.prepareForQEMU(status: { [weak self] note in self?.busyMessage = note }) {
+                // Automatic mode: no JIT now → run the same VM with the interpreter instead of failing.
+                if cpuMode == .automatic, interpreterAvailable(vm.architecture), !Task.isCancelled {
+                    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.jitFailedKey)
+                    lastExitDetail = "Chưa bật được JIT (\(problem)) nên máy ảo chạy không JIT. Khi JIT sẵn sàng, khởi động lại máy ảo để chạy nhanh hơn."
+                    interpreter = true
+                } else {
+                    busyMessage = ""
+                    throw failure(3, problem)
+                }
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.jitFailedKey)
+            }
         }
         if Task.isCancelled {
             busyMessage = ""
@@ -801,13 +876,14 @@ public final class VirtualMachineService: ObservableObject {
             if runningID == vm.id { return }
             throw failure(1, "Một máy ảo khác đang chạy.")
         }
-        busyMessage = "Đang nạp engine QEMU…"
+        busyMessage = interpreter ? "Đang nạp engine QEMU không JIT…" : "Đang nạp engine QEMU…"
         let arch = vm.architecture.rawValue
+        let useInterpreter = interpreter
         let shares: Bool
         do {
             shares = try await Task.detached(priority: .userInitiated) { () -> Bool in
-                try QEMUEngine.shared.preload(arch: arch)
-                return QEMUEngine.shared.supportsVirtFS(arch: arch)
+                try QEMUEngine.shared.preload(arch: arch, interpreter: useInterpreter)
+                return QEMUEngine.shared.supportsVirtFS(arch: arch, interpreter: useInterpreter)
             }.value
         } catch {
             busyMessage = ""
@@ -818,13 +894,14 @@ public final class VirtualMachineService: ObservableObject {
         consoleBuffer.removeAll()
         consoleTail = ""
         jit.refresh()
-        let args = qemuArguments(vm, bootInstaller: bootInstaller, jitFromDebugger: jit.state == .debugged, shares: shares)
+        let args = qemuArguments(vm, bootInstaller: bootInstaller, jitFromDebugger: jit.state == .debugged, shares: shares, interpreter: interpreter)
+        runningWithoutJIT = interpreter
         runState = .starting
         runningID = vm.id
         QEMUStderrCapture.shared.onLine = { [weak self] line in self?.qemuPrinted(line) }
         writeLastLog("$ " + args.joined(separator: " ") + "\n")
         do {
-            try QEMUEngine.shared.start(arch: arch, arguments: args) { [weak self] report in
+            try QEMUEngine.shared.start(arch: arch, interpreter: interpreter, arguments: args) { [weak self] report in
                 self?.engineDidExit(report)
             }
         } catch {

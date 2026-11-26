@@ -123,6 +123,9 @@ public final class CopilotCLIService: ObservableObject {
         T=""; command -v timeout >/dev/null 2>&1 && T="timeout 40"
         if command -v copilot >/dev/null 2>&1; then
           printf 'path:%s\\n' "$(readlink -f "$(command -v copilot)")"
+          if [ -f /etc/alpine-release ]; then
+            grep -q 'cityiscoding-copilot-glibc' "$(command -v copilot)" 2>/dev/null && echo "mode:glibc" || echo "mode:musl"
+          fi
           printf 'version:%s\\n' "$($T copilot --version 2>&1 | head -n 1)"
           $T copilot --help 2>/dev/null | tr '\\n' ' ' | grep -o -- '--model[^)]*)' | head -n 1
         else
@@ -139,12 +142,17 @@ public final class CopilotCLIService: ObservableObject {
             return
         }
         // The npm build runs on Alpine's Node and fails with Node-API errors: replace it with the standalone binary.
-        if output.contains("node_modules") || output.contains("has not been loaded") || output.contains("cliUserArgs") {
-            installLog = "Bản Copilot CLI hiện có là gói npm, không chạy được trên Node của Alpine (lỗi Node-API). Bấm “Cài Copilot CLI chính thức” để thay bằng bản chạy độc lập linuxmusl-arm64.\n"
+        if output.contains("node_modules") || output.contains("mode:musl") || output.contains("has not been loaded") || output.contains("cliUserArgs") {
+            installLog = "Bản Copilot CLI hiện có (gói npm hoặc bản musl) không chạy được trên Alpine: module native của nó báo “Node-API symbol … has not been loaded”. Bấm “Cài Copilot CLI chính thức” để cài bản glibc chính thức chạy trong Debian tối giản.\n"
             status = .notInstalled
             return
         }
-        let version = output.components(separatedBy: "\n").first { $0.hasPrefix("version:") }.map { String($0.dropFirst(8)) } ?? ""
+        var version = output.components(separatedBy: "\n").first { $0.hasPrefix("version:") }.map { String($0.dropFirst(8)) } ?? ""
+        // "GitHub Copilot CLI 1.0.116." → "1.0.116"
+        if let range = version.range(of: #"\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?"#, options: .regularExpression),
+           !version.lowercased().contains("error") {
+            version = String(version[range])
+        }
         if version.lowercased().contains("error") || version.lowercased().contains("not found") {
             status = .failed("copilot --version lỗi: " + String(version.prefix(200)))
             return
@@ -170,45 +178,101 @@ public final class CopilotCLIService: ObservableObject {
         return regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range(at: 1)) }
     }
 
-    /// The official standalone binary from github/copilot-cli releases (what install.sh does), picked for the VM's
-    /// libc: `copilot-linuxmusl-arm64.tar.gz` on Alpine. Checked against the release's SHA256SUMS.txt. It does not
-    /// need Node; an old npm install is removed so it cannot shadow the binary.
+    /// The official standalone binary from github/copilot-cli releases (what install.sh does), checked against the
+    /// release's SHA256SUMS.txt. On Alpine (musl) the official `linuxmusl-arm64` build cannot run: its native addon
+    /// `cli-native.node` loads Node-API through `dlopen(NULL)` and finds none of the symbols ("Node-API symbol …
+    /// has not been loaded", then "cliUserArgs is not a function"), with Alpine's Node as well as with its own
+    /// runtime. So on musl the official glibc build (`copilot-linux-arm64`) runs in a minimal Debian userland
+    /// (Debian's official `bookworm-slim` rootfs from debuerreotype, checked against its OCI layer digest) under
+    /// chroot; `/usr/local/bin/copilot` is a small wrapper that bind-mounts /root, /home, /workspace, /documents,
+    /// /tmp, /dev and /proc so the CLI sees the same files, login and working directory.
     public func install() async {
         guard !isInstalling, await vmReady() else { return }
         isInstalling = true
         defer { isInstalling = false }
         installLog = "Đang cài GitHub Copilot CLI (bản chạy độc lập chính thức từ github/copilot-cli) trong máy ảo…\n"
-        let result = await VMGuestSSH.shared.run(Self.prelude + """
-        # apk may be busy (toolchain provisioning): wait for its lock instead of failing.
-        n=0
-        until apk --wait 300 add --no-cache curl tar git ripgrep util-linux-misc >/tmp/3012-apk.log 2>&1; do
-          n=$((n+1)); [ $n -ge 3 ] && { tail -n 4 /tmp/3012-apk.log; break; }; sleep 10
-        done
-        case "$(uname -m)" in aarch64|arm64) ARCH=arm64 ;; x86_64|amd64) ARCH=x64 ;; *) echo "Kiến trúc không hỗ trợ: $(uname -m)"; exit 4 ;; esac
-        PLAT=linux
-        if [ -f /etc/alpine-release ] || ldd --version 2>&1 | grep -qi musl; then PLAT=linuxmusl; fi
-        NAME="copilot-$PLAT-$ARCH.tar.gz"
-        BASE="https://github.com/github/copilot-cli/releases/latest/download"
-        TMP=$(mktemp -d)
-        echo "Tải $NAME…"
-        curl -fL --retry 3 -s -o "$TMP/$NAME" "$BASE/$NAME" || { echo "Không tải được $BASE/$NAME"; rm -rf "$TMP"; exit 5; }
-        if curl -fsL --retry 3 -o "$TMP/SHA256SUMS.txt" "$BASE/SHA256SUMS.txt"; then
-          (cd "$TMP" && awk -v n="$NAME" '$2==n || $2=="*"n' SHA256SUMS.txt | grep -q . && awk -v n="$NAME" '$2==n || $2=="*"n' SHA256SUMS.txt | sed 's/ \\*/  /' | sha256sum -c -) >/dev/null 2>&1 || { echo "Sai SHA256 của $NAME, huỷ cài."; rm -rf "$TMP"; exit 6; }
-          echo "SHA256 khớp."
-        fi
-        tar -tzf "$TMP/$NAME" >/dev/null 2>&1 || { echo "Tệp tải về hỏng."; rm -rf "$TMP"; exit 7; }
-        npm uninstall -g @github/copilot >/dev/null 2>&1
-        rm -f /usr/local/bin/copilot
-        rm -rf "$HOME/.cache/copilot/pkg"
-        mkdir -p /usr/local/bin
-        tar -xz -C /usr/local/bin -f "$TMP/$NAME" && chmod +x /usr/local/bin/copilot
-        rm -rf "$TMP"
-        T=""; command -v timeout >/dev/null 2>&1 && T="timeout 60"
-        $T /usr/local/bin/copilot --version 2>&1 | head -n 3
-        """, timeout: 30 * 60)
+        let result = await VMGuestSSH.shared.run(Self.prelude + Self.installScript, timeout: 45 * 60)
         installLog += ClaudeCodeSSHService.stripANSI(result.output)
         await refreshStatus()
     }
+
+    nonisolated static let wrapperMarker = "cityiscoding-copilot-glibc v1"
+
+    nonisolated static let installScript = #"""
+# apk may be busy (toolchain provisioning): wait for its lock instead of failing.
+n=0
+until apk --wait 300 add --no-cache curl tar util-linux-misc >/tmp/3012-apk.log 2>&1; do
+  n=$((n+1)); [ $n -ge 3 ] && { tail -n 4 /tmp/3012-apk.log; break; }; sleep 10
+done
+case "$(uname -m)" in aarch64|arm64) ARCH=arm64; DEB=dist-arm64v8 ;; x86_64|amd64) ARCH=x64; DEB=dist-amd64 ;; *) echo "Kiến trúc không hỗ trợ: $(uname -m)"; exit 4 ;; esac
+MUSL=0
+if [ -f /etc/alpine-release ] || ldd --version 2>&1 | grep -qi musl; then MUSL=1; fi
+NAME="copilot-linux-$ARCH.tar.gz"
+BASE="https://github.com/github/copilot-cli/releases/latest/download"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+echo "Tải $NAME…"
+curl -fL --retry 3 -s -o "$TMP/$NAME" "$BASE/$NAME" || { echo "Không tải được $BASE/$NAME"; exit 5; }
+curl -fsL --retry 3 -o "$TMP/SHA256SUMS.txt" "$BASE/SHA256SUMS.txt" || { echo "Không tải được SHA256SUMS.txt"; exit 5; }
+LINE=$(awk -v n="$NAME" '$2==n || $2=="*"n' "$TMP/SHA256SUMS.txt" | head -n 1)
+[ -n "$LINE" ] || { echo "SHA256SUMS.txt không có $NAME"; exit 6; }
+(cd "$TMP" && echo "$LINE" | sed 's/ \*/  /' | sha256sum -c -) >/dev/null 2>&1 || { echo "Sai SHA256 của $NAME, huỷ cài."; exit 6; }
+echo "SHA256 khớp."
+tar -tzf "$TMP/$NAME" >/dev/null 2>&1 || { echo "Tệp tải về hỏng."; exit 7; }
+
+# Remove earlier installs (npm package, musl binary, their auto-updated packages).
+npm uninstall -g @github/copilot >/dev/null 2>&1
+rm -f /usr/local/bin/copilot
+rm -rf "$HOME/.cache/copilot/pkg" "${XDG_CACHE_HOME:-/nonexistent}/copilot/pkg" /var/cache/xdg/copilot/pkg
+
+if [ "$MUSL" = 0 ]; then
+  mkdir -p /usr/local/bin
+  tar -xz -C /usr/local/bin -f "$TMP/$NAME" && chmod +x /usr/local/bin/copilot
+else
+  R=/opt/cityiscoding-glibc
+  if [ ! -x "$R/bin/bash" ]; then
+    echo "Alpine dùng musl: bản Copilot musl chính thức bị lỗi Node-API, nên cài bản glibc chính thức trong Debian tối giản (bookworm-slim, ~28 MB)…"
+    RB="https://raw.githubusercontent.com/debuerreotype/docker-debian-artifacts/$DEB/bookworm/slim/oci/blobs"
+    curl -fsL --retry 3 -o "$TMP/manifest.json" "$RB/image-manifest.json" || { echo "Không tải được manifest Debian"; exit 8; }
+    DIG=$(tr -d '\n' < "$TMP/manifest.json" | sed 's/.*"layers":\[//' | grep -o 'sha256:[0-9a-f]\{64\}' | head -n 1 | cut -d: -f2)
+    [ -n "$DIG" ] || { echo "Không đọc được digest rootfs Debian"; exit 8; }
+    curl -fL --retry 3 -s -o "$TMP/rootfs.tar.gz" "$RB/rootfs.tar.gz" || { echo "Không tải được rootfs Debian"; exit 8; }
+    echo "$DIG  $TMP/rootfs.tar.gz" | sha256sum -c - >/dev/null 2>&1 || { echo "Sai SHA256 rootfs Debian, huỷ cài."; exit 8; }
+    echo "Rootfs Debian khớp SHA256."
+    rm -rf "$R.part"; mkdir -p "$R.part"
+    tar -xzf "$TMP/rootfs.tar.gz" -C "$R.part" 2>/dev/null || { echo "Giải nén rootfs Debian thất bại"; rm -rf "$R.part"; exit 8; }
+    rm -rf "$R"; mv "$R.part" "$R"
+  fi
+  mkdir -p "$R/usr/local/bin"
+  rm -f "$R/usr/local/bin/copilot"
+  tar -xz -C "$R/usr/local/bin" -f "$TMP/$NAME" && chmod +x "$R/usr/local/bin/copilot"
+  cat > /usr/local/bin/copilot <<'EOF'
+#!/bin/sh
+# cityiscoding-copilot-glibc v1: the official glibc Copilot CLI in a minimal Debian userland (chroot), seeing the
+# VM's /root, /home, /workspace, /documents and /tmp.
+R=/opt/cityiscoding-glibc
+bind() {
+  [ -e "$1" ] || return 0
+  mkdir -p "$R$1"
+  mountpoint -q "$R$1" 2>/dev/null && ls "$R$1" >/dev/null 2>&1 && return 0
+  umount -l "$R$1" 2>/dev/null
+  mount --bind "$1" "$R$1" 2>/dev/null
+}
+mountpoint -q "$R/proc" 2>/dev/null || { mkdir -p "$R/proc"; mount -t proc proc "$R/proc" 2>/dev/null; }
+for p in /sys /dev /dev/pts /dev/shm /tmp /root /home /workspace /documents; do bind "$p"; done
+cp -f /etc/resolv.conf "$R/etc/resolv.conf" 2>/dev/null
+cp -f /etc/hosts "$R/etc/hosts" 2>/dev/null
+WD="$(pwd)"
+export PATH="/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+exec chroot "$R" /bin/sh -c 'cd "$1" 2>/dev/null || cd "${HOME:-/root}"; shift; exec /usr/local/bin/copilot "$@"' copilot "$WD" "$@"
+EOF
+  chmod 755 /usr/local/bin/copilot
+fi
+T=""; command -v timeout >/dev/null 2>&1 && T="timeout 120"
+$T /usr/local/bin/copilot --version 2>&1 | head -n 3
+# A command that loads the native addon (the musl build failed here).
+$T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copilot CLI chạy được (đã nạp module native)." || { echo "copilot help lỗi:"; tail -n 6 "$TMP/help.err"; }
+"""#
 
     // MARK: - Sign-in (the CLI's own device flow)
 

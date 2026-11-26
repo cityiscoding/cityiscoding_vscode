@@ -197,7 +197,7 @@ struct CopilotCLISection: View {
         } header: {
             Text("GitHub Copilot (Grok, GPT, Claude, Gemini…)")
         } footer: {
-            Text("Chạy bản Copilot CLI độc lập chính thức (github/copilot-cli, bản linuxmusl-arm64, không cần Node) trong máy ảo terminal. Model khả dụng tuỳ gói bạn mua; danh sách lấy từ chính CLI. Chưa kiểm chứng đầy đủ trên Alpine/arm64.")
+            Text("Chạy bản Copilot CLI chính thức (github/copilot-cli) trong máy ảo terminal. Trên Alpine, bản musl chính thức bị lỗi module native (Node-API), nên Cityiscoding cài bản glibc chính thức trong một Debian tối giản (chroot, ~28 MB) dùng chung /root, /workspace với máy ảo. Đăng nhập bằng mã thiết bị của chính CLI; gói Copilot Free có model miễn phí giới hạn lượt. Chưa kiểm chứng trên máy.")
         }
         .task {
             if vmSSH.connected, copilot.status == .unknown { await copilot.refreshStatus() }

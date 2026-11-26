@@ -154,3 +154,26 @@ All app code is in `Sources/` (single target, ~28k lines), organized as `App/` (
 - **Copilot CLI**: the npm package fails on Alpine's Node with "Node-API symbol … has not been loaded" / "w.cliUserArgs is not a function" (from its auto-updated `~/.cache/copilot/pkg/linuxmusl-arm64`). `install()` instead installs the official standalone release asset `copilot-<linux|linuxmusl>-<arm64|x64>.tar.gz` (what install.sh does, with musl detection added) into `/usr/local/bin`. It verifies the asset against `SHA256SUMS.txt`, removes the npm package and `~/.cache/copilot/pkg`, and runs `apk --wait`. `COPILOT_AUTO_UPDATE=false` is set (github/copilot-cli#3696); the app's update button reinstalls the latest release. Login polling treats an output without the `__DONE__:` marker as a dropped SSH channel, not as the end of `copilot login`. The token is exported as `COPILOT_GITHUB_TOKEN` and `GH_TOKEN`.
 - **Claude login**: `login.sh` writes `3012:` progress lines and installs `script` if it is missing. `pollLogin` shows the last printed line plus the elapsed seconds, tolerates dropped SSH polls, and gives up after about 2 minutes with the CLI output. `ClaudeLoginOpener` opens the sign-in URL with `universalLinksOnly`, falling back to Safari at once. The claude.ai AASA (checked 2026-11-24) does not route `/oauth/authorize?…` to the Claude app, so today it opens Safari.
 - Not done on purpose: making Cursor-patching extensions (license activation, workbench patching) work. The host only explains why they cannot run.
+
+## No-JIT VM engine, Copilot in a glibc chroot, extension environment updates
+
+- **No-JIT engine**: `Engine/qemu/embed.sh` also embeds UTM SE's aarch64 emulator (threaded TCG interpreter) as `Frameworks/qemu-tci-aarch64.framework/qemu-tci-aarch64`.
+  - Its install name and bundle id are renamed.
+  - It links the JIT build's dependency frameworks. Checked offline for UTM v5.0.9-2: every symbol it imports is exported by those frameworks.
+  - It adds about 27 MB to the IPA (191 MB once installed). `QEMU_TCI=0` leaves it out.
+  - The QEMU download cache key includes `embed.sh`.
+- **Engine choice**:
+  - `QEMUEngine` loads one image per process (`frameworkBinary(arch:interpreter:)`, `loadedBinary`); switching engines needs an app relaunch.
+  - `VirtualMachineService.cpuMode` (`3012.vm.cpuMode`) is automatic / jit / interpreter.
+  - Automatic uses JIT when it is already on, or when StikDebug/StosDebug is installed and no JIT request failed in the last 12 h (`3012.vm.jitFailedAt`). It falls back to the interpreter instead of throwing. Otherwise it goes straight to the interpreter.
+  - `runningWithoutJIT` stretches the SSH boot wait (1200 s), skips automatic toolchain provisioning, and stops the launch-time JIT request in interpreter mode. `split-wx` is never passed to the interpreter.
+  - The VM, disk and settings are the same in both modes. UI: "Chế độ CPU" in `VMSetupView`.
+- **Copilot CLI on Alpine**: the official `linuxmusl-arm64` build is broken. Its napi-rs addon `cli-native.node` resolves Node-API with `dlopen(NULL)`/`dlsym` and finds nothing ("Node-API symbol … has not been loaded", "cliUserArgs is not a function"), even under Alpine's Node, which does export the symbols.
+  - `install()` therefore puts the official glibc `copilot-linux-<arch>` (SHA256SUMS-checked) into `/opt/cityiscoding-glibc`, a Debian bookworm-slim rootfs from debuerreotype checked against the OCI layer digest.
+  - `/usr/local/bin/copilot` is a chroot wrapper (marker `cityiscoding-copilot-glibc v1`). It bind-mounts /root, /home, /workspace, /documents, /tmp, /dev, /dev/pts and /sys, mounts /proc, copies resolv.conf, and keeps the working directory.
+  - `refreshStatus` reports a leftover musl or npm build as not installed.
+  - GitHub Models is retired (2026-07-30), so Copilot CLI is the only GitHub model path.
+- **Extension environment**: `ExtensionEnvironmentUpdater` reads the latest stable VS Code release from `update.code.visualstudio.com/api/update/darwin-universal/stable/latest`, at launch and at most daily. It writes `<extensions>/.state/vscode-release.json`.
+  - Host v8 reports that version (`vscode.version`, appRoot `product.json`/`package.json` rewritten on change).
+  - The Extensions sheet has an "update now" button that reloads running hosts.
+  - The host still never claims to be Cursor: there is no Cursor version, workbench or license state.
