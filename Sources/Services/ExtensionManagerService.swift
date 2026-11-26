@@ -1561,10 +1561,19 @@ extension ExtensionManagerService {
                 return await AlpineNodeCompat.shared.ensureNode(userInitiated: true, allowInstall: true)
             }
         }
-        if fix == nil, Self.needsDesktopWorkbench(text) {
-            autoRepairs[ext.id] = now
-            log("ℹ︎ \(ext.displayName) cần sửa file giao diện (workbench) của bản desktop Cursor / VS Code. Giao diện Cityiscoding là app iOS gốc, không có các file đó, nên extension này không chạy được ở đây (không phải lỗi cài đặt).")
-            return false
+        if fix == nil {
+            let appFiles = ExtensionEnvironmentUpdater.missingAppPaths(in: text)
+            if !appFiles.isEmpty {
+                reason = "thiếu file Cursor appRoot " + appFiles.joined(separator: ", ")
+                fix = {
+                    ExtensionEnvironmentUpdater.noteMissingAppFiles(appFiles)
+                    return true
+                }
+            } else if Self.needsDesktopWorkbench(text) {
+                autoRepairs[ext.id] = now
+                log("ℹ︎ \(ext.displayName) cần sửa file giao diện (workbench) của bản desktop Cursor / VS Code. Giao diện Cityiscoding là app iOS gốc, không có các file đó, nên extension này không chạy được ở đây (không phải lỗi cài đặt).")
+                return false
+            }
         }
         guard let fix else { return false }
         autoRepairs[ext.id] = now
@@ -1585,6 +1594,11 @@ extension ExtensionManagerService {
     /// modules), then the extension is restarted so it finds them. Each need is tried once per extension per app run.
     func noteSystemNeeds(in text: String, session: ExtensionHostSession, ext: InstalledExtension) {
         guard !text.isEmpty, AlpineRuntimeService.shared.state == .ready || AlpineRuntimeService.shared.usesVM else { return }
+        let appFiles = ExtensionEnvironmentUpdater.missingAppPaths(in: text)
+        if !appFiles.isEmpty, ExtensionEnvironmentUpdater.noteMissingAppFiles(appFiles) {
+            log("⚙︎ \(ext.displayName) thiếu file Cursor appRoot: \(appFiles.joined(separator: ", ")) — đã tạo trên host.")
+            Task { await self.reloadExtensions([ext.id]) }
+        }
         let tried = systemNeedsTried[ext.id] ?? []
         var needs = ExtensionSystemNeeds.parse(text).filter { !tried.contains($0) }
         if !AlpineRuntimeService.shared.usesVM {

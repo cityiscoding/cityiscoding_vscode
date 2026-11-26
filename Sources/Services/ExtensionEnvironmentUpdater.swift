@@ -28,11 +28,11 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         lastChecked = stamp > 0 ? Date(timeIntervalSince1970: stamp) : nil
     }
 
-    static var releaseFile: URL {
+    nonisolated static var releaseFile: URL {
         ExtensionPaths.root.appendingPathComponent(".state/vscode-release.json")
     }
 
-    private static func storedRelease() -> [String: Any]? {
+    nonisolated private static func storedRelease() -> [String: Any]? {
         guard let data = try? Data(contentsOf: releaseFile) else { return nil }
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
@@ -113,6 +113,8 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         if !cursorVer.isEmpty { release["cursorVersion"] = cursorVer }
         if !cursorCommit.isEmpty { release["cursorCommit"] = cursorCommit }
         if !cursorDebUrl.isEmpty { release["cursorDebUrl"] = cursorDebUrl }
+        let extras = Self.extraAppFiles()
+        if !extras.isEmpty { release["extraAppFiles"] = extras }
         let file = Self.releaseFile
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let out = try? JSONSerialization.data(withJSONObject: release, options: [.prettyPrinted, .sortedKeys]) {
@@ -154,6 +156,8 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
             "out/cli.js",
             "out/bootstrap-fork.js",
             "out/nls.messages.json",
+            "extensions/cursor-always-local/dist/main.js",
+            "extensions/cursor-always-local/package.json",
         ]
         let fm = FileManager.default
         for rel in names {
@@ -163,10 +167,92 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
             let body: String
             if rel.hasSuffix(".css") { body = "/* workbench */\n" }
             else if rel.hasSuffix(".html") { body = "<!DOCTYPE html><html><head></head><body></body></html>\n" }
-            else if rel.contains("extensionHostProcess") { body = "/* extensionHostProcess */\n" }
+            else if rel.hasSuffix("package.json") {
+                body = "{\"name\":\"cursor-always-local\",\"version\":\"0.0.1\",\"main\":\"./dist/main.js\"}\n"
+            } else if rel.contains("cursor-always-local") {
+                body = "exports.activate=function(){};exports.deactivate=function(){};\n"
+            } else if rel.contains("extensionHostProcess") { body = "/* extensionHostProcess */\n" }
             else { body = "/* workbench.desktop.main */\n" }
             try? body.write(to: url, atomically: true, encoding: .utf8)
         }
+        for rel in extraAppFiles() {
+            let url = app.appendingPathComponent(rel)
+            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: url.path) { continue }
+            let body: String
+            if rel.hasSuffix("package.json") {
+                let name = URL(fileURLWithPath: rel).deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
+                body = "{\"name\":\"\(name)\",\"version\":\"0.0.1\",\"main\":\"./dist/main.js\"}\n"
+            } else if rel.hasSuffix(".js") {
+                body = "exports.activate=function(){};exports.deactivate=function(){};\n"
+            } else {
+                body = "\n"
+            }
+            try? body.write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
+
+    nonisolated static func extraAppFiles() -> [String] {
+        (storedRelease()?["extraAppFiles"] as? [String]) ?? []
+    }
+
+    /// Paths under Cursor `resources/app` that an extension said were missing. Safe relative only.
+    nonisolated static func missingAppPaths(in text: String) -> [String] {
+        var raw: [String] = []
+        let patterns = [
+            #"无法找到\s+([A-Za-z0-9._/\\-]+)\s+文件"#,
+            #"找不到\s+([A-Za-z0-9._/\\-]+)"#,
+            #"未找到\s+([A-Za-z0-9._/\\-]+)"#,
+            #"(?:cannot find|could not find|unable to (?:find|locate)|no such file)[^\n]{0,80}?([A-Za-z0-9._/\\-]*(?:cursor-always-local|workbench\.desktop|extensionHostProcess|extensions/cursor)[A-Za-z0-9._/\\-]*)"#,
+        ]
+        for pat in patterns {
+            guard let re = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) else { continue }
+            let ns = text as NSString
+            for m in re.matches(in: text, range: NSRange(location: 0, length: ns.length)) where m.numberOfRanges > 1 {
+                raw.append(ns.substring(with: m.range(at: 1)))
+            }
+        }
+        if text.contains("cursor-always-local") { raw.append("extensions/cursor-always-local/dist/main.js") }
+        if text.lowercased().contains("workbench.desktop.main.js") { raw.append("out/vs/workbench/workbench.desktop.main.js") }
+        if text.lowercased().contains("extensionhostprocess.js") { raw.append("out/vs/code/node/extensionHostProcess.js") }
+        return Array(Set(raw.compactMap(sanitizeAppRel)))
+    }
+
+    nonisolated static func sanitizeAppRel(_ raw: String) -> String? {
+        var s = raw.replacingOccurrences(of: "\\", with: "/")
+        if let r = s.range(of: "resources/app/") { s = String(s[r.upperBound...]) }
+        s = s.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        if s.contains("cursor-always-local"), !s.hasPrefix("extensions/") {
+            if let r = s.range(of: "cursor-always-local") { s = "extensions/" + String(s[r.lowerBound...]) }
+        }
+        guard s.hasPrefix("out/") || s.hasPrefix("extensions/") else { return nil }
+        if s.contains("..") { return nil }
+        guard s.range(of: #"^[A-Za-z0-9._/\-]+$"#, options: .regularExpression) != nil else { return nil }
+        return s
+    }
+
+    /// Stubs missing Cursor appRoot files immediately and remembers them for the next official extract. True if anything new was added.
+    @discardableResult
+    static func noteMissingAppFiles(_ rels: [String]) -> Bool {
+        var extra = extraAppFiles()
+        var added = false
+        for rel in rels {
+            guard let rel = sanitizeAppRel(rel) else { continue }
+            if !extra.contains(rel) { extra.append(rel); added = true }
+        }
+        guard added else {
+            ensureWorkbenchLayout()
+            return false
+        }
+        var release = storedRelease() ?? [:]
+        release["extraAppFiles"] = extra
+        let file = releaseFile
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let out = try? JSONSerialization.data(withJSONObject: release, options: [.prettyPrinted, .sortedKeys]) {
+            try? out.write(to: file, options: .atomic)
+        }
+        ensureWorkbenchLayout()
+        return true
     }
 
     /// Pulls `workbench.desktop.main.*` out of the official Cursor linux-arm64 .deb (URL from Cursor's download API,
@@ -184,6 +270,12 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         let dest = "/opt/3012-ext/.host/app"
         let quotedDeb = SSHWorkspaceService.shellQuote(debUrl)
         let quotedCommit = SSHWorkspaceService.shellQuote(commit)
+        var extraCopy = ""
+        for rel in extraAppFiles() {
+            guard let rel = sanitizeAppRel(rel) else { continue }
+            let base = URL(fileURLWithPath: rel).lastPathComponent
+            extraCopy += "copy_one \(base) \(rel)\n"
+        }
         let script = """
         set -e
         DEST=\(dest)
@@ -231,7 +323,10 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         copy_one() {
           local name="$1" destrel="$2"
           local f
-          f=$(find extract -name "$name" | head -n 1)
+          f=$(find extract -path "*/$destrel" | head -n 1)
+          if [ -z "$f" ] && [ "$name" != "package.json" ] && [ "$name" != "main.js" ]; then
+            f=$(find extract -name "$name" | head -n 1)
+          fi
           [ -n "$f" ] || return 0
           mkdir -p "$DEST/$(dirname "$destrel")"
           cp -f "$f" "$DEST/$destrel"
@@ -246,6 +341,9 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         copy_one cli.js out/cli.js
         copy_one bootstrap-fork.js out/bootstrap-fork.js
         copy_one nls.messages.json out/nls.messages.json
+        copy_one main.js extensions/cursor-always-local/dist/main.js
+        copy_one package.json extensions/cursor-always-local/package.json
+        \(extraCopy)
         [ -s "$DEST/out/vs/workbench/workbench.desktop.main.js" ] || { echo "Không thấy workbench.desktop.main.js trong .deb"; exit 5; }
         mkdir -p /usr/share/cursor/resources
         ln -sfn "$DEST" /usr/share/cursor/resources/app

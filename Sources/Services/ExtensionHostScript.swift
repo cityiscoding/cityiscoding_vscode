@@ -13,11 +13,11 @@ import Foundation
 /// v6: real tree views (`registerTreeDataProvider` / `createTreeView`: children, item commands, context-menu
 /// commands, title / message, refresh events), status bar items and `setContext` keys are bridged to the app.
 enum ExtensionHostScript {
-    static let version = 14
+    static let version = 15
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 14
+// 3012 extension host (shim of the VS Code API). Version: 15
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -84,8 +84,18 @@ try {
     ['out/main.js', '/* main */\n'],
     ['out/cli.js', '/* cli */\n'],
     ['out/bootstrap-fork.js', '/* bootstrap-fork */\n'],
-    ['out/nls.messages.json', '{}\n']
+    ['out/nls.messages.json', '{}\n'],
+    ['extensions/cursor-always-local/dist/main.js', 'exports.activate=function(){};exports.deactivate=function(){};\n'],
+    ['extensions/cursor-always-local/package.json', '{"name":"cursor-always-local","version":"0.0.1","main":"./dist/main.js"}\n']
   ];
+  try {
+    const extra = hostRelease.extraAppFiles;
+    if (Array.isArray(extra)) extra.forEach(rel => {
+      if (typeof rel !== 'string' || rel.includes('..')) return;
+      if (!(rel.startsWith('out/') || rel.startsWith('extensions/'))) return;
+      wbFiles.push([rel, rel.endsWith('.json') ? '{}\n' : 'exports.activate=function(){};exports.deactivate=function(){};\n']);
+    });
+  } catch (e) {}
   wbFiles.forEach(([rel, body]) => {
     const f = path.join(appRoot, rel);
     try { fs.mkdirSync(path.dirname(f), { recursive: true }); if (!fs.existsSync(f)) fs.writeFileSync(f, body); } catch (e) {}
