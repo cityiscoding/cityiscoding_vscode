@@ -83,19 +83,39 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         var cursorCommit = Self.storedRelease()?["cursorCommit"] as? String ?? ""
         var cursorDebUrl = Self.storedRelease()?["cursorDebUrl"] as? String ?? ""
         var cursorOk = false
+        // Prefer the installed Cursor CLI's own version (as shown in Cấu hình AI Agent) over the Cursor
+        // download API: the extension host identifies itself as the Cursor edition the user actually has.
+        // The CLI version can carry a commit suffix ("2026.11.22-e9042b2"); strip it so the product regex
+        // ^\d+\.\d+\.\d+$ still matches.
+        if case .installed(let cliVer) = CursorCLIService.shared.status {
+            let core = cliVer.split(separator: "-").first.map(String.init) ?? cliVer
+            if core.range(of: #"^\d+\.\d+\.\d+$"#, options: .regularExpression) != nil {
+                cursorVer = core
+                let suffix = cliVer.dropFirst(core.count)
+                if suffix.hasPrefix("-") {
+                    let commitPart = String(suffix.dropFirst())
+                    if !commitPart.isEmpty { cursorCommit = commitPart }
+                }
+                cursorOk = true
+            }
+        }
+        // Still hit the download API so the .deb URL (needed for the workbench extract) stays fresh, but
+        // only promote the API's product version when the CLI is not installed yet.
         if let url = URL(string: "https://www.cursor.com/api/download?platform=linux-arm64&releaseTrack=stable") {
             var request = URLRequest(url: url, timeoutInterval: 20)
             request.setValue("Mozilla/5.0 Cityiscoding", forHTTPHeaderField: "User-Agent")
             do {
                 let (data, response) = try await URLSession.shared.data(for: request)
                 if (response as? HTTPURLResponse)?.statusCode == 200,
-                   let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                   let ver = json["version"] as? String,
-                   ver.range(of: #"^\d+\.\d+\.\d+$"#, options: .regularExpression) != nil {
-                    cursorVer = ver
-                    cursorCommit = json["commitSha"] as? String ?? cursorCommit
+                   let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
                     if let deb = json["debUrl"] as? String, deb.hasPrefix("https://") { cursorDebUrl = deb }
-                    cursorOk = true
+                    if !cursorOk,
+                       let ver = json["version"] as? String,
+                       ver.range(of: #"^\d+\.\d+\.\d+$"#, options: .regularExpression) != nil {
+                        cursorVer = ver
+                        cursorCommit = json["commitSha"] as? String ?? cursorCommit
+                        cursorOk = true
+                    }
                 }
             } catch {
                 if message.isEmpty {

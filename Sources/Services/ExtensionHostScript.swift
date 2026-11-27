@@ -58,12 +58,16 @@ import Foundation
 /// hook marker or 20KB+ content). The hook arms on activation and stays on for the whole lifetime of
 /// the host so later probes still land on it. Auto-answer prefers "Đóng / Close" over "View Solution"
 /// for `无法应用.*补丁` / "版本可能不兼容" prompts, so the yuque URL confirm never pops up.
+/// v38: product.json reports the Cursor edition the user actually has installed, not the latest .deb
+/// release. ExtensionEnvironmentUpdater reads CursorCLIService.shared.status's installed version first
+/// (stripping any `-<commit>` suffix) and only falls back to the cursor.com download API when no CLI is
+/// installed. vscode.version stays on the VS Code OSS stable version advertised through the API shim.
 enum ExtensionHostScript {
-    static let version = 37
+    static let version = 38
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 37
+// 3012 extension host (shim of the VS Code API). Version: 38
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');

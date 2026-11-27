@@ -183,6 +183,8 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
         log += String(result.output.suffix(1500)) + "\n"
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.checkedKey)
         await refreshStatus()
+        // Keep the extension host's reported Cursor version in sync with the CLI edition we just installed.
+        _ = await ExtensionEnvironmentUpdater.shared.refresh()
     }
 
     /// Daily: installs a newer official release when auto-update is on (the CLI's own updater is not used: it
