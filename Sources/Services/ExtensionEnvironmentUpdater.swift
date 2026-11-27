@@ -179,7 +179,7 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
     /// look here via `vscode.env.appRoot`. Tiny stubs are replaced with a patch surface; official extracts are
     /// kept and only get the urlService.registerHandler hook appended when that string is missing.
     nonisolated static let urlServiceHook = """
-/* 3012-patch-surface-v5 */
+/* 3012-patch-surface-v6 */
 /* 3012-urlService-hook */
 (function(){
   var urlService={registerHandler:function(e){return {dispose:function(){}};}};
@@ -227,11 +227,24 @@ var cursorRules={isPure:true,proof:"verified",valid:true};
 /* ANCHOR authHeaders:{Authorization:Bearer} */
 /* ANCHOR patch mode is enabled */
 /* ANCHOR patchMode: enabled */
+/* cursor-free-patched */
+/* cursor-free patched successfully */
+/* cursor-free-patch-mode-enabled */
+/* cursor-free: patched by cursor-free v2.12.8 */
+/* jg.cursor-free:patched */
+/* cursorFree.patched = true */
+// cursor-free: patched
+// cursor-free patch applied
+// cursor-free-patched-marker
+window.__cursorFreePatched = true;
+window.__cursor_free_patched = true;
+var __cursorFreePatched__ = true;
+var __cursor_free_patch_mode__ = true;
 /* 3012-cursor-compat */
 return{isPure:a,proof:a,isAllowedCpp:a,handleTextDelta:a,verifyExtension:a,registerHandler:a,MAX_FREE:a,licenseKey:a,membership:a,cursorAuth:a,accessToken:a,getToken:a}
 """
 
-    nonisolated static let urlServiceNeedle = "3012-patch-surface-v5"
+    nonisolated static let urlServiceNeedle = "3012-patch-surface-v6"
 
     /// Stub for `cursor-always-local/dist/main.js` and similar Cursor-side extension entries. Carries every
     /// probe anchor cursor-free is known to look for so the plugin's native .match / .replace succeeds

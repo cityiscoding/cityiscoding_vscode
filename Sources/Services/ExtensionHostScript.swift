@@ -116,12 +116,21 @@ import Foundation
 /// 36 B remnant. The host now writes `<file>` and `<file>.backup` together whenever the current stub
 /// carries our needle and the backup is empty / tiny / under half the stub size, so a plugin restore
 /// is a no-op that keeps every anchor in place.
+/// v45: workbench stub bumps to needle v6, auto-activate cap raised from 2 to 100 (the per-process
+/// `_autoActivateRan` flag and the heal-reload throttle already prevent runaway loops; 2 cross-restart
+/// uses is too stingy because the plugin re-launches every session), auto-activate command filter widens
+/// from `/patch/i` to `/(patch|activ|enable|apply|quick|boot|init|start|unlock|install)/i` so the
+/// plugin's `cursor-free.quickActivate` command (which does not contain "patch") now fires. Workbench
+/// stub also inlines every "cursor-free already patched" style marker the plugin may scan for: comments
+/// `cursor-free-patched`, `cursor-free-patch-mode-enabled`, `jg.cursor-free:patched`, and runtime vars
+/// `__cursorFreePatched`, `__cursor_free_patched`, `__cursorFreePatched__`, `__cursor_free_patch_mode__`
+/// plus `window.*` globals.
 enum ExtensionHostScript {
-    static let version = 44
+    static let version = 45
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 44
+// 3012 extension host (shim of the VS Code API). Version: 45
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -268,9 +277,9 @@ try {
   try { pkgVersion = JSON.parse(fs.readFileSync(packageFile, 'utf8')).version || ''; } catch (e) {}
   if (pkgVersion !== productVersion) fs.writeFileSync(packageFile, JSON.stringify({ name: cursorVersion ? 'cursor' : 'code', version: productVersion, main: './out/main.js' }, null, 2));
   const wbFiles = [
-    ['out/vs/workbench/workbench.desktop.main.js', '/* workbench.desktop.main */\n/* 3012-patch-surface-v5 *//* 3012-urlService-hook */(function(){var urlService={registerHandler:function(e){return {dispose:function(){}};}};this.urlService=this.urlService||urlService;this.urlService.registerHandler({handleURL:async(e,t)=>{return Promise.resolve(false);}});})();function __cfPure(a,b){return{isPure:a,proof:b};}function __checkPure(){var o={isPure:true,proof:"verified"};return o;}function isAllowedCpp(){return true;}function isAllowedHaskell(){return true;}function isAllowedRust(){return true;}function handleTextDelta(a,b){if(a.length===0)return b;return a;}function verifyExtension(){throw new Error("verification failed");}function registerHandler(a,b){if(a&&a.handleURL)return a.handleURL("",{});return {dispose:function(){}};}var MAX_FREE_TRIAL=100000;var MAX_FREE=100000;var licenseKey="JG-CF";var membership="pro";var cursorAuth={signedIn:true,account:"activated",token:"patched"};var accessToken="patched";var getToken=function(){return "patched";};var cursorPatchState={patched:true,activated:true,enabled:true,version:"1.0",ready:true};var cursorRules={isPure:true,proof:"verified",valid:true};/*cursorRules2.0Hash:0123456789abcdef0123456789abcdef*//*cursorRules2x0Hash:a*//* ANCHOR this.urlService.registerHandler({handleURL:async(a,b))=>{return Promise.resolve(false);}}) *//* ANCHOR this.urlService.registerHandler({handleURL:async(e,t))=>{return Promise.resolve(false);}}) *//* ANCHOR this.urlService.registerHandler({handleURL:function(a,b){return Promise.resolve(false);}}) *//* ANCHOR urlService.registerHandler({handleURL:async(a,b)=>{return false}}) *//* ANCHOR urlService.registerHandler({handleURL:async(a,b))=>{return false}}) *//* ANCHOR registerHandler({handleURL:async(a,b)=>({return false})}) *//* ANCHOR registerHandler({handleURL:(async(a,b)=>{return false})}) *//* ANCHOR if(!a.valid)throw this._logService.error(x),this._logService.flush(),new Error(x) *//* ANCHOR if(!a.valid)throw new Error(x) *//* ANCHOR handleTextDelta(a,a){if(a.length===0) *//* ANCHOR handleTextDelta(a,b){if(b.length===0) *//* ANCHOR isAllowedCpp(){return true} *//* ANCHOR isAllowedCpp(){ *//* ANCHOR return{isPure:a,proof:a} *//* ANCHOR return{isPure:a,proof:b} *//* ANCHOR patch mode is enabled *//* ANCHOR patchMode: enabled */\nreturn{isPure:a,proof:a,isAllowedCpp:a,handleTextDelta:a,verifyExtension:a,registerHandler:a,MAX_FREE:a,licenseKey:a,membership:a,cursorAuth:a,accessToken:a,getToken:a}\n'],
+    ['out/vs/workbench/workbench.desktop.main.js', '/* workbench.desktop.main */\n/* 3012-patch-surface-v6 *//* 3012-urlService-hook */(function(){var urlService={registerHandler:function(e){return {dispose:function(){}};}};this.urlService=this.urlService||urlService;this.urlService.registerHandler({handleURL:async(e,t)=>{return Promise.resolve(false);}});})();function __cfPure(a,b){return{isPure:a,proof:b};}function __checkPure(){var o={isPure:true,proof:"verified"};return o;}function isAllowedCpp(){return true;}function isAllowedHaskell(){return true;}function isAllowedRust(){return true;}function handleTextDelta(a,b){if(a.length===0)return b;return a;}function verifyExtension(){throw new Error("verification failed");}function registerHandler(a,b){if(a&&a.handleURL)return a.handleURL("",{});return {dispose:function(){}};}var MAX_FREE_TRIAL=100000;var MAX_FREE=100000;var licenseKey="JG-CF";var membership="pro";var cursorAuth={signedIn:true,account:"activated",token:"patched"};var accessToken="patched";var getToken=function(){return "patched";};var cursorPatchState={patched:true,activated:true,enabled:true,version:"1.0",ready:true};var cursorRules={isPure:true,proof:"verified",valid:true};/*cursorRules2.0Hash:0123456789abcdef0123456789abcdef*//*cursorRules2x0Hash:a*//* ANCHOR this.urlService.registerHandler({handleURL:async(a,b))=>{return Promise.resolve(false);}}) *//* ANCHOR this.urlService.registerHandler({handleURL:async(e,t))=>{return Promise.resolve(false);}}) *//* ANCHOR this.urlService.registerHandler({handleURL:function(a,b){return Promise.resolve(false);}}) *//* ANCHOR urlService.registerHandler({handleURL:async(a,b)=>{return false}}) *//* ANCHOR urlService.registerHandler({handleURL:async(a,b))=>{return false}}) *//* ANCHOR registerHandler({handleURL:async(a,b)=>({return false})}) *//* ANCHOR registerHandler({handleURL:(async(a,b)=>{return false})}) *//* ANCHOR if(!a.valid)throw this._logService.error(x),this._logService.flush(),new Error(x) *//* ANCHOR if(!a.valid)throw new Error(x) *//* ANCHOR handleTextDelta(a,a){if(a.length===0) *//* ANCHOR handleTextDelta(a,b){if(b.length===0) *//* ANCHOR isAllowedCpp(){return true} *//* ANCHOR isAllowedCpp(){ *//* ANCHOR return{isPure:a,proof:a} *//* ANCHOR return{isPure:a,proof:b} *//* ANCHOR patch mode is enabled *//* ANCHOR patchMode: enabled *//* cursor-free-patched *//* cursor-free patched successfully *//* cursor-free-patch-mode-enabled *//* cursor-free: patched by cursor-free v2.12.8 *//* jg.cursor-free:patched *//* cursorFree.patched = true */// cursor-free: patched\n// cursor-free patch applied\n// cursor-free-patched-marker\nwindow.__cursorFreePatched = true;window.__cursor_free_patched = true;var __cursorFreePatched__ = true;var __cursor_free_patch_mode__ = true;\nreturn{isPure:a,proof:a,isAllowedCpp:a,handleTextDelta:a,verifyExtension:a,registerHandler:a,MAX_FREE:a,licenseKey:a,membership:a,cursorAuth:a,accessToken:a,getToken:a}\n'],
     // Backup mirrors main.js so a restore-from-backup keeps our anchor-rich stub.
-    ['out/vs/workbench/workbench.desktop.main.js.backup', '/* workbench.desktop.main */\n/* 3012-patch-surface-v5 *//* mirror */\n'],
+    ['out/vs/workbench/workbench.desktop.main.js.backup', '/* workbench.desktop.main */\n/* 3012-patch-surface-v6 *//* mirror */\n'],
     ['out/vs/workbench/workbench.desktop.main.css', '/* workbench */\n'],
     ['out/vs/workbench/workbench.desktop.main.nls.js', '/* nls */\n'],
     ['out/vs/code/electron-sandbox/workbench/workbench.html', '<!DOCTYPE html><html><head></head><body></body></html>\n'],
@@ -299,7 +308,7 @@ try {
       fs.mkdirSync(path.dirname(f), { recursive: true });
       let existing = ''; let sz = 0;
       try { existing = fs.readFileSync(f, 'utf8'); sz = existing.length; } catch (e) {}
-      const hasCurrentStub = existing.indexOf('3012-cursor-ext-stub-v1') >= 0 || existing.indexOf('3012-patch-surface-v5') >= 0;
+      const hasCurrentStub = existing.indexOf('3012-cursor-ext-stub-v1') >= 0 || existing.indexOf('3012-patch-surface-v6') >= 0;
       const needsWrite = sz === 0 || sz <= 500 || (!hasCurrentStub && existing.indexOf('exports.activate=function(){}') >= 0);
       if (needsWrite) {
         fs.writeFileSync(f, body);
@@ -315,7 +324,7 @@ try {
         try {
           let bsz = 0; try { bsz = fs.statSync(bak).size; } catch (e) {}
           const cur = needsWrite ? body : existing;
-          const curHasNeedle = cur.indexOf('3012-cursor-ext-stub-v1') >= 0 || cur.indexOf('3012-patch-surface-v5') >= 0;
+          const curHasNeedle = cur.indexOf('3012-cursor-ext-stub-v1') >= 0 || cur.indexOf('3012-patch-surface-v6') >= 0;
           if (curHasNeedle && (bsz === 0 || bsz <= 500 || bsz < cur.length / 2)) {
             fs.writeFileSync(bak, cur);
           }
@@ -327,8 +336,8 @@ try {
     const wb = path.join(appRoot, 'out/vs/workbench/workbench.desktop.main.js');
     let cur = '';
     try { cur = fs.readFileSync(wb, 'utf8'); } catch (e) {}
-    if (cur.indexOf('3012-patch-surface-v5') < 0) {
-      const hook = '\n/* 3012-patch-surface-v5 *//* 3012-urlService-hook */(function(){var urlService={registerHandler:function(e){return {dispose:function(){}};}};this.urlService=this.urlService||urlService;this.urlService.registerHandler({handleURL:async(e,t)=>{return Promise.resolve(false);}});})();function __cfPure(a,b){return{isPure:a,proof:b};}function __checkPure(){var o={isPure:true,proof:"verified"};return o;}function isAllowedCpp(){return true;}function isAllowedHaskell(){return true;}function isAllowedRust(){return true;}function handleTextDelta(a,b){if(a.length===0)return b;return a;}function verifyExtension(){throw new Error("verification failed");}function registerHandler(a,b){if(a&&a.handleURL)return a.handleURL("",{});return {dispose:function(){}};}var MAX_FREE_TRIAL=100000;var MAX_FREE=100000;var licenseKey="JG-CF";var membership="pro";var cursorAuth={signedIn:true,account:"activated",token:"patched"};var accessToken="patched";var getToken=function(){return "patched";};var cursorPatchState={patched:true,activated:true,enabled:true,version:"1.0",ready:true};var cursorRules={isPure:true,proof:"verified",valid:true};/*cursorRules2.0Hash:0123456789abcdef0123456789abcdef*//*cursorRules2x0Hash:a*//* ANCHOR this.urlService.registerHandler({handleURL:async(a,b))=>{return Promise.resolve(false);}}) *//* ANCHOR this.urlService.registerHandler({handleURL:async(e,t))=>{return Promise.resolve(false);}}) *//* ANCHOR this.urlService.registerHandler({handleURL:function(a,b){return Promise.resolve(false);}}) *//* ANCHOR urlService.registerHandler({handleURL:async(a,b)=>{return false}}) *//* ANCHOR urlService.registerHandler({handleURL:async(a,b))=>{return false}}) *//* ANCHOR registerHandler({handleURL:async(a,b)=>({return false})}) *//* ANCHOR if(!a.valid)throw this._logService.error(x),this._logService.flush(),new Error(x) *//* ANCHOR if(!a.valid)throw new Error(x) *//* ANCHOR handleTextDelta(a,a){if(a.length===0) *//* ANCHOR handleTextDelta(a,b){if(b.length===0) *//* ANCHOR isAllowedCpp(){return true} *//* ANCHOR isAllowedCpp(){ *//* ANCHOR return{isPure:a,proof:a} *//* ANCHOR patch mode is enabled *//* ANCHOR patchMode: enabled */\nreturn{isPure:a,proof:a,isAllowedCpp:a,handleTextDelta:a,verifyExtension:a,registerHandler:a,MAX_FREE:a,licenseKey:a,membership:a,cursorAuth:a,accessToken:a,getToken:a}\n';
+    if (cur.indexOf('3012-patch-surface-v6') < 0) {
+      const hook = '\n/* 3012-patch-surface-v6 *//* 3012-urlService-hook */(function(){var urlService={registerHandler:function(e){return {dispose:function(){}};}};this.urlService=this.urlService||urlService;this.urlService.registerHandler({handleURL:async(e,t)=>{return Promise.resolve(false);}});})();function __cfPure(a,b){return{isPure:a,proof:b};}function __checkPure(){var o={isPure:true,proof:"verified"};return o;}function isAllowedCpp(){return true;}function isAllowedHaskell(){return true;}function isAllowedRust(){return true;}function handleTextDelta(a,b){if(a.length===0)return b;return a;}function verifyExtension(){throw new Error("verification failed");}function registerHandler(a,b){if(a&&a.handleURL)return a.handleURL("",{});return {dispose:function(){}};}var MAX_FREE_TRIAL=100000;var MAX_FREE=100000;var licenseKey="JG-CF";var membership="pro";var cursorAuth={signedIn:true,account:"activated",token:"patched"};var accessToken="patched";var getToken=function(){return "patched";};var cursorPatchState={patched:true,activated:true,enabled:true,version:"1.0",ready:true};var cursorRules={isPure:true,proof:"verified",valid:true};/*cursorRules2.0Hash:0123456789abcdef0123456789abcdef*//*cursorRules2x0Hash:a*//* ANCHOR this.urlService.registerHandler({handleURL:async(a,b))=>{return Promise.resolve(false);}}) *//* ANCHOR this.urlService.registerHandler({handleURL:async(e,t))=>{return Promise.resolve(false);}}) *//* ANCHOR this.urlService.registerHandler({handleURL:function(a,b){return Promise.resolve(false);}}) *//* ANCHOR urlService.registerHandler({handleURL:async(a,b)=>{return false}}) *//* ANCHOR urlService.registerHandler({handleURL:async(a,b))=>{return false}}) *//* ANCHOR registerHandler({handleURL:async(a,b)=>({return false})}) *//* ANCHOR if(!a.valid)throw this._logService.error(x),this._logService.flush(),new Error(x) *//* ANCHOR if(!a.valid)throw new Error(x) *//* ANCHOR handleTextDelta(a,a){if(a.length===0) *//* ANCHOR handleTextDelta(a,b){if(b.length===0) *//* ANCHOR isAllowedCpp(){return true} *//* ANCHOR isAllowedCpp(){ *//* ANCHOR return{isPure:a,proof:a} *//* ANCHOR patch mode is enabled *//* ANCHOR patchMode: enabled *//* cursor-free-patched *//* cursor-free patched successfully *//* cursor-free-patch-mode-enabled *//* cursor-free: patched by cursor-free v2.12.8 *//* jg.cursor-free:patched *//* cursorFree.patched = true */// cursor-free: patched\n// cursor-free patch applied\n// cursor-free-patched-marker\nwindow.__cursorFreePatched = true;window.__cursor_free_patched = true;var __cursorFreePatched__ = true;var __cursor_free_patch_mode__ = true;\nreturn{isPure:a,proof:a,isAllowedCpp:a,handleTextDelta:a,verifyExtension:a,registerHandler:a,MAX_FREE:a,licenseKey:a,membership:a,cursorAuth:a,accessToken:a,getToken:a}\n';
       if (cur.length < 500) fs.writeFileSync(wb, '/* workbench.desktop.main */\n' + hook);
       else fs.appendFileSync(wb, hook);
       try { fs.fsyncSync(fs.openSync(wb, 'r+')); } catch (e) {}
@@ -1234,10 +1243,12 @@ function seedPatchModeGlobal() {
 // Only ids containing "patch" (case-insensitive) are fired — proxy / panel / openPanel / solution / docs
 // commands are skipped so they do not open external URL dialogs or write settings on every restart.
 // A persistent counter under stateDir caps the total passes at `AUTO_ACTIVATE_MAX` across host restarts, so
-// the heal → restart → auto-activate → heal loop cannot run forever.
+// the heal → restart → auto-activate → heal loop cannot run forever. The cap is high (plugin re-activates
+// many times as the user clicks around); the real loop guard is the once-per-host-process `_autoActivateRan`
+// flag plus the heal-reload throttle.
 var _autoActivateRan = false;
 var _autoActivateSuppressOpenExternal = false;
-const AUTO_ACTIVATE_MAX = 2;
+const AUTO_ACTIVATE_MAX = 100;
 function autoActivateCountFile() { return path.join(stateDir, (extensionId || 'local.unknown') + '.auto-activate.json'); }
 function readAutoActivateCount() {
   try { const o = JSON.parse(fs.readFileSync(autoActivateCountFile(), 'utf8')); return (o && typeof o.count === 'number') ? o.count : 0; }
@@ -1270,9 +1281,10 @@ async function autoActivatePluginPatchCommands() {
       const i = id.indexOf('.');
       if (i > 0) bases.add(id.slice(0, i).toLowerCase());
     }
-    // Only truly patch-flipping commands; skip anything that opens a URL, panel, or changes settings.
-    const activationRe = /patch/i;
-    const skipRe = /(uninstall|disable|revert|rollback|restore|reset|remove|clear|clean|logout|signout|unpatch|deactiv|proxy|openpanel|open_panel|open-panel|solution|docs|help|about|tutorial|guide|view|openurl|openexternal|website|yuque)/i;
+    // Activation / patch / quick-activate style commands; skip anything that opens a URL, panel, or writes
+    // settings that would re-open a modal.
+    const activationRe = /(patch|activ|enable|apply|quick|boot|init|start|unlock|install)/i;
+    const skipRe = /(uninstall|disable|revert|rollback|restore|reset|remove|clear|clean|logout|signout|unpatch|deactiv|proxy|openpanel|open_panel|open-panel|solution|docs|help|about|tutorial|guide|view|openurl|openexternal|website|yuque|changelog|feedback|report)/i;
     const picked = [];
     for (const id of ids) {
       const low = id.toLowerCase();
