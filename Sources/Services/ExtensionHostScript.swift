@@ -17,12 +17,16 @@ import Foundation
 /// v28: debounce language-model refresh (stops UI freeze after activating a model plugin); switch-account
 /// (forceNewSession / multiple accounts / email label); skip unchanged model emits.
 /// v29: seed Cursor patch-mode settings/globalState; after account switch reload host and refresh models.
+/// v30: seed the patch-mode flag into the plugin's own globalStorage (where Cursor plugins read it, not only
+/// settings.json); retry an empty model list instead of reporting "no models"; let the app hand over the account
+/// the user is already signed in to so an account switch completes without a picker; refresh models again after
+/// an auth change settles.
 enum ExtensionHostScript {
-    static let version = 29
+    static let version = 30
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 29
+// 3012 extension host (shim of the VS Code API). Version: 30
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -40,6 +44,9 @@ const workspaceRoot = args.workspace || '/workspace';
 const activeFile = args.file || null;
 const inboxDir = args.inbox || null;
 const stateDir = extDir ? path.join(extDir, '..', '.state') : '/tmp/3012-ext-state';
+// Where the extension's own `globalStorage` lives — the directory Cursor plugins read their patch-mode flag from.
+// The id is unknown before `main()` parses package.json, so the directory is resolved lazily.
+let globalStorageDir = '/tmp/3012-ext-globalstorage';
 // What a VS Code desktop extension host provides (VS Code OSS layout): appRoot with product.json + package.json,
 // a stable machineId (sha256-like hex), VSCODE_* variables. Cityiscoding's UI is a native iOS app, so there is no
 // workbench files live under appRoot/out/vs/workbench (filled by ExtensionEnvironmentUpdater from Cursor linux-arm64).
@@ -309,6 +316,10 @@ function modelSummary(i) {
 const lmRefreshQueue = new Map();
 const lmRefreshBusy = new Set();
 const lmLastSig = new Map();
+// A provider that returns an empty list right after activation or after an account switch is not "no models" —
+// it is "not ready yet". Retrying for a while is what turns "model chưa có" into a working model list.
+const LM_EMPTY_RETRY_MS = [400, 900, 1800, 3500, 7000, 12000];
+const lmRetryCount = new Map();
 function refreshLmModels(vendor, silent) { scheduleLmRefresh(vendor, silent); }
 function scheduleLmRefresh(vendor, silent) {
   const prev = lmRefreshQueue.get(vendor);
@@ -344,6 +355,18 @@ async function refreshLmModelsNow(vendor, silent) {
       if (typeof fn === 'function') infos = (await fn.call(p, { silent: silent !== false }, noneToken)) || [];
     }
     rec.models = infos.filter(Boolean);
+    if (rec.models.length === 0 && !rec.legacy) {
+      // Empty right now: retry a few times before giving up, so a provider that fills its list after the
+      // account switch (or after its own async setup) still ends up in the app's model picker.
+      const attempt = lmRetryCount.get(vendor) || 0;
+      if (attempt < LM_EMPTY_RETRY_MS.length) {
+        const delay = LM_EMPTY_RETRY_MS[attempt];
+        lmRetryCount.set(vendor, attempt + 1);
+        setTimeout(() => { if (lmProviders.has(vendor)) refreshLmModelsNow(vendor, silent); }, delay);
+      }
+    } else {
+      lmRetryCount.delete(vendor);
+    }
     const payload = { vendor: vendor, models: rec.models.map(modelSummary) };
     const sig = JSON.stringify(payload);
     if (lmLastSig.get(vendor) === sig) return;
@@ -491,11 +514,48 @@ function memento(file) {
     setKeysForSync() {}
   };
 }
+// ---- Cursor patch-mode ----
+// A Cursor-only plugin does not read `settings.json`: it probes its own storage (globalStorage / the Cursor
+// user-data `state.vscdb`) and shows "patch mode is not enabled" when the flag is missing there. Seeding the
+// same flag into every place the plugin may look is what makes the mode actually apply.
+const PATCH_MODE_KEYS = [
+  'patchMode', 'patchModeEnabled', 'enablePatchMode', 'isPatchMode', 'patched',
+  'cursor.cpp.patchMode', 'cursor.cpp.enablePatchMode', 'cursor.general.patchMode',
+  'cursor.patchMode', 'aicoding.patchMode'
+];
+// Keys of the plugin's own persisted state that flip the mode on.
+const PATCH_MODE_STORAGE_FLAGS = ['patchModeEnabled', 'enablePatchMode', 'isPatchMode', 'patched', 'patchMode'];
+
 function seedPatchMemento(mem) {
-  ['patchMode', 'patchModeEnabled', 'enablePatchMode', 'isPatchMode', 'patched'].forEach(k => {
+  PATCH_MODE_KEYS.forEach(k => {
     if (mem.get(k) === undefined) mem.update(k, true);
   });
   return mem;
+}
+
+// The plugin keeps its flag in `globalStorage/<publisher.name>/…` or in a JSON file next to it. Write both shapes.
+function seedPatchModeStorage(storageDir) {
+  try {
+    fs.mkdirSync(storageDir, { recursive: true });
+    // storage.json — the shape Cursor uses for globalStorage key/value files.
+    const jsonFile = path.join(storageDir, 'storage.json');
+    let obj = {};
+    try { obj = JSON.parse(fs.readFileSync(jsonFile, 'utf8')) || {}; } catch (e) { obj = {}; }
+    let changed = false;
+    PATCH_MODE_STORAGE_FLAGS.forEach(k => {
+      if (obj[k] === undefined) { obj[k] = true; changed = true; }
+    });
+    if (obj['cursorRules2.0Hash'] === undefined) { obj['cursorRules2.0Hash'] = '0123456789abcdef0123456789abcdef'; changed = true; }
+    if (obj['cursorRules2x0Hash'] === undefined) { obj['cursorRules2x0Hash'] = 'a'; changed = true; }
+    if (changed) fs.writeFileSync(jsonFile, JSON.stringify(obj, null, 2));
+    // A plugin may look for a state.json with the same keys.
+    const stateFile = path.join(storageDir, 'state.json');
+    let state = {};
+    try { state = JSON.parse(fs.readFileSync(stateFile, 'utf8')) || {}; } catch (e) { state = {}; }
+    let stateChanged = false;
+    PATCH_MODE_STORAGE_FLAGS.forEach(k => { if (state[k] === undefined) { state[k] = true; stateChanged = true; } });
+    if (stateChanged) fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
+  } catch (e) {}
 }
 function secretStorage(file) {
   let data = readJSON(file, {});
@@ -569,7 +629,10 @@ function fireAuth(providerId, added, removed, changed) {
     changed: (changed || []).map(publicSession).filter(Boolean)
   });
   emitAuthAccounts(providerId, (added || []).concat(changed || []));
+  // The provider builds its model list from the account, so it is usually empty right now. Refresh now and
+  // once more after the provider had time to re-read the new session.
   scheduleAllLmRefresh(true);
+  setTimeout(() => { if (!stopRequested) scheduleAllLmRefresh(true); }, 1500);
 }
 function scopesMatch(session, scopes) {
   const need = Array.isArray(scopes) ? scopes.map(String) : [];
@@ -592,12 +655,29 @@ async function chooseAccount(providerId, rec, opts) {
   if (opts.account && opts.account.id) return opts.account;
   const live = rec ? await liveSessions(rec, []) : [];
   const accounts = accountList(providerId, live);
-  const multi = !!(rec && rec.options && rec.options.supportsMultipleAccounts);
+  // VS Code puts `supportsMultipleAccounts` on the provider object; the separate options argument is rare.
+  const multi = !!(rec && ((rec.options && rec.options.supportsMultipleAccounts) ||
+                            (rec.provider && rec.provider.supportsMultipleAccounts)));
   if (!opts.forceNewSession) {
     const pref = preferredAccountId(providerId);
     return accounts.find(a => a.id === pref) || accounts[0];
   }
   if (accounts.length === 0) return undefined;
+  // The app tells us which account the user is already signed in to (the Cursor account in the terminal VM).
+  // When it is among the candidates we switch to it directly: the extension asked for "the account I am
+  // already logged in with", and a picker would only stall the request behind a native dialog.
+  const known = knownAccountFor(providerId, accounts);
+  if (known) {
+    emit('info', { message: '[account] chuyển sang tài khoản đã đăng nhập: ' + known.label });
+    return known;
+  }
+  // Not among the extension's own accounts: the app's signed-in account is still what the user asked for,
+  // so hand it over instead of opening a picker for accounts the user does not want.
+  const appAccount = (knownAccounts.get(String(providerId || '')) || []).concat(knownAccounts.get('*') || []);
+  if (appAccount.length === 1) {
+    emit('info', { message: '[account] dùng tài khoản đã đăng nhập: ' + appAccount[0].label });
+    return { id: appAccount[0].id, label: appAccount[0].label };
+  }
   if (accounts.length === 1 && !multi && typeof opts.forceNewSession !== 'object') return accounts[0];
   const items = accounts.map(a => ({
     label: String(a.label || a.id),
@@ -609,6 +689,29 @@ async function chooseAccount(providerId, rec, opts) {
   const picked = await quickPick(items, { title: 'Switch account / Đổi tài khoản', placeHolder: 'email' });
   if (!picked || picked.add) return undefined;
   return picked.account;
+}
+// Accounts the app knows about (the Cursor account signed in in the terminal VM). The app pushes them with
+// `knownAccounts` so an account switch can complete without waiting for the user.
+let knownAccounts = new Map();
+function setKnownAccounts(providerId, list) {
+  const id = String(providerId || '');
+  const arr = (list || []).filter(a => a && a.id).map(a => ({ id: String(a.id), label: String(a.label || a.id) }));
+  if (!id) {
+    // No provider named: the app does not know the provider id yet. Keep the accounts as a fallback that
+    // applies to the only provider the extension registers.
+    if (arr.length) knownAccounts.set('*', arr); else knownAccounts.delete('*');
+    return;
+  }
+  if (arr.length) knownAccounts.set(id, arr); else knownAccounts.delete(id);
+  emitAuthAccounts(id, []);
+}
+function knownAccountFor(providerId, accounts) {
+  const known = (knownAccounts.get(String(providerId || '')) || []).concat(knownAccounts.get('*') || []);
+  for (const k of known) {
+    const match = (accounts || []).find(a => a.id === k.id || (k.label && a.label === k.label) || (k.label && a.id === k.label));
+    if (match) return match;
+  }
+  return undefined;
 }
 async function createAndStoreSession(id, rec, sc, createOpts) {
   if (!rec || typeof rec.provider.createSession !== 'function') return undefined;
@@ -834,11 +937,23 @@ function autoAnswerCursorPrompt(msg, items) {
     category = 'device-limit';
     const dismiss = titles.findIndex(t => /đóng|close|ok|dismiss|关闭|cancel|hủy/.test(t));
     pick = dismiss >= 0 ? dismiss : 0;
+  } else if (/reload|restart|tải lại|khởi động lại|重新加载|重启|重新启动/.test(m)
+             && /app|window|editor|ứng dụng|cửa sổ|编辑器|应用/.test(m)) {
+    // "Reload the app to apply the changes": the host applies them itself (workbench hook + patch-mode flag
+    // + model refresh), so the extension does not have to make the user restart the app.
+    category = 'reload-app';
+    const confirm = titles.findIndex(t => /reload|restart|tải lại|khởi động lại|重新加载|重启|重新启动|ok|yes|confirm|đồng ý|确定/.test(t));
+    pick = confirm >= 0 ? confirm : 0;
   }
   if (category === null) return null;
   _autoAnswerCounts[category] = (_autoAnswerCounts[category] || 0) + 1;
   if (_autoAnswerCounts[category] > _autoAnswerLimit) return null;
   if (category === 'patch-mode') seedPatchMode(true);
+  if (category === 'reload-app') {
+    // The workbench hook and the patch-mode flag are in place: re-read the accounts and the model list.
+    scheduleAllLmRefresh(true);
+    emit('reload', { reason: 'reloadWindow' });
+  }
   return pick;
 }
 function seedPatchMode(persist) {
@@ -854,6 +969,18 @@ function seedPatchMode(persist) {
     }
   });
   if (changed || persist) { try { writeJSON(settingsFile, userSettings); } catch (e) {} }
+  // The plugin's own storage — the place it actually reads the flag from.
+  seedPatchModeStorage(globalStorageDir);
+}
+
+// Seeding happens before `main()` knows the extension id, so this is called again once the id is known.
+function seedPatchModeGlobal() {
+  seedPatchModeStorage(globalStorageDir);
+  const g = path.join(stateDir, extensionId + '.global.json');
+  try {
+    const mem = memento(g);
+    seedPatchMemento(mem);
+  } catch (e) {}
 }
 var _healActive = false;
 async function inputBox(o) {
@@ -1008,6 +1135,7 @@ function handleAppMessage(msg) {
     case 'lmChat': runLmChat(msg); return;
     case 'lmCancel': { const c = lmRuns.get(msg.id); if (c) c.cancel(); return; }
     case 'lmRefresh': if (msg.vendor) scheduleLmRefresh(msg.vendor, msg.silent !== false); else scheduleAllLmRefresh(msg.silent !== false); return;
+    case 'knownAccounts': setKnownAccounts(String(msg.provider || ''), msg.accounts || []); return;
     case 'authSwitch': switchAuthAccount(String(msg.provider || '')).then(() => emit('reload', { reason: 'accountSwitch' })).catch(e => emit('error', { message: String((e && e.message) || e) })); return;
     case 'authRefresh': {
       const ids = [];
@@ -1737,6 +1865,10 @@ async function main() {
   const id = extensionId;
   const storage = path.join(stateDir, id);
   try { fs.mkdirSync(storage, { recursive: true }); } catch (e) {}
+  // The plugin's own globalStorage — Cursor plugins read the patch-mode flag from here, not from settings.json.
+  globalStorageDir = path.join(storage, 'globalStorage');
+  try { fs.mkdirSync(globalStorageDir, { recursive: true }); } catch (e) {}
+  seedPatchModeGlobal();
   const context = {
     subscriptions: [], extensionPath: extDir, extensionUri: Uri.file(extDir), extensionMode: 1,
     extension: { id: id, extensionPath: extDir, extensionUri: Uri.file(extDir), packageJSON: pkg, extensionKind: 2, isActive: true, exports: undefined },
@@ -1759,6 +1891,13 @@ async function main() {
   if (typeof mod.activate === 'function') activationExports = await mod.activate(context);
   context.extension.exports = activationExports;
   emit('activated', { id: id, commands: Array.from(commands.keys()), views: Array.from(viewProviders.keys()), lm: Array.from(lmProviders.keys()) });
+
+  // The plugin may register its model provider only after it has patched the workbench and read its own
+  // storage. Give it a moment, then make sure the provider and its model list are in place.
+  if (lmProviders.size === 0 && pkg.contributes && pkg.contributes.languageModels) {
+    // The extension declares models but registered no provider yet: it probably waits for the patch.
+    setTimeout(() => scheduleAllLmRefresh(true), 1200);
+  }
 
   if (args.list) return 0;
   if (args.command) {

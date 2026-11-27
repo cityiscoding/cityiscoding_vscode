@@ -663,6 +663,13 @@ public final class ExtensionManagerService: ObservableObject {
             }
         case "activated":
             if let vendors = event["lm"] as? [String], !vendors.isEmpty { noteVendors(vendors, ext: ext) }
+            // The host is up: it can now take the account the user is signed in to. The account is read from
+            // the guest's Cursor user-data, so this waits for the VM round trip.
+            Task { @MainActor [weak self] in
+                await self?.refreshGuestCursorAccount()
+                guard let self, !session.ended else { return }
+                self.pushKnownAccounts(to: session)
+            }
         case "lmProvider":
             if let vendor = event["vendor"] as? String {
                 session.vendors.insert(vendor)
@@ -1018,7 +1025,17 @@ public final class ExtensionManagerService: ObservableObject {
                 targets = self.sessions.values.filter { !$0.ended }
             }
             for host in targets {
+                self.pushKnownAccounts(to: host)
                 host.send(["type": "authRefresh"])
+            }
+            // A provider that only registers after the patch (or after the account switch) needs a second
+            // push: without it the model list stays empty and the picker says the model does not exist.
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            for host in self.sessions.values where !host.ended {
+                for vendor in host.vendors {
+                    host.send(["type": "lmRefresh", "vendor": vendor, "silent": false])
+                }
             }
         }
     }
@@ -1030,7 +1047,55 @@ public final class ExtensionManagerService: ObservableObject {
             return
         }
         log("🔑 Đổi tài khoản \(provider)…")
-        session.send(["type": "authSwitch", "provider": provider])
+        // Read the account the user is signed in to before asking for the switch, so the host can pick it.
+        Task { @MainActor [weak self] in
+            await self?.refreshGuestCursorAccount()
+            guard let self, let session = self.sessions[extensionID], !session.ended else { return }
+            self.pushKnownAccounts(to: session)
+            session.send(["type": "authSwitch", "provider": provider])
+        }
+    }
+
+    /// Tells the host which account the user is already signed in to (the Cursor account of the terminal VM).
+    /// The extension asks to "switch to the account I am logged in with"; with this the host can complete the
+    /// switch on its own instead of opening a picker that the user has to answer.
+    private func pushKnownAccounts(to session: ExtensionHostSession) {
+        guard !session.ended else { return }
+        let email = signedInCursorAccount()
+        guard !email.isEmpty else { return }
+        let account = ["id": email, "label": email]
+        // Named providers first. The wildcard covers the provider the app does not know the id of yet —
+        // the host applies it to the provider the extension registers.
+        let providers = Set(authAccounts.filter { $0.extensionID == session.extensionID }.map { $0.provider })
+        for provider in providers {
+            session.send(["type": "knownAccounts", "provider": provider, "accounts": [account]])
+        }
+        if providers.isEmpty {
+            session.send(["type": "knownAccounts", "provider": "", "accounts": [account]])
+        }
+    }
+
+    /// The Cursor account the user is signed in to. The extension signs in through the Cursor user-data in
+    /// the guest, so that account comes first; the Cursor CLI has its own login and is the fallback.
+    private func signedInCursorAccount() -> String {
+        let guest = cachedGuestCursorAccount
+        if !guest.isEmpty { return guest }
+        return CursorCLIService.shared.accountEmail
+    }
+
+    /// The account read from the guest's Cursor user-data (cached: reading it needs the VM).
+    private var cachedGuestCursorAccount: String {
+        get { UserDefaults.standard.string(forKey: "3012.cursor.guestAccount") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "3012.cursor.guestAccount") }
+    }
+
+    /// Reads the signed-in Cursor account from the guest so an account switch can pick it without the user
+    /// answering a picker.
+    func refreshGuestCursorAccount() async {
+        let email = await ExtensionEnvironmentUpdater.cursorSignedInAccount()
+        guard !email.isEmpty, email != cachedGuestCursorAccount else { return }
+        cachedGuestCursorAccount = email
+        log("🔑 Tài khoản Cursor đang đăng nhập: \(email)")
     }
 
     private func applyAuthAccounts(_ event: [String: Any], ext: InstalledExtension) {
@@ -1053,6 +1118,11 @@ public final class ExtensionManagerService: ObservableObject {
         }
         authAccounts.removeAll { $0.extensionID == ext.id && $0.provider == provider }
         authAccounts.append(contentsOf: next)
+        // The host now knows which accounts exist: hand it the account the user is signed in to, so a later
+        // switch can pick it without a picker.
+        if let session = sessions[ext.id], !session.ended {
+            pushKnownAccounts(to: session)
+        }
     }
 
     /// After a patch-mode write: keep the workbench hook and restart hosts. Do not kill the iOS process —

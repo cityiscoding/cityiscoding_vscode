@@ -297,15 +297,48 @@ return{isPure:a,proof:a}
         : "${SQM_ID:={$(rnd_guid | tr 'a-f' 'A-F')}}"
         : "${SERVICE_MID:=$(rnd_guid)}"
         printf 'MACHINE_ID=%s\\nDEV_DEVICE_ID=%s\\nMAC_MACHINE_ID=%s\\nSQM_ID=%s\\nSERVICE_MID=%s\\n' "$MACHINE_ID" "$DEV_DEVICE_ID" "$MAC_MACHINE_ID" "$SQM_ID" "$SERVICE_MID" > "$IDS"
-        if [ ! -f "$GS/storage.json" ]; then
-          printf '{\\n  "telemetry.machineId": "%s",\\n  "telemetry.devDeviceId": "%s",\\n  "telemetry.macMachineId": "%s",\\n  "telemetry.sqmId": "%s",\\n  "storage.serviceMachineId": "%s"\\n}\\n' "$MACHINE_ID" "$DEV_DEVICE_ID" "$MAC_MACHINE_ID" "$SQM_ID" "$SERVICE_MID" > "$GS/storage.json"
-        fi
+        # storage.json: written by python, not printf — dash's printf does not expand \\n in the format
+        # string, so a printf'd JSON ends up with literal "\n" and no JSON parser can read it.
+        cat > /tmp/3012-cursor-storage.py <<'__PY_EOF'
+import json, os, sqlite3, sys
+p = sys.argv[1]
+try:
+    d = json.load(open(p))
+except Exception:
+    d = {}
+if not isinstance(d, dict):
+    d = {}
+for key, value in zip(('telemetry.machineId', 'telemetry.devDeviceId', 'telemetry.macMachineId',
+                       'telemetry.sqmId', 'storage.serviceMachineId'), sys.argv[2:]):
+    d.setdefault(key, value)
+for key in ('patchMode', 'patchModeEnabled', 'enablePatchMode', 'isPatchMode', 'patched'):
+    d.setdefault(key, True)
+d.setdefault('cursorRules2.0Hash', '0123456789abcdef0123456789abcdef')
+json.dump(d, open(p, 'w'), indent=2)
+
+# The same flags in state.vscdb — the Cursor key/value store a plugin probes for its own state.
+db = os.path.join(os.path.dirname(p), 'state.vscdb')
+try:
+    con = sqlite3.connect(db)
+    for table in ('ItemTable', 'cursorDiskKV'):
+        con.execute('CREATE TABLE IF NOT EXISTS %s (key TEXT PRIMARY KEY, value BLOB);' % table)
+        for key in ('patchMode', 'patchModeEnabled', 'enablePatchMode', 'isPatchMode', 'patched'):
+            con.execute("INSERT OR REPLACE INTO %s (key, value) VALUES (?, x'01');" % table, (key,))
+            con.execute("INSERT OR REPLACE INTO %s (key, value) VALUES (?, x'01');" % table, ('cursor.cpp.' + key,))
+        con.execute("INSERT OR REPLACE INTO %s (key, value) VALUES ('cursorRules2.0Hash', '0123456789abcdef0123456789abcdef');" % table)
+    con.commit()
+    con.close()
+except Exception:
+    pass
+__PY_EOF
+        python3 /tmp/3012-cursor-storage.py "$GS/storage.json" "$MACHINE_ID" "$DEV_DEVICE_ID" "$MAC_MACHINE_ID" "$SQM_ID" "$SERVICE_MID" 2>/dev/null || true
         printf '%s' "$MACHINE_ID" > "$UD/machineid"
         DB="$GS/state.vscdb"
         if [ ! -f "$DB" ]; then
           command -v sqlite3 >/dev/null 2>&1 || apk add --no-cache --no-progress sqlite >/dev/null 2>&1
-          command -v sqlite3 >/dev/null 2>&1 && sqlite3 "$DB" 'CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB); CREATE TABLE IF NOT EXISTS cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);'
         fi
+        # The patch-mode flag also lives in state.vscdb (written by the python helper above): a Cursor plugin
+        # reads it from the Cursor user-data, not from the VS Code settings.
         set -e
         sync
         head -c 65536 "$WB" | grep -F -q '3012-patch-surface-v3' && echo __WB_HOOK_OK__
@@ -319,6 +352,28 @@ return{isPure:a,proof:a}
         }
     }
 
+    /// The Cursor account the extension is signed in to (email / login name) in the guest's Cursor user-data.
+    /// The extension signs in through Cursor's own storage, so this is where its account lives — the Cursor
+    /// CLI service knows a different account (the CLI's own login).
+    static func cursorSignedInAccount() async -> String {
+        guard AlpineRuntimeService.shared.usesVM else { return "" }
+        let script = """
+        HOME_DIR="${HOME:-/root}"
+        CFG="${XDG_CONFIG_HOME:-$HOME_DIR/.config}"
+        GS="$CFG/Cursor/User/globalStorage"
+        grep -RhoE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}' "$GS" "$CFG/Cursor" 2>/dev/null | head -n 4
+        """
+        let result = await VMGuestSSH.shared.run(script, timeout: 25)
+        for line in result.output.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("[SSH]") || trimmed.isEmpty { continue }
+            if let range = trimmed.range(of: #"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#,
+                                       options: .regularExpression) {
+                return String(trimmed[range])
+            }
+        }
+        return ""
+    }
     nonisolated static func extraAppFiles() -> [String] {
 
         (storedRelease()?["extraAppFiles"] as? [String]) ?? []
