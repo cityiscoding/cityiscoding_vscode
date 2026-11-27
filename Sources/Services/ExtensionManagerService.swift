@@ -636,13 +636,17 @@ public final class ExtensionManagerService: ObservableObject {
                 log("↻ \(ext.displayName): đã tự thêm pattern workbench còn thiếu — khởi động lại extension.")
                 Task { await self.reloadExtensions([extID]) }
             } else if reason == "workbenchPatched" {
-                log("↻ \(ext.displayName) đã ghi workbench — áp dụng patch rồi mở lại app.")
-                Task { await self.applyWorkbenchPatchAndRelaunch() }
+                log("↻ \(ext.displayName) đã ghi workbench — áp dụng patch, khởi động lại host (không mở lại app).")
+                Task {
+                    ExtensionEnvironmentUpdater.ensureWorkbenchLayout()
+                    await self.reloadExtensions(nil)
+                    self.refreshAllExtensionModels()
+                }
             } else {
-                log("↻ \(ext.displayName) yêu cầu tải lại — khởi động lại các extension đang chạy.")
+                log("↻ \(ext.displayName) yêu cầu tải lại — khởi động lại extension host, rồi làm mới account/model.")
                 Task {
                     await self.reloadExtensions(nil)
-                    if reason == "reloadWindow" { await self.relaunchAppForExtensionPatch() }
+                    self.refreshAllExtensionModels()
                 }
             }
         case "activated":
@@ -652,6 +656,20 @@ public final class ExtensionManagerService: ObservableObject {
                 session.vendors.insert(vendor)
                 noteVendors([vendor], ext: ext)
             }
+        case "authProvider":
+            log("🔑 \(ext.displayName) đăng ký nhà cung cấp tài khoản “\(event["id"] as? String ?? "")”.")
+        case "authChanged":
+            let provider = event["provider"] as? String ?? ""
+            let added = (event["added"] as? [[String: Any]]) ?? []
+            let labels = added.compactMap { ($0["account"] as? [String: Any])?["label"] as? String }.filter { !$0.isEmpty }
+            if labels.isEmpty {
+                log("🔑 \(ext.displayName): phiên \(provider) đã đổi — làm mới model.")
+            } else {
+                log("🔑 \(ext.displayName): tài khoản \(labels.joined(separator: ", ")) (\(provider)) — làm mới model.")
+            }
+            refreshAllExtensionModels(session: session)
+        case "authNeedProvider":
+            log("🔑 \(ext.displayName) cần đăng nhập “\(event["provider"] as? String ?? "")” — mở view/cài đặt của extension để đăng nhập, rồi Reload Window.")
         case "lmModels":
             if let vendor = event["vendor"] as? String {
                 updateModels(ext: ext, vendor: vendor, raw: (event["models"] as? [[String: Any]]) ?? [], error: event["error"] as? String)
@@ -968,13 +986,35 @@ public final class ExtensionManagerService: ObservableObject {
                             linger: 6, serve: serve)
         }
         message = "Đã tải lại \(plans.count) extension."
+        refreshAllExtensionModels()
     }
 
-    /// After a patch-mode write: keep the workbench hook, restart hosts, then relaunch the app so the change sticks.
+    /// Ask every live host to re-read accounts and language-model lists (no app relaunch).
+    func refreshAllExtensionModels(session: ExtensionHostSession? = nil) {
+        let targets: [ExtensionHostSession]
+        if let session, !session.ended {
+            targets = [session]
+        } else {
+            targets = sessions.values.filter { !$0.ended }
+        }
+        for host in targets {
+            host.send(["type": "authRefresh"])
+            if host.vendors.isEmpty {
+                host.send(["type": "lmRefresh", "silent": true])
+            } else {
+                for vendor in host.vendors {
+                    host.send(["type": "lmRefresh", "vendor": vendor, "silent": true])
+                }
+            }
+        }
+    }
+
+    /// After a patch-mode write: keep the workbench hook and restart hosts. Do not kill the iOS process —
+    /// a full relaunch drops the VM and every live host, which is slower than VS Code's Reload Window.
     func applyWorkbenchPatchAndRelaunch() async {
         ExtensionEnvironmentUpdater.ensureWorkbenchLayout()
         await reloadExtensions(nil)
-        await relaunchAppForExtensionPatch()
+        refreshAllExtensionModels()
     }
 
     func relaunchAppForExtensionPatch() async {

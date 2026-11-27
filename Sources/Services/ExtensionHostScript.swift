@@ -12,12 +12,14 @@ import Foundation
 /// longer kill the host.
 /// v6: real tree views (`registerTreeDataProvider` / `createTreeView`: children, item commands, context-menu
 /// commands, title / message, refresh events), status bar items and `setContext` keys are bridged to the app.
+/// v27: vscode.authentication (register provider, getSession, persisted sessions) plus model refresh after account
+/// change; Reload Window restarts the host only.
 enum ExtensionHostScript {
-    static let version = 26
+    static let version = 27
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 26
+// 3012 extension host (shim of the VS Code API). Version: 27
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -463,6 +465,136 @@ function secretStorage(file) {
     onDidChange: changed.event
   };
 }
+// vscode.authentication — sessions persist under .state so a host restart (Reload Window) keeps the account.
+class AuthenticationSession {
+  constructor(id, accessToken, account, scopes) {
+    this.id = id; this.accessToken = accessToken || '';
+    this.account = account || { id: '', label: '' }; this.scopes = scopes || [];
+  }
+}
+const authProviders = new Map();
+const authChanged = new EventEmitter();
+const authStoreFile = path.join(stateDir, 'auth-sessions.json');
+function loadAuthStore() { return readJSON(authStoreFile, {}); }
+function saveAuthStore(data) { writeJSON(authStoreFile, data, 0o600); }
+function sessionsFor(providerId) {
+  const store = loadAuthStore();
+  const list = store[providerId];
+  return Array.isArray(list) ? list : [];
+}
+function setSessions(providerId, sessions) {
+  const store = loadAuthStore();
+  store[providerId] = sessions || [];
+  saveAuthStore(store);
+}
+function publicSession(s) {
+  if (!s) return null;
+  return { id: s.id, account: s.account || { id: '', label: '' }, scopes: s.scopes || [] };
+}
+function fireAuth(providerId, added, removed, changed) {
+  const e = { provider: { id: providerId }, added: added || [], removed: removed || [], changed: changed || [] };
+  authChanged.fire(e);
+  emit('authChanged', {
+    provider: providerId,
+    added: (added || []).map(publicSession).filter(Boolean),
+    removed: (removed || []).map(publicSession).filter(Boolean),
+    changed: (changed || []).map(publicSession).filter(Boolean)
+  });
+  lmProviders.forEach((_, v) => { try { refreshLmModels(v, true); } catch (err) {} });
+}
+function scopesMatch(session, scopes) {
+  const need = Array.isArray(scopes) ? scopes.map(String) : [];
+  if (!need.length) return true;
+  const have = Array.isArray(session.scopes) ? session.scopes.map(String) : [];
+  return need.every(s => have.indexOf(s) >= 0);
+}
+function pickSession(list, scopes, account) {
+  return (list || []).find(s => {
+    if (!s) return false;
+    if (account && account.id && s.account && s.account.id !== account.id) return false;
+    return scopesMatch(s, scopes);
+  });
+}
+async function liveSessions(rec, scopes) {
+  if (!rec || typeof rec.provider.getSessions !== 'function') return [];
+  try { return (await rec.provider.getSessions(scopes || [], {})) || []; } catch (e) { return []; }
+}
+async function getAuthSession(providerId, scopes, options) {
+  const id = String(providerId || '');
+  const sc = Array.isArray(scopes) ? scopes.map(String) : [];
+  const opts = options || {};
+  const rec = authProviders.get(id);
+  const stored = sessionsFor(id);
+  if (opts.forceNewSession && rec && typeof rec.provider.createSession === 'function') {
+    const session = await rec.provider.createSession(sc, typeof opts.forceNewSession === 'object' ? opts.forceNewSession : {});
+    if (session) {
+      setSessions(id, stored.filter(s => s.id !== session.id).concat([session]));
+      fireAuth(id, [session], [], []);
+    }
+    return session;
+  }
+  let live = rec ? await liveSessions(rec, sc) : [];
+  const existing = pickSession(live, sc, opts.account) || pickSession(stored, sc, opts.account);
+  if (existing && !opts.forceNewSession) return existing;
+  if (opts.createIfNone && rec && typeof rec.provider.createSession === 'function') {
+    const session = await rec.provider.createSession(sc, {});
+    if (session) {
+      const prev = rec ? await liveSessions(rec, []) : stored;
+      setSessions(id, (prev || stored).filter(s => s.id !== session.id).concat([session]));
+      fireAuth(id, [session], [], []);
+    }
+    return session;
+  }
+  if (opts.createIfNone && !rec) {
+    emit('authNeedProvider', { provider: id, scopes: sc });
+  }
+  return existing;
+}
+function makeAuthentication() {
+  return {
+    getSession(providerId, scopes, options) { return Promise.resolve(getAuthSession(providerId, scopes, options)); },
+    getAccounts(providerId) {
+      const id = String(providerId || '');
+      const rec = authProviders.get(id);
+      const fromStore = () => {
+        const seen = new Map();
+        sessionsFor(id).forEach(s => { if (s && s.account && s.account.id && !seen.has(s.account.id)) seen.set(s.account.id, s.account); });
+        return Array.from(seen.values());
+      };
+      if (!rec || typeof rec.provider.getSessions !== 'function') return Promise.resolve(fromStore());
+      return liveSessions(rec, []).then(ss => {
+        const seen = new Map();
+        (ss || []).forEach(s => { if (s && s.account && s.account.id) seen.set(s.account.id, s.account); });
+        fromStore().forEach(a => { if (!seen.has(a.id)) seen.set(a.id, a); });
+        return Array.from(seen.values());
+      });
+    },
+    registerAuthenticationProvider(id, label, provider, options) {
+      const pid = String(id);
+      authProviders.set(pid, { label: String(label || pid), provider: provider, options: options || {} });
+      emit('authProvider', { id: pid, label: String(label || pid) });
+      updatePollerRef();
+      if (provider && typeof provider.onDidChangeSessions === 'function') {
+        try {
+          provider.onDidChangeSessions(async (e) => {
+            try {
+              const live = await liveSessions(authProviders.get(pid), []);
+              if (live.length || sessionsFor(pid).length) setSessions(pid, live);
+            } catch (err) {}
+            fireAuth(pid, (e && e.added) || [], (e && e.removed) || [], (e && e.changed) || []);
+          });
+        } catch (e) {}
+      }
+      if (provider && typeof provider.getSessions === 'function') {
+        Promise.resolve(provider.getSessions([], {})).then(ss => {
+          if (ss && ss.length) { setSessions(pid, ss); fireAuth(pid, ss, [], []); }
+        }).catch(() => {});
+      }
+      return new Disposable(() => { authProviders.delete(pid); updatePollerRef(); });
+    },
+    onDidChangeSessions: authChanged.event
+  };
+}
 const settingsFile = path.join(stateDir, 'settings.json');
 let userSettings = readJSON(settingsFile, {});
 let settingsMtime = 0;
@@ -706,7 +838,7 @@ function createPanel(viewType, title, options) {
 }
 
 let pollTimer = null;
-function keepAlive() { return !stopRequested && (panels.size > 0 || treeOpen.size > 0 || lmProviders.size > 0 || lmRuns.size > 0 || !!args.serve); }
+function keepAlive() { return !stopRequested && (panels.size > 0 || treeOpen.size > 0 || lmProviders.size > 0 || lmRuns.size > 0 || authProviders.size > 0 || !!args.serve); }
 function updatePollerRef() {
   if (!pollTimer) return;
   if (pendingRequests.size > 0 || keepAlive()) { if (pollTimer.ref) pollTimer.ref(); }
@@ -731,6 +863,16 @@ function handleAppMessage(msg) {
     case 'lmChat': runLmChat(msg); return;
     case 'lmCancel': { const c = lmRuns.get(msg.id); if (c) c.cancel(); return; }
     case 'lmRefresh': if (msg.vendor) refreshLmModels(msg.vendor, msg.silent !== false); else lmProviders.forEach((_, v) => refreshLmModels(v, msg.silent !== false)); return;
+    case 'authRefresh': {
+      authProviders.forEach((rec, id) => {
+        Promise.resolve(liveSessions(rec, [])).then(ss => {
+          if (ss && ss.length) { setSessions(id, ss); fireAuth(id, [], [], ss); }
+          else lmProviders.forEach((_, v) => refreshLmModels(v, true));
+        }).catch(() => { lmProviders.forEach((_, v) => refreshLmModels(v, true)); });
+      });
+      if (authProviders.size === 0) lmProviders.forEach((_, v) => refreshLmModels(v, true));
+      return;
+    }
     case 'openView': openWebviewView(String(msg.view)).catch(e => emit('error', { message: String((e && e.message) || e) })); return;
     case 'command': runCommand(msg.id, msg.args, msg.requestId); return;
     case 'treeChildren': treeChildren(msg); return;
@@ -938,7 +1080,7 @@ let activationExports;
 
 const vscode = {
   version: hostVersion,
-  Disposable, EventEmitter, Position, Range, Selection, Uri, TextEdit, WorkspaceEdit, SnippetString, MarkdownString, ThemeIcon, ThemeColor, TreeItem,
+  Disposable, EventEmitter, Position, Range, Selection, Uri, TextEdit, WorkspaceEdit, SnippetString, MarkdownString, ThemeIcon, ThemeColor, TreeItem, AuthenticationSession,
   CodeActionKind, RelativePattern, FileSystemError, CancellationError, CancellationTokenSource,
   LanguageModelTextPart, LanguageModelToolCallPart, LanguageModelToolResultPart, LanguageModelPromptTsxPart, LanguageModelDataPart,
   LanguageModelChatMessage, LanguageModelChatMessageRole, LanguageModelError,
@@ -1178,7 +1320,7 @@ const vscode = {
   debug: { registerDebugConfigurationProvider: never, registerDebugAdapterDescriptorFactory: never, onDidStartDebugSession: noopEvent, onDidTerminateDebugSession: noopEvent, onDidChangeActiveDebugSession: noopEvent, breakpoints: [], startDebugging() { return Promise.resolve(false); } },
   tasks: { registerTaskProvider: never, fetchTasks() { return Promise.resolve([]); }, executeTask() { return Promise.reject(new Error('Tasks are not available in the 3012 host')); }, onDidStartTask: noopEvent, onDidEndTask: noopEvent, onDidEndTaskProcess: noopEvent },
   scm: { inputBox: { value: '' }, createSourceControl() { return { inputBox: { value: '' }, dispose() {}, createResourceGroup() { return { resourceStates: [], dispose() {} }; } }; } },
-  authentication: { getSession() { return Promise.resolve(undefined); }, getAccounts() { return Promise.resolve([]); }, registerAuthenticationProvider() { return new Disposable(); }, onDidChangeSessions: noopEvent },
+  authentication: makeAuthentication(),
   l10n: { t(m, ...rest) { let s = typeof m === 'string' ? m : m.message; const a = rest.length === 1 && typeof rest[0] === 'object' ? rest[0] : rest; return String(s).replace(/\{(\w+)\}/g, (x, k) => (a[k] !== undefined ? String(a[k]) : x)); }, bundle: undefined, uri: undefined }
 };
 
