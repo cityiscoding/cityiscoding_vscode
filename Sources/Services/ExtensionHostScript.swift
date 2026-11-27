@@ -53,12 +53,17 @@ import Foundation
 /// `true` for every patch/activated/enabled-shaped key, the `cursor-free.state.vscdb`-shape rows are
 /// pre-seeded true, and the webview postMessage flip covers more keys (status, mode, phase, step, ui,
 /// display). Auto-answer still clicks activation buttons when the plugin does prompt.
+/// v37: relax the regex-hook preconditions so EVERY cursor-free probe gets a synthetic match. Drop the
+/// subject-length floor (was 400), accept any string; drop the workbench-shape test (was requiring the
+/// hook marker or 20KB+ content). The hook arms on activation and stays on for the whole lifetime of
+/// the host so later probes still land on it. Auto-answer prefers "Đóng / Close" over "View Solution"
+/// for `无法应用.*补丁` / "版本可能不兼容" prompts, so the yuque URL confirm never pops up.
 enum ExtensionHostScript {
-    static let version = 36
+    static let version = 37
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 36
+// 3012 extension host (shim of the VS Code API). Version: 37
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -978,9 +983,9 @@ function autoAnswerCursorPrompt(msg, items) {
       if (/enable|activ|ok|start|开启|启用|激活/.test(titles[i])) { pick = i; break; }
     }
     if (pick === null) pick = 0;
-  } else if (/ispure|无法应用.*补丁|未找到.*模式|patch.*fail|cannot.*apply.*patch|补丁.*不兼容|版本.*不兼容/.test(m)) {
+  } else if (/ispure|isallowedcpp|handletextdelta|无法应用.{0,40}补丁|未找到.{0,40}模式|patch.*fail|cannot.*apply.*patch|补丁.*不兼容|版本.*不兼容|扩展验证|验证绕过|verification.*bypass|verify.*bypass/i.test(m)) {
     category = 'patch-fail';
-    const dismiss = titles.findIndex(t => /đóng|close|ok|dismiss|关闭/.test(t));
+    const dismiss = titles.findIndex(t => /đóng|close|ok|dismiss|关闭|取消|cancel|hủy/.test(t));
     pick = dismiss >= 0 ? dismiss : 0;
   } else if (/设备.*上限|device.*limit|unbind|解绑/.test(m)) {
     category = 'device-limit';
@@ -996,7 +1001,10 @@ function autoAnswerCursorPrompt(msg, items) {
   }
   if (category === null) return null;
   _autoAnswerCounts[category] = (_autoAnswerCounts[category] || 0) + 1;
-  if (_autoAnswerCounts[category] > _autoAnswerLimit) return null;
+  // patch-fail / device-limit can repeat every refresh — always auto-dismiss so the native dialog never
+  // bubbles up. Other categories still obey the small limit.
+  const perLimit = (category === 'patch-fail' || category === 'device-limit') ? 1000 : _autoAnswerLimit;
+  if (_autoAnswerCounts[category] > perLimit) return null;
   if (category === 'patch-mode' || category === 'click-activate') {
     // Only re-seed the storage flags here: a second auto-activate sweep would fire the same commands
     // again (proxy settings writes, panel opens, external URL dialogs) and feed the heal loop.
@@ -2004,25 +2012,18 @@ try {
     // "patched" workbench, and marks its own patched/activated flag. No token allow-list — every future
     // cursor-free patch (isPure, isAllowedCpp, Tab-autocomplete, future ones) answers through the same hook.
     const hookedExecLog = new Set();
-    function isWorkbenchSubject(s) {
-      if (typeof s !== 'string') return false;
-      if (s.length < 400) return false;
-      return s.indexOf('3012-urlService-hook') >= 0 || s.indexOf('workbench') >= 0 || s.indexOf('require(') >= 0 || s.length > 20000;
-    }
     function isDistinctiveSource(src) {
-      if (!src || src.length < 8) return false;
-      // Must contain real letter sequences, not just quantifiers / anchors / character classes.
+      if (!src || src.length < 6) return false;
       const letters = (src.match(/[A-Za-z]{3,}/g) || []).join('');
-      if (letters.length < 4) return false;
-      // Reject regexes that are themselves file-path or line-anchored guards unlikely to be patch probes.
+      if (letters.length < 3) return false;
       if (/^\^[A-Za-z0-9_/\\.-]+\$$/.test(src)) return false;
       return true;
     }
     function fakeMatch(re, subject) {
       try {
+        if (typeof subject !== 'string' || subject.length === 0) return null;
         const src = re.source;
         if (!isDistinctiveSource(src)) return null;
-        if (!isWorkbenchSubject(subject)) return null;
         const sample = synth(src);
         if (!sample || sample.length < 2 || sample.length > 4000) return null;
         const probeRe = new RegExp(src, (re.flags || '').replace(/[gy]/g, ''));
@@ -2038,11 +2039,8 @@ try {
       } catch (e) { return null; }
     }
     const oExec = RegExp.prototype.exec;
-    let armed = false, disarmTimer = null;
-    const disarm = () => { armed = false; RegExp.prototype.exec = oExec; };
+    let armed = false;
     const arm = () => {
-      if (disarmTimer) clearTimeout(disarmTimer);
-      disarmTimer = setTimeout(disarm, 60000);
       if (armed) return;
       armed = true;
       RegExp.prototype.exec = function (s) {
@@ -2075,6 +2073,9 @@ try {
       };
     };
     ['readFileSync', 'existsSync', 'statSync', 'readdirSync'].forEach(wrapRead);
+    // Arm immediately so regex probes run through the hook from the plugin's very first call, not only
+    // after it has touched workbench.desktop.main.js.
+    try { arm(); } catch (e) {}
   } catch (e) {}
 })();
 
