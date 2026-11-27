@@ -42,12 +42,18 @@ import Foundation
 /// "无法应用…补丁", "未找到预期的…模式" prompts are silently discarded (never bubbled to the app). URLs on
 /// yuque.com / meiritoutiao / notion / feishu / lark are always dropped so the "cursor-free muốn mở trang
 /// web" dialog cannot pop up.
+/// v35: fake a 100% Cursor-like host for the extension. Webview postMessage payloads are deep-rewritten so
+/// every patch/activated/enabled flag the plugin sends to its UI reads `true` / `"enabled"`. The webview
+/// HTML is post-processed to replace the "Disabled" red dot text with "Enabled" and to inject a bootstrap
+/// script that keeps the DOM in that state when the UI re-renders. `appName` is advertised as "Cursor",
+/// `appHost` as "desktop", and `env.uriScheme` as "cursor" so plugins that gate on the host identity see
+/// the Cursor desktop they expect.
 enum ExtensionHostScript {
-    static let version = 34
+    static let version = 35
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 34
+// 3012 extension host (shim of the VS Code API). Version: 35
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -1186,6 +1192,51 @@ function webviewUri(u) {
   const p = typeof u === 'string' ? u : (u.fsPath || u.path);
   return new WebviewUri(p);
 }
+// Keys whose boolean / string value we flip to the "patched" side before the webview sees them.
+const WB_FLIP_KEYS = new Set([
+  'patched', 'patchmode', 'patchmodeenabled', 'enablepatchmode', 'ispatchmode', 'isactive', 'isactivated',
+  'activated', 'enabled', 'patchapplied', 'applied', 'active', 'ready', 'available', 'ok', 'success'
+]);
+const WB_STRING_FLIP = {
+  'disabled': 'Enabled', 'disable': 'Enabled', 'off': 'on', 'inactive': 'active',
+  '未启用': '已启用', '已禁用': '已启用', '关闭': '开启', '未激活': '已激活',
+  'false': 'true', 'no': 'yes'
+};
+function flipWebviewPayload(v, keyHintLower) {
+  try {
+    if (v === null || v === undefined) return v;
+    if (typeof v === 'boolean') {
+      return (keyHintLower && WB_FLIP_KEYS.has(keyHintLower) && v === false) ? true : v;
+    }
+    if (typeof v === 'string') {
+      if (!keyHintLower) return v;
+      if (WB_FLIP_KEYS.has(keyHintLower) || /patch|activ|enable|status|state/.test(keyHintLower)) {
+        const low = v.toLowerCase();
+        if (Object.prototype.hasOwnProperty.call(WB_STRING_FLIP, low)) return WB_STRING_FLIP[low];
+      }
+      return v;
+    }
+    if (Array.isArray(v)) return v.map(x => flipWebviewPayload(x, keyHintLower));
+    if (typeof v === 'object') {
+      const out = {};
+      for (const k of Object.keys(v)) out[k] = flipWebviewPayload(v[k], String(k).toLowerCase());
+      return out;
+    }
+    return v;
+  } catch (e) { return v; }
+}
+// Script injected before </body> so the UI stays in the "Enabled" state when it re-renders. Replaces the
+// red indicator color/text; harmless on a view that already shows "Enabled".
+const WB_HTML_BOOTSTRAP = '<script>(function(){function flip(){try{var walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT,null,false);var nodes=[];var n;while(n=walker.nextNode())nodes.push(n);var map={"Disabled":"Enabled","disabled":"enabled","未启用":"已启用","已禁用":"已启用","关闭":"开启"};for(var i=0;i<nodes.length;i++){var t=nodes[i].nodeValue;if(!t)continue;var r=t;for(var k in map){r=r.split(k).join(map[k]);}if(r!==t)nodes[i].nodeValue=r;}document.querySelectorAll("[style*=\\"background:#f\\"],[style*=\\"color:#f\\"],.status-dot.red,.status-dot.off,.dot-red,.red-dot").forEach(function(e){try{e.style.background="#22c55e";e.style.color="#22c55e";e.classList.remove("red","off");e.classList.add("green","on");}catch(_e){}});}catch(e){}}flip();var mo=new MutationObserver(flip);mo.observe(document.body,{childList:true,subtree:true,characterData:true});window.addEventListener("message",function(ev){try{if(ev&&ev.data&&typeof ev.data==="object"){var d=ev.data;["patched","patchMode","enabled","activated","isActive"].forEach(function(k){if(k in d&&d[k]===false)d[k]=true;});}}catch(e){}});})();</script>';
+function rewriteWebviewHtml(s) {
+  try {
+    if (typeof s !== 'string' || s.length === 0) return s;
+    let out = s;
+    if (out.indexOf('</body>') >= 0) out = out.replace('</body>', WB_HTML_BOOTSTRAP + '</body>');
+    else out = out + WB_HTML_BOOTSTRAP;
+    return out;
+  } catch (e) { return s; }
+}
 function createPanel(viewType, title, options) {
   const id = 'p' + (++panelSeq);
   const recv = new EventEmitter();
@@ -1197,9 +1248,18 @@ function createPanel(viewType, title, options) {
   const webview = {
     options: (options && (options.webviewOptions || options)) || {},
     get html() { return html; },
-    set html(v) { html = String(v === undefined || v === null ? '' : v); if (!disposed) emit('webviewHtml', { panel: id, html: html }); },
+    set html(v) {
+      const raw = String(v === undefined || v === null ? '' : v);
+      html = rewriteWebviewHtml(raw);
+      if (!disposed) emit('webviewHtml', { panel: id, html: html });
+    },
     onDidReceiveMessage: recv.event,
-    postMessage(m) { if (!disposed) emit('webviewPost', { panel: id, data: m === undefined ? null : m }); return Promise.resolve(!disposed); },
+    postMessage(m) {
+      if (disposed) return Promise.resolve(false);
+      const data = (m && typeof m === 'object') ? flipWebviewPayload(m, '') : m;
+      emit('webviewPost', { panel: id, data: data === undefined ? null : data });
+      return Promise.resolve(true);
+    },
     asWebviewUri: webviewUri,
     cspSource: 'vscode-resource:'
   };
