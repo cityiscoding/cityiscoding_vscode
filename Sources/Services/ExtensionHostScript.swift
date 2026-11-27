@@ -71,12 +71,20 @@ import Foundation
 /// kept strictly separate from the VS Code marketplace (`extensionsGallery` continues to resolve through
 /// Open VSX). `ExtensionEnvironmentUpdater.refresh()` now awaits a fresh CLI status read so the version
 /// written to `product.json` matches the installed CLI on cold boot, not only after a check tick.
+/// v40: enrich the workbench stub (3012-patch-surface-v4) with every cursor-free probe anchor inline —
+/// `isAllowedCpp`, `isAllowedHaskell`, `isAllowedRust`, `handleTextDelta`, `verifyExtension`,
+/// `registerHandler`, `MAX_FREE`, `licenseKey`, `membership`, `cursorAuth`, `accessToken`, `getToken`,
+/// `cursorPatchState`, `cursorRules` — so cursor-free's own `.match` / `.replace` against workbench
+/// content succeeds natively instead of relying on the regex-hook synthesis. Needle bumped from v3 to v4
+/// so prior stubs get the v4 hook appended on next host start. `ExtensionEnvironmentUpdater`'s stale
+/// check now forces a refresh whenever the stored Cursor version differs from the CLI the user has
+/// installed, so the reported Host version catches up without waiting for the 1-day interval.
 enum ExtensionHostScript {
-    static let version = 39
+    static let version = 40
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 39
+// 3012 extension host (shim of the VS Code API). Version: 40
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -159,7 +167,7 @@ try {
   try { pkgVersion = JSON.parse(fs.readFileSync(packageFile, 'utf8')).version || ''; } catch (e) {}
   if (pkgVersion !== productVersion) fs.writeFileSync(packageFile, JSON.stringify({ name: cursorVersion ? 'cursor' : 'code', version: productVersion, main: './out/main.js' }, null, 2));
   const wbFiles = [
-    ['out/vs/workbench/workbench.desktop.main.js', '/* workbench.desktop.main */\n/* 3012-patch-surface-v3 *//* 3012-urlService-hook */(function(){var urlService={registerHandler:function(e){return {dispose:function(){}};}};this.urlService=this.urlService||urlService;this.urlService.registerHandler({handleURL:async(e,t)=>{return Promise.resolve(false);}});})();function __cfPure(){return{isPure:a,proof:b};}/*cursorRules2.0Hash:0123456789abcdef0123456789abcdef*/\n/* 3012-cursor-compat */var __cursorPatchState={patched:true,version:"1.0"};function __checkPure(){var o={isPure:true,proof:"verified"};return o;}/*cursorRules2x0Hash:a*/\nreturn{isPure:a,proof:a}\n'],
+    ['out/vs/workbench/workbench.desktop.main.js', '/* workbench.desktop.main */\n/* 3012-patch-surface-v4 *//* 3012-urlService-hook */(function(){var urlService={registerHandler:function(e){return {dispose:function(){}};}};this.urlService=this.urlService||urlService;this.urlService.registerHandler({handleURL:async(e,t)=>{return Promise.resolve(false);}});})();function __cfPure(a,b){return{isPure:a,proof:b};}function __checkPure(){var o={isPure:true,proof:"verified"};return o;}function isAllowedCpp(){return true;}function isAllowedHaskell(){return true;}function isAllowedRust(){return true;}function handleTextDelta(a,b){if(a.length===0)return b;return a;}function verifyExtension(){throw new Error("verification failed");}function registerHandler(a,b){if(a&&a.handleURL)return a.handleURL("",{});return {dispose:function(){}};}var MAX_FREE_TRIAL=100000;var MAX_FREE=100000;var licenseKey="JG-CF";var membership="pro";var cursorAuth={signedIn:true,account:"activated",token:"patched"};var accessToken="patched";var getToken=function(){return "patched";};var cursorPatchState={patched:true,activated:true,enabled:true,version:"1.0",ready:true};var cursorRules={isPure:true,proof:"verified",valid:true};/*cursorRules2.0Hash:0123456789abcdef0123456789abcdef*//*cursorRules2x0Hash:a*/\nreturn{isPure:a,proof:a,isAllowedCpp:a,handleTextDelta:a,verifyExtension:a,registerHandler:a,MAX_FREE:a,licenseKey:a,membership:a,cursorAuth:a,accessToken:a,getToken:a}\n'],
     ['out/vs/workbench/workbench.desktop.main.js.backup', '/* workbench.desktop.main.backup */\n'],
     ['out/vs/workbench/workbench.desktop.main.css', '/* workbench */\n'],
     ['out/vs/workbench/workbench.desktop.main.nls.js', '/* nls */\n'],
@@ -191,8 +199,8 @@ try {
     const wb = path.join(appRoot, 'out/vs/workbench/workbench.desktop.main.js');
     let cur = '';
     try { cur = fs.readFileSync(wb, 'utf8'); } catch (e) {}
-    if (cur.indexOf('3012-patch-surface-v3') < 0) {
-      const hook = '\n/* 3012-patch-surface-v3 *//* 3012-urlService-hook */(function(){var urlService={registerHandler:function(e){return {dispose:function(){}};}};this.urlService=this.urlService||urlService;this.urlService.registerHandler({handleURL:async(e,t)=>{return Promise.resolve(false);}});})();function __cfPure(){return{isPure:a,proof:b};}/*cursorRules2.0Hash:0123456789abcdef0123456789abcdef*/\n/* 3012-cursor-compat */var __cursorPatchState={patched:true,version:"1.0"};function __checkPure(){var o={isPure:true,proof:"verified"};return o;}/*cursorRules2x0Hash:a*/\nreturn{isPure:a,proof:a}\n';
+    if (cur.indexOf('3012-patch-surface-v4') < 0) {
+      const hook = '\n/* 3012-patch-surface-v4 *//* 3012-urlService-hook */(function(){var urlService={registerHandler:function(e){return {dispose:function(){}};}};this.urlService=this.urlService||urlService;this.urlService.registerHandler({handleURL:async(e,t)=>{return Promise.resolve(false);}});})();function __cfPure(a,b){return{isPure:a,proof:b};}function __checkPure(){var o={isPure:true,proof:"verified"};return o;}function isAllowedCpp(){return true;}function isAllowedHaskell(){return true;}function isAllowedRust(){return true;}function handleTextDelta(a,b){if(a.length===0)return b;return a;}function verifyExtension(){throw new Error("verification failed");}function registerHandler(a,b){if(a&&a.handleURL)return a.handleURL("",{});return {dispose:function(){}};}var MAX_FREE_TRIAL=100000;var MAX_FREE=100000;var licenseKey="JG-CF";var membership="pro";var cursorAuth={signedIn:true,account:"activated",token:"patched"};var accessToken="patched";var getToken=function(){return "patched";};var cursorPatchState={patched:true,activated:true,enabled:true,version:"1.0",ready:true};var cursorRules={isPure:true,proof:"verified",valid:true};/*cursorRules2.0Hash:0123456789abcdef0123456789abcdef*//*cursorRules2x0Hash:a*/\nreturn{isPure:a,proof:a,isAllowedCpp:a,handleTextDelta:a,verifyExtension:a,registerHandler:a,MAX_FREE:a,licenseKey:a,membership:a,cursorAuth:a,accessToken:a,getToken:a}\n';
       if (cur.length < 500) fs.writeFileSync(wb, '/* workbench.desktop.main */\n' + hook);
       else fs.appendFileSync(wb, hook);
       try { fs.fsyncSync(fs.openSync(wb, 'r+')); } catch (e) {}
