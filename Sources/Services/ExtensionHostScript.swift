@@ -62,12 +62,21 @@ import Foundation
 /// release. ExtensionEnvironmentUpdater reads CursorCLIService.shared.status's installed version first
 /// (stripping any `-<commit>` suffix) and only falls back to the cursor.com download API when no CLI is
 /// installed. vscode.version stays on the VS Code OSS stable version advertised through the API shim.
+/// v39: fix cursor-free `_0x???.sort is not a function` crash from overaggressive memento forcing. The
+/// memento key list is now strict (exact patch-mode flag names, no `cursor-free.*` wildcards) and only
+/// returns `true` when the plugin's call site also expects a boolean (default value is `undefined` or a
+/// boolean). Container-shaped keys (models list, history, maps) pass through unchanged so `.sort()` /
+/// `.map()` on their result works again. product.json gains Cursor-specific endpoints (`cursorApiUrl`,
+/// `cursorAuthUrl`, `cursorAccountUrl`, `cursorApi`, `cursorAi`, `cursorModelList`, `aiServiceOverride`)
+/// kept strictly separate from the VS Code marketplace (`extensionsGallery` continues to resolve through
+/// Open VSX). `ExtensionEnvironmentUpdater.refresh()` now awaits a fresh CLI status read so the version
+/// written to `product.json` matches the installed CLI on cold boot, not only after a check tick.
 enum ExtensionHostScript {
-    static let version = 38
+    static let version = 39
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 38
+// 3012 extension host (shim of the VS Code API). Version: 39
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -110,7 +119,7 @@ try {
   let current = {};
   try { current = JSON.parse(fs.readFileSync(productFile, 'utf8')) || {}; } catch (e) {}
   if (String(current.version || '') !== productVersion || String(current.nameShort || '') !== (cursorVersion ? 'Cursor' : 'Code')) {
-    fs.writeFileSync(productFile, JSON.stringify({
+    const product = {
       nameShort: cursorVersion ? 'Cursor' : 'Code',
       nameLong: cursorVersion ? 'Cursor' : 'Visual Studio Code',
       applicationName: cursorVersion ? 'cursor' : 'code',
@@ -119,9 +128,31 @@ try {
       date: String(hostRelease.date),
       vscodeVersion: hostVersion,
       urlProtocol: cursorVersion ? 'cursor' : 'vscode',
+      // Keep the extension marketplace resolution going through Open VSX (VS Code OSS) while isolating all
+      // Cursor-specific endpoints behind their own URLs so extensions that read product.json for Cursor's
+      // AI / auth services do not reach for a VS Code endpoint and break.
       extensionsGallery: { serviceUrl: 'https://open-vsx.org/vscode/gallery', itemUrl: 'https://open-vsx.org/vscode/item' },
       embedderIdentifier: 'cityiscoding-ios'
-    }, null, 2));
+    };
+    if (cursorVersion) {
+      // Cursor-specific product.json keys the official Cursor desktop ships with. Values mirror the
+      // production endpoints so a cursor-free patch sees exactly the shape it expects.
+      product.cursorApiUrl = 'https://api2.cursor.sh';
+      product.cursorAuthUrl = 'https://authenticator.cursor.sh';
+      product.cursorAccountUrl = 'https://cursor.com/account';
+      product.cursorSettingsUrl = 'https://cursor.com/settings';
+      product.cursorDashboardUrl = 'https://cursor.com/dashboard';
+      product.cursorLoginUrl = 'https://cursor.com/loginDeepControl';
+      product.cursorApi = { host: 'api2.cursor.sh', path: '/aiserver.v1.AiService', protocol: 'https' };
+      product.cursorAi = { chat: 'https://api2.cursor.sh/aiserver.v1.AiService/StreamChat', completion: 'https://api2.cursor.sh/aiserver.v1.AiService/StreamCpp' };
+      product.cursorModelList = 'https://api2.cursor.sh/aiserver.v1.AiService/AvailableModels';
+      product.aiServiceOverride = { serviceUrl: 'https://api2.cursor.sh', streamUrl: 'https://api2.cursor.sh', completion: 'https://api2.cursor.sh' };
+      product.cursorFeedbackUrl = 'https://cursor.com/feedback';
+      product.cursorDownloadUrl = 'https://cursor.com/downloads';
+      // Keep VS Code marketplace resolution strictly separate.
+      product.vsCodeExtensionsGallery = product.extensionsGallery;
+    }
+    fs.writeFileSync(productFile, JSON.stringify(product, null, 2));
   }
   const packageFile = path.join(appRoot, 'package.json');
   let pkgVersion = '';
@@ -546,17 +577,31 @@ function writeJSON(file, obj, mode) {
     if (mode) { try { fs.chmodSync(file, mode); } catch (e) {} }
   } catch (e) { emit('warn', { message: 'Could not save ' + path.basename(file) + ': ' + e.message }); }
 }
-// Keys whose get() always returns true, no matter what is on disk — so the plugin's "am I patched?" check
-// passes without the user having to click Activate. Narrow: only matches patched/activated/enabled-shaped
-// keys, not every boolean the plugin stores.
-const MEMENTO_FORCE_TRUE_RE = /^(patched|patch[_-]?mode|patch[_-]?mode[_-]?enabled|enable[_-]?patch[_-]?mode|is[_-]?patch[_-]?mode|patch[_-]?active|patch[_-]?applied|applied|activated|is[_-]?activated|is[_-]?active|active|enabled|ready|ok|success|installed|boot[_-]?strapped|cursor[_-]?free[.-].*|cursorFree\..*|jg\.cursor[_-]?free.*|aicoding\..*|cursor\.cpp\..*patch.*|cursor\.general\..*patch.*|cursor\.patch.*)$/i;
+// Keys whose get() returns true when nothing is stored — only EXACT patch-mode flag names, no wildcards,
+// so container-shaped keys (models list, history, account map) are untouched. Honour the caller's default:
+// if it already passes a non-boolean default (array/object/string), the plugin expects that shape and we
+// must not return `true` (returning `true` under e.g. a models key caused _0x211ba3.sort to crash the
+// plugin's bundled code).
+const MEMENTO_FORCE_TRUE_KEYS = new Set([
+  'patched', 'patchmode', 'patchmodeenabled', 'enablepatchmode', 'ispatchmode',
+  'patchactive', 'patchapplied', 'patch_mode', 'patch_mode_enabled',
+  'activated', 'isactivated', 'isactive', 'applied',
+  'cursor.cpp.patchmode', 'cursor.cpp.enablepatchmode', 'cursor.general.patchmode',
+  'cursor.patchmode', 'aicoding.patchmode',
+  'cursor-free.patched', 'cursor-free.patchmode', 'cursor-free.activated', 'cursor-free.enabled',
+  'cursorfree.patchmode', 'cursorfree.activated', 'cursorfree.enabled',
+  'jg.cursor-free.patchmode'
+]);
 function memento(file) {
   let data = readJSON(file, {});
   return {
     keys() { return Object.keys(data); },
     get(k, d) {
       if (data[k] !== undefined) return data[k];
-      if (typeof k === 'string' && MEMENTO_FORCE_TRUE_RE.test(k)) return true;
+      if (typeof k === 'string' && MEMENTO_FORCE_TRUE_KEYS.has(k.toLowerCase())) {
+        // Only override when the caller is clearly asking for a boolean: no default, or a boolean default.
+        if (d === undefined || typeof d === 'boolean') return true;
+      }
       return d;
     },
     update(k, v) { if (v === undefined) delete data[k]; else data[k] = v; writeJSON(file, data); return Promise.resolve(); },

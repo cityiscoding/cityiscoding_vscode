@@ -83,11 +83,16 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
         var cursorCommit = Self.storedRelease()?["cursorCommit"] as? String ?? ""
         var cursorDebUrl = Self.storedRelease()?["cursorDebUrl"] as? String ?? ""
         var cursorOk = false
-        // Prefer the installed Cursor CLI's own version (as shown in Cấu hình AI Agent) over the Cursor
-        // download API: the extension host identifies itself as the Cursor edition the user actually has.
-        // The CLI version can carry a commit suffix ("2026.11.22-e9042b2"); strip it so the product regex
-        // ^\d+\.\d+\.\d+$ still matches.
+        // Make sure CursorCLIService's cached status is fresh before we read it; the extension host must
+        // identify itself as the Cursor edition the user actually has on disk, not the latest release.
+        if case .checking = CursorCLIService.shared.status {
+            await CursorCLIService.shared.refreshStatus()
+        } else if case .notInstalled = CursorCLIService.shared.status {
+            await CursorCLIService.shared.refreshStatus()
+        }
         if case .installed(let cliVer) = CursorCLIService.shared.status {
+            // The CLI version can carry a commit suffix ("2026.11.22-e9042b2"); strip it so the product.json
+            // regex ^\d+\.\d+\.\d+$ still matches, keep the commit part separately.
             let core = cliVer.split(separator: "-").first.map(String.init) ?? cliVer
             if core.range(of: #"^\d+\.\d+\.\d+$"#, options: .regularExpression) != nil {
                 cursorVer = core
