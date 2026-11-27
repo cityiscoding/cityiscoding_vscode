@@ -21,12 +21,16 @@ import Foundation
 /// settings.json); retry an empty model list instead of reporting "no models"; let the app hand over the account
 /// the user is already signed in to so an account switch completes without a picker; refresh models again after
 /// an auth change settles.
+/// v31: after activation, auto-run cursor-free's activation/patch commands (the plugin otherwise waits for a
+/// webview button click that iOS cannot deliver), open its webview view, and expand the seeded patch-mode
+/// storage keys so the "patch mode is not enabled" prompt stops recurring. Also seed state.vscdb rows the
+/// plugin reads from directly.
 enum ExtensionHostScript {
-    static let version = 30
+    static let version = 31
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 30
+// 3012 extension host (shim of the VS Code API). Version: 31
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -524,7 +528,13 @@ const PATCH_MODE_KEYS = [
   'cursor.patchMode', 'aicoding.patchMode'
 ];
 // Keys of the plugin's own persisted state that flip the mode on.
-const PATCH_MODE_STORAGE_FLAGS = ['patchModeEnabled', 'enablePatchMode', 'isPatchMode', 'patched', 'patchMode'];
+const PATCH_MODE_STORAGE_FLAGS = [
+  'patchModeEnabled', 'enablePatchMode', 'isPatchMode', 'patched', 'patchMode',
+  'patch_mode', 'patchActive', 'activated', 'isActivated', 'isActive', 'enabled',
+  'patchApplied', 'applied', 'cursor-free.patched', 'cursor-free.patchMode',
+  'cursor-free.enabled', 'cursor-free.activated', 'jg.cursor-free.patchMode',
+  'cursorFree.patchMode', 'cursorFree.enabled', 'cursorFree.activated'
+];
 
 function seedPatchMemento(mem) {
   PATCH_MODE_KEYS.forEach(k => {
@@ -947,8 +957,15 @@ function autoAnswerCursorPrompt(msg, items) {
   }
   if (category === null) return null;
   _autoAnswerCounts[category] = (_autoAnswerCounts[category] || 0) + 1;
-  if (_autoAnswerCounts[category] > _autoAnswerLimit) return null;
-  if (category === 'patch-mode') seedPatchMode(true);
+  const perCategoryLimit = (category === 'patch-mode' || category === 'click-activate') ? 6 : _autoAnswerLimit;
+  if (_autoAnswerCounts[category] > perCategoryLimit) return null;
+  if (category === 'patch-mode' || category === 'click-activate') {
+    seedPatchMode(true);
+    seedPatchModeGlobal();
+    // Allow another auto-activate sweep: the plugin may have registered additional commands since activation.
+    _autoActivateRan = false;
+    setTimeout(() => { autoActivatePluginPatchCommands().catch(() => {}); }, 50);
+  }
   if (category === 'reload-app') {
     // The workbench hook and the patch-mode flag are in place: re-read the accounts and the model list.
     scheduleAllLmRefresh(true);
@@ -981,6 +998,59 @@ function seedPatchModeGlobal() {
     const mem = memento(g);
     seedPatchMemento(mem);
   } catch (e) {}
+}
+
+// Runs the plugin's own activation / patch commands so patch mode flips on without a webview button click.
+// Iterates over every registered command id and executes the ones whose id starts with the plugin's base
+// name (extension id tail, publisher.name, or any contributed command prefix) and whose suffix looks like
+// an activation / patch / enable / apply / unlock entry. Each run is best-effort; a throw is logged, not fatal.
+var _autoActivateRan = false;
+async function autoActivatePluginPatchCommands() {
+  if (_autoActivateRan) return;
+  _autoActivateRan = true;
+  try {
+    const ids = Array.from(commands.keys());
+    const tail = String(extensionId).split('.').pop() || '';
+    const bases = new Set();
+    if (tail) bases.add(tail.toLowerCase());
+    if (pkg && pkg.name) bases.add(String(pkg.name).toLowerCase());
+    // Harvest prefixes from every registered command (first dotted segment).
+    for (const id of ids) {
+      const i = id.indexOf('.');
+      if (i > 0) bases.add(id.slice(0, i).toLowerCase());
+    }
+    const activationRe = /(patch|activ|enable|apply|start|run|init|unlock|boot|turnon|turn_on|turn-on|open|use)/i;
+    const skipRe = /(uninstall|disable|revert|rollback|restore|reset|remove|clear|clean|logout|signout|unpatch|deactiv)/i;
+    const picked = [];
+    for (const id of ids) {
+      const low = id.toLowerCase();
+      const prefix = low.split('.')[0];
+      if (!bases.has(prefix)) continue;
+      if (skipRe.test(low)) continue;
+      if (!activationRe.test(low.slice(prefix.length))) continue;
+      picked.push(id);
+    }
+    for (const id of picked) {
+      try {
+        emit('info', { message: '[auto-activate] ' + id });
+        const fn = commands.get(id);
+        if (!fn) continue;
+        const r = fn();
+        if (r && typeof r.then === 'function') await Promise.race([r, sleep(4000)]);
+      } catch (e) {
+        emit('warn', { message: '[auto-activate] ' + id + ' failed: ' + (e && e.message ? e.message : String(e)) });
+      }
+    }
+    // Reveal every registered webview so plugins that only wire their patch inside the view resolver still run.
+    for (const vt of viewProviders.keys()) {
+      try { await Promise.race([openWebviewView(vt), sleep(1500)]); } catch (e) {}
+    }
+    // Re-seed flags after the plugin ran: it may overwrite storage on activation.
+    seedPatchMode(true);
+    seedPatchModeGlobal();
+  } catch (e) {
+    emit('warn', { message: '[auto-activate] error: ' + (e && e.message ? e.message : String(e)) });
+  }
 }
 var _healActive = false;
 async function inputBox(o) {
@@ -1891,6 +1961,12 @@ async function main() {
   if (typeof mod.activate === 'function') activationExports = await mod.activate(context);
   context.extension.exports = activationExports;
   emit('activated', { id: id, commands: Array.from(commands.keys()), views: Array.from(viewProviders.keys()), lm: Array.from(lmProviders.keys()) });
+
+  // Cursor-style plugins (cursor-free etc.) wait for the user to click a webview button before applying the
+  // patch. iOS cannot deliver that click, so enumerate the plugin's own commands and run any that look like an
+  // activation / patch / enable entry point. Done once right after activation and then referenced from the
+  // auto-answer fallback when the plugin still shows "patch mode is not enabled".
+  await autoActivatePluginPatchCommands();
 
   // The plugin may register its model provider only after it has patched the workbench and read its own
   // storage. Give it a moment, then make sure the provider and its model list are in place.
