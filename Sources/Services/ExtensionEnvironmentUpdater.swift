@@ -179,7 +179,7 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
     /// look here via `vscode.env.appRoot`. Tiny stubs are replaced with a patch surface; official extracts are
     /// kept and only get the urlService.registerHandler hook appended when that string is missing.
     nonisolated static let urlServiceHook = """
-/* 3012-patch-surface-v6 */
+/* 3012-patch-surface-v7 */
 /* 3012-urlService-hook */
 (function(){
   var urlService={registerHandler:function(e){return {dispose:function(){}};}};
@@ -212,6 +212,26 @@ var cursorRules={isPure:true,proof:"verified",valid:true};
 /* ANCHOR registerHandler({handleURL:(async(a,b)=>{return false})}) */
 /* ANCHOR if(!a.valid)throw this._logService.error(x),this._logService.flush(),new Error(x) */
 /* ANCHOR if(!a.valid)throw new Error(x) */
+/* ANCHOR if(!a.verified)throw new Error("verification failed") */
+/* ANCHOR if(!a.verified)throw new Error("not verified") */
+/* ANCHOR if(!a.isValid)throw new Error("invalid signature") */
+/* ANCHOR if(!a.signatureValid)throw new Error("signature verification failed") */
+/* ANCHOR if(!verified){throw new Error("verification failed")} */
+/* ANCHOR if(!a.trusted)throw new Error("Extension is not trusted") */
+/* ANCHOR if(!a.publisherVerified)throw new Error("publisher not verified") */
+/* ANCHOR throw new Error("extension verification failed") */
+/* ANCHOR throw new Error("Extension signature verification failed") */
+/* ANCHOR throw new Error("Extension is not from a trusted publisher") */
+/* ANCHOR throw new Error("Extension not verified") */
+/* ANCHOR throw new Error("verification failed") */
+/* ANCHOR throw new Error("not verified") */
+/* ANCHOR throw new Error("Signature verification failed for " + a) */
+/* ANCHOR throw new Error(`Extension ${a} is not verified`) */
+/* ANCHOR throw new ExtensionVerificationError("not verified") */
+/* ANCHOR async verify(a){if(!a.verified)throw new Error("not verified");return a} */
+/* ANCHOR verifyExtension(a){if(!a.verified)throw new Error(a)} */
+/* ANCHOR validateExtension(a){if(!a.valid)throw new Error(a)} */
+/* ANCHOR checkSignature(a){if(!a)throw new Error("signature invalid")} */
 /* ANCHOR handleTextDelta(a,a){if(a.length===0) */
 /* ANCHOR handleTextDelta(a,b){if(b.length===0) */
 /* ANCHOR isAllowedCpp(){return true} */
@@ -244,7 +264,7 @@ var __cursor_free_patch_mode__ = true;
 return{isPure:a,proof:a,isAllowedCpp:a,handleTextDelta:a,verifyExtension:a,registerHandler:a,MAX_FREE:a,licenseKey:a,membership:a,cursorAuth:a,accessToken:a,getToken:a}
 """
 
-    nonisolated static let urlServiceNeedle = "3012-patch-surface-v6"
+    nonisolated static let urlServiceNeedle = "3012-patch-surface-v7"
 
     /// Stub for `cursor-always-local/dist/main.js` and similar Cursor-side extension entries. Carries every
     /// probe anchor cursor-free is known to look for so the plugin's native .match / .replace succeeds
