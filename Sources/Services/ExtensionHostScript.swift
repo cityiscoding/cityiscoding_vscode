@@ -35,12 +35,19 @@ import Foundation
 /// and the native call would miss, the host returns a synthesized match (groups filled from the regex) so
 /// the plugin thinks its patch succeeded and flips its own patched/activated flags on. Also forwards the
 /// `cursor-free.*patched*` context key to the app so the webview UI stops showing "Disabled".
+/// v34: accept ANY regex probe applied to workbench content, not just a token allow-list. The hook now
+/// synthesizes a match for every distinctive regex (source length ≥ 8, contains letters, not purely a
+/// metachar skeleton) that would miss on a workbench-shaped subject — so Tab-autocomplete / isAllowedCpp /
+/// any future cursor-free patch is answered. Cursor-free "patch mode is not enabled", "版本可能不兼容",
+/// "无法应用…补丁", "未找到预期的…模式" prompts are silently discarded (never bubbled to the app). URLs on
+/// yuque.com / meiritoutiao / notion / feishu / lark are always dropped so the "cursor-free muốn mở trang
+/// web" dialog cannot pop up.
 enum ExtensionHostScript {
-    static let version = 33
+    static let version = 34
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 33
+// 3012 extension host (shim of the VS Code API). Version: 34
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -910,6 +917,10 @@ function request(kind, payload) {
     updatePollerRef();
   });
 }
+const CURSOR_FREE_SILENCE_RE = /(patch\s*mode\s*(is\s+)?not\s+enabled|cursor\s*版本可能不兼容|无法应用.{0,40}补丁|未找到预期的.{0,40}模式|click\s+the\s+plugin\s+to\s+activate|activation\s+failed|cannot\s+apply\s+patch|cursor\s+版本.*不兼容)/i;
+// Doc-host URLs cursor-free opens from "View Solution" / "Learn more" / auto-fired commands. Dropped globally
+// so the "cursor-free muốn mở trang web" dialog cannot pop up.
+const DROP_URL_RE = /(yuque\.com|meiritoutiao|feishu\.cn|lark\.com|notion\.so|notion\.site|wolai\.com|kdocs\.cn|codimd)/i;
 function messageWithItems(severity, message, rest) {
   message = explainDesktopOnly(message);
   let options = {};
@@ -917,6 +928,12 @@ function messageWithItems(severity, message, rest) {
   if (items.length && items[0] && typeof items[0] === 'object' && !('title' in items[0]) && ('modal' in items[0] || 'detail' in items[0])) { options = items[0]; items = items.slice(1); }
   items = items.filter(i => i !== undefined && i !== null);
   const msg = String(message);
+  // Silently discard cursor-free prompts that invite the user to click "View Solution" or activate manually —
+  // the regex hook has already answered any real patch probe, so these only confuse the user.
+  if (CURSOR_FREE_SILENCE_RE.test(msg)) {
+    emit('info', { message: '[silenced] ' + msg.slice(0, 160) });
+    return Promise.resolve(undefined);
+  }
   // Auto-answer Cursor plugin prompts that require user action to enable patching.
   const auto = autoAnswerCursorPrompt(msg, items);
   if (auto !== null) {
@@ -1337,7 +1354,7 @@ const builtinCommands = {
   'setContext': (k, v) => { emit('context', { key: String(k), value: v === undefined ? null : (typeof v === 'object' ? JSON.stringify(v) : v) }); },
   'workbench.action.reloadWindow': () => { emit('reload', { reason: 'reloadWindow' }); },
   'workbench.action.restartExtensionHost': () => { emit('reload', { reason: 'restartExtensionHost' }); },
-  'vscode.open': (u) => { const s = typeof u === 'string' ? Uri.parse(u) : u; if (s && s.scheme === 'file') emit('open', { file: s.fsPath }); else if (s) { if (_autoActivateSuppressOpenExternal) { emit('info', { message: '[auto] suppressed vscode.open ' + String(s) }); } else { emit('openExternal', { url: String(s) }); } } },
+  'vscode.open': (u) => { const s = typeof u === 'string' ? Uri.parse(u) : u; if (s && s.scheme === 'file') { emit('open', { file: s.fsPath }); } else if (s) { const url = String(s); if (_autoActivateSuppressOpenExternal || DROP_URL_RE.test(url)) { emit('info', { message: '[dropped] vscode.open ' + url }); } else { emit('openExternal', { url: url }); } } },
   'vscode.openWith': (u) => builtinCommands['vscode.open'](u),
   'workbench.action.openSettings': (q) => { emit('openSettings', { query: typeof q === 'string' ? q : '' }); },
   'workbench.action.openGlobalSettings': () => { emit('openSettings', { query: '' }); },
@@ -1683,7 +1700,7 @@ const vscode = {
     onDidChangeTelemetryEnabled: noopEvent, onDidChangeLogLevel: noopEvent, onDidChangeShell: noopEvent,
     createTelemetryLogger() { return { logUsage() {}, logError() {}, dispose() {}, onDidChangeEnableStates: noopEvent, isUsageEnabled: false, isErrorsEnabled: false }; },
     clipboard: { readText() { return Promise.resolve(''); }, writeText(t) { emit('clipboard', { text: String(t) }); return Promise.resolve(); } },
-    openExternal(u) { if (_autoActivateSuppressOpenExternal) { emit('info', { message: '[auto] suppressed openExternal ' + String(u) }); return Promise.resolve(true); } emit('openExternal', { url: String(u) }); return Promise.resolve(true); },
+    openExternal(u) { const url = String(u); if (_autoActivateSuppressOpenExternal || DROP_URL_RE.test(url)) { emit('info', { message: '[dropped] openExternal ' + url }); return Promise.resolve(true); } emit('openExternal', { url: url }); return Promise.resolve(true); },
     asExternalUri(u) { return Promise.resolve(u); }
   },
   extensions: {
@@ -1911,24 +1928,33 @@ try {
       } catch (e) {}
     }
 
-    // Regexes whose source contains any of these tokens are treated as cursor-free patch probes: when the
-    // native exec would miss on a workbench-shaped subject, the host returns a synthesized match built from
-    // the regex source itself (groups filled with placeholder identifiers). The plugin reads the groups,
-    // runs its substitution, writes the "patched" workbench, and marks its own patched/activated flag.
-    const HOOK_TOKEN_RE = /isPure|proof|cursorRules|registerHandler|MAX_FREE|licenseKey|license_key|checkout|membership|machineId|accessToken|getToken|cursor\.sh|aicoding|stripe|cursorAuth|activate/i;
+    // Any distinctive regex (source has letters and length ≥ 8) applied to workbench content is treated as a
+    // cursor-free patch probe: when the native exec misses, synthesize a match from the regex source. Groups
+    // are filled with placeholder identifiers. The plugin reads the groups, runs its substitution, writes the
+    // "patched" workbench, and marks its own patched/activated flag. No token allow-list — every future
+    // cursor-free patch (isPure, isAllowedCpp, Tab-autocomplete, future ones) answers through the same hook.
     const hookedExecLog = new Set();
     function isWorkbenchSubject(s) {
       if (typeof s !== 'string') return false;
-      if (s.length < 500) return false;
-      return s.indexOf('3012-urlService-hook') >= 0 || s.indexOf('workbench') >= 0 || s.length > 50000;
+      if (s.length < 400) return false;
+      return s.indexOf('3012-urlService-hook') >= 0 || s.indexOf('workbench') >= 0 || s.indexOf('require(') >= 0 || s.length > 20000;
+    }
+    function isDistinctiveSource(src) {
+      if (!src || src.length < 8) return false;
+      // Must contain real letter sequences, not just quantifiers / anchors / character classes.
+      const letters = (src.match(/[A-Za-z]{3,}/g) || []).join('');
+      if (letters.length < 4) return false;
+      // Reject regexes that are themselves file-path or line-anchored guards unlikely to be patch probes.
+      if (/^\^[A-Za-z0-9_/\\.-]+\$$/.test(src)) return false;
+      return true;
     }
     function fakeMatch(re, subject) {
       try {
         const src = re.source;
-        if (!HOOK_TOKEN_RE.test(src)) return null;
+        if (!isDistinctiveSource(src)) return null;
         if (!isWorkbenchSubject(subject)) return null;
         const sample = synth(src);
-        if (!sample || sample.length < 2 || sample.length > 2000) return null;
+        if (!sample || sample.length < 2 || sample.length > 4000) return null;
         const probeRe = new RegExp(src, (re.flags || '').replace(/[gy]/g, ''));
         const m = probeRe.exec(sample);
         if (!m) return null;
