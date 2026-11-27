@@ -190,6 +190,7 @@ struct AIProviderProfileEditor: View {
     @State private var revealKey: Bool = false
     @State private var modelSearch: String = ""
     @State private var showAllModels: Bool = false
+    @State private var showModelPicker: Bool = false
     @State private var showCurlImportSheet: Bool = false
     @State private var curlImportText: String = ""
     @State private var curlImportAutoPlaceholders: Bool = true
@@ -233,6 +234,17 @@ struct AIProviderProfileEditor: View {
                   profile.cachedModels.isEmpty else { return }
             if !profile.requiresAPIKey || !aiService.apiKey(for: profile).isEmpty {
                 await aiService.refreshModels(for: profileID, announceChanges: false)
+            }
+        }
+        .sheet(isPresented: $showModelPicker) {
+            if let profile = aiService.profile(id: profileID) {
+                AIModelPickerSheet(
+                    title: profile.name,
+                    models: visibleModels(profile),
+                    selectedID: profile.resolvedModelID
+                ) { model in
+                    aiService.selectFixedModel(model.id, for: profileID)
+                }
             }
         }
         .sheet(isPresented: $showCurlImportSheet) {
@@ -720,8 +732,17 @@ struct AIProviderProfileEditor: View {
                 Text(profile.cachedModels.isEmpty ? "Chưa có danh sách — nhập API Key rồi bấm kiểm tra model." : "Không có model nào khớp bộ lọc.")
                     .font(.footnote)
                     .foregroundColor(.secondary)
+            } else {
+                Text("\(models.count) model" + (profile.cachedModels.count != models.count ? " (đã lọc từ \(profile.cachedModels.count))" : ""))
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                Button {
+                    showModelPicker = true
+                } label: {
+                    Label("Chọn model…", systemImage: "list.bullet")
+                }
             }
-            ForEach(models.prefix(200)) { model in
+            ForEach(models.prefix(24)) { model in
                 Button {
                     aiService.selectFixedModel(model.id, for: profileID)
                 } label: {
@@ -748,10 +769,18 @@ struct AIProviderProfileEditor: View {
                     }
                 }
             }
+            if models.count > 24 {
+                Button {
+                    showModelPicker = true
+                } label: {
+                    Text("Xem hết \(models.count) model…")
+                        .font(.footnote)
+                }
+            }
         } header: {
             Text("Danh sách model từ nhà cung cấp")
         } footer: {
-            Text("Sắp xếp từ mới nhất đến cũ nhất. Chạm một model để cố định dùng model đó.")
+            Text("Form chỉ hiện 24 model đầu để không đơ máy khi Cursor trả ~300 id. Tìm hoặc “Chọn model…” mở danh sách lười (LazyVStack). Chạm một model để cố định.")
         }
     }
 

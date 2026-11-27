@@ -37,6 +37,7 @@ public struct AIAgentSidePanel: View {
     @State private var pendingImages: [AIAttachmentImage] = []
     @State private var attachmentNotice: String? = nil
     @State private var showConfigSheet: Bool = false
+    @State private var showModelPicker: Bool = false
     @State private var showSkillCreatorSheet: Bool = false
     @State private var newSkillCmd: String = ""
     @State private var newSkillTitle: String = ""
@@ -254,44 +255,28 @@ public struct AIAgentSidePanel: View {
                     if !aiService.profiles.isEmpty {
                         Section(preferences.tr("Nhà cung cấp", "Providers")) {
                             ForEach(aiService.profiles) { profile in
-                                let models = profile.cachedModels
-                                if models.count > 1 {
-                                    Menu {
-                                        ForEach(models.prefix(40)) { model in
-                                            Button {
-                                                claudeSSH.useAsAgent = false
-                                                claudeVM.useAsAgent = false
-                                                aiService.setActiveProfile(profile.id)
-                                                aiService.selectFixedModel(model.id, for: profile.id)
-                                            } label: {
-                                                if aiService.activeProfile?.id == profile.id && profile.resolvedModelID == model.id && !claudeActive {
-                                                    Label(model.displayName, systemImage: "checkmark")
-                                                } else {
-                                                    Text(model.displayName)
-                                                }
-                                            }
-                                        }
-                                    } label: {
-                                        if aiService.activeProfile?.id == profile.id && (!claudeActive || profile.format == .claudeCode) {
-                                            Label(profile.name, systemImage: "checkmark")
-                                        } else {
-                                            Text(profile.name)
-                                        }
+                                Button {
+                                    claudeSSH.useAsAgent = false
+                                    claudeVM.useAsAgent = false
+                                    aiService.setActiveProfile(profile.id)
+                                    if profile.cachedModels.count > 1 {
+                                        showModelPicker = true
                                     }
-                                } else {
-                                    Button {
-                                        claudeSSH.useAsAgent = false
-                                        claudeVM.useAsAgent = false
-                                        aiService.setActiveProfile(profile.id)
-                                    } label: {
-                                        if aiService.activeProfile?.id == profile.id && (!claudeActive || profile.format == .claudeCode) {
-                                            Label(profile.name, systemImage: "checkmark")
-                                        } else {
-                                            Text(profile.name)
-                                        }
+                                } label: {
+                                    if aiService.activeProfile?.id == profile.id && (!claudeActive || profile.format == .claudeCode) {
+                                        Label(profile.name + (profile.cachedModels.count > 1 ? " · \(profile.cachedModels.count)" : ""), systemImage: "checkmark")
+                                    } else {
+                                        Text(profile.name + (profile.cachedModels.count > 1 ? " · \(profile.cachedModels.count)" : ""))
                                     }
                                 }
                             }
+                        }
+                    }
+                    if let active = aiService.activeProfile, active.cachedModels.count > 1, !claudeActive {
+                        Button {
+                            showModelPicker = true
+                        } label: {
+                            Label(preferences.tr("Chọn model (\(active.cachedModels.count))…", "Choose model (\(active.cachedModels.count))…"), systemImage: "list.bullet")
                         }
                     }
                     if let active = aiService.activeProfile {
@@ -702,6 +687,20 @@ public struct AIAgentSidePanel: View {
         }
         .sheet(isPresented: $showConfigSheet) {
             AIProviderSettingsSheet(aiService: aiService)
+        }
+        .sheet(isPresented: $showModelPicker) {
+            if let active = aiService.activeProfile {
+                AIModelPickerSheet(
+                    title: active.name,
+                    models: active.cachedModels,
+                    selectedID: active.resolvedModelID
+                ) { model in
+                    claudeSSH.useAsAgent = false
+                    claudeVM.useAsAgent = false
+                    aiService.setActiveProfile(active.id)
+                    aiService.selectFixedModel(model.id, for: active.id)
+                }
+            }
         }
         .sheet(isPresented: $showSkillCreatorSheet) {
             skillCreatorSheet

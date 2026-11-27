@@ -646,9 +646,17 @@ public final class ExtensionManagerService: ObservableObject {
                     await self.reloadExtensions(nil)
                     self.refreshAllExtensionModels()
                 }
+            } else if reason == "accountSwitch" {
+                log("↻ \(ext.displayName): đã đổi tài khoản — Reload Window, làm mới model.")
+                Task {
+                    ExtensionEnvironmentUpdater.ensureWorkbenchLayout()
+                    await self.reloadExtensions([ext.id])
+                    self.refreshAllExtensionModels()
+                }
             } else {
                 log("↻ \(ext.displayName) yêu cầu tải lại — khởi động lại extension host, rồi làm mới account/model.")
                 Task {
+                    ExtensionEnvironmentUpdater.ensureWorkbenchLayout()
                     await self.reloadExtensions(nil)
                     self.refreshAllExtensionModels()
                 }

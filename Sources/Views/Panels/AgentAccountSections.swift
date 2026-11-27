@@ -400,7 +400,7 @@ struct CursorCLISection: View {
             }
             .disabled(!cursor.isInstalled)
             if !cursor.models.isEmpty {
-                Text("Model Cursor cho tài khoản này: " + cursor.models.prefix(16).map { cursor.displayName(for: $0) }.joined(separator: ", "))
+                Text("\(cursor.models.count) model cho tài khoản này" + (cursor.accountEmail.isEmpty ? "" : " · " + cursor.accountEmail) + (cursor.models.count <= 8 ? ": " + cursor.models.prefix(8).map { cursor.displayName(for: $0) }.joined(separator: ", ") : "."))
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundColor(.secondary)
             }

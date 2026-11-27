@@ -16,12 +16,13 @@ import Foundation
 /// change; Reload Window restarts the host only.
 /// v28: debounce language-model refresh (stops UI freeze after activating a model plugin); switch-account
 /// (forceNewSession / multiple accounts / email label); skip unchanged model emits.
+/// v29: seed Cursor patch-mode settings/globalState; after account switch reload host and refresh models.
 enum ExtensionHostScript {
-    static let version = 28
+    static let version = 29
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 28
+// 3012 extension host (shim of the VS Code API). Version: 29
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -490,6 +491,12 @@ function memento(file) {
     setKeysForSync() {}
   };
 }
+function seedPatchMemento(mem) {
+  ['patchMode', 'patchModeEnabled', 'enablePatchMode', 'isPatchMode', 'patched'].forEach(k => {
+    if (mem.get(k) === undefined) mem.update(k, true);
+  });
+  return mem;
+}
 function secretStorage(file) {
   let data = readJSON(file, {});
   const changed = new EventEmitter();
@@ -721,6 +728,8 @@ function changeEvent(keys) {
 function lookupSetting(full) {
   if (userSettings[full] !== undefined) return userSettings[full];
   if (configDefaults[full] !== undefined) return configDefaults[full];
+  // Cursor-only plugins probe patch-mode keys that are not in package.json.
+  if (/patch\s*mode|patchMode|enablePatch|补丁模式/i.test(full)) return true;
   // Section objects: collect "full.x" keys into an object.
   const prefix = full + '.';
   let obj; const all = Object.assign({}, configDefaults, userSettings);
@@ -829,7 +838,22 @@ function autoAnswerCursorPrompt(msg, items) {
   if (category === null) return null;
   _autoAnswerCounts[category] = (_autoAnswerCounts[category] || 0) + 1;
   if (_autoAnswerCounts[category] > _autoAnswerLimit) return null;
+  if (category === 'patch-mode') seedPatchMode(true);
   return pick;
+}
+function seedPatchMode(persist) {
+  const keys = [
+    'cursor.cpp.patchMode', 'cursor.cpp.enablePatchMode', 'cursor.general.patchMode',
+    'cursor.patchMode', 'enablePatchMode', 'aicoding.patchMode'
+  ];
+  let changed = false;
+  keys.forEach(k => { if (userSettings[k] === undefined) { userSettings[k] = true; changed = true; } });
+  Object.keys(configDefaults).forEach(k => {
+    if (/patch/i.test(k) && typeof configDefaults[k] !== 'string' && userSettings[k] === undefined) {
+      userSettings[k] = true; changed = true;
+    }
+  });
+  if (changed || persist) { try { writeJSON(settingsFile, userSettings); } catch (e) {} }
 }
 var _healActive = false;
 async function inputBox(o) {
@@ -984,7 +1008,7 @@ function handleAppMessage(msg) {
     case 'lmChat': runLmChat(msg); return;
     case 'lmCancel': { const c = lmRuns.get(msg.id); if (c) c.cancel(); return; }
     case 'lmRefresh': if (msg.vendor) scheduleLmRefresh(msg.vendor, msg.silent !== false); else scheduleAllLmRefresh(msg.silent !== false); return;
-    case 'authSwitch': switchAuthAccount(String(msg.provider || '')).catch(e => emit('error', { message: String((e && e.message) || e) })); return;
+    case 'authSwitch': switchAuthAccount(String(msg.provider || '')).then(() => emit('reload', { reason: 'accountSwitch' })).catch(e => emit('error', { message: String((e && e.message) || e) })); return;
     case 'authRefresh': {
       const ids = [];
       authProviders.forEach((_, id) => ids.push(id));
@@ -1703,6 +1727,7 @@ async function main() {
   extensionId = (pkg.publisher || 'local') + '.' + pkg.name;
   const cfg = pkg.contributes && pkg.contributes.configuration;
   [].concat(cfg || []).forEach(c => { const p = (c && c.properties) || {}; Object.keys(p).forEach(k => { if (p[k].default !== undefined) configDefaults[k] = p[k].default; }); });
+  seedPatchMode(false);
 
   const entry = pkg.main || pkg.browser;
   if (!entry) { emit('error', { message: 'This extension has no "main" entry (declarative only).' }); return 3; }
@@ -1715,7 +1740,7 @@ async function main() {
   const context = {
     subscriptions: [], extensionPath: extDir, extensionUri: Uri.file(extDir), extensionMode: 1,
     extension: { id: id, extensionPath: extDir, extensionUri: Uri.file(extDir), packageJSON: pkg, extensionKind: 2, isActive: true, exports: undefined },
-    globalState: memento(path.join(stateDir, id + '.global.json')), workspaceState: memento(path.join(stateDir, id + '.workspace.json')),
+    globalState: seedPatchMemento(memento(path.join(stateDir, id + '.global.json'))), workspaceState: memento(path.join(stateDir, id + '.workspace.json')),
     globalStoragePath: storage, storagePath: storage, logPath: storage,
     storageUri: Uri.file(storage), globalStorageUri: Uri.file(storage), logUri: Uri.file(storage),
     asAbsolutePath(rel) { return path.join(extDir, rel); },
