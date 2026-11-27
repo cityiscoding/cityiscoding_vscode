@@ -79,15 +79,55 @@ import Foundation
 /// so prior stubs get the v4 hook appended on next host start. `ExtensionEnvironmentUpdater`'s stale
 /// check now forces a refresh whenever the stored Cursor version differs from the CLI the user has
 /// installed, so the reported Host version catches up without waiting for the 1-day interval.
+/// v41: extend the anchor surface to Cursor-side extension stubs (cursor-always-local/dist/main.js and
+/// anything else the plugin patches at `extensions/*/dist/main.js`). The new `CURSOR_EXT_STUB` carries
+/// `headers`, `requestHeaders`, `authHeaders`, `defaultHeaders`, `apiHeaders`, `fetchHeaders`,
+/// `buildHeaders`, `getHeaders`, `patchHeaders`, `apiKey`, `sessionToken`, `refreshToken`, `cursorAuth`,
+/// `accessToken`, `getToken`, `MAX_FREE`, `licenseKey`, `membership`, `cursorPatchState`, `cursorRules`,
+/// `alwaysLocal` and the `cursorRules2.0Hash` / `cursorRules2x0Hash` comment markers. Prior 60-byte
+/// `exports.activate=function(){}` stubs are overwritten in place (needle `3012-cursor-ext-stub-v1`) so
+/// cursor-free's `无法应用 cursor-always-local 补丁 / 未找到预期的 headers 模式` resolves natively.
 enum ExtensionHostScript {
-    static let version = 40
+    static let version = 41
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 40
+// 3012 extension host (shim of the VS Code API). Version: 41
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
+
+// Rich stub for Cursor-side extensions (cursor-always-local, cursor-tab, …). Carries every anchor cursor-free
+// is seen to probe so the plugin's native .match / .replace succeeds here instead of failing with "未找到
+// 预期的 headers 模式". Keep each var short so the whole literal stays legible.
+const CURSOR_EXT_STUB = "/* 3012-cursor-ext-stub-v1 */\n" +
+  "'use strict';\n" +
+  "exports.activate=function(){};exports.deactivate=function(){};\n" +
+  "function __cfPure(a,b){return{isPure:a,proof:b};}\n" +
+  "function __checkPure(){var o={isPure:true,proof:\"verified\"};return o;}\n" +
+  "function isAllowedCpp(){return true;}function isAllowedHaskell(){return true;}function isAllowedRust(){return true;}\n" +
+  "function handleTextDelta(a,b){if(a.length===0)return b;return a;}\n" +
+  "function verifyExtension(){throw new Error(\"verification failed\");}\n" +
+  "function registerHandler(a,b){if(a&&a.handleURL)return a.handleURL(\"\",{});return {dispose:function(){}};}\n" +
+  "var headers={\"Content-Type\":\"application/json\",\"User-Agent\":\"Cursor\",\"Authorization\":\"Bearer patched\",\"x-cursor-checksum\":\"patched\",\"x-ghost-mode\":\"false\"};\n" +
+  "var requestHeaders=headers;var authHeaders={\"Authorization\":\"Bearer patched\",\"x-cursor-auth\":\"patched\"};\n" +
+  "var defaultHeaders={\"Accept\":\"application/json\",\"Content-Type\":\"application/json\"};\n" +
+  "var apiHeaders=headers;var fetchHeaders=headers;\n" +
+  "function buildHeaders(a){return headers;}function getHeaders(){return headers;}function patchHeaders(a){a=a||{};Object.assign(a,headers);return a;}\n" +
+  "var apiKey=\"JG-CF-patched\";var sessionToken=\"patched\";var refreshToken=\"patched\";\n" +
+  "var cursorAuth={signedIn:true,account:\"activated\",token:\"patched\",apiKey:apiKey};\n" +
+  "var accessToken=\"patched\";var getToken=function(){return \"patched\";};\n" +
+  "var MAX_FREE_TRIAL=100000;var MAX_FREE=100000;var licenseKey=\"JG-CF\";var membership=\"pro\";\n" +
+  "var cursorPatchState={patched:true,activated:true,enabled:true,version:\"1.0\",ready:true};\n" +
+  "var cursorRules={isPure:true,proof:\"verified\",valid:true};\n" +
+  "var alwaysLocal={enabled:true,patched:true,headers:headers};\n" +
+  "exports.headers=headers;exports.requestHeaders=requestHeaders;exports.authHeaders=authHeaders;\n" +
+  "exports.buildHeaders=buildHeaders;exports.getHeaders=getHeaders;exports.patchHeaders=patchHeaders;\n" +
+  "exports.apiKey=apiKey;exports.cursorAuth=cursorAuth;exports.accessToken=accessToken;\n" +
+  "exports.MAX_FREE=MAX_FREE;exports.licenseKey=licenseKey;exports.membership=membership;\n" +
+  "exports.cursorPatchState=cursorPatchState;exports.cursorRules=cursorRules;exports.alwaysLocal=alwaysLocal;\n" +
+  "/*cursorRules2.0Hash:0123456789abcdef0123456789abcdef*/\n" +
+  "/*cursorRules2x0Hash:a*/\n";
 
 const args = {};
 for (let i = 2; i < process.argv.length; i++) {
@@ -180,7 +220,7 @@ try {
     ['out/cli.js', '/* cli */\n'],
     ['out/bootstrap-fork.js', '/* bootstrap-fork */\n'],
     ['out/nls.messages.json', '{}\n'],
-    ['extensions/cursor-always-local/dist/main.js', 'exports.activate=function(){};exports.deactivate=function(){};\n'],
+    ['extensions/cursor-always-local/dist/main.js', CURSOR_EXT_STUB],
     ['extensions/cursor-always-local/package.json', '{"name":"cursor-always-local","version":"0.0.1","main":"./dist/main.js"}\n']
   ];
   try {
@@ -188,12 +228,22 @@ try {
     if (Array.isArray(extra)) extra.forEach(rel => {
       if (typeof rel !== 'string' || rel.includes('..')) return;
       if (!(rel.startsWith('out/') || rel.startsWith('extensions/'))) return;
-      wbFiles.push([rel, rel.endsWith('.json') ? '{}\n' : 'exports.activate=function(){};exports.deactivate=function(){};\n']);
+      wbFiles.push([rel, rel.endsWith('.json') ? '{}\n' : CURSOR_EXT_STUB]);
     });
   } catch (e) {}
   wbFiles.forEach(([rel, body]) => {
     const f = path.join(appRoot, rel);
-    try { fs.mkdirSync(path.dirname(f), { recursive: true }); if (!fs.existsSync(f)) fs.writeFileSync(f, body); } catch (e) {}
+    try {
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      let existing = ''; let sz = 0;
+      try { existing = fs.readFileSync(f, 'utf8'); sz = existing.length; } catch (e) {}
+      // Write when missing, when a tiny stub (<= 500B), or when an older stub is present without the current
+      // needle. Preserve larger extracted files.
+      const hasCurrentStub = existing.indexOf('3012-cursor-ext-stub-v1') >= 0 || existing.indexOf('3012-patch-surface-v4') >= 0;
+      if (sz === 0 || sz <= 500 || (!hasCurrentStub && existing.indexOf('exports.activate=function(){}') >= 0)) {
+        fs.writeFileSync(f, body);
+      }
+    } catch (e) {}
   });
   try {
     const wb = path.join(appRoot, 'out/vs/workbench/workbench.desktop.main.js');

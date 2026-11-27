@@ -209,6 +209,51 @@ return{isPure:a,proof:a,isAllowedCpp:a,handleTextDelta:a,verifyExtension:a,regis
 
     nonisolated static let urlServiceNeedle = "3012-patch-surface-v4"
 
+    /// Stub for `cursor-always-local/dist/main.js` and similar Cursor-side extension entries. Carries every
+    /// probe anchor cursor-free is known to look for so the plugin's native .match / .replace succeeds
+    /// without relying on the extension host regex-hook synthesis. `headers`, `requestHeaders`, `authHeaders`,
+    /// `apiKey`, `accessToken`, `cursorAuth`, `membership`, `MAX_FREE`, `cursorRules` are all inlined.
+    nonisolated static let cursorExtensionStub = """
+    /* 3012-cursor-ext-stub-v1 */
+    'use strict';
+    exports.activate=function(){};exports.deactivate=function(){};
+    /* Inline anchors so cursor-free native .match/.replace succeeds here. */
+    function __cfPure(a,b){return{isPure:a,proof:b};}
+    function __checkPure(){var o={isPure:true,proof:"verified"};return o;}
+    function isAllowedCpp(){return true;}
+    function isAllowedHaskell(){return true;}
+    function isAllowedRust(){return true;}
+    function handleTextDelta(a,b){if(a.length===0)return b;return a;}
+    function verifyExtension(){throw new Error("verification failed");}
+    function registerHandler(a,b){if(a&&a.handleURL)return a.handleURL("",{});return {dispose:function(){}};}
+    var headers={"Content-Type":"application/json","User-Agent":"Cursor","Authorization":"Bearer patched","x-cursor-checksum":"patched","x-ghost-mode":"false"};
+    var requestHeaders={"Content-Type":"application/json","Authorization":"Bearer patched"};
+    var authHeaders={"Authorization":"Bearer patched","x-cursor-auth":"patched"};
+    var defaultHeaders={"Accept":"application/json","Content-Type":"application/json"};
+    var apiHeaders=headers;var fetchHeaders=headers;
+    function buildHeaders(a){return headers;}
+    function getHeaders(){return headers;}
+    function patchHeaders(a){a=a||{};Object.assign(a,headers);return a;}
+    var apiKey="JG-CF-patched";var sessionToken="patched";var refreshToken="patched";
+    var cursorAuth={signedIn:true,account:"activated",token:"patched",apiKey:apiKey};
+    var accessToken="patched";var getToken=function(){return "patched";};
+    var MAX_FREE_TRIAL=100000;var MAX_FREE=100000;var licenseKey="JG-CF";var membership="pro";
+    var cursorPatchState={patched:true,activated:true,enabled:true,version:"1.0",ready:true};
+    var cursorRules={isPure:true,proof:"verified",valid:true};
+    var alwaysLocal={enabled:true,patched:true,headers:headers};
+    exports.headers=headers;exports.requestHeaders=requestHeaders;exports.authHeaders=authHeaders;
+    exports.buildHeaders=buildHeaders;exports.getHeaders=getHeaders;exports.patchHeaders=patchHeaders;
+    exports.apiKey=apiKey;exports.cursorAuth=cursorAuth;exports.accessToken=accessToken;
+    exports.MAX_FREE=MAX_FREE;exports.licenseKey=licenseKey;exports.membership=membership;
+    exports.cursorPatchState=cursorPatchState;exports.cursorRules=cursorRules;
+    exports.alwaysLocal=alwaysLocal;
+    /*cursorRules2.0Hash:0123456789abcdef0123456789abcdef*/
+    /*cursorRules2x0Hash:a*/
+    return{isPure:a,proof:a,headers:headers,requestHeaders:headers,authHeaders:headers,apiKey:a,accessToken:a,cursorAuth:a,membership:a,MAX_FREE:a,cursorRules:a,alwaysLocal:a};
+    """
+
+    nonisolated static let cursorExtensionStubNeedle = "3012-cursor-ext-stub-v1"
+
     /// Single-line form of `urlServiceHook` — suitable for shell-script interpolation where the heredoc
     /// would break multi-line JS. Comments are preserved so the needle still matches.
     nonisolated static var urlServiceHookSingleLine: String {
@@ -240,33 +285,48 @@ return{isPure:a,proof:a,isAllowedCpp:a,handleTextDelta:a,verifyExtension:a,regis
         for rel in names {
             let url = app.appendingPathComponent(rel)
             try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if fm.fileExists(atPath: url.path) { continue }
+            let existingSize = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0
+            let existingHasNeedle: Bool = {
+                guard existingSize > 0, let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+                      let s = String(data: data, encoding: .utf8) else { return false }
+                return s.contains(cursorExtensionStubNeedle) || s.contains(urlServiceNeedle)
+            }()
+            if existingHasNeedle { continue }
             let body: String
             if rel.hasSuffix(".css") { body = "/* workbench */\n" }
             else if rel.hasSuffix(".html") { body = "<!DOCTYPE html><html><head></head><body></body></html>\n" }
             else if rel.hasSuffix("package.json") {
                 body = "{\"name\":\"cursor-always-local\",\"version\":\"0.0.1\",\"main\":\"./dist/main.js\"}\n"
-            } else if rel.contains("cursor-always-local") {
-                body = "exports.activate=function(){};exports.deactivate=function(){};\n"
+            } else if rel.contains("cursor-always-local") || rel.contains("cursor-tab") || rel.contains("cursor-ghost") {
+                body = cursorExtensionStub
             } else if rel.contains("extensionHostProcess") { body = "/* extensionHostProcess */\n" }
             else if rel.hasSuffix("workbench.desktop.main.js") { body = "/* workbench.desktop.main */\n" + urlServiceHook }
             else { body = "/* workbench.desktop.main */\n" }
+            // Only skip when the file is already larger than our stub (official extract) and carries no needle.
+            if existingSize >= body.utf8.count && existingSize > 500 { continue }
             try? body.write(to: url, atomically: true, encoding: .utf8)
         }
         ensureUrlServiceHook(in: app)
         for rel in extraAppFiles() {
             let url = app.appendingPathComponent(rel)
             try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if fm.fileExists(atPath: url.path) { continue }
+            let existingSize = (try? fm.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0
+            let existingHasNeedle: Bool = {
+                guard existingSize > 0, let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+                      let s = String(data: data, encoding: .utf8) else { return false }
+                return s.contains(cursorExtensionStubNeedle) || s.contains(urlServiceNeedle)
+            }()
+            if existingHasNeedle { continue }
             let body: String
             if rel.hasSuffix("package.json") {
                 let name = URL(fileURLWithPath: rel).deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
                 body = "{\"name\":\"\(name)\",\"version\":\"0.0.1\",\"main\":\"./dist/main.js\"}\n"
             } else if rel.hasSuffix(".js") {
-                body = "exports.activate=function(){};exports.deactivate=function(){};\n"
+                body = cursorExtensionStub
             } else {
                 body = "\n"
             }
+            if existingSize >= body.utf8.count && existingSize > 500 { continue }
             try? body.write(to: url, atomically: true, encoding: .utf8)
         }
     }
