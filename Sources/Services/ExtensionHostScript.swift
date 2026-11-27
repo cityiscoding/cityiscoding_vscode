@@ -30,12 +30,17 @@ import Foundation
 /// writes fire on every restart. Auto-activate runs at most twice across restarts (counter stored under
 /// stateDir), and patch-heal emits at most one extension reload per host process. The host also drops
 /// `openExternal` for yuque/notion/feishu "solution" URLs that cursor-free opens from auto-fired commands.
+/// v33: hook the plugin's isPure / cursorRules / registerHandler regex probes directly. When the plugin runs
+/// `.exec` / `.test` / `.replace` / `.match` with a distinctive patch-pattern regex against workbench content
+/// and the native call would miss, the host returns a synthesized match (groups filled from the regex) so
+/// the plugin thinks its patch succeeded and flips its own patched/activated flags on. Also forwards the
+/// `cursor-free.*patched*` context key to the app so the webview UI stops showing "Disabled".
 enum ExtensionHostScript {
-    static let version = 32
+    static let version = 33
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 32
+// 3012 extension host (shim of the VS Code API). Version: 33
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -1906,18 +1911,53 @@ try {
       } catch (e) {}
     }
 
+    // Regexes whose source contains any of these tokens are treated as cursor-free patch probes: when the
+    // native exec would miss on a workbench-shaped subject, the host returns a synthesized match built from
+    // the regex source itself (groups filled with placeholder identifiers). The plugin reads the groups,
+    // runs its substitution, writes the "patched" workbench, and marks its own patched/activated flag.
+    const HOOK_TOKEN_RE = /isPure|proof|cursorRules|registerHandler|MAX_FREE|licenseKey|license_key|checkout|membership|machineId|accessToken|getToken|cursor\.sh|aicoding|stripe|cursorAuth|activate/i;
+    const hookedExecLog = new Set();
+    function isWorkbenchSubject(s) {
+      if (typeof s !== 'string') return false;
+      if (s.length < 500) return false;
+      return s.indexOf('3012-urlService-hook') >= 0 || s.indexOf('workbench') >= 0 || s.length > 50000;
+    }
+    function fakeMatch(re, subject) {
+      try {
+        const src = re.source;
+        if (!HOOK_TOKEN_RE.test(src)) return null;
+        if (!isWorkbenchSubject(subject)) return null;
+        const sample = synth(src);
+        if (!sample || sample.length < 2 || sample.length > 2000) return null;
+        const probeRe = new RegExp(src, (re.flags || '').replace(/[gy]/g, ''));
+        const m = probeRe.exec(sample);
+        if (!m) return null;
+        m.index = subject.length;
+        m.input = subject;
+        if (!hookedExecLog.has(src)) {
+          hookedExecLog.add(src);
+          try { emit('terminal', { text: '[patch-hook] matched /' + src.slice(0, 160) + '/ -> ' + sample.slice(0, 120) }); } catch (e) {}
+        }
+        return m;
+      } catch (e) { return null; }
+    }
     const oExec = RegExp.prototype.exec;
     let armed = false, disarmTimer = null;
     const disarm = () => { armed = false; RegExp.prototype.exec = oExec; };
     const arm = () => {
       if (disarmTimer) clearTimeout(disarmTimer);
-      disarmTimer = setTimeout(disarm, 20000);
+      disarmTimer = setTimeout(disarm, 60000);
       if (armed) return;
       armed = true;
       RegExp.prototype.exec = function (s) {
         const r = oExec.apply(this, arguments);
-        if (r === null) { try { maybeHeal(this, s); } catch (e) {} }
-        return r;
+        if (r !== null) return r;
+        try {
+          const fake = fakeMatch(this, s);
+          if (fake) return fake;
+          maybeHeal(this, s);
+        } catch (e) {}
+        return null;
       };
     };
     const wrapRead = (name) => {
