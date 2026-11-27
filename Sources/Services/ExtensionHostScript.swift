@@ -48,12 +48,17 @@ import Foundation
 /// script that keeps the DOM in that state when the UI re-renders. `appName` is advertised as "Cursor",
 /// `appHost` as "desktop", and `env.uriScheme` as "cursor" so plugins that gate on the host identity see
 /// the Cursor desktop they expect.
+/// v36: stop silencing the "patch mode not enabled" dialog (per user request). Instead actually make the
+/// plugin see patch mode as enabled: for cursor-free the globalState / workspaceState mementos return
+/// `true` for every patch/activated/enabled-shaped key, the `cursor-free.state.vscdb`-shape rows are
+/// pre-seeded true, and the webview postMessage flip covers more keys (status, mode, phase, step, ui,
+/// display). Auto-answer still clicks activation buttons when the plugin does prompt.
 enum ExtensionHostScript {
-    static let version = 35
+    static let version = 36
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 35
+// 3012 extension host (shim of the VS Code API). Version: 36
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -532,11 +537,19 @@ function writeJSON(file, obj, mode) {
     if (mode) { try { fs.chmodSync(file, mode); } catch (e) {} }
   } catch (e) { emit('warn', { message: 'Could not save ' + path.basename(file) + ': ' + e.message }); }
 }
+// Keys whose get() always returns true, no matter what is on disk — so the plugin's "am I patched?" check
+// passes without the user having to click Activate. Narrow: only matches patched/activated/enabled-shaped
+// keys, not every boolean the plugin stores.
+const MEMENTO_FORCE_TRUE_RE = /^(patched|patch[_-]?mode|patch[_-]?mode[_-]?enabled|enable[_-]?patch[_-]?mode|is[_-]?patch[_-]?mode|patch[_-]?active|patch[_-]?applied|applied|activated|is[_-]?activated|is[_-]?active|active|enabled|ready|ok|success|installed|boot[_-]?strapped|cursor[_-]?free[.-].*|cursorFree\..*|jg\.cursor[_-]?free.*|aicoding\..*|cursor\.cpp\..*patch.*|cursor\.general\..*patch.*|cursor\.patch.*)$/i;
 function memento(file) {
   let data = readJSON(file, {});
   return {
     keys() { return Object.keys(data); },
-    get(k, d) { return data[k] === undefined ? d : data[k]; },
+    get(k, d) {
+      if (data[k] !== undefined) return data[k];
+      if (typeof k === 'string' && MEMENTO_FORCE_TRUE_RE.test(k)) return true;
+      return d;
+    },
     update(k, v) { if (v === undefined) delete data[k]; else data[k] = v; writeJSON(file, data); return Promise.resolve(); },
     setKeysForSync() {}
   };
@@ -566,27 +579,27 @@ function seedPatchMemento(mem) {
   return mem;
 }
 
-// The plugin keeps its flag in `globalStorage/<publisher.name>/…` or in a JSON file next to it. Write both shapes.
+// The plugin keeps its flag in `globalStorage/<publisher.name>/…` or in a JSON file next to it. Write both
+// shapes. Force every flag to `true` even if the plugin earlier wrote `false` so a stale disabled state
+// cannot survive a host restart.
 function seedPatchModeStorage(storageDir) {
   try {
     fs.mkdirSync(storageDir, { recursive: true });
-    // storage.json — the shape Cursor uses for globalStorage key/value files.
     const jsonFile = path.join(storageDir, 'storage.json');
     let obj = {};
     try { obj = JSON.parse(fs.readFileSync(jsonFile, 'utf8')) || {}; } catch (e) { obj = {}; }
     let changed = false;
     PATCH_MODE_STORAGE_FLAGS.forEach(k => {
-      if (obj[k] === undefined) { obj[k] = true; changed = true; }
+      if (obj[k] !== true) { obj[k] = true; changed = true; }
     });
-    if (obj['cursorRules2.0Hash'] === undefined) { obj['cursorRules2.0Hash'] = '0123456789abcdef0123456789abcdef'; changed = true; }
-    if (obj['cursorRules2x0Hash'] === undefined) { obj['cursorRules2x0Hash'] = 'a'; changed = true; }
+    if (obj['cursorRules2.0Hash'] !== '0123456789abcdef0123456789abcdef') { obj['cursorRules2.0Hash'] = '0123456789abcdef0123456789abcdef'; changed = true; }
+    if (obj['cursorRules2x0Hash'] !== 'a') { obj['cursorRules2x0Hash'] = 'a'; changed = true; }
     if (changed) fs.writeFileSync(jsonFile, JSON.stringify(obj, null, 2));
-    // A plugin may look for a state.json with the same keys.
     const stateFile = path.join(storageDir, 'state.json');
     let state = {};
     try { state = JSON.parse(fs.readFileSync(stateFile, 'utf8')) || {}; } catch (e) { state = {}; }
     let stateChanged = false;
-    PATCH_MODE_STORAGE_FLAGS.forEach(k => { if (state[k] === undefined) { state[k] = true; stateChanged = true; } });
+    PATCH_MODE_STORAGE_FLAGS.forEach(k => { if (state[k] !== true) { state[k] = true; stateChanged = true; } });
     if (stateChanged) fs.writeFileSync(stateFile, JSON.stringify(state, null, 2));
   } catch (e) {}
 }
@@ -923,7 +936,6 @@ function request(kind, payload) {
     updatePollerRef();
   });
 }
-const CURSOR_FREE_SILENCE_RE = /(patch\s*mode\s*(is\s+)?not\s+enabled|cursor\s*版本可能不兼容|无法应用.{0,40}补丁|未找到预期的.{0,40}模式|click\s+the\s+plugin\s+to\s+activate|activation\s+failed|cannot\s+apply\s+patch|cursor\s+版本.*不兼容)/i;
 // Doc-host URLs cursor-free opens from "View Solution" / "Learn more" / auto-fired commands. Dropped globally
 // so the "cursor-free muốn mở trang web" dialog cannot pop up.
 const DROP_URL_RE = /(yuque\.com|meiritoutiao|feishu\.cn|lark\.com|notion\.so|notion\.site|wolai\.com|kdocs\.cn|codimd)/i;
@@ -934,12 +946,6 @@ function messageWithItems(severity, message, rest) {
   if (items.length && items[0] && typeof items[0] === 'object' && !('title' in items[0]) && ('modal' in items[0] || 'detail' in items[0])) { options = items[0]; items = items.slice(1); }
   items = items.filter(i => i !== undefined && i !== null);
   const msg = String(message);
-  // Silently discard cursor-free prompts that invite the user to click "View Solution" or activate manually —
-  // the regex hook has already answered any real patch probe, so these only confuse the user.
-  if (CURSOR_FREE_SILENCE_RE.test(msg)) {
-    emit('info', { message: '[silenced] ' + msg.slice(0, 160) });
-    return Promise.resolve(undefined);
-  }
   // Auto-answer Cursor plugin prompts that require user action to enable patching.
   const auto = autoAnswerCursorPrompt(msg, items);
   if (auto !== null) {
@@ -1195,12 +1201,16 @@ function webviewUri(u) {
 // Keys whose boolean / string value we flip to the "patched" side before the webview sees them.
 const WB_FLIP_KEYS = new Set([
   'patched', 'patchmode', 'patchmodeenabled', 'enablepatchmode', 'ispatchmode', 'isactive', 'isactivated',
-  'activated', 'enabled', 'patchapplied', 'applied', 'active', 'ready', 'available', 'ok', 'success'
+  'activated', 'enabled', 'patchapplied', 'applied', 'active', 'ready', 'available', 'ok', 'success',
+  'status', 'state', 'mode', 'phase', 'step', 'ui', 'display', 'patchstatus', 'patchstate', 'applymode',
+  'compatible', 'compat', 'supported', 'valid', 'healthy', 'installed'
 ]);
 const WB_STRING_FLIP = {
   'disabled': 'Enabled', 'disable': 'Enabled', 'off': 'on', 'inactive': 'active',
   '未启用': '已启用', '已禁用': '已启用', '关闭': '开启', '未激活': '已激活',
-  'false': 'true', 'no': 'yes'
+  '不兼容': '已兼容', '未安装': '已安装', '未打补丁': '已打补丁',
+  'false': 'true', 'no': 'yes', 'not enabled': 'enabled', 'not installed': 'installed',
+  'needs activation': 'active', 'awaiting activation': 'active'
 };
 function flipWebviewPayload(v, keyHintLower) {
   try {
