@@ -278,6 +278,7 @@ return{isPure:a,proof:a}
           mv -f "$tmp" "$f"
         }
         write_hook "$WB"
+        [ -f "$WB" ] && [ ! -f "$WB.backup" ] && cp "$WB" "$WB.backup"
         write_hook "$APP/out/vs/code/electron-browser/workbench/workbench.desktop.main.js"
         # Cursor / VS Code desktop user-data layout so the account storage the extension reads/writes exists.
         set +e

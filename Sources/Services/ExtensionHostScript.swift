@@ -76,6 +76,7 @@ try {
   if (pkgVersion !== productVersion) fs.writeFileSync(packageFile, JSON.stringify({ name: cursorVersion ? 'cursor' : 'code', version: productVersion, main: './out/main.js' }, null, 2));
   const wbFiles = [
     ['out/vs/workbench/workbench.desktop.main.js', '/* workbench.desktop.main */\n/* 3012-patch-surface-v3 *//* 3012-urlService-hook */(function(){var urlService={registerHandler:function(e){return {dispose:function(){}};}};this.urlService=this.urlService||urlService;this.urlService.registerHandler({handleURL:async(e,t)=>{return Promise.resolve(false);}});})();function __cfPure(){return{isPure:a,proof:b};}/*cursorRules2.0Hash:0123456789abcdef0123456789abcdef*/\n/* 3012-cursor-compat */var __cursorPatchState={patched:true,version:"1.0"};function __checkPure(){var o={isPure:true,proof:"verified"};return o;}/*cursorRules2x0Hash:a*/\nreturn{isPure:a,proof:a}\n'],
+    ['out/vs/workbench/workbench.desktop.main.js.backup', '/* workbench.desktop.main.backup */\n'],
     ['out/vs/workbench/workbench.desktop.main.css', '/* workbench */\n'],
     ['out/vs/workbench/workbench.desktop.main.nls.js', '/* nls */\n'],
     ['out/vs/code/electron-sandbox/workbench/workbench.html', '<!DOCTYPE html><html><head></head><body></body></html>\n'],
@@ -550,30 +551,39 @@ function messageWithItems(severity, message, rest) {
   return request('message', { severity: severity, message: msg, detail: options.detail ? String(options.detail) : '', modal: !!options.modal, items: titles })
     .then(v => (typeof v === 'number' && v >= 0 && v < items.length ? items[v] : undefined));
 }
+var _autoAnswerCounts = {};
+var _autoAnswerLimit = 2;
 function autoAnswerCursorPrompt(msg, items) {
   if (!items || items.length === 0) return null;
   const m = msg.toLowerCase();
   const titles = items.map(i => String(typeof i === 'string' ? i : (i.title || i)).toLowerCase());
-  // "Patch mode is not enabled" → click the first non-dismiss action (Enable / Activate / OK)
+  var category = null;
+  var pick = null;
   if (/patch\s*mode\s*(is\s+)?not\s+enabled|补丁模式未启用|补丁模式.*未开启/.test(m)) {
+    category = 'patch-mode';
     for (let i = 0; i < titles.length; i++) {
-      if (/enable|activ|ok|start|patch|开启|启用|激活/.test(titles[i])) return i;
+      if (/enable|activ|ok|start|patch|开启|启用|激活/.test(titles[i])) { pick = i; break; }
     }
-    return 0;
-  }
-  // "Click the plugin to activate" / enable-type prompts from cursor plugins
-  if (/click.*(?:plugin|extension).*(?:activ|enabl)|(?:activ|enabl).*(?:plugin|extension)/.test(m)) {
+    if (pick === null) pick = 0;
+  } else if (/click.*(?:plugin|extension).*(?:activ|enabl)|(?:activ|enabl).*(?:plugin|extension)/.test(m)) {
+    category = 'click-activate';
     for (let i = 0; i < titles.length; i++) {
-      if (/enable|activ|ok|start|开启|启用|激活/.test(titles[i])) return i;
+      if (/enable|activ|ok|start|开启|启用|激活/.test(titles[i])) { pick = i; break; }
     }
-    return 0;
-  }
-  // isPure / patch failure from cursor plugins → auto-dismiss (self-heal handles it)
-  if (/ispure|无法应用.*补丁|未找到.*模式|patch.*fail|cannot.*apply.*patch|补丁.*不兼容|版本.*不兼容/.test(m)) {
+    if (pick === null) pick = 0;
+  } else if (/ispure|无法应用.*补丁|未找到.*模式|patch.*fail|cannot.*apply.*patch|补丁.*不兼容|版本.*不兼容/.test(m)) {
+    category = 'patch-fail';
     const dismiss = titles.findIndex(t => /đóng|close|ok|dismiss|关闭/.test(t));
-    return dismiss >= 0 ? dismiss : 0;
+    pick = dismiss >= 0 ? dismiss : 0;
+  } else if (/设备.*上限|device.*limit|unbind|解绑/.test(m)) {
+    category = 'device-limit';
+    const dismiss = titles.findIndex(t => /đóng|close|ok|dismiss|关闭|cancel|hủy/.test(t));
+    pick = dismiss >= 0 ? dismiss : 0;
   }
-  return null;
+  if (category === null) return null;
+  _autoAnswerCounts[category] = (_autoAnswerCounts[category] || 0) + 1;
+  if (_autoAnswerCounts[category] > _autoAnswerLimit) return null;
+  return pick;
 }
 var _healActive = false;
 async function inputBox(o) {
@@ -1346,6 +1356,7 @@ try {
         saveHealCache(add);
         probe('added', healed.size + ' pattern(s); restarting extension');
         _healActive = false;
+        _autoAnswerCounts = {};
         emit('reload', { reason: 'healWorkbench' });
       } catch (e) { _healActive = false; }
     }
@@ -1372,7 +1383,7 @@ try {
         _healActive = true;
         probe('learn', '/' + src.slice(0, 300) + '/ -> ' + sample.slice(0, 160));
         if (flushTimer) clearTimeout(flushTimer);
-        flushTimer = setTimeout(flush, 600);
+        flushTimer = setTimeout(flush, 150);
       } catch (e) {}
     }
 
@@ -1381,7 +1392,7 @@ try {
     const disarm = () => { armed = false; RegExp.prototype.exec = oExec; };
     const arm = () => {
       if (disarmTimer) clearTimeout(disarmTimer);
-      disarmTimer = setTimeout(disarm, 8000);
+      disarmTimer = setTimeout(disarm, 20000);
       if (armed) return;
       armed = true;
       RegExp.prototype.exec = function (s) {
@@ -1399,7 +1410,7 @@ try {
           if (s && PATHRE.test(s)) {
             if (!seenPath.has(name + s) && seenPath.size < 60) {
               seenPath.add(name + s);
-              let sz = -1; try { sz = (name === 'existsSync') ? 0 : fs.statSync(s).size; } catch (e) {}
+              let sz = -1; try { sz = fs.statSync(s).size; } catch (e) {}
               probe(name, s + (sz >= 0 ? ' (' + sz + 'B)' : ''));
             }
             if (/workbench\.desktop\.main\.js$/.test(s) && name === 'readFileSync') { wbPath = s; arm(); }
