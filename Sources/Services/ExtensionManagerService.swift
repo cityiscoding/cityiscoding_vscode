@@ -161,6 +161,8 @@ public final class ExtensionManagerService: ObservableObject {
     public var onOpenFile: ((URL) -> Void)?
     /// Language model providers registered by extensions (bridged into the agent as providers).
     @Published public private(set) var modelProviders: [ExtensionModelProvider] = []
+    /// Accounts reported by `vscode.authentication` (email / label of the current session).
+    @Published public private(set) var authAccounts: [ExtensionAuthAccount] = []
     /// Extension whose settings an extension asked to open (`workbench.action.openSettings`).
     @Published public var settingsRequestID: String?
     /// The app-wide instance (owned by `App3012Main`), used by the agent's provider client.
@@ -174,6 +176,8 @@ public final class ExtensionManagerService: ObservableObject {
     private var promptChain: Task<Void, Never>?
     private var lmStreams: [String: (sessionID: String, continuation: AsyncThrowingStream<String, Error>.Continuation)] = [:]
     private var modelsVersion: [String: Int] = [:]
+    private var lastModelSig: [String: String] = [:]
+    private var modelRefreshTask: Task<Void, Never>?
     private var lastWorkspaceRoot: URL?
     private var lastActiveFile: URL?
     private var workbenchRelaunchQueued = false
@@ -663,11 +667,13 @@ public final class ExtensionManagerService: ObservableObject {
             let added = (event["added"] as? [[String: Any]]) ?? []
             let labels = added.compactMap { ($0["account"] as? [String: Any])?["label"] as? String }.filter { !$0.isEmpty }
             if labels.isEmpty {
-                log("🔑 \(ext.displayName): phiên \(provider) đã đổi — làm mới model.")
+                log("🔑 \(ext.displayName): phiên \(provider) đã đổi.")
             } else {
-                log("🔑 \(ext.displayName): tài khoản \(labels.joined(separator: ", ")) (\(provider)) — làm mới model.")
+                log("🔑 \(ext.displayName): tài khoản \(labels.joined(separator: ", ")) (\(provider)).")
             }
-            refreshAllExtensionModels(session: session)
+            // Host already debounces vscode.lm refresh; do not send another lmRefresh wave from Swift.
+        case "authAccounts":
+            applyAuthAccounts(event, ext: ext)
         case "authNeedProvider":
             log("🔑 \(ext.displayName) cần đăng nhập “\(event["provider"] as? String ?? "")” — mở view/cài đặt của extension để đăng nhập, rồi Reload Window.")
         case "lmModels":
@@ -765,6 +771,7 @@ public final class ExtensionManagerService: ObservableObject {
         session.ended = true
         if sessions[ext.id] === session { sessions[ext.id] = nil }
         runningHostIDs.remove(ext.id)
+        authAccounts.removeAll { $0.extensionID == ext.id }
         clearBusy(session)
         hostStatus = ""
         for (id, entry) in lmStreams where entry.sessionID == session.id {
@@ -921,6 +928,7 @@ public final class ExtensionManagerService: ObservableObject {
     }
 
     private func log(_ text: String) {
+        if hostLog.last == text { return }
         hostLog.append(text)
         if hostLog.count > 200 { hostLog.removeFirst(hostLog.count - 200) }
     }
@@ -991,22 +999,52 @@ public final class ExtensionManagerService: ObservableObject {
 
     /// Ask every live host to re-read accounts and language-model lists (no app relaunch).
     func refreshAllExtensionModels(session: ExtensionHostSession? = nil) {
-        let targets: [ExtensionHostSession]
-        if let session, !session.ended {
-            targets = [session]
-        } else {
-            targets = sessions.values.filter { !$0.ended }
-        }
-        for host in targets {
-            host.send(["type": "authRefresh"])
-            if host.vendors.isEmpty {
-                host.send(["type": "lmRefresh", "silent": true])
+        modelRefreshTask?.cancel()
+        modelRefreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, let self else { return }
+            let targets: [ExtensionHostSession]
+            if let session, !session.ended {
+                targets = [session]
             } else {
-                for vendor in host.vendors {
-                    host.send(["type": "lmRefresh", "vendor": vendor, "silent": true])
-                }
+                targets = self.sessions.values.filter { !$0.ended }
+            }
+            for host in targets {
+                host.send(["type": "authRefresh"])
             }
         }
+    }
+
+    /// Opens the extension's account picker (`forceNewSession`) for this authentication provider.
+    public func switchExtensionAccount(extensionID: String, provider: String) {
+        guard let session = sessions[extensionID], !session.ended else {
+            message = "Extension chưa chạy — bật host rồi đổi tài khoản."
+            return
+        }
+        log("🔑 Đổi tài khoản \(provider)…")
+        session.send(["type": "authSwitch", "provider": provider])
+    }
+
+    private func applyAuthAccounts(_ event: [String: Any], ext: InstalledExtension) {
+        let provider = event["provider"] as? String ?? ""
+        guard !provider.isEmpty else { return }
+        let preferred = event["preferred"] as? String ?? ""
+        let raw = (event["accounts"] as? [[String: Any]]) ?? []
+        let next: [ExtensionAuthAccount] = raw.compactMap { item in
+            let accountID = item["id"] as? String ?? ""
+            guard !accountID.isEmpty else { return nil }
+            let label = (item["label"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? accountID
+            return ExtensionAuthAccount(
+                extensionID: ext.id,
+                extensionName: ext.displayName,
+                provider: provider,
+                accountID: accountID,
+                label: label,
+                preferred: accountID == preferred || (preferred.isEmpty && raw.count == 1)
+            )
+        }
+        authAccounts.removeAll { $0.extensionID == ext.id && $0.provider == provider }
+        authAccounts.append(contentsOf: next)
     }
 
     /// After a patch-mode write: keep the workbench hook and restart hosts. Do not kill the iOS process —
@@ -1101,6 +1139,9 @@ public final class ExtensionManagerService: ObservableObject {
             return AIModelInfo(id: id, displayName: item["name"] as? String, contextWindow: context)
         }
         let key = Self.providerKey(ext.id, vendor)
+        let sig = (error ?? "") + "|" + models.map { "\($0.id)\($0.displayName ?? "")" }.joined(separator: ",")
+        if lastModelSig[key] == sig { return }
+        lastModelSig[key] = sig
         let entry = ExtensionModelProvider(extensionID: ext.id, extensionName: ext.displayName, vendor: vendor, models: models, error: error)
         if let index = modelProviders.firstIndex(where: { $0.id == key }) {
             modelProviders[index] = entry
@@ -1249,6 +1290,17 @@ public struct ExtensionModelProvider: Identifiable, Equatable {
     public let vendor: String
     public let models: [AIModelInfo]
     public let error: String?
+}
+
+/// One `vscode.authentication` account (email / label) reported by a running extension host.
+public struct ExtensionAuthAccount: Identifiable, Equatable {
+    public var id: String { extensionID + "/" + provider + "/" + accountID }
+    public let extensionID: String
+    public let extensionName: String
+    public let provider: String
+    public let accountID: String
+    public let label: String
+    public let preferred: Bool
 }
 
 public enum ExtensionModelError: LocalizedError {

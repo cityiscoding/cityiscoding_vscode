@@ -14,12 +14,14 @@ import Foundation
 /// commands, title / message, refresh events), status bar items and `setContext` keys are bridged to the app.
 /// v27: vscode.authentication (register provider, getSession, persisted sessions) plus model refresh after account
 /// change; Reload Window restarts the host only.
+/// v28: debounce language-model refresh (stops UI freeze after activating a model plugin); switch-account
+/// (forceNewSession / multiple accounts / email label); skip unchanged model emits.
 enum ExtensionHostScript {
-    static let version = 27
+    static let version = 28
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 27
+// 3012 extension host (shim of the VS Code API). Version: 28
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -303,7 +305,33 @@ function modelSummary(i) {
   return { id: String(i.id), name: String(i.name || i.id), family: i.family ? String(i.family) : '', version: i.version ? String(i.version) : '',
     maxInputTokens: Number(i.maxInputTokens) || 0, maxOutputTokens: Number(i.maxOutputTokens) || 0, detail: i.detail ? String(i.detail) : (i.tooltip ? String(i.tooltip) : '') };
 }
-async function refreshLmModels(vendor, silent) {
+const lmRefreshQueue = new Map();
+const lmRefreshBusy = new Set();
+const lmLastSig = new Map();
+function refreshLmModels(vendor, silent) { scheduleLmRefresh(vendor, silent); }
+function scheduleLmRefresh(vendor, silent) {
+  const prev = lmRefreshQueue.get(vendor);
+  const silentNext = (prev ? prev.silent : true) && silent !== false;
+  lmRefreshQueue.set(vendor, { silent: silentNext });
+  if (lmRefreshBusy.has(vendor)) return;
+  lmRefreshBusy.add(vendor);
+  setTimeout(() => {
+    const drain = async () => {
+      try {
+        while (lmRefreshQueue.has(vendor)) {
+          const job = lmRefreshQueue.get(vendor);
+          lmRefreshQueue.delete(vendor);
+          await refreshLmModelsNow(vendor, job.silent);
+        }
+      } finally { lmRefreshBusy.delete(vendor); }
+    };
+    drain().catch(() => { lmRefreshBusy.delete(vendor); });
+  }, 280);
+}
+function scheduleAllLmRefresh(silent) {
+  lmProviders.forEach((_, v) => scheduleLmRefresh(v, silent !== false));
+}
+async function refreshLmModelsNow(vendor, silent) {
   const rec = lmProviders.get(vendor);
   if (!rec) return;
   try {
@@ -315,10 +343,18 @@ async function refreshLmModels(vendor, silent) {
       if (typeof fn === 'function') infos = (await fn.call(p, { silent: silent !== false }, noneToken)) || [];
     }
     rec.models = infos.filter(Boolean);
-    emit('lmModels', { vendor: vendor, models: rec.models.map(modelSummary) });
+    const payload = { vendor: vendor, models: rec.models.map(modelSummary) };
+    const sig = JSON.stringify(payload);
+    if (lmLastSig.get(vendor) === sig) return;
+    lmLastSig.set(vendor, sig);
+    emit('lmModels', payload);
     lmChanged.fire();
   } catch (e) {
-    emit('lmModels', { vendor: vendor, models: [], error: String((e && e.message) || e) });
+    const payload = { vendor: vendor, models: [], error: String((e && e.message) || e) };
+    const sig = JSON.stringify(payload);
+    if (lmLastSig.get(vendor) === sig) return;
+    lmLastSig.set(vendor, sig);
+    emit('lmModels', payload);
   }
 }
 function textOfPart(p) {
@@ -333,7 +369,7 @@ async function runLmChat(msg) {
   let rec = lmProviders.get(msg.vendor);
   if (!rec && lmProviders.size > 0) rec = lmProviders.values().next().value;
   if (!rec) { emit('lmError', { id: id, message: 'Extension has not registered a language model provider (yet).' }); return; }
-  if (!rec.legacy && (!rec.models || rec.models.length === 0)) await refreshLmModels(msg.vendor, false);
+  if (!rec.legacy && (!rec.models || rec.models.length === 0)) await refreshLmModelsNow(msg.vendor, false);
   const info = (rec.models || []).find(m => String(m.id) === String(msg.model)) || (rec.models || [])[0];
   if (!info && !rec.legacy) { emit('lmError', { id: id, message: 'No models available from this extension. Configure it (API key) first.' }); return; }
   const messages = (msg.messages || []).map(m => new LanguageModelChatMessage(m.role === 'assistant' ? 2 : 1, String(m.text || '')));
@@ -491,6 +527,31 @@ function publicSession(s) {
   if (!s) return null;
   return { id: s.id, account: s.account || { id: '', label: '' }, scopes: s.scopes || [] };
 }
+function accountList(providerId, extra) {
+  const seen = new Map();
+  (extra || []).concat(sessionsFor(providerId)).forEach(s => {
+    const a = s && s.account;
+    if (a && a.id && !seen.has(a.id)) seen.set(a.id, { id: String(a.id), label: String(a.label || a.id) });
+  });
+  return Array.from(seen.values());
+}
+function preferredAccountId(providerId) {
+  const store = loadAuthStore();
+  const pref = store._preferred || {};
+  return pref[providerId] ? String(pref[providerId]) : '';
+}
+function setPreferredAccount(providerId, accountId) {
+  const store = loadAuthStore();
+  store._preferred = store._preferred || {};
+  if (accountId) store._preferred[providerId] = String(accountId);
+  else delete store._preferred[providerId];
+  saveAuthStore(store);
+}
+function emitAuthAccounts(providerId, extra) {
+  const accounts = accountList(providerId, extra);
+  const preferred = preferredAccountId(providerId);
+  emit('authAccounts', { provider: providerId, accounts: accounts, preferred: preferred });
+}
 function fireAuth(providerId, added, removed, changed) {
   const e = { provider: { id: providerId }, added: added || [], removed: removed || [], changed: changed || [] };
   authChanged.fire(e);
@@ -500,7 +561,8 @@ function fireAuth(providerId, added, removed, changed) {
     removed: (removed || []).map(publicSession).filter(Boolean),
     changed: (changed || []).map(publicSession).filter(Boolean)
   });
-  lmProviders.forEach((_, v) => { try { refreshLmModels(v, true); } catch (err) {} });
+  emitAuthAccounts(providerId, (added || []).concat(changed || []));
+  scheduleAllLmRefresh(true);
 }
 function scopesMatch(session, scopes) {
   const need = Array.isArray(scopes) ? scopes.map(String) : [];
@@ -519,36 +581,78 @@ async function liveSessions(rec, scopes) {
   if (!rec || typeof rec.provider.getSessions !== 'function') return [];
   try { return (await rec.provider.getSessions(scopes || [], {})) || []; } catch (e) { return []; }
 }
+async function chooseAccount(providerId, rec, opts) {
+  if (opts.account && opts.account.id) return opts.account;
+  const live = rec ? await liveSessions(rec, []) : [];
+  const accounts = accountList(providerId, live);
+  const multi = !!(rec && rec.options && rec.options.supportsMultipleAccounts);
+  if (!opts.forceNewSession) {
+    const pref = preferredAccountId(providerId);
+    return accounts.find(a => a.id === pref) || accounts[0];
+  }
+  if (accounts.length === 0) return undefined;
+  if (accounts.length === 1 && !multi && typeof opts.forceNewSession !== 'object') return accounts[0];
+  const items = accounts.map(a => ({
+    label: String(a.label || a.id),
+    description: String(a.id),
+    detail: a.id === preferredAccountId(providerId) ? 'current' : '',
+    account: a
+  }));
+  items.push({ label: 'Add another account / Thêm tài khoản', description: '', add: true });
+  const picked = await quickPick(items, { title: 'Switch account / Đổi tài khoản', placeHolder: 'email' });
+  if (!picked || picked.add) return undefined;
+  return picked.account;
+}
+async function createAndStoreSession(id, rec, sc, createOpts) {
+  if (!rec || typeof rec.provider.createSession !== 'function') return undefined;
+  const session = await rec.provider.createSession(sc, createOpts || {});
+  if (!session) return undefined;
+  const stored = sessionsFor(id);
+  const next = stored.filter(s => s.id !== session.id && !(createOpts && createOpts.account && s.account && s.account.id === createOpts.account.id)).concat([session]);
+  setSessions(id, next);
+  if (session.account && session.account.id) setPreferredAccount(id, session.account.id);
+  fireAuth(id, [session], [], []);
+  return session;
+}
 async function getAuthSession(providerId, scopes, options) {
   const id = String(providerId || '');
   const sc = Array.isArray(scopes) ? scopes.map(String) : [];
   const opts = options || {};
   const rec = authProviders.get(id);
   const stored = sessionsFor(id);
-  if (opts.forceNewSession && rec && typeof rec.provider.createSession === 'function') {
-    const session = await rec.provider.createSession(sc, typeof opts.forceNewSession === 'object' ? opts.forceNewSession : {});
-    if (session) {
-      setSessions(id, stored.filter(s => s.id !== session.id).concat([session]));
-      fireAuth(id, [session], [], []);
-    }
-    return session;
+  if (opts.clearSessionPreference) setPreferredAccount(id, '');
+  if (opts.forceNewSession) {
+    if (!rec) { emit('authNeedProvider', { provider: id, scopes: sc }); return undefined; }
+    const createOpts = typeof opts.forceNewSession === 'object' ? Object.assign({}, opts.forceNewSession) : {};
+    const account = await chooseAccount(id, rec, opts);
+    if (account) createOpts.account = account;
+    return createAndStoreSession(id, rec, sc, createOpts);
   }
   let live = rec ? await liveSessions(rec, sc) : [];
-  const existing = pickSession(live, sc, opts.account) || pickSession(stored, sc, opts.account);
-  if (existing && !opts.forceNewSession) return existing;
-  if (opts.createIfNone && rec && typeof rec.provider.createSession === 'function') {
-    const session = await rec.provider.createSession(sc, {});
-    if (session) {
-      const prev = rec ? await liveSessions(rec, []) : stored;
-      setSessions(id, (prev || stored).filter(s => s.id !== session.id).concat([session]));
-      fireAuth(id, [session], [], []);
-    }
-    return session;
+  let accountHint = opts.account;
+  if (!accountHint) {
+    const pref = preferredAccountId(id);
+    if (pref) accountHint = { id: pref };
+  }
+  const existing = pickSession(live, sc, accountHint) || pickSession(stored, sc, accountHint) || pickSession(live, sc) || pickSession(stored, sc);
+  if (existing) return existing;
+  if (opts.silent) return undefined;
+  if (opts.createIfNone && rec) {
+    const createOpts = typeof opts.createIfNone === 'object' ? Object.assign({}, opts.createIfNone) : {};
+    const account = await chooseAccount(id, rec, opts);
+    if (account) createOpts.account = account;
+    return createAndStoreSession(id, rec, sc, createOpts);
   }
   if (opts.createIfNone && !rec) {
     emit('authNeedProvider', { provider: id, scopes: sc });
   }
   return existing;
+}
+async function switchAuthAccount(providerId) {
+  const id = String(providerId || '');
+  const rec = authProviders.get(id);
+  if (!rec) { emit('authNeedProvider', { provider: id, scopes: [] }); return; }
+  await getAuthSession(id, [], { forceNewSession: true, createIfNone: true });
 }
 function makeAuthentication() {
   return {
@@ -587,8 +691,18 @@ function makeAuthentication() {
       }
       if (provider && typeof provider.getSessions === 'function') {
         Promise.resolve(provider.getSessions([], {})).then(ss => {
-          if (ss && ss.length) { setSessions(pid, ss); fireAuth(pid, ss, [], []); }
-        }).catch(() => {});
+          if (ss && ss.length) {
+            setSessions(pid, ss);
+            emitAuthAccounts(pid, ss);
+            scheduleAllLmRefresh(true);
+            authChanged.fire({ provider: { id: pid }, added: ss, removed: [], changed: [] });
+            emit('authChanged', { provider: pid, added: ss.map(publicSession).filter(Boolean), removed: [], changed: [] });
+          } else {
+            emitAuthAccounts(pid, []);
+          }
+        }).catch(() => emitAuthAccounts(pid, []));
+      } else {
+        emitAuthAccounts(pid, []);
       }
       return new Disposable(() => { authProviders.delete(pid); updatePollerRef(); });
     },
@@ -847,7 +961,14 @@ function updatePollerRef() {
 function startPoller() {
   if (!inboxDir || pollTimer) return;
   let tick = 0;
-  pollTimer = setInterval(() => { pollInbox(); if (++tick % 10 === 0) checkSettingsFile(); }, 200);
+  pollTimer = setInterval(() => {
+    tick++;
+    const busy = pendingRequests.size > 0 || lmRuns.size > 0;
+    // Idle hosts (auth / lm keep-alive) poll every 400ms instead of 200ms to cut emulator CPU.
+    if (!busy && (tick % 2) === 1) { if (tick % 10 === 0) checkSettingsFile(); return; }
+    pollInbox();
+    if (tick % 10 === 0) checkSettingsFile();
+  }, 200);
   updatePollerRef();
 }
 function runCommand(id, cmdArgs, requestId) {
@@ -862,15 +983,20 @@ function handleAppMessage(msg) {
     case 'uiResponse': { const r = pendingRequests.get(msg.id); if (r) { pendingRequests.delete(msg.id); r(msg.value === undefined ? null : msg.value); updatePollerRef(); } return; }
     case 'lmChat': runLmChat(msg); return;
     case 'lmCancel': { const c = lmRuns.get(msg.id); if (c) c.cancel(); return; }
-    case 'lmRefresh': if (msg.vendor) refreshLmModels(msg.vendor, msg.silent !== false); else lmProviders.forEach((_, v) => refreshLmModels(v, msg.silent !== false)); return;
+    case 'lmRefresh': if (msg.vendor) scheduleLmRefresh(msg.vendor, msg.silent !== false); else scheduleAllLmRefresh(msg.silent !== false); return;
+    case 'authSwitch': switchAuthAccount(String(msg.provider || '')).catch(e => emit('error', { message: String((e && e.message) || e) })); return;
     case 'authRefresh': {
-      authProviders.forEach((rec, id) => {
+      const ids = [];
+      authProviders.forEach((_, id) => ids.push(id));
+      if (ids.length === 0) { scheduleAllLmRefresh(true); return; }
+      ids.forEach(id => {
+        const rec = authProviders.get(id);
         Promise.resolve(liveSessions(rec, [])).then(ss => {
-          if (ss && ss.length) { setSessions(id, ss); fireAuth(id, [], [], ss); }
-          else lmProviders.forEach((_, v) => refreshLmModels(v, true));
-        }).catch(() => { lmProviders.forEach((_, v) => refreshLmModels(v, true)); });
+          if (ss && ss.length) setSessions(id, ss);
+          emitAuthAccounts(id, ss || []);
+          scheduleAllLmRefresh(true);
+        }).catch(() => { emitAuthAccounts(id, []); scheduleAllLmRefresh(true); });
       });
-      if (authProviders.size === 0) lmProviders.forEach((_, v) => refreshLmModels(v, true));
       return;
     }
     case 'openView': openWebviewView(String(msg.view)).catch(e => emit('error', { message: String((e && e.message) || e) })); return;

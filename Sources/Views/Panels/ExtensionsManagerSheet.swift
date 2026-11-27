@@ -411,6 +411,8 @@ public struct ExtensionsManagerSheet: View {
             ForEach(manager.installed.filter { !($0.modelVendors ?? []).isEmpty }) { ext in
                 ForEach(ext.modelVendors ?? [], id: \.self) { vendor in
                     let provider = manager.modelProviders.first { $0.extensionID == ext.id && $0.vendor == vendor }
+                    let accounts = manager.authAccounts.filter { $0.extensionID == ext.id }
+                    let currentAccount = accounts.first(where: { $0.preferred }) ?? accounts.first
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Image(systemName: "brain").foregroundColor(Color(hex: palette.accent))
@@ -419,6 +421,12 @@ public struct ExtensionsManagerSheet: View {
                             if let provider {
                                 Text(verbatim: "\(provider.models.count) model").font(.system(size: 11)).foregroundColor(.secondary)
                             }
+                        }
+                        if let current = currentAccount {
+                            Text(preferences.tr("Tài khoản: ", "Account: ") + current.label)
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                                .lineLimit(2)
                         }
                         if let error = provider?.error {
                             Text(error).font(.system(size: 11)).foregroundColor(.orange)
@@ -443,6 +451,16 @@ public struct ExtensionsManagerSheet: View {
                             }
                             .buttonStyle(.borderless)
                             .disabled(!ext.enabled || !alpine.isAvailable)
+                            if let accountProvider = accounts.first?.provider {
+                                Button {
+                                    manager.switchExtensionAccount(extensionID: ext.id, provider: accountProvider)
+                                } label: {
+                                    Label(preferences.tr("Đổi tài khoản", "Switch account"), systemImage: "person.crop.circle.badge.plus")
+                                        .font(.system(size: 12, weight: .semibold))
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(!ext.enabled || !alpine.isAvailable || !manager.isHostRunning(ext.id))
+                            }
                         }
                     }
                     .padding(.vertical, 2)
@@ -452,8 +470,8 @@ public struct ExtensionsManagerSheet: View {
             Text(preferences.tr("Model từ extension cho Agent", "Models from extensions for the Agent"))
         } footer: {
             Text(preferences.tr(
-                "Extension đăng ký model qua vscode.lm (VS Code 1.104+). Khi có model, Cityiscoding tạo một nhà cung cấp tương ứng trong Cài đặt Agent; khi chat, app tự khởi động extension trong Alpine và chuyển câu hỏi cho nó. Nhập API key bằng nút “Quản lý” (hộp thoại của chính extension).",
-                "Extensions register models through vscode.lm (VS Code 1.104+). Once models exist, Cityiscoding adds a matching provider in the Agent settings; when you chat, the app starts the extension in Alpine and forwards the request. Enter the API key with “Manage” (the extension's own prompt)."
+                "Extension đăng ký model qua vscode.lm (VS Code 1.104+). Khi có model, Cityiscoding tạo một nhà cung cấp tương ứng trong Cài đặt Agent; khi chat, app tự khởi động extension trong Alpine và chuyển câu hỏi cho nó. Nhập API key bằng nút “Quản lý”. “Đổi tài khoản” gọi forceNewSession của vscode.authentication (chọn email hiện có hoặc thêm tài khoản). Danh sách model được làm mới có debounce để tránh đơ UI.",
+                "Extensions register models through vscode.lm (VS Code 1.104+). Once models exist, Cityiscoding adds a matching provider in the Agent settings; when you chat, the app starts the extension in Alpine and forwards the request. Enter the API key with “Manage”. “Switch account” calls vscode.authentication forceNewSession (pick an existing email or add another). Model lists refresh with debounce so the UI does not freeze."
             ))
         }
     }

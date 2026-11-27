@@ -27,6 +27,10 @@ public final class CursorCLIService: ObservableObject {
     @Published public private(set) var signedIn: Bool = UserDefaults.standard.bool(forKey: "3012.cursor.signedIn") {
         didSet { UserDefaults.standard.set(signedIn, forKey: "3012.cursor.signedIn") }
     }
+    /// Identity the CLI already stored (email / login name). Tokens are not read.
+    @Published public private(set) var accountEmail: String = UserDefaults.standard.string(forKey: "3012.cursor.accountEmail") ?? "" {
+        didSet { UserDefaults.standard.set(accountEmail, forKey: "3012.cursor.accountEmail") }
+    }
     /// Install the newest CLI release automatically (checked at most once a day while the VM runs).
     @Published public var autoUpdate: Bool = UserDefaults.standard.object(forKey: "3012.cursor.autoUpdate") as? Bool ?? true {
         didSet { UserDefaults.standard.set(autoUpdate, forKey: "3012.cursor.autoUpdate") }
@@ -109,7 +113,10 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
             return
         }
         status = .installed(version: String(line.dropFirst(8)).trimmingCharacters(in: .whitespaces))
-        if signedIn && models.isEmpty { await fetchModels() }
+        if signedIn {
+            if models.isEmpty { await fetchModels() }
+            if accountEmail.isEmpty { await refreshAccountIdentity() }
+        }
     }
 
     /// The release the official installer (cursor.com/install) currently points at: (version, download prefix).
@@ -246,7 +253,9 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
                 if ok {
                     loginMessage = "Đã đăng nhập Cursor. Đang lấy danh sách model…"
                     await fetchModels()
-                    loginMessage = "Đã đăng nhập Cursor. " + (models.isEmpty ? "" : "\(models.count) model từ Cursor.")
+                    await refreshAccountIdentity()
+                    let who = accountEmail.isEmpty ? "" : " · " + accountEmail
+                    loginMessage = "Đã đăng nhập Cursor" + who + ". " + (models.isEmpty ? "" : "\(models.count) model từ Cursor.")
                 } else {
                     loginMessage = "cursor-agent login kết thúc: " + String(text.components(separatedBy: "__DONE__:").first?.suffix(300) ?? "")
                 }
@@ -271,6 +280,32 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
         guard await vmReady() else { return }
         _ = await VMGuestSSH.shared.run(Self.prelude + "cursor-agent logout 2>&1 | tail -n 2", timeout: 120)
         signedIn = false
+        accountEmail = ""
+        loginMessage = "Đã đăng xuất Cursor."
+    }
+
+    /// Reads email / login name from Cursor CLI config files. Does not copy tokens or cookies.
+    public func refreshAccountIdentity() async {
+        guard await vmReady() else { return }
+        let script = Self.prelude + """
+        grep -RhoE '"email"[[:space:]]*:[[:space:]]*"[^"]+"|"userEmail"[[:space:]]*:[[:space:]]*"[^"]+"|"user_email"[[:space:]]*:[[:space:]]*"[^"]+"|"accountEmail"[[:space:]]*:[[:space:]]*"[^"]+"' \
+          "$HOME/.cursor" "$HOME/.config/cursor" "$HOME/.3012-cursor" 2>/dev/null | head -n 8
+        grep -RhoE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}' "$HOME/.3012-cursor/login.out" 2>/dev/null | head -n 4
+        """
+        let result = await VMGuestSSH.shared.run(script, timeout: 30)
+        let emails = result.output
+            .components(separatedBy: .newlines)
+            .compactMap { line -> String? in
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix("[SSH]") || trimmed.isEmpty { return nil }
+                if let at = trimmed.range(of: #"([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})"#, options: .regularExpression) {
+                    return String(trimmed[at])
+                }
+                return nil
+            }
+        if let email = emails.first {
+            accountEmail = email
+        }
     }
 
     nonisolated static func findLoginURL(in text: String) -> URL? {
@@ -299,6 +334,7 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
         UserDefaults.standard.set(models, forKey: Self.modelsKey)
         UserDefaults.standard.set(modelNames, forKey: Self.namesKey)
         AIAgentService.current?.upsertCursorProfile(models: suggestedModels)
+        if accountEmail.isEmpty { await refreshAccountIdentity() }
         return true
     }
 

@@ -346,8 +346,15 @@ struct CursorCLISection: View {
             HStack {
                 switch cursor.status {
                 case .installed(let version):
-                    Label("Cursor CLI \(version) · \(cursor.signedIn ? "đã đăng nhập" : "chưa đăng nhập")", systemImage: cursor.signedIn ? "checkmark.seal.fill" : "person.crop.circle.badge.questionmark")
-                        .foregroundColor(cursor.signedIn ? .green : .orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("Cursor CLI \(version) · \(cursor.signedIn ? "đã đăng nhập" : "chưa đăng nhập")", systemImage: cursor.signedIn ? "checkmark.seal.fill" : "person.crop.circle.badge.questionmark")
+                            .foregroundColor(cursor.signedIn ? .green : .orange)
+                        if cursor.signedIn, !cursor.accountEmail.isEmpty {
+                            Text(cursor.accountEmail)
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                        }
+                    }
                 case .notInstalled: Label("Chưa cài Cursor CLI", systemImage: "arrow.down.circle")
                 case .vmNotReady: Label("Máy ảo terminal chưa sẵn sàng", systemImage: "desktopcomputer.trianglebadge.exclamationmark")
                 case .checking: Label("Đang kiểm tra…", systemImage: "hourglass")
@@ -374,6 +381,14 @@ struct CursorCLISection: View {
                     Label(cursor.signedIn ? "Đăng nhập lại tài khoản Cursor" : "Đăng nhập tài khoản Cursor", systemImage: "person.badge.key")
                 }
                 .disabled(cursor.busy)
+                if cursor.signedIn {
+                    Button(role: .destructive) {
+                        Task { await cursor.logout() }
+                    } label: {
+                        Label("Đăng xuất Cursor", systemImage: "rectangle.portrait.and.arrow.right")
+                    }
+                    .disabled(cursor.busy)
+                }
             }
             if !cursor.loginMessage.isEmpty {
                 Text(cursor.loginMessage).font(.footnote).foregroundColor(.secondary)
@@ -403,7 +418,7 @@ struct CursorCLISection: View {
         } header: {
             Text("Cursor (CLI chính thức, tài khoản Cursor)")
         } footer: {
-            Text("Chạy Cursor CLI chính thức (cursor-agent, cursor.com/cli) trong máy ảo terminal, bản glibc trong Debian tối giản. CLI tự đăng nhập trên cursor.com bằng tài khoản Cursor của bạn; lượt dùng/model theo gói Cursor của tài khoản. Agent chạy chế độ ask (chỉ đọc), sửa file qua khung duyệt của Cityiscoding. App không đọc thông tin đăng nhập và không giả lập trình soạn thảo Cursor. Chưa kiểm chứng trên máy.")
+            Text("Chạy Cursor CLI chính thức (cursor-agent, cursor.com/cli) trong máy ảo terminal, bản glibc trong Debian tối giản. CLI tự đăng nhập trên cursor.com bằng tài khoản Cursor của bạn; lượt dùng/model theo gói Cursor của tài khoản. App chỉ đọc email/tên đăng nhập đã lưu (không đọc token). Agent chạy chế độ ask (chỉ đọc), sửa file qua khung duyệt của Cityiscoding. Không giả lập trình soạn thảo Cursor. Chưa kiểm chứng trên máy.")
         }
         .task { if VMGuestSSH.shared.isConnected, case .unknown = cursor.status { await cursor.refreshStatus() } }
     }
