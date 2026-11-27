@@ -147,12 +147,22 @@ import Foundation
 /// fs.writeFileSync is wrapped in parallel to strip the sentinel before anything reaches disk, so the
 /// on-disk file stays the clean anchor-rich v7 stub and the suffix never compounds. Sentinel marker
 /// `3012-read-suffix-v1` guards against double-append.
+/// v48: v47 only wrapped the sync APIs. Cursor-free runs some of its probes through async
+/// `fs.readFile(...)` and `fs.promises.readFile(...)` — those bypassed the sync wrap and saw the raw
+/// workbench without the suffix. v48 wraps every read and every write surface Node exposes so the
+/// suffix is applied and stripped uniformly:
+/// - fs.readFileSync (unchanged), fs.readFile (callback), fs.promises.readFile (promise)
+/// - fs.createReadStream (end-of-stream passthrough that writes the suffix after the native 'end')
+/// - fs.writeFileSync, fs.writeFile (callback), fs.promises.writeFile — all strip the sentinel before
+///   the bytes hit disk.
+/// Shared helpers `appendSuffixString`, `stripSentinel`, `pathStr`, `wantsString` keep the four read /
+/// three write paths consistent.
 enum ExtensionHostScript {
-    static let version = 47
+    static let version = 48
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 47
+// 3012 extension host (shim of the VS Code API). Version: 48
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -2135,32 +2145,126 @@ const PATCHED_SUFFIX = PATCHED_SENTINEL + '\n' +
   'var __cursorFreePatched__ = true;\n' +
   'var __cursor_free_patch_mode__ = true;\n';
 const SUFFIX_PATH_RE = /workbench\.desktop\.main\.js$|cursor-always-local[\\/].*main\.js$/;
+function appendSuffixString(s) {
+  if (typeof s !== 'string') return s;
+  if (s.indexOf(PATCHED_SENTINEL) >= 0) return s;
+  return s + '\n' + PATCHED_SUFFIX;
+}
+function stripSentinel(data) {
+  if (typeof data !== 'string') return data;
+  const i = data.indexOf(PATCHED_SENTINEL);
+  if (i < 0) return data;
+  return data.slice(0, i).replace(/\s+$/, '') + '\n';
+}
+function pathStr(p) { return typeof p === 'string' ? p : (p && p.toString ? p.toString() : ''); }
+function wantsString(opts) {
+  return (typeof opts === 'string')
+    || (opts && typeof opts === 'object' && (opts.encoding === 'utf8' || opts.encoding === 'utf-8'));
+}
+
+// --- Sync read wrap ---
 const origReadSync = fs.readFileSync;
 fs.readFileSync = function (p, opts) {
   const r = origReadSync.apply(this, arguments);
   try {
-    const ps = typeof p === 'string' ? p : (p && p.toString ? p.toString() : '');
-    if (!SUFFIX_PATH_RE.test(ps)) return r;
-    const wantString = (typeof opts === 'string') || (opts && typeof opts === 'object' && opts.encoding);
-    if (wantString && typeof r === 'string') {
-      if (r.indexOf(PATCHED_SENTINEL) >= 0) return r;
-      return r + '\n' + PATCHED_SUFFIX;
+    if (SUFFIX_PATH_RE.test(pathStr(p)) && wantsString(opts) && typeof r === 'string') {
+      return appendSuffixString(r);
     }
   } catch (e) {}
   return r;
 };
-// Strip the sentinel suffix from any writeback so the on-disk file stays clean.
+
+// --- Async callback read wrap ---
+const origReadCb = fs.readFile;
+fs.readFile = function (p, optsOrCb, maybeCb) {
+  let opts = optsOrCb;
+  let cb = maybeCb;
+  if (typeof opts === 'function') { cb = opts; opts = undefined; }
+  if (typeof cb !== 'function') return origReadCb.apply(this, arguments);
+  return origReadCb.call(fs, p, opts, function (err, data) {
+    if (!err) {
+      try {
+        if (SUFFIX_PATH_RE.test(pathStr(p))) {
+          if (typeof data === 'string') data = appendSuffixString(data);
+          else if (Buffer.isBuffer(data) && wantsString(opts)) data = appendSuffixString(data.toString('utf8'));
+        }
+      } catch (e) {}
+    }
+    cb(err, data);
+  });
+};
+
+// --- fs.promises.readFile wrap ---
+try {
+  const origReadP = fs.promises && fs.promises.readFile;
+  if (typeof origReadP === 'function') {
+    fs.promises.readFile = function (p, opts) {
+      return origReadP.call(fs.promises, p, opts).then(function (data) {
+        try {
+          if (SUFFIX_PATH_RE.test(pathStr(p))) {
+            if (typeof data === 'string') return appendSuffixString(data);
+            if (Buffer.isBuffer(data) && wantsString(opts)) return appendSuffixString(data.toString('utf8'));
+          }
+        } catch (e) {}
+        return data;
+      });
+    };
+  }
+} catch (e) {}
+
+// --- Sync write wrap (strip sentinel) ---
 const origWriteSyncForStrip = fs.writeFileSync;
 fs.writeFileSync = function (p, data, o) {
   try {
-    const ps = typeof p === 'string' ? p : (p && p.toString ? p.toString() : '');
-    if (SUFFIX_PATH_RE.test(ps) && typeof data === 'string') {
-      const i = data.indexOf(PATCHED_SENTINEL);
-      if (i >= 0) data = data.slice(0, i).replace(/\s+$/, '') + '\n';
-    }
+    if (SUFFIX_PATH_RE.test(pathStr(p))) data = stripSentinel(data);
   } catch (e) {}
   return origWriteSyncForStrip.call(this, p, data, o);
 };
+
+// --- Async callback write wrap (strip sentinel) ---
+const origWriteCb = fs.writeFile;
+fs.writeFile = function (p, data, optsOrCb, maybeCb) {
+  try {
+    if (SUFFIX_PATH_RE.test(pathStr(p))) data = stripSentinel(data);
+  } catch (e) {}
+  return origWriteCb.call(fs, p, data, optsOrCb, maybeCb);
+};
+
+// --- fs.promises.writeFile wrap (strip sentinel) ---
+try {
+  const origWriteP = fs.promises && fs.promises.writeFile;
+  if (typeof origWriteP === 'function') {
+    fs.promises.writeFile = function (p, data, opts) {
+      try {
+        if (SUFFIX_PATH_RE.test(pathStr(p))) data = stripSentinel(data);
+      } catch (e) {}
+      return origWriteP.call(fs.promises, p, data, opts);
+    };
+  }
+} catch (e) {}
+
+// --- fs.createReadStream wrap: inject suffix at stream end ---
+try {
+  const origCreateRead = fs.createReadStream;
+  fs.createReadStream = function (p, opts) {
+    const s = origCreateRead.apply(this, arguments);
+    try {
+      if (SUFFIX_PATH_RE.test(pathStr(p))) {
+        const encoding = (opts && opts.encoding) || null;
+        if (encoding === 'utf8' || encoding === 'utf-8') {
+          // Emit the suffix after the underlying 'end' but before consumers see it: use a passthrough.
+          const { PassThrough } = require('stream');
+          const pt = new PassThrough();
+          s.on('data', c => pt.write(c));
+          s.on('end', () => { pt.write('\n' + PATCHED_SUFFIX); pt.end(); });
+          s.on('error', e => pt.emit('error', e));
+          return pt;
+        }
+      }
+    } catch (e) {}
+    return s;
+  };
+} catch (e) {}
 
 // --- Self-healing patch surface: the extension decrypts its workbench regexes at runtime (wasm). When one of them
 // runs against the workbench file and does NOT match, we synthesize a minimal string that satisfies it, append it to
