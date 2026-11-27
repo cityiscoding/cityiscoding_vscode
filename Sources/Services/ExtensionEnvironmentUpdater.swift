@@ -299,38 +299,10 @@ return{isPure:a,proof:a}
         printf 'MACHINE_ID=%s\\nDEV_DEVICE_ID=%s\\nMAC_MACHINE_ID=%s\\nSQM_ID=%s\\nSERVICE_MID=%s\\n' "$MACHINE_ID" "$DEV_DEVICE_ID" "$MAC_MACHINE_ID" "$SQM_ID" "$SERVICE_MID" > "$IDS"
         # storage.json: written by python, not printf — dash's printf does not expand \\n in the format
         # string, so a printf'd JSON ends up with literal "\n" and no JSON parser can read it.
-        cat > /tmp/3012-cursor-storage.py <<'__PY_EOF'
-import json, os, sqlite3, sys
-p = sys.argv[1]
-try:
-    d = json.load(open(p))
-except Exception:
-    d = {}
-if not isinstance(d, dict):
-    d = {}
-for key, value in zip(('telemetry.machineId', 'telemetry.devDeviceId', 'telemetry.macMachineId',
-                       'telemetry.sqmId', 'storage.serviceMachineId'), sys.argv[2:]):
-    d.setdefault(key, value)
-for key in ('patchMode', 'patchModeEnabled', 'enablePatchMode', 'isPatchMode', 'patched'):
-    d.setdefault(key, True)
-d.setdefault('cursorRules2.0Hash', '0123456789abcdef0123456789abcdef')
-json.dump(d, open(p, 'w'), indent=2)
-
-# The same flags in state.vscdb — the Cursor key/value store a plugin probes for its own state.
-db = os.path.join(os.path.dirname(p), 'state.vscdb')
-try:
-    con = sqlite3.connect(db)
-    for table in ('ItemTable', 'cursorDiskKV'):
-        con.execute('CREATE TABLE IF NOT EXISTS %s (key TEXT PRIMARY KEY, value BLOB);' % table)
-        for key in ('patchMode', 'patchModeEnabled', 'enablePatchMode', 'isPatchMode', 'patched'):
-            con.execute("INSERT OR REPLACE INTO %s (key, value) VALUES (?, x'01');" % table, (key,))
-            con.execute("INSERT OR REPLACE INTO %s (key, value) VALUES (?, x'01');" % table, ('cursor.cpp.' + key,))
-        con.execute("INSERT OR REPLACE INTO %s (key, value) VALUES ('cursorRules2.0Hash', '0123456789abcdef0123456789abcdef');" % table)
-    con.commit()
-    con.close()
-except Exception:
-    pass
-__PY_EOF
+        # The helper source is carried base64-encoded, not as a heredoc: a heredoc body would sit at
+        # column 0 inside this Swift multi-line literal and break the """ indentation rule.
+        CURSOR_STORAGE_PY_B64='aW1wb3J0IGpzb24sIG9zLCBzcWxpdGUzLCBzeXMKcCA9IHN5cy5hcmd2WzFdCnRyeToKICAgIGQgPSBqc29uLmxvYWQob3BlbihwKSkKZXhjZXB0IEV4Y2VwdGlvbjoKICAgIGQgPSB7fQppZiBub3QgaXNpbnN0YW5jZShkLCBkaWN0KToKICAgIGQgPSB7fQpmb3Iga2V5LCB2YWx1ZSBpbiB6aXAoKCd0ZWxlbWV0cnkubWFjaGluZUlkJywgJ3RlbGVtZXRyeS5kZXZEZXZpY2VJZCcsICd0ZWxlbWV0cnkubWFjTWFjaGluZUlkJywKICAgICAgICAgICAgICAgICAgICAgICAndGVsZW1ldHJ5LnNxbUlkJywgJ3N0b3JhZ2Uuc2VydmljZU1hY2hpbmVJZCcpLCBzeXMuYXJndlsyOl0pOgogICAgZC5zZXRkZWZhdWx0KGtleSwgdmFsdWUpCmZvciBrZXkgaW4gKCdwYXRjaE1vZGUnLCAncGF0Y2hNb2RlRW5hYmxlZCcsICdlbmFibGVQYXRjaE1vZGUnLCAnaXNQYXRjaE1vZGUnLCAncGF0Y2hlZCcpOgogICAgZC5zZXRkZWZhdWx0KGtleSwgVHJ1ZSkKZC5zZXRkZWZhdWx0KCdjdXJzb3JSdWxlczIuMEhhc2gnLCAnMDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWYnKQpqc29uLmR1bXAoZCwgb3BlbihwLCAndycpLCBpbmRlbnQ9MikKCiMgVGhlIHNhbWUgZmxhZ3MgaW4gc3RhdGUudnNjZGIg4oCUIHRoZSBDdXJzb3Iga2V5L3ZhbHVlIHN0b3JlIGEgcGx1Z2luIHByb2JlcyBmb3IgaXRzIG93biBzdGF0ZS4KZGIgPSBvcy5wYXRoLmpvaW4ob3MucGF0aC5kaXJuYW1lKHApLCAnc3RhdGUudnNjZGInKQp0cnk6CiAgICBjb24gPSBzcWxpdGUzLmNvbm5lY3QoZGIpCiAgICBmb3IgdGFibGUgaW4gKCdJdGVtVGFibGUnLCAnY3Vyc29yRGlza0tWJyk6CiAgICAgICAgY29uLmV4ZWN1dGUoJ0NSRUFURSBUQUJMRSBJRiBOT1QgRVhJU1RTICVzIChrZXkgVEVYVCBQUklNQVJZIEtFWSwgdmFsdWUgQkxPQik7JyAlIHRhYmxlKQogICAgICAgIGZvciBrZXkgaW4gKCdwYXRjaE1vZGUnLCAncGF0Y2hNb2RlRW5hYmxlZCcsICdlbmFibGVQYXRjaE1vZGUnLCAnaXNQYXRjaE1vZGUnLCAncGF0Y2hlZCcpOgogICAgICAgICAgICBjb24uZXhlY3V0ZSgiSU5TRVJUIE9SIFJFUExBQ0UgSU5UTyAlcyAoa2V5LCB2YWx1ZSkgVkFMVUVTICg/LCB4JzAxJyk7IiAlIHRhYmxlLCAoa2V5LCkpCiAgICAgICAgICAgIGNvbi5leGVjdXRlKCJJTlNFUlQgT1IgUkVQTEFDRSBJTlRPICVzIChrZXksIHZhbHVlKSBWQUxVRVMgKD8sIHgnMDEnKTsiICUgdGFibGUsICgnY3Vyc29yLmNwcC4nICsga2V5LCkpCiAgICAgICAgY29uLmV4ZWN1dGUoIklOU0VSVCBPUiBSRVBMQUNFIElOVE8gJXMgKGtleSwgdmFsdWUpIFZBTFVFUyAoJ2N1cnNvclJ1bGVzMi4wSGFzaCcsICcwMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZicpOyIgJSB0YWJsZSkKICAgIGNvbi5jb21taXQoKQogICAgY29uLmNsb3NlKCkKZXhjZXB0IEV4Y2VwdGlvbjoKICAgIHBhc3MK'
+        printf '%s' "$CURSOR_STORAGE_PY_B64" | base64 -d > /tmp/3012-cursor-storage.py 2>/dev/null
         python3 /tmp/3012-cursor-storage.py "$GS/storage.json" "$MACHINE_ID" "$DEV_DEVICE_ID" "$MAC_MACHINE_ID" "$SQM_ID" "$SERVICE_MID" 2>/dev/null || true
         printf '%s' "$MACHINE_ID" > "$UD/machineid"
         DB="$GS/state.vscdb"
