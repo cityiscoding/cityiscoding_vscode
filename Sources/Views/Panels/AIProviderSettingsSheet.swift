@@ -19,6 +19,20 @@ public struct AIProviderSettingsSheet: View {
         CompatibleNavigationContainer {
             List {
                 Section {
+                    Button {
+                        aiService.activateAgentFree()
+                        dismiss()
+                    } label: {
+                        Label("Dùng Agent free", systemImage: "sparkles")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                } header: {
+                    Text("Bắt đầu ngay")
+                } footer: {
+                    Text("Một chạm. Chat đi Pollinations (không key), hết hạn mức nhảy OpenRouter model :free (SuperCLI DeepSeek Flash, GPT-OSS, Qwen, Llama…). Không Docker.")
+                }
+
+                Section {
                     if aiService.profiles.isEmpty {
                         Text("Chưa có cấu hình AI nào. Thêm nhà cung cấp bên dưới — Cityiscoding sẽ tự tải danh sách model mới nhất trực tiếp từ nhà cung cấp đó.")
                             .font(.footnote)
@@ -160,7 +174,11 @@ public struct AIProviderSettingsSheet: View {
 
     private func presetButton(_ preset: AIProviderPreset) -> some View {
         Button {
-            editingProfileID = aiService.addProfile(preset: preset)
+            if preset.id == "agent-free" {
+                aiService.activateAgentFree()
+            } else {
+                editingProfileID = aiService.addProfile(preset: preset)
+            }
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: preset.symbol)

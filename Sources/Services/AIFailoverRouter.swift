@@ -75,6 +75,9 @@ public enum AIFailoverRouter {
             if profile.presetID == "freellmapi" {
                 ids.append("auto")
             }
+            if profile.presetID == "agent-free" {
+                ids.append(contentsOf: AIFreeModelCatalog.seedModels.map(\.id))
+            }
             if !resolved.isEmpty { ids.append(resolved) }
             let ranked = AIModelRanker.rankedCandidates(
                 from: profile.cachedModels,
@@ -86,9 +89,49 @@ public enum AIFailoverRouter {
             return ids
         }
 
-        let primaryModels = models(for: primary)
-        for m in primaryModels {
-            push(primary, key: primaryKey, model: m)
+        let useNoKeyFirst = primary.presetID == "agent-free" || (primary.requiresAPIKey && primaryKey.isEmpty)
+        if useNoKeyFirst {
+            for ep in AIFreeModelCatalog.noKeyEndpoints {
+                let token = "nokey|\(ep.baseURL)|\(ep.model.lowercased())"
+                guard seen.insert(token).inserted else { continue }
+                hops.append(Hop(
+                    profileID: primary.id,
+                    profileName: ep.name,
+                    format: .openAICompatible,
+                    baseURL: ep.baseURL,
+                    apiKey: "",
+                    model: ep.model,
+                    temperature: nil,
+                    maxOutputTokens: primary.maxOutputTokens,
+                    customConfig: nil
+                ))
+            }
+        }
+
+        let openRouterKey = profiles.first(where: { $0.presetID == "openrouter" }).map { keyFor($0) } ?? ""
+        if primary.presetID == "agent-free" {
+            let orKey = openRouterKey
+            for m in AIFreeModelCatalog.seedModels.map(\.id) where m.contains("/") || m.hasSuffix(":free") {
+                let token = "openrouter|\(m.lowercased())"
+                guard seen.insert(token).inserted else { continue }
+                hops.append(Hop(
+                    profileID: primary.id,
+                    profileName: "OpenRouter",
+                    format: .openAICompatible,
+                    baseURL: AIFreeModelCatalog.openRouterBase,
+                    apiKey: orKey,
+                    model: m,
+                    temperature: nil,
+                    maxOutputTokens: primary.maxOutputTokens,
+                    customConfig: nil
+                ))
+            }
+        }
+
+        if !(primary.requiresAPIKey && primaryKey.isEmpty) {
+            for m in models(for: primary) {
+                push(primary, key: primaryKey, model: m)
+            }
         }
 
         for profile in profiles where profile.id != primary.id {
@@ -99,11 +142,11 @@ public enum AIFailoverRouter {
                 push(profile, key: key, model: m)
             }
         }
-        return Array(hops.prefix(12))
+        return Array(hops.prefix(16))
     }
 
     public static func switchNote(from previous: String, to hop: Hop) -> String {
-        "_(FreeLLMAPI failover: \(previous) hết hạn mức / timeout → \(hop.profileName) · \(hop.model))_\n\n"
+        "_(Agent free failover: \(previous) hết hạn mức / timeout → \(hop.profileName) · \(hop.model))_\n\n"
     }
 
     public static func continueHistory(_ history: [AIChatTurn], draft: String) -> [AIChatTurn] {

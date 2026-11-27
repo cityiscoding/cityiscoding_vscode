@@ -408,9 +408,45 @@ public final class AIAgentService: ObservableObject {
 
     public init() {
         loadProfiles()
+        ensureAgentFreeProfile()
         loadCustomSkills()
         loadSessions()
         Self.current = self
+    }
+
+    /// One-tap Agent free: Pollinations (no key) + OpenRouter `:free` catalog.
+    @discardableResult
+    public func ensureAgentFreeProfile() -> UUID {
+        if let existing = profiles.first(where: { $0.presetID == "agent-free" }) {
+            if existing.cachedModels.isEmpty, var copy = profile(id: existing.id) {
+                copy.cachedModels = AIFreeModelCatalog.seedModels
+                updateProfile(copy)
+            }
+            if activeProfileID == nil {
+                activeProfileID = existing.id
+            }
+            return existing.id
+        }
+        guard let preset = AIProviderPreset.preset(id: "agent-free") else {
+            return UUID()
+        }
+        var profile = AIProviderProfile(preset: preset)
+        profile.name = "Agent free"
+        profile.cachedModels = AIFreeModelCatalog.seedModels
+        profile.selectionMode = .latestFlagship
+        profile.fixedModelID = AIFreeModelCatalog.defaultModelID
+        profiles.insert(profile, at: 0)
+        persistProfiles()
+        if activeProfileID == nil || profiles.count == 1 {
+            activeProfileID = profile.id
+        }
+        return profile.id
+    }
+
+    public func activateAgentFree() {
+        let id = ensureAgentFreeProfile()
+        setActiveProfile(id)
+        Task { await refreshModels(for: id, announceChanges: false) }
     }
 
     // MARK: - Providers fed by other parts of the app
@@ -850,7 +886,17 @@ public final class AIAgentService: ObservableObject {
         let previousModel = profile.resolvedModelID
 
         do {
-            let models = try await AIProviderClient.listModels(format: profile.format, baseURL: discoveryBaseURL, apiKey: key)
+            var models: [AIModelInfo]
+            if profile.presetID == "agent-free" {
+                let liveOR = (try? await AIProviderClient.listModels(
+                    format: .openAICompatible,
+                    baseURL: AIFreeModelCatalog.openRouterBase,
+                    apiKey: apiKey(for: profiles.first(where: { $0.presetID == "openrouter" }) ?? profile)
+                )) ?? []
+                models = AIFreeModelCatalog.mergeLive(AIFreeModelCatalog.filterOpenRouterFree(liveOR))
+            } else {
+                models = try await AIProviderClient.listModels(format: profile.format, baseURL: discoveryBaseURL, apiKey: key)
+            }
             guard var latest = self.profile(id: profileID) else { return false }
             latest.cachedModels = models
             latest.lastModelRefresh = Date()
@@ -1155,7 +1201,7 @@ public final class AIAgentService: ObservableObject {
         guard let profile = activeProfile else {
             messages.append(AIChatMessage(
                 role: .assistant,
-                text: "Chưa có nhà cung cấp AI nào. Bấm vào tên model ở đầu khung Agent > **Cấu hình AI** để thêm FreeLLMAPI, OpenAI, Claude, Gemini, DeepSeek, OpenRouter, Ollama, Apple On-Device hoặc endpoint riêng của bạn."
+                text: "Chưa có nhà cung cấp AI nào. Bấm vào tên model ở đầu khung Agent > **Cấu hình AI** để thêm Agent free, FreeLLMAPI, OpenAI, Claude, Gemini, DeepSeek, OpenRouter, Ollama, Apple On-Device hoặc endpoint riêng của bạn."
             ))
             return
         }

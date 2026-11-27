@@ -719,6 +719,10 @@ public struct AIProviderPreset: Identifiable, Hashable {
     public let note: String
 
     public static let all: [AIProviderPreset] = [
+        AIProviderPreset(id: "agent-free", name: "Agent free", format: .openAICompatible,
+                         baseURL: "https://text.pollinations.ai/openai#", requiresAPIKey: false, isLocal: false,
+                         symbol: "sparkles", defaultModelFilter: "",
+                         note: "Một chạm. Model SuperCLI / OpenRouter free, tự nhảy khi limit — không Docker, không key."),
         AIProviderPreset(id: "openai", name: "OpenAI", format: .openAICompatible,
                          baseURL: "https://api.openai.com/v1", requiresAPIKey: true, isLocal: false,
                          symbol: "cloud", defaultModelFilter: "", note: "GPT / o-series"),
@@ -902,6 +906,10 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
             return picked.id
         }
         if presetID == "freellmapi" { return "auto" }
+        if presetID == "agent-free" {
+            if !cachedModels.isEmpty { return cachedModels[0].id }
+            return AIFreeModelCatalog.defaultModelID
+        }
         return fixed
     }
 }
