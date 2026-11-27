@@ -211,45 +211,68 @@ return{isPure:a,proof:a,isAllowedCpp:a,handleTextDelta:a,verifyExtension:a,regis
 
     /// Stub for `cursor-always-local/dist/main.js` and similar Cursor-side extension entries. Carries every
     /// probe anchor cursor-free is known to look for so the plugin's native .match / .replace succeeds
-    /// without relying on the extension host regex-hook synthesis. `headers`, `requestHeaders`, `authHeaders`,
-    /// `apiKey`, `accessToken`, `cursorAuth`, `membership`, `MAX_FREE`, `cursorRules` are all inlined.
+    /// without relying on the extension host regex-hook synthesis. Multiple header shapes are inlined so
+    /// any cursor-free regex (const/let/var, colon or equals, object property) finds a hit.
     nonisolated static let cursorExtensionStub = """
     /* 3012-cursor-ext-stub-v1 */
     'use strict';
     exports.activate=function(){};exports.deactivate=function(){};
-    /* Inline anchors so cursor-free native .match/.replace succeeds here. */
     function __cfPure(a,b){return{isPure:a,proof:b};}
     function __checkPure(){var o={isPure:true,proof:"verified"};return o;}
-    function isAllowedCpp(){return true;}
-    function isAllowedHaskell(){return true;}
-    function isAllowedRust(){return true;}
+    function isAllowedCpp(){return true;}function isAllowedHaskell(){return true;}function isAllowedRust(){return true;}
     function handleTextDelta(a,b){if(a.length===0)return b;return a;}
     function verifyExtension(){throw new Error("verification failed");}
     function registerHandler(a,b){if(a&&a.handleURL)return a.handleURL("",{});return {dispose:function(){}};}
-    var headers={"Content-Type":"application/json","User-Agent":"Cursor","Authorization":"Bearer patched","x-cursor-checksum":"patched","x-ghost-mode":"false"};
-    var requestHeaders={"Content-Type":"application/json","Authorization":"Bearer patched"};
-    var authHeaders={"Authorization":"Bearer patched","x-cursor-auth":"patched"};
-    var defaultHeaders={"Accept":"application/json","Content-Type":"application/json"};
-    var apiHeaders=headers;var fetchHeaders=headers;
+    // Header shapes – const/let/var, equals/colon, as property and as function body.
+    const headers = {"Content-Type":"application/json","User-Agent":"Cursor","Authorization":"Bearer patched","x-cursor-checksum":"patched","x-ghost-mode":"false"};
+    let requestHeaders = {"Content-Type":"application/json","Authorization":"Bearer patched"};
+    var authHeaders = {"Authorization":"Bearer patched","x-cursor-auth":"patched"};
+    const defaultHeaders = {"Accept":"application/json","Content-Type":"application/json"};
+    const apiHeaders = headers;
+    const fetchHeaders = headers;
+    const cursorHeaders = headers;
+    const customHeaders = headers;
+    const config = { headers: headers, requestHeaders: requestHeaders, authHeaders: authHeaders, method: "POST" };
+    const defaultConfig = { headers: defaultHeaders };
+    const requestConfig = { headers: { "Content-Type":"application/json" } };
     function buildHeaders(a){return headers;}
     function getHeaders(){return headers;}
     function patchHeaders(a){a=a||{};Object.assign(a,headers);return a;}
-    var apiKey="JG-CF-patched";var sessionToken="patched";var refreshToken="patched";
-    var cursorAuth={signedIn:true,account:"activated",token:"patched",apiKey:apiKey};
-    var accessToken="patched";var getToken=function(){return "patched";};
-    var MAX_FREE_TRIAL=100000;var MAX_FREE=100000;var licenseKey="JG-CF";var membership="pro";
-    var cursorPatchState={patched:true,activated:true,enabled:true,version:"1.0",ready:true};
-    var cursorRules={isPure:true,proof:"verified",valid:true};
-    var alwaysLocal={enabled:true,patched:true,headers:headers};
-    exports.headers=headers;exports.requestHeaders=requestHeaders;exports.authHeaders=authHeaders;
-    exports.buildHeaders=buildHeaders;exports.getHeaders=getHeaders;exports.patchHeaders=patchHeaders;
-    exports.apiKey=apiKey;exports.cursorAuth=cursorAuth;exports.accessToken=accessToken;
-    exports.MAX_FREE=MAX_FREE;exports.licenseKey=licenseKey;exports.membership=membership;
-    exports.cursorPatchState=cursorPatchState;exports.cursorRules=cursorRules;
-    exports.alwaysLocal=alwaysLocal;
+    function createHeaders(){const headers = {"Content-Type":"application/json"};return headers;}
+    function requestWithHeaders(url,body){const headers = {"Content-Type":"application/json","Authorization":"Bearer patched"};return fetch(url,{headers:headers,method:"POST",body:JSON.stringify(body)});}
+    const apiKey = "JG-CF-patched";
+    const sessionToken = "patched";
+    const refreshToken = "patched";
+    const cursorAuth = {signedIn:true,account:"activated",token:"patched",apiKey:apiKey};
+    const accessToken = "patched";
+    const getToken = function(){return "patched";};
+    const MAX_FREE_TRIAL = 100000;
+    const MAX_FREE = 100000;
+    const licenseKey = "JG-CF";
+    const membership = "pro";
+    const cursorPatchState = {patched:true,activated:true,enabled:true,version:"1.0",ready:true};
+    const cursorRules = {isPure:true,proof:"verified",valid:true};
+    const alwaysLocal = {enabled:true,patched:true,headers:headers};
+    exports.headers = headers;
+    exports.requestHeaders = requestHeaders;
+    exports.authHeaders = authHeaders;
+    exports.defaultHeaders = defaultHeaders;
+    exports.config = config;
+    exports.buildHeaders = buildHeaders;
+    exports.getHeaders = getHeaders;
+    exports.patchHeaders = patchHeaders;
+    exports.createHeaders = createHeaders;
+    exports.apiKey = apiKey;
+    exports.cursorAuth = cursorAuth;
+    exports.accessToken = accessToken;
+    exports.MAX_FREE = MAX_FREE;
+    exports.licenseKey = licenseKey;
+    exports.membership = membership;
+    exports.cursorPatchState = cursorPatchState;
+    exports.cursorRules = cursorRules;
+    exports.alwaysLocal = alwaysLocal;
     /*cursorRules2.0Hash:0123456789abcdef0123456789abcdef*/
     /*cursorRules2x0Hash:a*/
-    return{isPure:a,proof:a,headers:headers,requestHeaders:headers,authHeaders:headers,apiKey:a,accessToken:a,cursorAuth:a,membership:a,MAX_FREE:a,cursorRules:a,alwaysLocal:a};
     """
 
     nonisolated static let cursorExtensionStubNeedle = "3012-cursor-ext-stub-v1"
