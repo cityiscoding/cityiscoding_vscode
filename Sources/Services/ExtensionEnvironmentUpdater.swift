@@ -254,9 +254,7 @@ return{isPure:a,proof:a}
         HOST=/opt/3012-ext/.host
         APP="$HOST/app"
         WB="$APP/out/vs/workbench/workbench.desktop.main.js"
-        HOOK='/* 3012-patch-surface-v3 *//* 3012-urlService-hook */(function(){var urlService={registerHandler:function(e){return {dispose:function(){}};}};this.urlService=this.urlService||urlService;this.urlService.registerHandler({handleURL:async(e,t)=>{return Promise.resolve(false);}});})();function __cfPure(){return{isPure:a,proof:b};}/*cursorRules2.0Hash:0123456789abcdef0123456789abcdef*/
-/* 3012-cursor-compat */var __cursorPatchState={patched:true,version:"1.0"};function __checkPure(){var o={isPure:true,proof:"verified"};return o;}/*cursorRules2x0Hash:a*/
-return{isPure:a,proof:a}'
+        HOOK='/* 3012-patch-surface-v3 *//* 3012-urlService-hook */(function(){var urlService={registerHandler:function(e){return {dispose:function(){}};}};this.urlService=this.urlService||urlService;this.urlService.registerHandler({handleURL:async(e,t)=>{return Promise.resolve(false);}});})();function __cfPure(){return{isPure:a,proof:b};}/*cursorRules2.0Hash:0123456789abcdef0123456789abcdef*//* 3012-cursor-compat */var __cursorPatchState={patched:true,version:"1.0"};function __checkPure(){var o={isPure:true,proof:"verified"};return o;}/*cursorRules2x0Hash:a*/return{isPure:a,proof:a}'
         mkdir -p "$APP/out/vs/workbench" "$APP/out/vs/code/electron-browser/workbench" "$HOST/resources"
         ln -sfn "$APP" "$HOST/resources/app"
         printf '%s\n' '#!/bin/sh' 'exec node "$@"' > "$HOST/cursor"
@@ -507,9 +505,7 @@ return{isPure:a,proof:a}'
         \(extraCopy)
         [ -s "$DEST/out/vs/workbench/workbench.desktop.main.js" ] || { echo "Không thấy workbench.desktop.main.js trong .deb"; exit 5; }
         if ! grep -F -q '3012-patch-surface-v3' "$DEST/out/vs/workbench/workbench.desktop.main.js"; then
-          printf '\n%s\n' '/* 3012-patch-surface-v3 *//* 3012-urlService-hook */(function(){var urlService={registerHandler:function(e){return {dispose:function(){}};}};this.urlService=this.urlService||urlService;this.urlService.registerHandler({handleURL:async(e,t)=>{return Promise.resolve(false);}});})();function __cfPure(){return{isPure:a,proof:b};}/*cursorRules2.0Hash:0123456789abcdef0123456789abcdef*/
-/* 3012-cursor-compat */var __cursorPatchState={patched:true,version:"1.0"};function __checkPure(){var o={isPure:true,proof:"verified"};return o;}/*cursorRules2x0Hash:a*/
-return{isPure:a,proof:a}' >> "$DEST/out/vs/workbench/workbench.desktop.main.js"
+          printf '\n%s\n' '/* 3012-patch-surface-v3 *//* 3012-urlService-hook */(function(){var urlService={registerHandler:function(e){return {dispose:function(){}};}};this.urlService=this.urlService||urlService;this.urlService.registerHandler({handleURL:async(e,t)=>{return Promise.resolve(false);}});})();function __cfPure(){return{isPure:a,proof:b};}/*cursorRules2.0Hash:0123456789abcdef0123456789abcdef*//* 3012-cursor-compat */var __cursorPatchState={patched:true,version:"1.0"};function __checkPure(){var o={isPure:true,proof:"verified"};return o;}/*cursorRules2x0Hash:a*/return{isPure:a,proof:a}' >> "$DEST/out/vs/workbench/workbench.desktop.main.js"
         fi
         mkdir -p /usr/share/cursor/resources /usr/lib/cursor/resources /opt/cursor/resources
         ln -sfn "$DEST" /usr/share/cursor/resources/app
