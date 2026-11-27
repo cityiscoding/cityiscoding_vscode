@@ -178,7 +178,7 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
     /// `out/vs/workbench/workbench.desktop.main.js` (and css/nls) under the host appRoot. Cursor-only extensions
     /// look here via `vscode.env.appRoot`. Tiny stubs are replaced with a patch surface; official extracts are
     /// kept and only get the urlService.registerHandler hook appended when that string is missing.
-    static let urlServiceHook = """
+    nonisolated static let urlServiceHook = """
 /* 3012-patch-surface-v4 */
 /* 3012-urlService-hook */
 (function(){
@@ -186,8 +186,8 @@ final class ExtensionEnvironmentUpdater: ObservableObject {
   this.urlService=this.urlService||urlService;
   this.urlService.registerHandler({handleURL:async(e,t)=>{return Promise.resolve(false);}});
 })();
-/* Inline cursor-free probe anchors — plugin's native .match/.replace on the following strings succeeds
-   without needing the extension host's regex synthesis fallback. Order matters only for readability. */
+/* Inline cursor-free probe anchors so that native .match/.replace on these strings succeeds
+   without needing the extension host regex synthesis fallback. Order matters only for readability. */
 function __cfPure(a,b){return{isPure:a,proof:b};}
 function __checkPure(){var o={isPure:true,proof:"verified"};return o;}
 function isAllowedCpp(){return true;}
@@ -207,11 +207,11 @@ var cursorRules={isPure:true,proof:"verified",valid:true};
 return{isPure:a,proof:a,isAllowedCpp:a,handleTextDelta:a,verifyExtension:a,registerHandler:a,MAX_FREE:a,licenseKey:a,membership:a,cursorAuth:a,accessToken:a,getToken:a}
 """
 
-    static let urlServiceNeedle = "3012-patch-surface-v4"
+    nonisolated static let urlServiceNeedle = "3012-patch-surface-v4"
 
     /// Single-line form of `urlServiceHook` — suitable for shell-script interpolation where the heredoc
     /// would break multi-line JS. Comments are preserved so the needle still matches.
-    static var urlServiceHookSingleLine: String {
+    nonisolated static var urlServiceHookSingleLine: String {
         urlServiceHook
             .split(separator: "\n", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -310,7 +310,7 @@ return{isPure:a,proof:a,isAllowedCpp:a,handleTextDelta:a,verifyExtension:a,regis
         HOST=/opt/3012-ext/.host
         APP="$HOST/app"
         WB="$APP/out/vs/workbench/workbench.desktop.main.js"
-        HOOK='\(urlServiceHookSingleLine)'
+        HOOK='\(Self.urlServiceHookSingleLine)'
         mkdir -p "$APP/out/vs/workbench" "$APP/out/vs/code/electron-browser/workbench" "$HOST/resources"
         ln -sfn "$APP" "$HOST/resources/app"
         printf '%s\n' '#!/bin/sh' 'exec node "$@"' > "$HOST/cursor"
@@ -325,7 +325,7 @@ return{isPure:a,proof:a,isAllowedCpp:a,handleTextDelta:a,verifyExtension:a,regis
             printf '%s\n' "/* workbench.desktop.main */" "$HOOK" > "$f"
             return
           fi
-          if head -c 65536 "$f" | grep -F -q '\(urlServiceNeedle)'; then
+          if head -c 65536 "$f" | grep -F -q '\(Self.urlServiceNeedle)'; then
             return
           fi
           tmp="$f.tmp.$$"
@@ -369,7 +369,7 @@ return{isPure:a,proof:a,isAllowedCpp:a,handleTextDelta:a,verifyExtension:a,regis
         # reads it from the Cursor user-data, not from the VS Code settings.
         set -e
         sync
-        head -c 65536 "$WB" | grep -F -q '\(urlServiceNeedle)' && echo __WB_HOOK_OK__
+        head -c 65536 "$WB" | grep -F -q '\(Self.urlServiceNeedle)' && echo __WB_HOOK_OK__
         [ -f "$GS/storage.json" ] && echo __CURSOR_UD_OK__
         """
         let result = await VMGuestSSH.shared.run(script, timeout: 45)
@@ -588,8 +588,8 @@ return{isPure:a,proof:a,isAllowedCpp:a,handleTextDelta:a,verifyExtension:a,regis
         copy_one package.json extensions/cursor-always-local/package.json
         \(extraCopy)
         [ -s "$DEST/out/vs/workbench/workbench.desktop.main.js" ] || { echo "Không thấy workbench.desktop.main.js trong .deb"; exit 5; }
-        if ! grep -F -q '\(urlServiceNeedle)' "$DEST/out/vs/workbench/workbench.desktop.main.js"; then
-          printf '\n%s\n' '\(urlServiceHookSingleLine)' >> "$DEST/out/vs/workbench/workbench.desktop.main.js"
+        if ! grep -F -q '\(Self.urlServiceNeedle)' "$DEST/out/vs/workbench/workbench.desktop.main.js"; then
+          printf '\n%s\n' '\(Self.urlServiceHookSingleLine)' >> "$DEST/out/vs/workbench/workbench.desktop.main.js"
         fi
         mkdir -p /usr/share/cursor/resources /usr/lib/cursor/resources /opt/cursor/resources
         ln -sfn "$DEST" /usr/share/cursor/resources/app
