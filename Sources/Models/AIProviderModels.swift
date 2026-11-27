@@ -739,6 +739,10 @@ public struct AIProviderPreset: Identifiable, Hashable {
                          baseURL: "https://openrouter.ai/api/v1", requiresAPIKey: true, isLocal: false,
                          symbol: "point.3.connected.trianglepath.dotted", defaultModelFilter: "openai/, anthropic/, google/",
                          note: "Hàng trăm model qua 1 API key"),
+        AIProviderPreset(id: "freellmapi", name: "FreeLLMAPI", format: .openAICompatible,
+                         baseURL: "http://192.168.1.10:3001/v1", requiresAPIKey: true, isLocal: true,
+                         symbol: "arrow.triangle.2.circlepath", defaultModelFilter: "",
+                         note: "Router free-tier: model auto, failover 429/timeout (LAN Docker :3001)"),
         AIProviderPreset(id: "xai", name: "xAI Grok", format: .openAICompatible,
                          baseURL: "https://api.x.ai/v1", requiresAPIKey: true, isLocal: false,
                          symbol: "cloud", defaultModelFilter: "", note: "Grok"),
@@ -888,13 +892,17 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
             return ""
         }
         if selectionMode == .fixed { return fixed }
-        return AIModelRanker.pickLatest(
+        if let picked = AIModelRanker.pickLatest(
             from: cachedModels,
             mode: selectionMode,
             presetID: presetID,
             filter: modelFilter,
             format: format
-        )?.id ?? fixed
+        ) {
+            return picked.id
+        }
+        if presetID == "freellmapi" { return "auto" }
+        return fixed
     }
 }
 
@@ -920,6 +928,7 @@ public enum AIModelRanker {
 
     public static func isChatCandidate(_ id: String, presetID: String, format: AIAPIFormat = .openAICompatible) -> Bool {
         let lower = id.lowercased()
+        if lower == "auto" || lower.hasPrefix("auto:") { return true }
         if excludedSubstrings.contains(where: { lower.contains($0) }) { return false }
         let toks = tokens(id)
         if toks.contains(where: { excludedTokens.contains($0) }) { return false }

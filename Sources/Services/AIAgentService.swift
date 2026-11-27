@@ -949,12 +949,31 @@ public final class AIAgentService: ObservableObject {
         }
         let key = apiKey(for: profile)
         var output = ""
-        let stream = AIProviderClient.streamChat(
-            format: profile.format, baseURL: profile.baseURL, apiKey: key, model: profile.resolvedModelID,
-            systemPrompt: system, history: [AIChatTurn(role: .user, text: prompt, attachments: [])],
-            temperature: nil, maxOutputTokens: max(2048, min(profile.maxOutputTokens, 8192)),
-            customConfig: profile.customPostConfig)
-        for try await chunk in stream { output += chunk }
+        let hops = AIFailoverRouter.queue(
+            primary: profile, primaryKey: key, profiles: profiles, keyFor: { self.apiKey(for: $0) }
+        )
+        let history = [AIChatTurn(role: .user, text: prompt, attachments: [])]
+        var lastError: Error?
+        for (index, hop) in hops.enumerated() {
+            let hopHistory = index == 0 ? history : AIFailoverRouter.continueHistory(history, draft: output)
+            do {
+                let stream = AIProviderClient.streamChat(
+                    format: hop.format, baseURL: hop.baseURL, apiKey: hop.apiKey, model: hop.model,
+                    systemPrompt: system, history: hopHistory,
+                    temperature: hop.temperature,
+                    maxOutputTokens: max(2048, min(hop.maxOutputTokens, 8192)),
+                    customConfig: hop.customConfig)
+                for try await chunk in stream { output += chunk }
+                lastError = nil
+                break
+            } catch {
+                lastError = error
+                if !AIFailoverRouter.isRetryable(error, producedText: !output.isEmpty) { break }
+            }
+        }
+        if let error = lastError, output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw error
+        }
         return output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -1136,7 +1155,7 @@ public final class AIAgentService: ObservableObject {
         guard let profile = activeProfile else {
             messages.append(AIChatMessage(
                 role: .assistant,
-                text: "Chưa có nhà cung cấp AI nào. Bấm vào tên model ở đầu khung Agent > **Cấu hình AI** để thêm OpenAI, Claude, Gemini, DeepSeek, OpenRouter, Ollama, Apple On-Device hoặc endpoint riêng của bạn."
+                text: "Chưa có nhà cung cấp AI nào. Bấm vào tên model ở đầu khung Agent > **Cấu hình AI** để thêm FreeLLMAPI, OpenAI, Claude, Gemini, DeepSeek, OpenRouter, Ollama, Apple On-Device hoặc endpoint riêng của bạn."
             ))
             return
         }
@@ -1389,24 +1408,47 @@ public final class AIAgentService: ObservableObject {
         isThinking = true
         defer { isThinking = false }
 
-        let stream = AIProviderClient.streamChat(
-            format: hydratedActive.format,
-            baseURL: hydratedActive.baseURL,
-            apiKey: key,
-            model: model,
-            systemPrompt: systemPrompt,
-            history: [AIChatTurn(role: .user, text: promptText)],
-            temperature: hydratedActive.useCustomTemperature ? hydratedActive.temperature : nil,
-            maxOutputTokens: hydratedActive.maxOutputTokens,
-            customConfig: hydratedActive.customPostConfig
+        let hops = AIFailoverRouter.queue(
+            primary: hydratedActive,
+            primaryKey: key,
+            profiles: profiles,
+            keyFor: { self.apiKey(for: $0) }
         )
-
+        let cliHistory = [AIChatTurn(role: .user, text: promptText)]
         var accumulated = ""
+        var lastError: Error?
         do {
-            for try await chunk in stream {
-                accumulated += chunk
-                onPrint(chunk)
+            for (index, hop) in hops.enumerated() {
+                let hopHistory = index == 0 ? cliHistory : AIFailoverRouter.continueHistory(cliHistory, draft: accumulated)
+                do {
+                    let stream = AIProviderClient.streamChat(
+                        format: hop.format,
+                        baseURL: hop.baseURL,
+                        apiKey: hop.apiKey,
+                        model: hop.model,
+                        systemPrompt: systemPrompt,
+                        history: hopHistory,
+                        temperature: hop.temperature,
+                        maxOutputTokens: hop.maxOutputTokens,
+                        customConfig: hop.customConfig
+                    )
+                    for try await chunk in stream {
+                        accumulated += chunk
+                        onPrint(chunk)
+                    }
+                    lastError = nil
+                    break
+                } catch {
+                    lastError = error
+                    if Task.isCancelled || error is CancellationError { throw error }
+                    if index + 1 < hops.count, AIFailoverRouter.isRetryable(error, producedText: !accumulated.isEmpty) {
+                        onPrint(AIFailoverRouter.switchNote(from: hop.model, to: hops[index + 1]))
+                        continue
+                    }
+                    throw error
+                }
             }
+            if let error = lastError, accumulated.isEmpty { throw error }
             let rootCanon = WorkspaceManager.canonicalPath(workspace.rootURL)
             let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
             let parsedCLI = AgentResponseParser.parse(accumulated, partial: false, previousEdits: [], previousCommands: []) { rel in
@@ -1667,56 +1709,91 @@ public final class AIAgentService: ObservableObject {
         messages.append(placeholder)
         let messageID = placeholder.id
 
-        let stream = AIProviderClient.streamChat(
-            format: profile.format,
-            baseURL: profile.baseURL,
-            apiKey: apiKey,
-            model: model,
-            systemPrompt: systemPrompt,
-            history: history,
-            temperature: profile.useCustomTemperature ? profile.temperature : nil,
-            maxOutputTokens: profile.maxOutputTokens,
-            customConfig: profile.customPostConfig,
-            options: options(for: profile.id)
+        let hops = AIFailoverRouter.queue(
+            primary: profile,
+            primaryKey: apiKey,
+            profiles: profiles,
+            keyFor: { self.apiKey(for: $0) }
         )
-
+        let requestOptions = options(for: profile.id)
         var accumulated = ""
         var lastFlush = Date.distantPast
-        do {
-            for try await chunk in stream {
-                guard self.activeGenerationID == generationID else { return }
-                accumulated += chunk
-                let now = Date()
-                if now.timeIntervalSince(lastFlush) > 0.05 {
-                    applyParsed(accumulated, partial: true, messageID: messageID, reader: existingFileReader)
-                    streamRevision &+= 1
-                    lastFlush = now
-                }
-            }
+        var lastError: Error?
+        var lastHopName = displayModel
+        var hopHistory = history
+
+        hopLoop: for (index, hop) in hops.enumerated() {
             guard self.activeGenerationID == generationID else { return }
-            if Task.isCancelled {
-                finishStopped(messageID, accumulated: accumulated)
-            } else {
-                applyParsed(accumulated, partial: false, messageID: messageID, reader: existingFileReader)
+            if index > 0 {
+                let note = AIFailoverRouter.switchNote(from: lastHopName, to: hop)
+                accumulated += note
+                hopHistory = AIFailoverRouter.continueHistory(history, draft: accumulated)
                 updateMessage(messageID) {
-                    if $0.text.isEmpty && $0.proposedEdits.isEmpty && $0.proposedCommands.isEmpty {
-                        $0.text = "(Model không trả về nội dung.)"
+                    $0.modelLabel = hop.model
+                    $0.text = accumulated
+                    $0.isStreaming = true
+                }
+                streamRevision &+= 1
+            }
+            lastHopName = hop.model.isEmpty ? hop.profileName : hop.model
+            let stream = AIProviderClient.streamChat(
+                format: hop.format,
+                baseURL: hop.baseURL,
+                apiKey: hop.apiKey,
+                model: hop.model,
+                systemPrompt: systemPrompt,
+                history: hopHistory,
+                temperature: hop.temperature,
+                maxOutputTokens: hop.maxOutputTokens,
+                customConfig: hop.customConfig,
+                options: requestOptions
+            )
+            do {
+                for try await chunk in stream {
+                    guard self.activeGenerationID == generationID else { return }
+                    accumulated += chunk
+                    let now = Date()
+                    if now.timeIntervalSince(lastFlush) > 0.05 {
+                        applyParsed(accumulated, partial: true, messageID: messageID, reader: existingFileReader)
+                        streamRevision &+= 1
+                        lastFlush = now
                     }
-                    $0.isStreaming = false
                 }
-                scheduleAutoRun(messageID: messageID)
-            }
-        } catch {
-            guard self.activeGenerationID == generationID else { return }
-            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
-                finishStopped(messageID, accumulated: accumulated)
-            } else {
-                let errorText = friendlyErrorText(error, profile: profile, model: model)
-                updateMessage(messageID) {
-                    $0.text = accumulated.isEmpty ? errorText : accumulated + "\n\n" + errorText
-                    $0.isStreaming = false
+                lastError = nil
+                break hopLoop
+            } catch {
+                lastError = error
+                if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                    finishStopped(messageID, accumulated: accumulated)
+                    return
                 }
+                let produced = !accumulated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if index + 1 < hops.count, AIFailoverRouter.isRetryable(error, producedText: produced) {
+                    continue hopLoop
+                }
+                break hopLoop
             }
+        }
+
+        guard self.activeGenerationID == generationID else { return }
+        if Task.isCancelled {
+            finishStopped(messageID, accumulated: accumulated)
+        } else if let error = lastError {
+            let errorText = friendlyErrorText(error, profile: profile, model: lastHopName)
+            updateMessage(messageID) {
+                $0.text = accumulated.isEmpty ? errorText : accumulated + "\n\n" + errorText
+                $0.isStreaming = false
+            }
+        } else {
+            applyParsed(accumulated, partial: false, messageID: messageID, reader: existingFileReader)
+            updateMessage(messageID) {
+                if $0.text.isEmpty && $0.proposedEdits.isEmpty && $0.proposedCommands.isEmpty {
+                    $0.text = "(Model không trả về nội dung.)"
+                }
+                $0.isStreaming = false
+                $0.modelLabel = lastHopName
+            }
+            scheduleAutoRun(messageID: messageID)
         }
         if self.activeGenerationID == generationID {
             streamRevision &+= 1
@@ -1743,7 +1820,7 @@ public final class AIAgentService: ObservableObject {
         case 404:
             return "Model `\(model)` không tồn tại hoặc không hỗ trợ endpoint này. Hãy làm mới danh sách model hoặc chọn model khác.\n\n\(raw)"
         case 429:
-            return "\(profile.name) báo vượt hạn mức (rate limit / hết credit). Thử lại sau hoặc chuyển sang cấu hình khác.\n\n\(raw)"
+            return "\(profile.name) vẫn vượt hạn mức sau khi failover hết chuỗi model. Thêm key FreeLLMAPI / nhà cung cấp khác trong Cấu hình AI.\n\n\(raw)"
         default:
             if let urlError = error as? URLError {
                 switch urlError.code {

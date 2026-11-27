@@ -93,7 +93,7 @@ public struct AIProviderSettingsSheet: View {
                 } header: {
                     Text("Thêm nhà cung cấp — Offline")
                 } footer: {
-                    Text("Apple On-Device chạy hoàn toàn trên iPhone. Ollama / LM Studio chạy trên máy tính hoặc server cùng mạng Wi-Fi, không cần Internet.")
+                    Text("Apple On-Device chạy hoàn toàn trên iPhone. FreeLLMAPI / Ollama / LM Studio chạy trên máy tính hoặc server cùng mạng Wi-Fi. FreeLLMAPI: Docker cổng 3001, Base URL http://<IP>:3001/v1, model auto — khi 429/timeout app tự nhảy model/nhà cung cấp.")
                 }
 
                 Section("Quyền riêng tư") {
