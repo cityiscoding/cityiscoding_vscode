@@ -287,7 +287,7 @@ return{isPure:a,proof:a}
         UD="$CFG/Cursor"
         GS="$UD/User/globalStorage"
         mkdir -p "$GS" "$HOME_DIR/.cursor"
-        rnd_hex() { head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \\n'; }
+        rnd_hex() { head -c 32 /dev/urandom | od -An -tx1 | tr -d '[:space:]'; }
         rnd_guid() { cat /proc/sys/kernel/random/uuid 2>/dev/null || python3 -c 'import uuid;print(uuid.uuid4())'; }
         IDS="$GS/.3012-ids"
         [ -f "$IDS" ] && . "$IDS"

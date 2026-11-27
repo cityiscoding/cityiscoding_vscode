@@ -1031,7 +1031,7 @@ public final class ExtensionManagerService: ObservableObject {
             // A provider that only registers after the patch (or after the account switch) needs a second
             // push: without it the model list stays empty and the picker says the model does not exist.
             try? await Task.sleep(nanoseconds: 2_500_000_000)
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled else { return }
             for host in self.sessions.values where !host.ended {
                 for vendor in host.vendors {
                     host.send(["type": "lmRefresh", "vendor": vendor, "silent": false])
