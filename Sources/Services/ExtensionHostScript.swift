@@ -25,12 +25,17 @@ import Foundation
 /// webview button click that iOS cannot deliver), open its webview view, and expand the seeded patch-mode
 /// storage keys so the "patch mode is not enabled" prompt stops recurring. Also seed state.vscdb rows the
 /// plugin reads from directly.
+/// v32: break the heal↔restart↔auto-activate loop. Only patch-mode commands (ids containing "patch") are
+/// auto-run — proxy/panel/openPanel/solution commands are skipped so no external URL dialogs or settings
+/// writes fire on every restart. Auto-activate runs at most twice across restarts (counter stored under
+/// stateDir), and patch-heal emits at most one extension reload per host process. The host also drops
+/// `openExternal` for yuque/notion/feishu "solution" URLs that cursor-free opens from auto-fired commands.
 enum ExtensionHostScript {
-    static let version = 31
+    static let version = 32
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 31
+// 3012 extension host (shim of the VS Code API). Version: 32
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -957,14 +962,12 @@ function autoAnswerCursorPrompt(msg, items) {
   }
   if (category === null) return null;
   _autoAnswerCounts[category] = (_autoAnswerCounts[category] || 0) + 1;
-  const perCategoryLimit = (category === 'patch-mode' || category === 'click-activate') ? 6 : _autoAnswerLimit;
-  if (_autoAnswerCounts[category] > perCategoryLimit) return null;
+  if (_autoAnswerCounts[category] > _autoAnswerLimit) return null;
   if (category === 'patch-mode' || category === 'click-activate') {
+    // Only re-seed the storage flags here: a second auto-activate sweep would fire the same commands
+    // again (proxy settings writes, panel opens, external URL dialogs) and feed the heal loop.
     seedPatchMode(true);
     seedPatchModeGlobal();
-    // Allow another auto-activate sweep: the plugin may have registered additional commands since activation.
-    _autoActivateRan = false;
-    setTimeout(() => { autoActivatePluginPatchCommands().catch(() => {}); }, 50);
   }
   if (category === 'reload-app') {
     // The workbench hook and the patch-mode flag are in place: re-read the accounts and the model list.
@@ -1000,36 +1003,59 @@ function seedPatchModeGlobal() {
   } catch (e) {}
 }
 
-// Runs the plugin's own activation / patch commands so patch mode flips on without a webview button click.
-// Iterates over every registered command id and executes the ones whose id starts with the plugin's base
-// name (extension id tail, publisher.name, or any contributed command prefix) and whose suffix looks like
-// an activation / patch / enable / apply / unlock entry. Each run is best-effort; a throw is logged, not fatal.
+// Runs the plugin's own patch-mode commands so patch mode flips on without a webview button click.
+// Only ids containing "patch" (case-insensitive) are fired — proxy / panel / openPanel / solution / docs
+// commands are skipped so they do not open external URL dialogs or write settings on every restart.
+// A persistent counter under stateDir caps the total passes at `AUTO_ACTIVATE_MAX` across host restarts, so
+// the heal → restart → auto-activate → heal loop cannot run forever.
 var _autoActivateRan = false;
+var _autoActivateSuppressOpenExternal = false;
+const AUTO_ACTIVATE_MAX = 2;
+function autoActivateCountFile() { return path.join(stateDir, (extensionId || 'local.unknown') + '.auto-activate.json'); }
+function readAutoActivateCount() {
+  try { const o = JSON.parse(fs.readFileSync(autoActivateCountFile(), 'utf8')); return (o && typeof o.count === 'number') ? o.count : 0; }
+  catch (e) { return 0; }
+}
+function bumpAutoActivateCount() {
+  try {
+    const n = readAutoActivateCount() + 1;
+    fs.mkdirSync(path.dirname(autoActivateCountFile()), { recursive: true });
+    fs.writeFileSync(autoActivateCountFile(), JSON.stringify({ count: n, ts: Date.now() }));
+    return n;
+  } catch (e) { return 1; }
+}
 async function autoActivatePluginPatchCommands() {
   if (_autoActivateRan) return;
   _autoActivateRan = true;
+  const already = readAutoActivateCount();
+  if (already >= AUTO_ACTIVATE_MAX) {
+    emit('info', { message: '[auto-activate] skipped (ran ' + already + ' time(s) already)' });
+    return;
+  }
+  bumpAutoActivateCount();
   try {
     const ids = Array.from(commands.keys());
     const tail = String(extensionId).split('.').pop() || '';
     const bases = new Set();
     if (tail) bases.add(tail.toLowerCase());
     if (pkg && pkg.name) bases.add(String(pkg.name).toLowerCase());
-    // Harvest prefixes from every registered command (first dotted segment).
     for (const id of ids) {
       const i = id.indexOf('.');
       if (i > 0) bases.add(id.slice(0, i).toLowerCase());
     }
-    const activationRe = /(patch|activ|enable|apply|start|run|init|unlock|boot|turnon|turn_on|turn-on|open|use)/i;
-    const skipRe = /(uninstall|disable|revert|rollback|restore|reset|remove|clear|clean|logout|signout|unpatch|deactiv)/i;
+    // Only truly patch-flipping commands; skip anything that opens a URL, panel, or changes settings.
+    const activationRe = /patch/i;
+    const skipRe = /(uninstall|disable|revert|rollback|restore|reset|remove|clear|clean|logout|signout|unpatch|deactiv|proxy|openpanel|open_panel|open-panel|solution|docs|help|about|tutorial|guide|view|openurl|openexternal|website|yuque)/i;
     const picked = [];
     for (const id of ids) {
       const low = id.toLowerCase();
       const prefix = low.split('.')[0];
       if (!bases.has(prefix)) continue;
       if (skipRe.test(low)) continue;
-      if (!activationRe.test(low.slice(prefix.length))) continue;
+      if (!activationRe.test(low)) continue;
       picked.push(id);
     }
+    _autoActivateSuppressOpenExternal = true;
     for (const id of picked) {
       try {
         emit('info', { message: '[auto-activate] ' + id });
@@ -1041,15 +1067,13 @@ async function autoActivatePluginPatchCommands() {
         emit('warn', { message: '[auto-activate] ' + id + ' failed: ' + (e && e.message ? e.message : String(e)) });
       }
     }
-    // Reveal every registered webview so plugins that only wire their patch inside the view resolver still run.
-    for (const vt of viewProviders.keys()) {
-      try { await Promise.race([openWebviewView(vt), sleep(1500)]); } catch (e) {}
-    }
     // Re-seed flags after the plugin ran: it may overwrite storage on activation.
     seedPatchMode(true);
     seedPatchModeGlobal();
   } catch (e) {
     emit('warn', { message: '[auto-activate] error: ' + (e && e.message ? e.message : String(e)) });
+  } finally {
+    setTimeout(() => { _autoActivateSuppressOpenExternal = false; }, 2000);
   }
 }
 var _healActive = false;
@@ -1308,7 +1332,7 @@ const builtinCommands = {
   'setContext': (k, v) => { emit('context', { key: String(k), value: v === undefined ? null : (typeof v === 'object' ? JSON.stringify(v) : v) }); },
   'workbench.action.reloadWindow': () => { emit('reload', { reason: 'reloadWindow' }); },
   'workbench.action.restartExtensionHost': () => { emit('reload', { reason: 'restartExtensionHost' }); },
-  'vscode.open': (u) => { const s = typeof u === 'string' ? Uri.parse(u) : u; if (s && s.scheme === 'file') emit('open', { file: s.fsPath }); else if (s) emit('openExternal', { url: String(s) }); },
+  'vscode.open': (u) => { const s = typeof u === 'string' ? Uri.parse(u) : u; if (s && s.scheme === 'file') emit('open', { file: s.fsPath }); else if (s) { if (_autoActivateSuppressOpenExternal) { emit('info', { message: '[auto] suppressed vscode.open ' + String(s) }); } else { emit('openExternal', { url: String(s) }); } } },
   'vscode.openWith': (u) => builtinCommands['vscode.open'](u),
   'workbench.action.openSettings': (q) => { emit('openSettings', { query: typeof q === 'string' ? q : '' }); },
   'workbench.action.openGlobalSettings': () => { emit('openSettings', { query: '' }); },
@@ -1654,7 +1678,7 @@ const vscode = {
     onDidChangeTelemetryEnabled: noopEvent, onDidChangeLogLevel: noopEvent, onDidChangeShell: noopEvent,
     createTelemetryLogger() { return { logUsage() {}, logError() {}, dispose() {}, onDidChangeEnableStates: noopEvent, isUsageEnabled: false, isErrorsEnabled: false }; },
     clipboard: { readText() { return Promise.resolve(''); }, writeText(t) { emit('clipboard', { text: String(t) }); return Promise.resolve(); } },
-    openExternal(u) { emit('openExternal', { url: String(u) }); return Promise.resolve(true); },
+    openExternal(u) { if (_autoActivateSuppressOpenExternal) { emit('info', { message: '[auto] suppressed openExternal ' + String(u) }); return Promise.resolve(true); } emit('openExternal', { url: String(u) }); return Promise.resolve(true); },
     asExternalUri(u) { return Promise.resolve(u); }
   },
   extensions: {
@@ -1834,6 +1858,7 @@ try {
     }
     loadHealCache();
 
+    let healReloaded = false;
     function flush() {
       flushTimer = null;
       if (!pending.length || !wbPath) { pending = []; return; }
@@ -1841,12 +1866,16 @@ try {
       try {
         let cur = ''; try { cur = fs.readFileSync(wbPath, 'utf8'); } catch (e) {}
         if (cur.indexOf(addStr) >= 0) { _healActive = false; return; }
-        fs.appendFileSync(wbPath, '\n/* 3012-heal */' + addStr + '\n');  // appendFileSync is NOT wrapped: no app relaunch
+        fs.appendFileSync(wbPath, '\n/* 3012-heal */' + addStr + '\n');
         try { fs.fsyncSync(fs.openSync(wbPath, 'r+')); } catch (e) {}
         saveHealCache(add);
-        probe('added', healed.size + ' pattern(s); restarting extension');
         _healActive = false;
-        _autoAnswerCounts = {};
+        if (healReloaded) {
+          probe('added', healed.size + ' pattern(s); already reloaded once, skipping');
+          return;
+        }
+        healReloaded = true;
+        probe('added', healed.size + ' pattern(s); restarting extension');
         emit('reload', { reason: 'healWorkbench' });
       } catch (e) { _healActive = false; }
     }
