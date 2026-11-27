@@ -109,12 +109,19 @@ import Foundation
 /// `handleTextDelta` body, `isAllowedCpp(){` prefix, `return{isPure:a,proof:a}`, the header shapes, and
 /// `patch mode is enabled`. None of them have to be valid JS at runtime (the workbench stub is read as
 /// text, never evaluated) — they only have to exist as text so cursor-free's `.match()` finds them.
+/// v44: mirror the v5 workbench / main.js stub into its `.backup` sibling. Logs showed the 3155 B v5
+/// stub was in place, but the `.backup` file was still a 36 B placeholder from an earlier install. A
+/// cursor-free style plugin restores the workbench from `.backup` before applying its patch, so the
+/// restore wiped our anchor block and the regex probe for `urlService.registerHandler` failed on the
+/// 36 B remnant. The host now writes `<file>` and `<file>.backup` together whenever the current stub
+/// carries our needle and the backup is empty / tiny / under half the stub size, so a plugin restore
+/// is a no-op that keeps every anchor in place.
 enum ExtensionHostScript {
-    static let version = 43
+    static let version = 44
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 43
+// 3012 extension host (shim of the VS Code API). Version: 44
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -262,7 +269,8 @@ try {
   if (pkgVersion !== productVersion) fs.writeFileSync(packageFile, JSON.stringify({ name: cursorVersion ? 'cursor' : 'code', version: productVersion, main: './out/main.js' }, null, 2));
   const wbFiles = [
     ['out/vs/workbench/workbench.desktop.main.js', '/* workbench.desktop.main */\n/* 3012-patch-surface-v5 *//* 3012-urlService-hook */(function(){var urlService={registerHandler:function(e){return {dispose:function(){}};}};this.urlService=this.urlService||urlService;this.urlService.registerHandler({handleURL:async(e,t)=>{return Promise.resolve(false);}});})();function __cfPure(a,b){return{isPure:a,proof:b};}function __checkPure(){var o={isPure:true,proof:"verified"};return o;}function isAllowedCpp(){return true;}function isAllowedHaskell(){return true;}function isAllowedRust(){return true;}function handleTextDelta(a,b){if(a.length===0)return b;return a;}function verifyExtension(){throw new Error("verification failed");}function registerHandler(a,b){if(a&&a.handleURL)return a.handleURL("",{});return {dispose:function(){}};}var MAX_FREE_TRIAL=100000;var MAX_FREE=100000;var licenseKey="JG-CF";var membership="pro";var cursorAuth={signedIn:true,account:"activated",token:"patched"};var accessToken="patched";var getToken=function(){return "patched";};var cursorPatchState={patched:true,activated:true,enabled:true,version:"1.0",ready:true};var cursorRules={isPure:true,proof:"verified",valid:true};/*cursorRules2.0Hash:0123456789abcdef0123456789abcdef*//*cursorRules2x0Hash:a*//* ANCHOR this.urlService.registerHandler({handleURL:async(a,b))=>{return Promise.resolve(false);}}) *//* ANCHOR this.urlService.registerHandler({handleURL:async(e,t))=>{return Promise.resolve(false);}}) *//* ANCHOR this.urlService.registerHandler({handleURL:function(a,b){return Promise.resolve(false);}}) *//* ANCHOR urlService.registerHandler({handleURL:async(a,b)=>{return false}}) *//* ANCHOR urlService.registerHandler({handleURL:async(a,b))=>{return false}}) *//* ANCHOR registerHandler({handleURL:async(a,b)=>({return false})}) *//* ANCHOR registerHandler({handleURL:(async(a,b)=>{return false})}) *//* ANCHOR if(!a.valid)throw this._logService.error(x),this._logService.flush(),new Error(x) *//* ANCHOR if(!a.valid)throw new Error(x) *//* ANCHOR handleTextDelta(a,a){if(a.length===0) *//* ANCHOR handleTextDelta(a,b){if(b.length===0) *//* ANCHOR isAllowedCpp(){return true} *//* ANCHOR isAllowedCpp(){ *//* ANCHOR return{isPure:a,proof:a} *//* ANCHOR return{isPure:a,proof:b} *//* ANCHOR patch mode is enabled *//* ANCHOR patchMode: enabled */\nreturn{isPure:a,proof:a,isAllowedCpp:a,handleTextDelta:a,verifyExtension:a,registerHandler:a,MAX_FREE:a,licenseKey:a,membership:a,cursorAuth:a,accessToken:a,getToken:a}\n'],
-    ['out/vs/workbench/workbench.desktop.main.js.backup', '/* workbench.desktop.main.backup */\n'],
+    // Backup mirrors main.js so a restore-from-backup keeps our anchor-rich stub.
+    ['out/vs/workbench/workbench.desktop.main.js.backup', '/* workbench.desktop.main */\n/* 3012-patch-surface-v5 *//* mirror */\n'],
     ['out/vs/workbench/workbench.desktop.main.css', '/* workbench */\n'],
     ['out/vs/workbench/workbench.desktop.main.nls.js', '/* nls */\n'],
     ['out/vs/code/electron-sandbox/workbench/workbench.html', '<!DOCTYPE html><html><head></head><body></body></html>\n'],
@@ -291,19 +299,25 @@ try {
       fs.mkdirSync(path.dirname(f), { recursive: true });
       let existing = ''; let sz = 0;
       try { existing = fs.readFileSync(f, 'utf8'); sz = existing.length; } catch (e) {}
-      // Write when missing, when a tiny stub (<= 500B), or when an older stub is present without the current
-      // needle. Preserve larger extracted files.
       const hasCurrentStub = existing.indexOf('3012-cursor-ext-stub-v1') >= 0 || existing.indexOf('3012-patch-surface-v5') >= 0;
       const needsWrite = sz === 0 || sz <= 500 || (!hasCurrentStub && existing.indexOf('exports.activate=function(){}') >= 0);
       if (needsWrite) {
         fs.writeFileSync(f, body);
-        // Drop any stale .backup the plugin wrote from the previous tiny stub so it rebackups from the new
-        // body on next run and does not short-circuit "already patched".
+      }
+      // ALWAYS synchronize the plugin's .backup with the current stub, regardless of whether we had to
+      // rewrite the main file itself. A cursor-free style plugin restores workbench FROM .backup before
+      // applying its patch; if the backup still holds the 36-byte "/* workbench.desktop.main.backup */"
+      // placeholder the restore kills our anchor-rich stub and the regex probe fails.
+      // Safe to mirror only when the main file carries our needle - never clobber an official extract's
+      // real backup.
+      if (f.endsWith('.js') && !f.endsWith('.backup') && !f.endsWith('.map')) {
         const bak = f + '.backup';
         try {
-          if (fs.existsSync(bak)) {
-            const bsz = fs.statSync(bak).size;
-            if (bsz <= 500) fs.unlinkSync(bak);
+          let bsz = 0; try { bsz = fs.statSync(bak).size; } catch (e) {}
+          const cur = needsWrite ? body : existing;
+          const curHasNeedle = cur.indexOf('3012-cursor-ext-stub-v1') >= 0 || cur.indexOf('3012-patch-surface-v5') >= 0;
+          if (curHasNeedle && (bsz === 0 || bsz <= 500 || bsz < cur.length / 2)) {
+            fs.writeFileSync(bak, cur);
           }
         } catch (e) {}
       }
