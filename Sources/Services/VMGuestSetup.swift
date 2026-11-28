@@ -350,7 +350,7 @@ public final class VMGuestSetup: ObservableObject {
         fi
       fi
     fi
-    for pair in lroot:/root lhome:/home; do
+    for pair in lroot:/root lhome:/home letc:/etc lopt:/opt lvar:/var; do
       tag=${pair%%:*}; dir=${pair#*:}
       printf '%s\n' "$tags" | grep -qx "$tag" || continue
       if [ "$tag" = lroot ] && [ ! -s /etc/ssh/authorized_keys/root ]; then continue; fi

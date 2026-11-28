@@ -404,6 +404,19 @@ public final class AlpineRuntimeService: ObservableObject {
         return exists && isDirectory.boolValue ? guest : nil
     }
 
+    /// Folder GitHub Clone writes into: Linux /root on the iPhone (Files › Linux › <VM> › root), else /workspace.
+    public var gitCloneParentDirectory: URL {
+        let fm = FileManager.default
+        if usesVM, let vm = VirtualMachineService.shared.primary {
+            let root = VirtualMachineService.shared.linuxFilesDirectory(for: vm).appendingPathComponent("root", isDirectory: true)
+            try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+            return root
+        }
+        let ws = workspaceHostDirectory
+        try? fm.createDirectory(at: ws, withIntermediateDirectories: true)
+        return ws
+    }
+
     /// The iOS folder that Alpine sees as /workspace.
     public var workspaceHostDirectory: URL {
         AlpineStorage.shared.usesSharedLayout
@@ -421,9 +434,18 @@ public final class AlpineRuntimeService: ObservableObject {
                   : documentsDirectory.appendingPathComponent("Workspace")).standardizedFileURL.path
         let docs = documentsDirectory.standardizedFileURL.path
         if h == ws { return "/workspace" }
-        if h.hasPrefix(ws + "/") { return "/workspace" + h.dropFirst(ws.count) }
+        if h.hasPrefix(ws + "/") { return "/workspace" + String(h.dropFirst(ws.count)) }
+        if usesVM, let vm = VirtualMachineService.shared.primary {
+            let base = VirtualMachineService.shared.linuxFilesDirectory(for: vm).standardizedFileURL.path
+            let map = [("root", "/root"), ("home", "/home"), ("etc", "/etc"), ("opt", "/opt"), ("var", "/var")]
+            for (sub, guest) in map {
+                let host = (base as NSString).appendingPathComponent(sub)
+                if h == host { return guest }
+                if h.hasPrefix(host + "/") { return guest + String(h.dropFirst(host.count)) }
+            }
+        }
         if h == docs { return "/documents" }
-        if h.hasPrefix(docs + "/") { return "/documents" + h.dropFirst(docs.count) }
+        if h.hasPrefix(docs + "/") { return "/documents" + String(h.dropFirst(docs.count)) }
         return "/workspace"
     }
 

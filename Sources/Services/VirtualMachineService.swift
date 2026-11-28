@@ -154,7 +154,7 @@ public final class VirtualMachineService: ObservableObject {
 
     /// Guest folder of each share tag.
     static let shareGuestPaths: [String: String] = [
-        "workspace": "/workspace", "documents": "/documents", "ext3012": "/opt/3012-ext", "lroot": "/root", "lhome": "/home",
+        "workspace": "/workspace", "documents": "/documents", "ext3012": "/opt/3012-ext", "lroot": "/root", "lhome": "/home", "letc": "/etc", "lopt": "/opt", "lvar": "/var",
     ]
 
     /// Proves the sharing works end to end: the guest writes a token into every shared folder and the app reads it
@@ -876,7 +876,7 @@ public final class VirtualMachineService: ObservableObject {
         var list = sharedFolders
         if linuxHomesShared {
             let base = linuxFilesDirectory(for: vm)
-            for (tag, sub) in [("lroot", "root"), ("lhome", "home")] {
+            for (tag, sub) in [("lroot", "root"), ("lhome", "home"), ("letc", "etc"), ("lopt", "opt"), ("lvar", "var")] {
                 let dir = base.appendingPathComponent(sub, isDirectory: true)
                 try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                 list.append((tag, dir))
@@ -885,12 +885,16 @@ public final class VirtualMachineService: ObservableObject {
             let guide = """
             Cityiscoding — đồng bộ máy ảo với Tệp trên iPhone
 
-            root/     = /root trong Linux (sửa ở đây = sửa trong máy ảo)
-            home/     = /home trong Linux
-            Dự án: Tệp › Cityiscoding › Alpine › workspace  (= /workspace)
-            Ổ đĩa: Tệp › Cityiscoding › VMs  (disk.img chứa /usr /etc /var)
+            root/     = /root (home của root). Clone GitHub vào đây.
+            home/     = /home
+            etc/      = /etc
+            opt/      = /opt
+            var/      = /var
+            /dev /proc /sys /run /tmp chỉ tồn tại trong RAM, không hiện trên Tệp.
+            Dự án IDE: Alpine › workspace  (= /workspace)
+            Ổ đĩa: VMs/disk.img  (/usr và phần Linux không copy ra folder iOS)
 
-            File tạo bằng terminal trong /root hoặc /home hiện ngay tại đây.
+            Clone GitHub mở trong root/<tên-repo>. Tắt rồi mở lại máy ảo lần đầu để copy etc/opt/var.
             """
             try? guide.write(to: readme, atomically: true, encoding: .utf8)
             let ws = AlpineRuntimeService.shared.workspaceHostDirectory.path

@@ -584,8 +584,8 @@ public struct GitHubAccountAndReposSheet: View {
                             let target = quickCloneInput
                             cloningRepoName = target
                             Task { @MainActor () -> Void in
-                                let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                                if let cloned = await gitService.cloneGitHubRepository(repoInput: target, into: docs) {
+                                let dest = AlpineRuntimeService.shared.gitCloneParentDirectory
+                                if let cloned = await gitService.cloneGitHubRepository(repoInput: target, into: dest) {
                                     workspace.switchWorkspaceFolder(to: cloned)
                                     liveServer.updateRootDirectory(cloned)
                                     dismiss()
@@ -749,10 +749,10 @@ public struct GitHubAccountAndReposSheet: View {
                 IDEPillButton(prominence: .prominent, tint: .blue) {
                     cloningRepoName = repo.fullName
                     Task { @MainActor () -> Void in
-                        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                        let dest = AlpineRuntimeService.shared.gitCloneParentDirectory
                         if let cloned = await gitService.cloneGitHubRepository(
                             repoInput: repo.fullName,
-                            into: docs,
+                            into: dest,
                             branchOverride: selectedBranch
                         ) {
                             workspace.switchWorkspaceFolder(to: cloned)
