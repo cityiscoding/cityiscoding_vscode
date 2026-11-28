@@ -305,7 +305,7 @@ private struct VirtualMachineDetail: View {
             } header: {
                 Text(preferences.tr("Lệnh QEMU", "QEMU command"))
             } footer: {
-                Text(preferences.tr("Không có màn hình đồ hoạ: console serial và QMP đi qua unix socket để hiện trong terminal của 3012.",
+                Text(preferences.tr("Không có màn hình đồ hoạ: console serial và QMP đi qua unix socket để hiện trong terminal của Cityiscoding.",
                                     "Headless: the serial console and QMP use unix sockets so they can show up in a Cityiscoding terminal."))
             }
         }

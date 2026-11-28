@@ -37,6 +37,12 @@ public enum AIFreeModelCatalog {
 
     public static let defaultModelID = "openai"
 
+    public static let pollinationsModels: [String] = ["openai", "openai-fast", "openai-large"]
+
+    public static var openRouterFreeModels: [String] {
+        seedModels.map(\.id).filter { $0.contains("/") || $0.hasSuffix(":free") }
+    }
+
     /// No-key OpenAI-compatible hops. Exact `#` URL so the client does not
     /// append `/chat/completions` twice.
     public static let noKeyEndpoints: [Endpoint] = [

@@ -238,7 +238,7 @@ public final class VMGuestSetup: ObservableObject {
         set -u
         cat > /tmp/3012-answers <<'EOF'
         KEYMAPOPTS="us us"
-        HOSTNAMEOPTS=3012-vm
+        HOSTNAMEOPTS=cityiscoding-vm
         DEVDOPTS=mdev
         INTERFACESOPTS="auto lo
         iface lo inet loopback
@@ -376,7 +376,8 @@ public final class VMGuestSetup: ObservableObject {
     fi
     mkdir -p /etc/profile.d /usr/local/sbin /root/.3012-claude /var/cache/npm /var/cache/pip /var/cache/xdg
     cat > /etc/profile.d/3012.sh <<'EOF'
-    # 3012: terminal tabs open in the folder the app asked for.
+    # Cityiscoding: terminal tabs open in the folder the app asked for.
+    PS1='\[\033]7;file://localhost${PWD}\007\]\[\033[1;32m\]cityiscoding\[\033[0m\]:\[\033[1;34m\]\w\[\033[0m\]\$ '
     if [ -n "${A3012_CWD:-}" ] && [ -d "$A3012_CWD" ]; then cd "$A3012_CWD"; elif [ -d /workspace ]; then cd /workspace; fi
     export USE_BUILTIN_RIPGREP=0
     # Caches stay on the VM disk (fast) even when /root is a folder on the iPhone.
@@ -433,10 +434,10 @@ public final class VMGuestSetup: ObservableObject {
     if ! grep -q 'commit=1' /etc/fstab 2>/dev/null; then
       sed -i -E '/[[:space:]]\/[[:space:]]+ext4[[:space:]]/ s/(ext4[[:space:]]+)([^[:space:]]+)/\1\2,commit=1/' /etc/fstab 2>/dev/null
     fi
-    if ! grep -q '3012-vm-claude v1' /usr/local/sbin/claude 2>/dev/null; then
+    if ! grep -q 'cityiscoding-vm-claude v1' /usr/local/sbin/claude 2>/dev/null; then
     cat > /usr/local/sbin/claude <<'EOF'
     #!/bin/sh
-    # 3012-vm-claude v1: installs the official Claude Code npm package on first use, then runs it unchanged.
+    # cityiscoding-vm-claude v1: installs the official Claude Code npm package on first use, then runs it unchanged.
     REAL=/usr/local/bin/claude
     D="$HOME/.3012-claude"; mkdir -p "$D"
     if [ ! -x "$REAL" ]; then

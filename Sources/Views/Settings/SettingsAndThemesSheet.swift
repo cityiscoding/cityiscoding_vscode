@@ -33,7 +33,7 @@ public struct SettingsAndThemesSheet: View {
     public var body: some View {
         CompatibleNavigationContainer {
             Form {
-                // MARK: - 0. 3012 Developer Brand Identity Header
+                // MARK: - 0. Cityiscoding brand header
                 Section {
                     HStack(spacing: 14) {
                         IDECodeMarkVector(size: 52)

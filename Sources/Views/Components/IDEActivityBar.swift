@@ -85,7 +85,7 @@ struct IDEActivityBar: View {
 
     private var hideKeyboardButton: some View {
         Button {
-            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            TerminalKeyboardFocus.shared.hideSoftwareKeyboard()
         } label: {
             VStack(spacing: 2) {
                 Image(systemName: "keyboard.chevron.compact.down")

@@ -354,10 +354,22 @@ public struct BottomConsolePreviewPanel: View {
                     }
                 }
 
-                // Cycle 3 Detent Sizes (Compact -> Half -> Full)
                 Button {
                     withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                        detent = detent.next
+                        detent = .compact
+                    }
+                } label: {
+                    Image(systemName: "minus.rectangle")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(Color(hex: palette.gutterForeground))
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("Thu nhỏ terminal")
+
+                Button {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        detent = detent == .expanded ? .half : .expanded
                     }
                 } label: {
                     Image(systemName: detent == .expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
@@ -366,6 +378,7 @@ public struct BottomConsolePreviewPanel: View {
                         .frame(width: 34, height: 30)
                         .contentShape(Rectangle())
                 }
+                .accessibilityLabel("Phóng to terminal")
 
                 Button {
                     onClose()

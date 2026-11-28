@@ -33,10 +33,8 @@ public enum AIFailoverRouter {
             return !producedText
         }
         switch code {
-        case 408, 409, 429, 500, 502, 503, 504, 529:
+        case 401, 403, 404, 408, 409, 429, 500, 502, 503, 504, 529:
             return true
-        case 401, 403, 404:
-            return !producedText
         default:
             return code >= 500
         }
@@ -76,7 +74,8 @@ public enum AIFailoverRouter {
                 ids.append("auto")
             }
             if profile.presetID == "agent-free" {
-                ids.append(contentsOf: AIFreeModelCatalog.seedModels.map(\.id))
+                ids.append(contentsOf: AIFreeModelCatalog.pollinationsModels)
+                return ids
             }
             if !resolved.isEmpty { ids.append(resolved) }
             let ranked = AIModelRanker.rankedCandidates(
@@ -89,8 +88,9 @@ public enum AIFailoverRouter {
             return ids
         }
 
-        let useNoKeyFirst = primary.presetID == "agent-free" || (primary.requiresAPIKey && primaryKey.isEmpty)
-        if useNoKeyFirst {
+        let useNoKeyFirst = primary.presetID == "agent-free"
+            || (primary.requiresAPIKey && primaryKey.isEmpty)
+        func appendPollinations() {
             for ep in AIFreeModelCatalog.noKeyEndpoints {
                 let token = "nokey|\(ep.baseURL)|\(ep.model.lowercased())"
                 guard seen.insert(token).inserted else { continue }
@@ -107,11 +107,12 @@ public enum AIFailoverRouter {
                 ))
             }
         }
+        if useNoKeyFirst { appendPollinations() }
 
         let openRouterKey = profiles.first(where: { $0.presetID == "openrouter" }).map { keyFor($0) } ?? ""
-        if primary.presetID == "agent-free" {
-            let orKey = openRouterKey
-            for m in AIFreeModelCatalog.seedModels.map(\.id) where m.contains("/") || m.hasSuffix(":free") {
+        let attachOpenRouter = primary.presetID == "agent-free" || primary.format == .copilotCLI
+        if attachOpenRouter, !openRouterKey.isEmpty {
+            for m in AIFreeModelCatalog.openRouterFreeModels {
                 let token = "openrouter|\(m.lowercased())"
                 guard seen.insert(token).inserted else { continue }
                 hops.append(Hop(
@@ -119,7 +120,7 @@ public enum AIFailoverRouter {
                     profileName: "OpenRouter",
                     format: .openAICompatible,
                     baseURL: AIFreeModelCatalog.openRouterBase,
-                    apiKey: orKey,
+                    apiKey: openRouterKey,
                     model: m,
                     temperature: nil,
                     maxOutputTokens: primary.maxOutputTokens,
@@ -133,6 +134,9 @@ public enum AIFailoverRouter {
                 push(primary, key: primaryKey, model: m)
             }
         }
+        if primary.format == .copilotCLI || primary.format == .cursorCLI {
+            appendPollinations()
+        }
 
         for profile in profiles where profile.id != primary.id {
             if profile.format.isAgentHosted { continue }
@@ -142,7 +146,7 @@ public enum AIFailoverRouter {
                 push(profile, key: key, model: m)
             }
         }
-        return Array(hops.prefix(16))
+                return Array(hops.prefix(16))
     }
 
     public static func switchNote(from previous: String, to hop: Hop) -> String {

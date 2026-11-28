@@ -286,13 +286,6 @@ public struct AIAgentSidePanel: View {
                             Label(preferences.tr("Kiểm tra model mới nhất", "Check Latest Models"), systemImage: "arrow.clockwise")
                         }
                     }
-                    if let openClaudeAccount = onOpenClaudeAccount {
-                        Button {
-                            openClaudeAccount()
-                        } label: {
-                            Label(preferences.tr("Claude Code (tài khoản Claude)...", "Claude Code (Claude account)..."), systemImage: "person.badge.key")
-                        }
-                    }
                     Button {
                         showConfigSheet = true
                     } label: {
@@ -353,11 +346,17 @@ public struct AIAgentSidePanel: View {
                     } label: {
                         Label(preferences.tr("Quản lý '/' Skills...", "Manage '/' Skills..."), systemImage: "slash.circle")
                     }
+                    Divider()
+                    Button(role: .destructive) {
+                        if claudeActive { claude.newConversation() } else { aiService.clearConversation() }
+                    } label: {
+                        Label(preferences.tr("Xóa lịch sử chat", "Clear chat history"), systemImage: "trash")
+                    }
                     if let currentID = aiService.activeSessionID, aiService.sessions.count > 1 {
                         Button(role: .destructive) {
                             aiService.deleteSession(id: currentID)
                         } label: {
-                            Label(preferences.tr("Xóa phiên hiện tại", "Delete This Thread"), systemImage: "trash")
+                            Label(preferences.tr("Xóa phiên hiện tại", "Delete This Thread"), systemImage: "trash.circle")
                         }
                     }
                 } label: {
@@ -366,30 +365,30 @@ public struct AIAgentSidePanel: View {
                         .foregroundColor(Color(hex: palette.gutterForeground))
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 8)
 
-                Button {
-                    if claudeActive { claude.newConversation() } else { aiService.clearConversation() }
-                } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 12))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
-                }
+                HStack(spacing: 14) {
+                    Button {
+                        showConfigSheet = true
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 14))
+                            .foregroundColor(Color(hex: palette.foreground))
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel(preferences.tr("Cấu hình AI", "AI settings"))
 
-                Button {
-                    showConfigSheet = true
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 13))
-                        .foregroundColor(Color(hex: palette.foreground))
-                }
-
-                Button {
-                    onClose()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
+                    Button {
+                        onClose()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(Color(hex: palette.gutterForeground))
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel(preferences.tr("Đóng", "Close"))
                 }
             }
             .padding(.horizontal, 10)

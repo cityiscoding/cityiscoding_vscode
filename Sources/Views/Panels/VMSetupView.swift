@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 import SwiftTerm
 
 /// Mandatory first-run setup of the terminal VM (UTM-style): choose a command-line ISO (Alpine is downloaded and
-/// verified automatically, or pick one from Files), set RAM / CPU / disk, then wait while 3012 boots it, installs
+/// verified automatically, or pick one from Files), set RAM / CPU / disk, then wait while Cityiscoding boots it, installs
 /// the system onto the VM's disk and boots that disk. The terminal is only available once this succeeded.
 struct VMSetupView: View {
     @ObservedObject var preferences: EditorPreferences
@@ -86,7 +86,7 @@ struct VMSetupView: View {
             }
             .onAppear {
                 jit.refresh()
-                // Keep what the last attempt saved (3012 lowers RAM after an out-of-memory QEMU exit).
+                // Keep what the last attempt saved (Cityiscoding lowers RAM after an out-of-memory QEMU exit).
                 if let vm = existingPrimary, !vm.installed {
                     memoryMB = min(vm.memoryMB, VirtualMachineService.maximumMemoryMB)
                     cpuCount = max(1, vm.cpuCount)

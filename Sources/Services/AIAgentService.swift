@@ -851,6 +851,7 @@ public final class AIAgentService: ObservableObject {
 
     public func setActiveProfile(_ id: UUID) {
         guard profiles.contains(where: { $0.id == id }) else { return }
+        persistSessions()
         activeProfileID = id
     }
 
@@ -1971,7 +1972,7 @@ public final class AIAgentService: ObservableObject {
     private func buildCompactSystemPrompt(_ ctx: PromptContext) -> String {
         let file = ctx.activeFileContent.map { String($0.prefix(4000)) } ?? "(No open file)"
         return """
-        You are a concise coding assistant inside the 3012 iOS code editor. Reply in the user's language.
+        You are a concise coding assistant inside the Cityiscoding iOS code editor. Reply in the user's language.
         To change a file, output the complete file inside <file_edit path="relative/path">...</file_edit>.
         \(AlpineRuntimeService.shared.isAvailable ? "To run a shell command in the Alpine terminal output <run_command>cmd</run_command> (project root is /workspace)." : "")
         Active file: \(ctx.activeFilePath ?? "None")
@@ -2232,7 +2233,15 @@ public final class AIAgentService: ObservableObject {
         guard let active = activeProfile else { return "" }
         let current = active.resolvedModelID.isEmpty ? "default" : active.resolvedModelID
         let earlier = replies.compactMap { $0.modelLabel }.filter { $0 != current }
-        guard let previous = replies.last?.modelLabel, previous != current, !earlier.isEmpty else { return "" }
+        let lastUser = messages.last(where: { $0.role == .user })?.text ?? ""
+        if earlier.isEmpty {
+            let lastText = String((replies.last?.text ?? "").suffix(800))
+            if lastText.isEmpty && lastUser.isEmpty { return "" }
+            return """
+            This chat is stored and continues across model switches. You are \(current) on \(active.name). Read the work log and recent turns; continue the same task, do not restart.
+            """
+        }
+        guard let previous = replies.last?.modelLabel else { return "" }
         var counts: [String: Int] = [:]
         for label in earlier { counts[label, default: 0] += 1 }
         let who = counts.sorted { $0.value > $1.value }.prefix(5).map { "\($0.key) (\($0.value))" }.joined(separator: ", ")

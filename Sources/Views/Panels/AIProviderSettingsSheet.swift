@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 /// Generic AI provider manager: users add any number of providers (online or offline),
-/// store keys in the Keychain and let 3012 track each provider's newest model automatically.
+/// store keys in the Keychain and let Cityiscoding track each provider's newest model automatically.
 public struct AIProviderSettingsSheet: View {
     @ObservedObject var aiService: AIAgentService
     @Environment(\.dismiss) private var dismiss
@@ -85,8 +85,6 @@ public struct AIProviderSettingsSheet: View {
                 } footer: {
                     Text("Claude Code chính thức tự đăng nhập (tài khoản gói đăng ký, tài khoản API Console hoặc gateway). Khi đăng nhập xong, Cityiscoding tự nhận diện kiểu đăng nhập và tạo agent “Claude Code · …” ở danh sách trên. App không đọc thông tin đăng nhập.")
                 }
-
-                ClaudeSubscriptionQuickSection()
 
                 CopilotCLISection()
 

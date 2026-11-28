@@ -145,7 +145,7 @@ public struct GitHubAccountAndReposSheet: View {
                     let sanitized = workspace.workspaceDisplayName
                         .replacingOccurrences(of: " ", with: "-")
                         .trimmingCharacters(in: CharacterSet(charactersIn: "."))
-                    publishRepoName = sanitized.isEmpty ? "my-3012-project" : sanitized
+                    publishRepoName = sanitized.isEmpty ? "my-cityiscoding-project" : sanitized
                 }
                 if githubAuth.isSignedIn && githubAuth.repositories.isEmpty && !githubAuth.isLoadingRepos {
                     Task { @MainActor () -> Void in

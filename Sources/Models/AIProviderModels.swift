@@ -907,7 +907,9 @@ public struct AIProviderProfile: Codable, Identifiable, Hashable {
         }
         if presetID == "freellmapi" { return "auto" }
         if presetID == "agent-free" {
-            if !cachedModels.isEmpty { return cachedModels[0].id }
+            let allowed = Set(AIFreeModelCatalog.pollinationsModels)
+            if allowed.contains(fixed) { return fixed }
+            if let hit = cachedModels.first(where: { allowed.contains($0.id) }) { return hit.id }
             return AIFreeModelCatalog.defaultModelID
         }
         return fixed

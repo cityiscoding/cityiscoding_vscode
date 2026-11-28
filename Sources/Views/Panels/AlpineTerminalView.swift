@@ -268,7 +268,8 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
                 button.widthAnchor.constraint(equalToConstant: 38).isActive = true
                 button.configuration?.baseBackgroundColor = UIColor.systemBlue.withAlphaComponent(0.45)
                 button.addAction(UIAction { [weak self] _ in
-                    self?.terminalView.resignFirstResponder()
+                    TerminalKeyboardFocus.shared.toggleSoftwareKeyboard()
+                    _ = self
                 }, for: .touchUpInside)
             } else if label == "CTRL" {
                 ctrlButton = button
@@ -410,6 +411,9 @@ public final class AlpineTerminalManager: ObservableObject {
     @Published public private(set) var sessions: [AlpineTerminalSession] = []
     /// nil = the built-in Workstation shell tab.
     @Published public var selectedID: UUID?
+    public var selectedSession: AlpineTerminalSession? {
+        sessions.first(where: { $0.id == selectedID }) ?? sessions.last
+    }
     private var counter = 0
     /// Nothing is written to disk before the saved tabs of the previous run had their chance to be restored.
     private var hydrated = false

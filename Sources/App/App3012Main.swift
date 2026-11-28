@@ -144,9 +144,15 @@ public struct MainIDEWorkspaceView: View {
     // Resizable Split View States (Editor/Markdown Split, Bottom Panel Height, Right AI Agent Width)
     @State private var editorSplitRatio: CGFloat = 0.50
     @State private var dragStartEditorSplitRatio: CGFloat? = nil
-    @State private var customBottomPanelHeight: CGFloat? = nil
+    @State private var customBottomPanelHeight: CGFloat? = {
+        let v = UserDefaults.standard.double(forKey: "3012.ui.bottomPanelHeight")
+        return v > 80 ? v : nil
+    }()
     @State private var dragStartBottomHeight: CGFloat? = nil
-    @State private var rightAIPanelRatio: CGFloat = 0.38
+    @State private var rightAIPanelRatio: CGFloat = {
+        let v = UserDefaults.standard.double(forKey: "3012.ui.rightAIPanelRatio")
+        return (v >= 0.22 && v <= 0.72) ? v : 0.38
+    }()
     @State private var dragStartRightAIWidth: CGFloat? = nil
 
     public var body: some View {
@@ -849,7 +855,6 @@ public struct MainIDEWorkspaceView: View {
             max(customBottomPanelHeight ?? bottomDetent.height(in: totalHeight), minBottomH),
             maxBottomH
         )
-        if !terminalTakesOver {
         resizableSplitBar(
             isHorizontal: true,
             palette: palette,
@@ -858,16 +863,18 @@ public struct MainIDEWorkspaceView: View {
                     dragStartBottomHeight = activeBottomH
                 }
                 let base = dragStartBottomHeight ?? activeBottomH
-                customBottomPanelHeight = min(max(base - value.translation.height, 120), maxBottomH)
+                let next = min(max(base - value.translation.height, 100), maxBottomH)
+                customBottomPanelHeight = next
+                UserDefaults.standard.set(Double(next), forKey: "3012.ui.bottomPanelHeight")
             },
             onDragEnded: {
                 dragStartBottomHeight = nil
             },
             onDoubleTapReset: {
                 customBottomPanelHeight = nil
+                UserDefaults.standard.removeObject(forKey: "3012.ui.bottomPanelHeight")
             }
         )
-        }
         BottomConsolePreviewPanel(
             selectedTab: $bottomTab,
             detent: $bottomDetent,
@@ -928,6 +935,7 @@ public struct MainIDEWorkspaceView: View {
                 let baseW = dragStartRightAIWidth ?? activeAIW
                 let clampedW = min(max(baseW - value.translation.width, 240), maxAIW)
                 rightAIPanelRatio = clampedW / max(totalWidth, 1)
+                UserDefaults.standard.set(Double(rightAIPanelRatio), forKey: "3012.ui.rightAIPanelRatio")
             },
             onDragEnded: {
                 dragStartRightAIWidth = nil
@@ -1033,14 +1041,14 @@ public struct MainIDEWorkspaceView: View {
             Rectangle()
                 .fill(Color(hex: palette.headerBackground).opacity(0.90))
             Capsule()
-                .fill(Color(hex: palette.accent).opacity(0.65))
+                .fill(Color(hex: palette.accent).opacity(0.85))
                 .frame(
-                    width: isHorizontal ? 38 : 3.5,
-                    height: isHorizontal ? 3.5 : 38
+                    width: isHorizontal ? 52 : 5,
+                    height: isHorizontal ? 5 : 52
                 )
         }
-        .frame(height: isHorizontal ? 14 : nil)
-        .frame(width: isHorizontal ? nil : 14)
+        .frame(height: isHorizontal ? 22 : nil)
+        .frame(width: isHorizontal ? nil : 22)
         .frame(maxWidth: isHorizontal ? .infinity : nil, maxHeight: isHorizontal ? nil : .infinity)
         .contentShape(Rectangle())
         .gesture(

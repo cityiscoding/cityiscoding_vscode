@@ -524,12 +524,12 @@ public enum CodeLanguage: String, CaseIterable, Identifiable, Codable {
             <head>
               <meta charset="UTF-8" />
               <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-              <title>3012 Live Web App</title>
+              <title>Cityiscoding Live Web App</title>
               <link rel="stylesheet" href="style.css" />
             </head>
             <body>
               <main class="card">
-                <h1>Built on iPhone with 3012</h1>
+                <h1>Built on iPhone with Cityiscoding</h1>
                 <p>Edit this file and watch Safari or Split Preview hot-reload instantly.</p>
                 <button id="actionBtn">Tap Me</button>
               </main>
@@ -561,7 +561,7 @@ public enum CodeLanguage: String, CaseIterable, Identifiable, Codable {
               name: string;
               ide: string;
             }
-            const dev: Developer = { name: "Mobile Dev", ide: "3012" };
+            const dev: Developer = { name: "Mobile Dev", ide: "Cityiscoding" };
             console.log(`${dev.name} coding on ${dev.ide}`);
             """
         case .python:
@@ -641,7 +641,7 @@ public enum CodeLanguage: String, CaseIterable, Identifiable, Codable {
         case .dart:
             return """
             void main() {
-              print('Dart running in 3012 Mobile IDE!');
+              print('Dart running in Cityiscoding Mobile IDE!');
             }
             """
         case .php:
@@ -660,7 +660,7 @@ public enum CodeLanguage: String, CaseIterable, Identifiable, Codable {
         case .sql:
             return """
             CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);
-            INSERT INTO users (name) VALUES ('3012 Developer');
+            INSERT INTO users (name) VALUES ('Cityiscoding Developer');
             SELECT * FROM users;
             """
         case .swift:
@@ -674,7 +674,7 @@ public enum CodeLanguage: String, CaseIterable, Identifiable, Codable {
         case .markdown:
             return "# Project Notes\n\nCreated in **Cityiscoding Mobile IDE**.\n"
         case .shell, .fish:
-            return "#!/usr/bin/env bash\necho \"Running shell script from 3012...\"\n"
+            return "#!/usr/bin/env bash\necho \"Running shell script from Cityiscoding...\"\n"
         default:
             return ""
         }
