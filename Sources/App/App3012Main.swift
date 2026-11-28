@@ -18,6 +18,14 @@ struct App3012Main: App {
         Task { @MainActor in
             JITStatusService.shared.start()
             AppPiPService.shared.start()
+            let vms = VirtualMachineService.shared
+            if let vm = vms.primary, vm.installed {
+                let interpreter = vms.plannedInterpreter(for: vm.architecture)
+                let arch = vm.architecture.rawValue
+                Task.detached(priority: .utility) {
+                    try? QEMUEngine.shared.preload(arch: arch, interpreter: interpreter)
+                }
+            }
         }
     }
 
@@ -233,9 +241,9 @@ public struct MainIDEWorkspaceView: View {
                                 compact: terminalFocus.keyboardHeight > 1,
                                 showHideKeyboard: terminalFocus.keyboardHeight > 1
                             )
+                            .padding(.bottom, terminalFocus.keyboardHeight)
                         }
                     }
-                    .padding(.bottom, horizontalSizeClass != .regular ? terminalFocus.keyboardHeight : 0)
                     .background(Color(hex: palette.editorBackground))
                     .background(
                         // Ctrl+` toggles the terminal like VS Code (hardware keyboard).
@@ -423,6 +431,9 @@ public struct MainIDEWorkspaceView: View {
                 }
             }
             pcSyncService.autoConnectIfConfigured()
+            Task { @MainActor in
+                _ = await AlpineRuntimeService.shared.prepare()
+            }
             Task { @MainActor () -> Void in
                 await gitService.refreshStatus(workspaceRoot: workspace.rootURL, sshService: sshService)
             }

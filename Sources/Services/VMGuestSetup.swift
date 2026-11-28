@@ -357,14 +357,29 @@ public final class VMGuestSetup: ObservableObject {
       mountpoint -q "$dir" && continue
       tmp=/mnt/3012-$tag; mkdir -p "$tmp"
       mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=none "$tag" "$tmp" 2>/dev/null || continue
-      # First time: copy what the disk already has (dotfiles, logins, projects), not caches.
-      if [ ! -e "$tmp/.cityiscoding-linux" ]; then
-        for f in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
-          [ -e "$f" ] || [ -L "$f" ] || continue
-          case "${f##*/}" in .npm|.cache|.3012-claude|.vscode-server) continue ;; esac
-          [ -e "$tmp/${f##*/}" ] || cp -a "$f" "$tmp/" 2>/dev/null
-        done
-        echo "Thư mục $dir của máy ảo Linux (Cityiscoding). Sửa ở đây = sửa trong máy ảo." > "$tmp/.cityiscoding-linux"
+      # Recopy when the iPhone folder is empty or only has the marker (first mount raced before packages existed).
+      marker="$tmp/.cityiscoding-linux"
+      real=$(find "$tmp" -mindepth 1 -maxdepth 1 ! -name '.cityiscoding-linux' 2>/dev/null | head -n 1)
+      if [ ! -e "$marker" ] || [ -z "$real" ]; then
+        mkdir -p /mnt/3012-rootfs
+        if mount -o bind / /mnt/3012-rootfs 2>/dev/null; then
+          src=/mnt/3012-rootfs$dir
+          if [ -d "$src" ]; then
+            for f in "$src"/* "$src"/.[!.]* "$src"/..?*; do
+              [ -e "$f" ] || [ -L "$f" ] || continue
+              case "${f##*/}" in .npm|.cache|.3012-claude|.vscode-server) continue ;; esac
+              [ -e "$tmp/${f##*/}" ] || cp -a "$f" "$tmp/" 2>/dev/null
+            done
+          fi
+          umount /mnt/3012-rootfs 2>/dev/null
+        else
+          for f in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+            [ -e "$f" ] || [ -L "$f" ] || continue
+            case "${f##*/}" in .npm|.cache|.3012-claude|.vscode-server) continue ;; esac
+            [ -e "$tmp/${f##*/}" ] || cp -a "$f" "$tmp/" 2>/dev/null
+          done
+        fi
+        echo "Thư mục $dir của máy ảo Linux (Cityiscoding). Sửa ở đây = sửa trong máy ảo. /usr /etc /var nằm trong disk.img (Tệp → VMs)." > "$tmp/.cityiscoding-linux"
       fi
       umount "$tmp"
       mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=none "$tag" "$dir" 2>/dev/null

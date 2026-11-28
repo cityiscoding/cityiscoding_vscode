@@ -498,8 +498,6 @@ struct AlpineTerminalHost: UIViewRepresentable {
         bar.backgroundColor = UIColor.black.withAlphaComponent(0.22)
         wrapper.addSubview(bar)
         let barHeight: CGFloat = UIDevice.current.userInterfaceIdiom == .phone ? 40 : 44
-        let fill = bar.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor)
-        fill.priority = .defaultHigh
         NSLayoutConstraint.activate([
             tv.topAnchor.constraint(equalTo: wrapper.topAnchor, constant: 2),
             tv.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
@@ -508,9 +506,7 @@ struct AlpineTerminalHost: UIViewRepresentable {
             bar.leadingAnchor.constraint(equalTo: wrapper.leadingAnchor),
             bar.trailingAnchor.constraint(equalTo: wrapper.trailingAnchor),
             bar.heightAnchor.constraint(equalToConstant: barHeight),
-            fill,
-            bar.bottomAnchor.constraint(lessThanOrEqualTo: wrapper.bottomAnchor),
-            bar.bottomAnchor.constraint(lessThanOrEqualTo: wrapper.keyboardLayoutGuide.topAnchor)
+            bar.bottomAnchor.constraint(equalTo: wrapper.bottomAnchor)
         ])
         apply(to: wrapper)
         return wrapper

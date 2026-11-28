@@ -268,8 +268,6 @@ public final class AlpineRuntimeService: ObservableObject {
                 await VirtualMachineService.shared.checkShares()
                 await self.refreshEnvironmentSummary(force: true)
                 await ClaudeCodeSSHService.vm.syncAfterConnect(ssh: VMGuestSSH.shared)
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
-                // Official Cursor CLI: daily update check once it is installed (in parallel with provisioning).
                 Task { @MainActor in
                     await CursorCLIService.shared.refreshStatus()
                     await CursorCLIService.shared.updateIfStale()

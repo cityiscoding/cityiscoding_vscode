@@ -120,6 +120,8 @@ public final class AlpineProvisioner: ObservableObject {
         static let profile = "3012.alpine.provision.profile"
         static let wifiOnly = "3012.alpine.provision.wifiOnly"
         static let unavailable = "3012.alpine.provision.unavailable"
+        static let lastOK = "3012.alpine.provision.lastOK"
+        static let lastProfile = "3012.alpine.provision.lastOKProfile"
     }
 
     @Published public var autoProvision: Bool {
@@ -213,7 +215,16 @@ public final class AlpineProvisioner: ObservableObject {
         let alpine = AlpineRuntimeService.shared
         guard alpine.state == .ready else { return }
         if !force, !autoProvision { return }
-        if !force, phase == .finished, let last = lastCheck, Date().timeIntervalSince(last) < 6 * 3600 { return }
+        if !force {
+            if phase == .finished, let last = lastCheck, Date().timeIntervalSince(last) < 6 * 3600 { return }
+            let lastOK = UserDefaults.standard.double(forKey: Keys.lastOK)
+            let lastProfile = UserDefaults.standard.string(forKey: Keys.lastProfile) ?? ""
+            if lastOK > 0, lastProfile == profile.rawValue, Date().timeIntervalSince1970 - lastOK < 24 * 3600 {
+                phase = .finished
+                lastCheck = Date(timeIntervalSince1970: lastOK)
+                return
+            }
+        }
 
         let nodeActive = activeGroups.contains { $0.id == "node" }
 
@@ -262,6 +273,10 @@ public final class AlpineProvisioner: ObservableObject {
             await postSetup(alpine: alpine)
             phase = nodeReady ? .finished : .failed(AlpineNodeCompat.shared.summary)
             lastCheck = Date()
+            if nodeReady {
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Keys.lastOK)
+                UserDefaults.standard.set(profile.rawValue, forKey: Keys.lastProfile)
+            }
             progress = 1
             return
         }
@@ -344,6 +359,8 @@ public final class AlpineProvisioner: ObservableObject {
             phase = .failed(failure)
         } else {
             phase = .finished
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Keys.lastOK)
+            UserDefaults.standard.set(profile.rawValue, forKey: Keys.lastProfile)
         }
         await alpine.refreshEnvironmentSummary(force: true)
     }

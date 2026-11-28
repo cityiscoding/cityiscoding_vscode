@@ -216,6 +216,38 @@ public final class VirtualMachineService: ObservableObject {
     /// Stops the interpreter VM cleanly and relaunches the app so the VM boots with the JIT engine (the same disk).
     /// QEMU cannot swap engines inside one process, so the app has to start again: StikDebug / StosDebug relaunch
     /// it with JIT; otherwise the user reopens it.
+    public func applyCPUMode(_ mode: CPUMode) async {
+        guard !switchingToJIT else { return }
+        switchingToJIT = true
+        defer { switchingToJIT = false }
+        cpuMode = mode
+        if mode != .interpreter { UserDefaults.standard.removeObject(forKey: Self.jitFailedKey) }
+        AlpineTerminalManager.shared.persistSessions()
+        _ = await AlpinePersistenceService.shared.saveNow(reason: "cpu-mode")
+        if runState.isActive {
+            busyMessage = mode == .interpreter ? "Đang tắt máy ảo để chuyển sang không JIT…" : "Đang tắt máy ảo để chuyển sang JIT…"
+            await flushGuest()
+            await stop()
+            _ = await waitForExit(timeout: 25)
+        }
+        busyMessage = ""
+        if mode == .jit {
+            JITStatusService.shared.requestForVirtualMachine()
+            busyMessage = "Đang mở lại Cityiscoding với JIT…"
+            JITStatusService.shared.relaunchWithJIT()
+            return
+        }
+        if mode == .automatic { JITStatusService.shared.refresh(); if !JITStatusService.shared.isEnabled { JITStatusService.shared.requestForVirtualMachine() } }
+        guard let vm = primary, vm.installed else { return }
+        do {
+            try await start(vm, bootInstaller: false)
+            _ = await AlpineRuntimeService.shared.prepare()
+        } catch {
+            lastError = error.localizedDescription
+            busyMessage = error.localizedDescription
+        }
+    }
+
     public func switchToJIT() async {
         guard !switchingToJIT else { return }
         switchingToJIT = true
@@ -849,6 +881,20 @@ public final class VirtualMachineService: ObservableObject {
                 try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                 list.append((tag, dir))
             }
+            let readme = base.appendingPathComponent("README.txt")
+            let guide = """
+            Cityiscoding — đồng bộ máy ảo với Tệp trên iPhone
+
+            root/     = /root trong Linux (sửa ở đây = sửa trong máy ảo)
+            home/     = /home trong Linux
+            Dự án: Tệp › Cityiscoding › Alpine › workspace  (= /workspace)
+            Ổ đĩa: Tệp › Cityiscoding › VMs  (disk.img chứa /usr /etc /var)
+
+            File tạo bằng terminal trong /root hoặc /home hiện ngay tại đây.
+            """
+            try? guide.write(to: readme, atomically: true, encoding: .utf8)
+            let ws = AlpineRuntimeService.shared.workspaceHostDirectory.path
+            try? ("Projects: " + ws + "\n").write(to: base.appendingPathComponent("workspace-path.txt"), atomically: true, encoding: .utf8)
         }
         return list
     }
