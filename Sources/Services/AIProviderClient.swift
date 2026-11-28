@@ -386,7 +386,8 @@ public enum AIProviderClient {
         temperature: Double?,
         maxOutputTokens: Int,
         customConfig: AICustomPostConfig? = nil,
-        options: AIRequestOptions = AIRequestOptions()
+        options: AIRequestOptions = AIRequestOptions(),
+        systemBuilder: ((Int) -> String)? = nil
     ) -> AsyncThrowingStream<String, Error> {
         let rawBase = baseURL
         let base = normalizedBase(baseURL)
@@ -406,53 +407,67 @@ public enum AIProviderClient {
                             try await body(AIRequestOptions())
                         }
                     }
-                    switch format {
-                    case .openAICompatible:
-                        try await withOptions { opts in
-                            try await streamOpenAICompatible(base: rawBase, key: key, model: model, system: systemPrompt,
-                                                             history: history, temperature: temperature,
-                                                             maxTokens: maxOutputTokens, options: opts, emit: emit)
+                    var reduced = false
+                    while true {
+                        let bounded = try AIContextBudget.prepare(
+                            system: systemPrompt, history: history, baseURL: rawBase, format: format,
+                            reduced: reduced, systemBuilder: systemBuilder)
+                        let systemPrompt = bounded.system
+                        let history = bounded.history
+                        do {
+                        switch format {
+                        case .openAICompatible:
+                            try await withOptions { opts in
+                                try await streamOpenAICompatible(base: rawBase, key: key, model: model, system: systemPrompt,
+                                                                 history: history, temperature: temperature,
+                                                                 maxTokens: maxOutputTokens, options: opts, emit: emit)
+                            }
+                        case .openAIResponses:
+                            try await withOptions { opts in
+                                try await streamOpenAIResponses(base: rawBase, key: key, model: model, system: systemPrompt,
+                                                                history: history, temperature: temperature,
+                                                                maxTokens: maxOutputTokens, options: opts, emit: emit)
+                            }
+                        case .anthropic:
+                            try await withOptions { opts in
+                                try await streamAnthropic(base: rawBase, key: key, model: model, system: systemPrompt,
+                                                          history: history, temperature: temperature,
+                                                          maxTokens: maxOutputTokens, options: opts, emit: emit)
+                            }
+                        case .gemini:
+                            try await withOptions { opts in
+                                try await streamGemini(base: rawBase, key: key, model: model, system: systemPrompt,
+                                                       history: history, temperature: temperature,
+                                                       maxTokens: maxOutputTokens, options: opts, emit: emit)
+                            }
+                        case .customPost:
+                            let cfg = customConfig ?? AICustomPostConfig(endpointURL: base.isEmpty ? rawBase : base)
+                            try await streamCustomPost(config: cfg, key: key, model: model, system: systemPrompt,
+                                                       history: history, temperature: temperature,
+                                                       maxTokens: maxOutputTokens, emit: emit)
+                        case .appleOnDevice:
+                            try await runAppleOnDevice(system: systemPrompt, history: history, emit: emit)
+                        case .vscodeExtension:
+                            let stream = await ExtensionManagerService.streamForAgent(
+                                baseURL: rawBase, model: model, system: systemPrompt, history: history,
+                                temperature: temperature, maxTokens: maxOutputTokens)
+                            for try await chunk in stream { emit(chunk) }
+                        case .claudeCode:
+                            let text = try await ClaudeCodeSSHService.answerForAgent(system: systemPrompt, history: history, model: model)
+                            emit(text)
+                        case .copilotCLI:
+                            let text = try await CopilotCLIService.answerForAgent(system: systemPrompt, history: history, model: model)
+                            emit(text)
+                        case .cursorCLI:
+                            let text = try await CursorCLIService.answerForAgent(system: systemPrompt, history: history, model: model)
+                            emit(text)
                         }
-                    case .openAIResponses:
-                        try await withOptions { opts in
-                            try await streamOpenAIResponses(base: rawBase, key: key, model: model, system: systemPrompt,
-                                                            history: history, temperature: temperature,
-                                                            maxTokens: maxOutputTokens, options: opts, emit: emit)
+                        break
+                        } catch let error as AIProviderError where error.statusCode == 413 && !reduced && !produced && !Task.isCancelled {
+                            // Retry the same endpoint once before considering provider failover.
+                            reduced = true
                         }
-                    case .anthropic:
-                        try await withOptions { opts in
-                            try await streamAnthropic(base: rawBase, key: key, model: model, system: systemPrompt,
-                                                      history: history, temperature: temperature,
-                                                      maxTokens: maxOutputTokens, options: opts, emit: emit)
                         }
-                    case .gemini:
-                        try await withOptions { opts in
-                            try await streamGemini(base: rawBase, key: key, model: model, system: systemPrompt,
-                                                   history: history, temperature: temperature,
-                                                   maxTokens: maxOutputTokens, options: opts, emit: emit)
-                        }
-                    case .customPost:
-                        let cfg = customConfig ?? AICustomPostConfig(endpointURL: base.isEmpty ? rawBase : base)
-                        try await streamCustomPost(config: cfg, key: key, model: model, system: systemPrompt,
-                                                   history: history, temperature: temperature,
-                                                   maxTokens: maxOutputTokens, emit: emit)
-                    case .appleOnDevice:
-                        try await runAppleOnDevice(system: systemPrompt, history: history, emit: emit)
-                    case .vscodeExtension:
-                        let stream = await ExtensionManagerService.streamForAgent(
-                            baseURL: rawBase, model: model, system: systemPrompt, history: history,
-                            temperature: temperature, maxTokens: maxOutputTokens)
-                        for try await chunk in stream { emit(chunk) }
-                    case .claudeCode:
-                        let text = try await ClaudeCodeSSHService.answerForAgent(system: systemPrompt, history: history, model: model)
-                        emit(text)
-                    case .copilotCLI:
-                        let text = try await CopilotCLIService.answerForAgent(system: systemPrompt, history: history, model: model)
-                        emit(text)
-                    case .cursorCLI:
-                        let text = try await CursorCLIService.answerForAgent(system: systemPrompt, history: history, model: model)
-                        emit(text)
-                    }
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)

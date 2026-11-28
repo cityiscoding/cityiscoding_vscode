@@ -219,8 +219,8 @@ struct VMSetupView: View {
             Text(preferences.tr("Thư mục lưu máy ảo", "VM storage folder"))
         } footer: {
             Text(preferences.tr(
-                "Mặc định: Tệp › Trên iPhone › \(AppBrand.name) (VMs = ổ đĩa, ISO; Linux/<tên máy> = /root và /home của Linux, thêm/sửa/xoá được ngay trong app Tệp). /workspace là thư mục dự án. /dev, /proc, /sys, /run, /tmp là hệ thống ảo của nhân Linux, chỉ có trong RAM; /usr, /etc, /var (gói đã cài) nằm trong disk.img vì cần quyền sở hữu và file thiết bị của Linux.",
-                "Default: Files › On My iPhone › \(AppBrand.name) (VMs = disk, ISO; Linux/<VM name> = Linux's /root and /home, editable right in the Files app). /workspace is the projects folder. /dev, /proc, /sys, /run, /tmp are kernel/RAM filesystems; /usr, /etc, /var (installed packages) stay in disk.img because they need Linux ownership and device files."
+                "Mặc định: Tệp › Trên iPhone › \(AppBrand.name) › Linux (gói gọn mọi thứ: Linux/VMs = ổ đĩa, ISO; Linux/Files/<tên máy> = /root và /home của Linux, thêm/sửa/xoá được ngay trong app Tệp; Linux/Alpine = terminal Alpine). /workspace là thư mục dự án. /dev, /proc, /sys, /run, /tmp là hệ thống ảo của nhân Linux, chỉ có trong RAM; /usr, /etc, /var (gói đã cài) nằm trong disk.img vì cần quyền sở hữu và file thiết bị của Linux.",
+                "Default: Files › On My iPhone › \(AppBrand.name) › Linux (one folder for everything: Linux/VMs = disk, ISO; Linux/Files/<VM name> = Linux's /root and /home, editable right in the Files app; Linux/Alpine = the Alpine terminal). /workspace is the projects folder. /dev, /proc, /sys, /run, /tmp are kernel/RAM filesystems; /usr, /etc, /var (installed packages) stay in disk.img because they need Linux ownership and device files."
             ))
         }
     }

@@ -385,6 +385,16 @@ public final class VMGuestSetup: ObservableObject {
       mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=none "$tag" "$dir" 2>/dev/null
       grep -q "^$tag " /etc/fstab || echo "$tag $dir 9p trans=virtio,version=9p2000.L,msize=262144,cache=none,nofail 0 0" >> /etc/fstab
     done
+    # The lopt share mounts /opt, which hides its child /opt/3012-ext (extensions). Re-mount the child on top of
+    # the parent every refresh so "Chưa gắn được /opt/3012-ext" clears and the extension host stays reachable.
+    if printf '%s\n' "$tags" | grep -qx ext3012; then
+      mkdir -p /opt/3012-ext
+      mountpoint -q /opt/3012-ext || mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=none ext3012 /opt/3012-ext 2>/dev/null
+      if [ -d /opt/3012-ext/.host/app ]; then
+        mkdir -p /usr/share/cursor/resources
+        ln -sfn /opt/3012-ext/.host/app /usr/share/cursor/resources/app
+      fi
+    fi
     # Files on the shares belong to the iPhone user, not root: let git work there.
     if command -v git >/dev/null 2>&1 && ! git config --system --get-all safe.directory 2>/dev/null | grep -qx '\*'; then
       git config --system --add safe.directory '*'

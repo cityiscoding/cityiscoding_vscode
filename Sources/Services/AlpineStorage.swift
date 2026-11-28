@@ -4,7 +4,7 @@ public enum AlpineStorageLocation: String, CaseIterable, Identifiable {
     /// Application Support inside the app container: hidden from Files and lost when the app is re-signed with another bundle id.
     /// Only kept for installs made by older builds until they are migrated automatically.
     case appSupport
-    /// Documents/Alpine — the default. Visible in Files › On My iPhone › 3012 when File Sharing is enabled while signing.
+    /// Documents/Linux/Alpine — the default. Visible in Files › On My iPhone › 3012 when File Sharing is enabled while signing.
     case documents
     /// A folder chosen in Files; survives re-signing (ESign, AltStore, Sideloadly...) and can be shared by several signed copies.
     case custom
@@ -20,49 +20,45 @@ enum AlpineStorageKeys {
     static let subfolder = "3012-Alpine"
 }
 
-/// Runs once at launch, before `WorkspaceManager` / `AlpineRuntimeService` exist (App.init), so nothing has to be
-/// re-pointed afterwards. Makes the shared Documents folder (visible in Files) the default home of Alpine and moves
-/// an install made by an older build out of the hidden app container with cheap same-volume renames.
+/// Runs in App.init, before storage consumers. Failures and collisions remain retryable each launch.
 enum AlpineStorageBootstrap {
+    private static let pendingProjectsKey = "3012.linux.pendingLegacyProjects"
+
     static func migrateIfNeeded() {
         let defaults = UserDefaults.standard
-        guard defaults.string(forKey: AlpineStorageKeys.location) == nil else { return }
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let hidden = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("3012/alpine", isDirectory: true)
-        let shared = docs.appendingPathComponent("Alpine", isDirectory: true)
+        let selected = defaults.string(forKey: AlpineStorageKeys.location)
+        LinuxStorageLayout.migrateVMStorage(documents: docs, fileManager: fm)
+        // An explicitly selected external Alpine stays external, even if its bookmark is temporarily unavailable.
+        guard selected != AlpineStorageLocation.custom.rawValue else { return }
+        let legacy = docs.appendingPathComponent("Alpine", isDirectory: true)
+        let destination = LinuxStorageLayout.alpineRoot(in: docs)
+        LinuxStorageLayout.migrateItem(from: legacy, to: destination, fileManager: fm)
 
-        let hiddenInstalled = fm.fileExists(atPath: appSupport.appendingPathComponent("data").path)
-        let sharedInstalled = fm.fileExists(atPath: shared.appendingPathComponent("data").path)
-
-        if !hiddenInstalled {
-            defaults.set(AlpineStorageLocation.documents.rawValue, forKey: AlpineStorageKeys.location)
-            return
-        }
-        if sharedInstalled {
-            // Two installs: never guess which one the user wants, keep the one they already use.
+        let usingHidden = selected == AlpineStorageLocation.appSupport.rawValue
+            || (selected == nil && LinuxStorageLayout.installed(hidden) && !LinuxStorageLayout.installed(legacy))
+        if usingHidden, LinuxStorageLayout.installed(hidden) {
+            // Never replace an existing install, even an empty shell or the files of a VM named Alpine.
+            defaults.set(true, forKey: pendingProjectsKey)
+            if !LinuxStorageLayout.migrateItem(from: hidden, to: destination, fileManager: fm) {
+                defaults.set(AlpineStorageLocation.appSupport.rawValue, forKey: AlpineStorageKeys.location)
+                return
+            }
+        } else if LinuxStorageLayout.looksLikeVMFiles(destination, fileManager: fm) {
+            // A blocked legacy VM folder must not become an Alpine root on first install.
             defaults.set(AlpineStorageLocation.appSupport.rawValue, forKey: AlpineStorageKeys.location)
             return
-        }
-        do {
-            try? fm.removeItem(at: shared)   // an empty shell from a previous failed attempt
-            try fm.moveItem(at: appSupport, to: shared)
-        } catch {
-            defaults.set(AlpineStorageLocation.appSupport.rawValue, forKey: AlpineStorageKeys.location)
-            return
-        }
-        // Projects used to be folders directly in Documents; they now live in Alpine's /workspace.
-        let projects = shared.appendingPathComponent("workspace", isDirectory: true)
-        try? fm.createDirectory(at: projects, withIntermediateDirectories: true)
-        let skip: Set<String> = ["Alpine", "Inbox", "_RemoteVPS"]
-        let items = (try? fm.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
-        for item in items where !skip.contains(item.lastPathComponent) {
-            let dest = projects.appendingPathComponent(item.lastPathComponent)
-            if fm.fileExists(atPath: dest.path) { continue }
-            try? fm.moveItem(at: item, to: dest)
         }
         defaults.set(AlpineStorageLocation.documents.rawValue, forKey: AlpineStorageKeys.location)
+        if defaults.bool(forKey: pendingProjectsKey) {
+            let workspace = LinuxStorageLayout.defaultAlpineRoot(in: docs).appendingPathComponent("workspace", isDirectory: true)
+            if LinuxStorageLayout.migrateProjects(from: docs, to: workspace, fileManager: fm) {
+                defaults.removeObject(forKey: pendingProjectsKey)
+            }
+        }
     }
 }
 
@@ -152,7 +148,7 @@ public final class AlpineStorage: ObservableObject {
     public var displayPath: String {
         switch location {
         case .appSupport: return "App › Application Support/3012/alpine"
-        case .documents: return "Files › On My iPhone › Cityiscoding › Alpine"
+        case .documents: return "Files › On My iPhone › Cityiscoding › Linux › Alpine"
         case .custom: return "Files › " + (customFolderName ?? "?") + " › " + Self.subfolder
         }
     }
@@ -163,8 +159,7 @@ public final class AlpineStorage: ObservableObject {
     }
 
     private static var documentsRoot: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Alpine", isDirectory: true)
+        LinuxStorageLayout.defaultAlpineRoot(in: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
     }
 
     private static func resolveBookmark(keepScope: (URL) -> Void) -> URL? {
@@ -280,7 +275,7 @@ public final class AlpineStorage: ObservableObject {
         let fm = FileManager.default
         guard old.standardizedFileURL != new.standardizedFileURL else { return }
         try fm.createDirectory(at: new, withIntermediateDirectories: true)
-        let skip: Set<String> = oldIsDocuments ? ["Alpine", "Inbox", "_RemoteVPS"] : []
+        let skip: Set<String> = oldIsDocuments ? LinuxStorageLayout.projectSkip : []
         let items = (try? fm.contentsOfDirectory(at: old, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? []
         for item in items where !skip.contains(item.lastPathComponent) {
             let dest = new.appendingPathComponent(item.lastPathComponent)

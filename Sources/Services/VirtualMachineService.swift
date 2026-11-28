@@ -353,7 +353,13 @@ public final class VirtualMachineService: ObservableObject {
         return "Tệp › Trên iPhone › " + AppBrand.name
     }
 
-    public var rootDirectory: URL { storageFolder.appendingPathComponent("VMs", isDirectory: true) }
+    /// Default storage keeps VMs under `Linux/VMs` (one Linux folder in Files); a folder picked in Files keeps
+    /// its own `<picked>/VMs` so an existing library there is not moved.
+    public var rootDirectory: URL {
+        usesCustomStorage
+            ? storageFolder.appendingPathComponent("VMs", isDirectory: true)
+            : LinuxStorageLayout.defaultVMBundles(in: Self.appDocuments)
+    }
 
     /// The guest's /root and /home are folders on the iPhone (Files › … › Linux › <VM name>) instead of living
     /// only inside disk.img. On by default.
@@ -362,8 +368,10 @@ public final class VirtualMachineService: ObservableObject {
     }
 
     public func linuxFilesDirectory(for vm: VirtualMachineConfig) -> URL {
-        storageFolder.appendingPathComponent("Linux", isDirectory: true)
-            .appendingPathComponent(Self.safeName(vm.name), isDirectory: true)
+        let name = Self.safeName(vm.name)
+        return usesCustomStorage
+            ? storageFolder.appendingPathComponent("Linux", isDirectory: true).appendingPathComponent(name, isDirectory: true)
+            : LinuxStorageLayout.defaultVMFiles(named: name, in: Self.appDocuments)
     }
 
     private func resolveStorage() {

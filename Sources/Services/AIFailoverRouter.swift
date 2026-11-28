@@ -33,7 +33,7 @@ public enum AIFailoverRouter {
             return !producedText
         }
         switch code {
-        case 401, 403, 404, 408, 409, 429, 500, 502, 503, 504, 529:
+        case 401, 403, 404, 408, 409, 413, 429, 500, 502, 503, 504, 529:
             return true
         default:
             return code >= 500
@@ -149,18 +149,24 @@ public enum AIFailoverRouter {
                 return Array(hops.prefix(16))
     }
 
-    public static func switchNote(from previous: String, to hop: Hop) -> String {
-        "_(Agent free failover: \(previous) hết hạn mức / timeout → \(hop.profileName) · \(hop.model))_\n\n"
+    public static func switchNote(from previous: String, to hop: Hop, error: Error? = nil) -> String {
+        let reason = error.map { String($0.localizedDescription.prefix(500)) } ?? "provider unavailable"
+        return "_(Failover: \(previous) → \(hop.profileName) · \(hop.model) — \(reason))_\n\n"
     }
 
     public static func continueHistory(_ history: [AIChatTurn], draft: String) -> [AIChatTurn] {
-        let clip = String(draft.suffix(2400))
-        guard !clip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return history }
-        return history + [
-            AIChatTurn(
-                role: .user,
-                text: "The previous model was rate-limited or timed out mid-reply. Continue the same answer seamlessly from this incomplete draft. Do not restart. Draft so far:\n\n\(clip)"
-            )
-        ]
+        let clip = String(draft.suffix(1600))
+        guard !clip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let latest = history.lastIndex(where: { $0.role == .user }) else { return history }
+        var continued = history
+        // Keep the actual latest request byte-for-byte intact. The draft is
+        // expendable history, so a small endpoint can drop it before the request.
+        let note = "Previous provider's incomplete draft (continue only if relevant):\n" + clip
+        if latest > 0, continued[latest - 1].role == .assistant {
+            continued[latest - 1] = AIChatTurn(role: .assistant, text: note)
+        } else {
+            continued.insert(AIChatTurn(role: .assistant, text: note), at: latest)
+        }
+        return continued
     }
 }
