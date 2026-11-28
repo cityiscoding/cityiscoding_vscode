@@ -170,14 +170,14 @@ public final class AlpineRuntimeService: ObservableObject {
         isRefreshingEnvironment = true
         defer { isRefreshingEnvironment = false }
         let script = """
-        echo "alpine $(cat /etc/alpine-release 2>/dev/null) $(uname -m) kernel $(uname -r) cpus $(nproc 2>/dev/null) mem $(awk '/MemTotal/{print int($2/1024)"MB"}' /proc/meminfo 2>/dev/null)"; \
+        echo "$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-Linux}") $(uname -m) kernel $(uname -r) cpus $(nproc 2>/dev/null) mem $(awk '/MemTotal/{print int($2/1024)"MB"}' /proc/meminfo 2>/dev/null) package manager $([ -f /etc/alpine-release ] && echo apk || echo apt)"; \
         printf 'tools: '; for t in node npm python3 pip3 git gcc g++ make cmake go rustc cargo java php ruby perl lua5.4 sqlite3 curl wget tmux claude; do command -v $t >/dev/null 2>&1 && printf '%s ' "$t"; done; echo; \
         echo "versions: node $(node -v 2>/dev/null) python $(python3 -V 2>/dev/null | cut -d' ' -f2) git $(git --version 2>/dev/null | cut -d' ' -f3)"; \
         printf 'shared folders (iPhone files): '; grep ' 9p ' /proc/mounts 2>/dev/null | awk '{print $2}' | tr '\\n' ' '; echo; \
         echo "network: $(wget -q -T 4 -O /dev/null http://dl-cdn.alpinelinux.org/alpine/ 2>/dev/null && echo online || echo offline)"; \
-        echo "apk packages:"; apk info -v 2>/dev/null | sort | head -300 | tr '\\n' ' '; echo; \
-        echo "python site-packages:"; ls /usr/lib/python3*/site-packages 2>/dev/null | grep -v -e dist-info -e egg-info -e __pycache__ | head -120 | tr '\\n' ' '; echo; \
-        echo "global npm modules:"; ls /usr/lib/node_modules 2>/dev/null | head -40 | tr '\\n' ' '; echo
+        echo "packages:"; if [ -f /etc/alpine-release ]; then apk info -v 2>/dev/null; else apt-mark showmanual 2>/dev/null; fi | sort | head -300 | tr '\\n' ' '; echo; \
+        echo "python site-packages:"; ls /usr/lib/python3*/site-packages /usr/lib/python3/dist-packages 2>/dev/null | grep -v -e dist-info -e egg-info -e __pycache__ -e ':' | head -120 | tr '\\n' ' '; echo; \
+        echo "global npm modules:"; ls /usr/lib/node_modules /usr/local/lib/node_modules 2>/dev/null | grep -v ':' | head -40 | tr '\\n' ' '; echo
         """
         let result = await exec(script, cwd: "/", timeout: 40, maxBytes: 24 * 1024)
         guard result.exitCode == 0 else { return }
@@ -235,6 +235,12 @@ public final class AlpineRuntimeService: ObservableObject {
             return false
         }
         if state == .ready, vms.isPrimaryRunning, VMGuestSSH.shared.isConnected { return true }
+        if let other = vms.runningMachine, other.id != vm.id {
+            let message = "Máy ảo “\(other.name)” đang chạy. Tắt máy đó (Cài đặt › Máy ảo) để dùng terminal."
+            state = .failed(message)
+            progress?(message)
+            return false
+        }
         state = .booting
         // The setup screen (or another caller) may be starting it right now: wait for that instead of racing it.
         while vms.startInFlight {
@@ -252,7 +258,9 @@ public final class AlpineRuntimeService: ObservableObject {
         }
         let noJIT = VirtualMachineService.shared.runningWithoutJIT
         progress?(noJIT ? "Đang chờ máy ảo khởi động xong (SSH, chạy không JIT nên lâu hơn)…" : "Đang chờ máy ảo khởi động xong (SSH)…")
-        guard await VMGuestSSH.shared.connect(timeout: noJIT ? 1200 : 300) != nil else {
+        // Debian / Ubuntu start many more services than Alpine and take far longer on an emulated CPU.
+        let slowDistro = vm.linuxDistro.kind == .cloudImage
+        guard await VMGuestSSH.shared.connect(timeout: noJIT ? (slowDistro ? 2400 : 1200) : (slowDistro ? 900 : 300)) != nil else {
             let message = VMGuestSSH.shared.status
             state = .failed(message)
             progress?(message)
@@ -393,6 +401,8 @@ public final class AlpineRuntimeService: ObservableObject {
             return guest
         } else if guest.hasPrefix("/proc") || guest.hasPrefix("/dev") {
             return nil
+        } else if usesVM, VirtualMachineService.shared.linuxHomesShared, guest == "/root" || guest.hasPrefix("/root/") {
+            host = VirtualMachineService.shared.linuxHomeDirectory.path + String(guest.dropFirst("/root".count))
         } else if usesVM {
             // The guest's own disk is not visible from iOS; the shell falls back to $HOME if the folder is gone.
             return guest
@@ -404,13 +414,13 @@ public final class AlpineRuntimeService: ObservableObject {
         return exists && isDirectory.boolValue ? guest : nil
     }
 
-    /// Folder GitHub Clone writes into: Linux /root on the iPhone (Files › Linux › <VM> › root), else /workspace.
+    /// Folder GitHub Clone writes into: Linux's home on the iPhone (Files › Linux › home), else /workspace.
     public var gitCloneParentDirectory: URL {
         let fm = FileManager.default
-        if usesVM, let vm = VirtualMachineService.shared.primary {
-            let root = VirtualMachineService.shared.linuxFilesDirectory(for: vm).appendingPathComponent("root", isDirectory: true)
-            try? fm.createDirectory(at: root, withIntermediateDirectories: true)
-            return root
+        if usesVM, VirtualMachineService.shared.primary != nil, VirtualMachineService.shared.linuxHomesShared {
+            let home = VirtualMachineService.shared.linuxHomeDirectory
+            try? fm.createDirectory(at: home, withIntermediateDirectories: true)
+            return home
         }
         let ws = workspaceHostDirectory
         try? fm.createDirectory(at: ws, withIntermediateDirectories: true)
@@ -435,14 +445,10 @@ public final class AlpineRuntimeService: ObservableObject {
         let docs = documentsDirectory.standardizedFileURL.path
         if h == ws { return "/workspace" }
         if h.hasPrefix(ws + "/") { return "/workspace" + String(h.dropFirst(ws.count)) }
-        if usesVM, let vm = VirtualMachineService.shared.primary {
-            let base = VirtualMachineService.shared.linuxFilesDirectory(for: vm).standardizedFileURL.path
-            let map = [("root", "/root"), ("home", "/home"), ("etc", "/etc"), ("opt", "/opt"), ("var", "/var")]
-            for (sub, guest) in map {
-                let host = (base as NSString).appendingPathComponent(sub)
-                if h == host { return guest }
-                if h.hasPrefix(host + "/") { return guest + String(h.dropFirst(host.count)) }
-            }
+        if usesVM, VirtualMachineService.shared.linuxHomesShared {
+            let home = VirtualMachineService.shared.linuxHomeDirectory.standardizedFileURL.path
+            if h == home { return "/root" }
+            if h.hasPrefix(home + "/") { return "/root" + String(h.dropFirst(home.count)) }
         }
         if h == docs { return "/documents" }
         if h.hasPrefix(docs + "/") { return "/documents" + String(h.dropFirst(docs.count)) }

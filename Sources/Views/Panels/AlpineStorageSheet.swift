@@ -77,8 +77,8 @@ struct AlpineStorageSheet: View {
 
                 Section {
                     option(.documents,
-                           title: preferences.tr("Linux/Alpine — hiện trong Files (mặc định)", "Linux/Alpine — visible in Files (default)"),
-                           detail: preferences.tr("Xem/sao lưu được trong Files › Trên iPhone này › Cityiscoding › Linux › Alpine: data/root, data/home, data/usr, data/opt và workspace/. Mọi thứ của Linux (Alpine, VMs, Files) nằm gọn trong thư mục Linux. Giữ nguyên khi cập nhật app cùng bundle ID.", "Browse/back up in Files › On My iPhone › Cityiscoding › Linux › Alpine: data/root, data/home, data/usr, data/opt and workspace/. Everything for Linux (Alpine, VMs, Files) lives inside the one Linux folder. Kept across updates with the same bundle ID."))
+                           title: preferences.tr("Linux/home — hiện trong Files (mặc định)", "Linux/home — visible in Files (default)"),
+                           detail: preferences.tr("Files › Trên iPhone này › Cityiscoding › Linux › home. Đây là thư mục nhà (~) của Linux; dự án nằm trong home/workspace. Giữ nguyên khi cập nhật app cùng bundle ID.", "Files › On My iPhone › Cityiscoding › Linux › home. This is Linux's home folder (~); projects live in home/workspace. Kept across updates with the same bundle ID."))
                     if !storage.fileSharingEnabled {
                         Label(preferences.tr(
                             "Bản đã ký này chưa bật “Chia sẻ tệp” nên Files chưa thấy thư mục 3012. Hãy bật Chia sẻ tệp khi ký (ESign) hoặc dùng thư mục tự chọn bên dưới.",

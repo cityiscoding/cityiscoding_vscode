@@ -85,7 +85,8 @@ public final class AlpineProvisioner: ObservableObject {
         // The `node` binary itself is handled by AlpineNodeCompat (Alpine 3.19's build crashes with SIGILL in iSH);
         // only the tools that sit on top of it are listed here.
         AlpineToolGroup(id: "node", viTitle: "Node.js + npm + yarn", enTitle: "Node.js + npm + yarn",
-                        packages: ["npm", "yarn"],
+                        // nodejs-dev: headers for native modules, so node-gyp does not download them each time.
+                        packages: ["npm", "yarn", "nodejs-dev"],
                         minProfile: .minimal),
         AlpineToolGroup(id: "go", viTitle: "Go", enTitle: "Go",
                         packages: ["go"],
@@ -146,6 +147,9 @@ public final class AlpineProvisioner: ObservableObject {
     private let monitor = NWPathMonitor()
     private var hasNetwork = true
     private var isExpensive = false
+
+    /// "Everything installed" is remembered per VM: a new or switched machine must be checked again.
+    private var lastOKKey: String { Keys.lastOK + "." + (VirtualMachineService.shared.primaryID?.uuidString ?? "ish") }
 
     private init() {
         let defaults = UserDefaults.standard
@@ -217,7 +221,7 @@ public final class AlpineProvisioner: ObservableObject {
         if !force, !autoProvision { return }
         if !force {
             if phase == .finished, let last = lastCheck, Date().timeIntervalSince(last) < 6 * 3600 { return }
-            let lastOK = UserDefaults.standard.double(forKey: Keys.lastOK)
+            let lastOK = UserDefaults.standard.double(forKey: lastOKKey)
             let lastProfile = UserDefaults.standard.string(forKey: Keys.lastProfile) ?? ""
             if lastOK > 0, lastProfile == profile.rawValue, Date().timeIntervalSince1970 - lastOK < 24 * 3600 {
                 phase = .finished
@@ -274,7 +278,7 @@ public final class AlpineProvisioner: ObservableObject {
             phase = nodeReady ? .finished : .failed(AlpineNodeCompat.shared.summary)
             lastCheck = Date()
             if nodeReady {
-                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Keys.lastOK)
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastOKKey)
                 UserDefaults.standard.set(profile.rawValue, forKey: Keys.lastProfile)
             }
             progress = 1
@@ -359,7 +363,7 @@ public final class AlpineProvisioner: ObservableObject {
             phase = .failed(failure)
         } else {
             phase = .finished
-            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Keys.lastOK)
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastOKKey)
             UserDefaults.standard.set(profile.rawValue, forKey: Keys.lastProfile)
         }
         await alpine.refreshEnvironmentSummary(force: true)
@@ -381,7 +385,7 @@ public final class AlpineProvisioner: ObservableObject {
     ]
 
     /// Packages that pull in `nodejs` as a dependency.
-    private static let nodeDependentPackages: Set<String> = ["npm", "yarn", "typescript"]
+    private static let nodeDependentPackages: Set<String> = ["npm", "yarn", "nodejs-dev", "typescript"]
 
     private func missingByGroup(alpine: AlpineRuntimeService, nodeReady: Bool) async -> [String: [String]] {
         let release = await alpineRelease(alpine: alpine)
@@ -476,6 +480,7 @@ public final class AlpineProvisioner: ObservableObject {
         [ -e /usr/bin/php ] || { [ -e /usr/bin/php83 ] && ln -sf /usr/bin/php83 /usr/bin/php; }; \
         [ -e /usr/bin/lua ] || { [ -e /usr/bin/lua5.4 ] && ln -sf /usr/bin/lua5.4 /usr/bin/lua; }; \
         [ -e /etc/pip.conf ] || printf '[global]\\nbreak-system-packages = true\\n' > /etc/pip.conf; \
+        [ -x /usr/local/sbin/cityiscoding-node-setup ] && /usr/local/sbin/cityiscoding-node-setup >/dev/null 2>&1; \
         command -v git >/dev/null 2>&1 && { git config --global --get-all safe.directory >/dev/null 2>&1 || git config --global --add safe.directory '*'; }; \
         true
         """
@@ -483,7 +488,7 @@ public final class AlpineProvisioner: ObservableObject {
     }
 
     private func alpineRelease(alpine: AlpineRuntimeService) async -> String {
-        let r = await alpine.exec("cat /etc/alpine-release 2>/dev/null", cwd: "/", timeout: 20, maxBytes: 256)
+        let r = await alpine.exec("if [ -f /etc/alpine-release ]; then cat /etc/alpine-release; else . /etc/os-release; echo \"$ID-$VERSION_ID\"; fi", cwd: "/", timeout: 20, maxBytes: 256)
         let value = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
         return value.isEmpty ? "unknown" : value
     }

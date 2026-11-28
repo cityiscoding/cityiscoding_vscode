@@ -17,6 +17,7 @@ public struct SettingsAndThemesSheet: View {
     @State private var copiedTelegram: Bool = false
     @State private var themeImportMessage: String? = nil
     @State private var pendingDismissAction: (() -> Void)? = nil
+    @State private var showMachines = false
 
     public init(
         preferences: EditorPreferences,
@@ -56,6 +57,25 @@ public struct SettingsAndThemesSheet: View {
                         }
                     }
                     .padding(.vertical, 4)
+                }
+
+                // MARK: - Virtual machines (terminal Linux and graphical VMs)
+                Section {
+                    Button {
+                        showMachines = true
+                    } label: {
+                        HStack {
+                            Label(preferences.tr("Máy ảo & bản Linux", "Virtual machines & Linux"), systemImage: "desktopcomputer")
+                            Spacer()
+                            Text(vms.primary.map { $0.linuxDistro.shortName } ?? preferences.tr("chưa cài", "not set up"))
+                                .font(.system(size: 12)).foregroundColor(.secondary)
+                            Image(systemName: "chevron.right").font(.system(size: 11)).foregroundColor(.secondary)
+                        }
+                    }
+                    .foregroundColor(.primary)
+                } footer: {
+                    Text(preferences.tr("Thêm, sửa, xoá, cài lại bản Linux (Alpine, Debian, Ubuntu) hoặc máy đồ hoạ.",
+                                        "Add, edit, delete or reinstall Linux (Alpine, Debian, Ubuntu) and graphical VMs."))
                 }
 
                 // MARK: - 1. Interface Language (Default: Tiếng Việt)
@@ -547,6 +567,9 @@ public struct SettingsAndThemesSheet: View {
             }
             .sheet(isPresented: $showThemeStudio) {
                 ThemeStudioEditorSheet(preferences: preferences)
+            }
+            .sheet(isPresented: $showMachines) {
+                VirtualMachinesSheet(preferences: preferences)
             }
             .onDisappear {
                 guard let action = pendingDismissAction else { return }

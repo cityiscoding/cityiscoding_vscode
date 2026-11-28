@@ -1,0 +1,134 @@
+import Foundation
+
+/// A Linux the terminal VM can be set up with.
+public struct LinuxDistro: Identifiable, Equatable {
+    public enum Family: String, Codable { case alpine, debian, ubuntu }
+    public enum Kind: Equatable {
+        /// Boots the installer ISO; 3012 drives `setup-alpine` over the serial console.
+        case alpineInstaller
+        /// A ready-made disk image configured on first boot by cloud-init (no installer to click through).
+        case cloudImage
+    }
+
+    public let id: String
+    public let name: String
+    public let family: Family
+    public let kind: Kind
+    /// Directory that holds the image and its checksum list (cloud images only).
+    public let baseURL: String
+    public let fileName: String
+    public let checksumFileName: String
+    public let downloadMB: Int
+    public let minDiskGB: Int
+    public let minMemoryMB: Int
+    public let viSummary: String
+    public let enSummary: String
+
+    public var packageManager: String { family == .alpine ? "apk" : "apt" }
+    /// "Alpine", "Debian 13", "Ubuntu 24.04": machine names and terminal tab titles.
+    public var shortName: String {
+        var short = name.replacingOccurrences(of: " Linux", with: "").replacingOccurrences(of: " LTS", with: "")
+        if let paren = short.range(of: " (") { short = String(short[..<paren.lowerBound]) }
+        return short
+    }
+    public var imageURL: String { baseURL + fileName }
+    public var checksumURL: String { baseURL + checksumFileName }
+
+    public static let alpine = LinuxDistro(
+        id: "alpine", name: "Alpine Linux", family: .alpine, kind: .alpineInstaller,
+        baseURL: "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/", fileName: "",
+        checksumFileName: "latest-releases.yaml", downloadMB: 80, minDiskGB: 4, minMemoryMB: 512,
+        viSummary: "Nhẹ và nhanh nhất. apk, sudo, lệnh apt tương thích. Thư viện cần glibc có thể không chạy.",
+        enSummary: "Lightest and fastest. apk, sudo and an apt-compatible command. Some glibc-only binaries will not run.")
+
+    public static let debian12 = LinuxDistro(
+        id: "debian-12", name: "Debian 12 (bookworm)", family: .debian, kind: .cloudImage,
+        baseURL: "https://cloud.debian.org/images/cloud/bookworm/latest/", fileName: "debian-12-generic-arm64.qcow2",
+        checksumFileName: "SHA512SUMS", downloadMB: 415, minDiskGB: 8, minMemoryMB: 768,
+        viSummary: "apt, sudo, glibc: tương thích cao nhất với thư viện và script cài đặt viết cho Debian/Ubuntu.",
+        enSummary: "apt, sudo, glibc: the best compatibility with libraries and Debian/Ubuntu install scripts.")
+
+    public static let debian13 = LinuxDistro(
+        id: "debian-13", name: "Debian 13 (trixie)", family: .debian, kind: .cloudImage,
+        baseURL: "https://cloud.debian.org/images/cloud/trixie/latest/", fileName: "debian-13-generic-arm64.qcow2",
+        checksumFileName: "SHA512SUMS", downloadMB: 412, minDiskGB: 8, minMemoryMB: 768,
+        viSummary: "Debian mới nhất: apt, sudo, Node 20, Python 3.13.",
+        enSummary: "Newest Debian: apt, sudo, Node 20, Python 3.13.")
+
+    public static let ubuntu2404 = LinuxDistro(
+        id: "ubuntu-24.04", name: "Ubuntu 24.04 LTS", family: .ubuntu, kind: .cloudImage,
+        baseURL: "https://cloud-images.ubuntu.com/noble/current/", fileName: "noble-server-cloudimg-arm64.img",
+        checksumFileName: "SHA256SUMS", downloadMB: 590, minDiskGB: 10, minMemoryMB: 1024,
+        viSummary: "Ubuntu Server: apt, sudo. Nặng hơn Debian, khởi động lâu hơn.",
+        enSummary: "Ubuntu Server: apt, sudo. Heavier than Debian and slower to boot.")
+
+    public static let ubuntu2204 = LinuxDistro(
+        id: "ubuntu-22.04", name: "Ubuntu 22.04 LTS", family: .ubuntu, kind: .cloudImage,
+        baseURL: "https://cloud-images.ubuntu.com/jammy/current/", fileName: "jammy-server-cloudimg-arm64.img",
+        checksumFileName: "SHA256SUMS", downloadMB: 620, minDiskGB: 10, minMemoryMB: 1024,
+        viSummary: "Ubuntu Server cũ hơn, cho script yêu cầu 22.04.",
+        enSummary: "Older Ubuntu Server, for scripts that require 22.04.")
+
+    public static let all: [LinuxDistro] = [alpine, debian12, debian13, ubuntu2404, ubuntu2204]
+
+    public static func find(_ id: String?) -> LinuxDistro {
+        all.first { $0.id == id } ?? alpine
+    }
+
+    /// The digest of `file` in a `sha256sum`/`sha512sum` list (`<hex>  name` or `<hex> *name`).
+    public static func digest(of file: String, inList text: String) -> String? {
+        for line in text.split(whereSeparator: \.isNewline) {
+            let parts = line.split(separator: " ", omittingEmptySubsequences: true)
+            guard parts.count >= 2 else { continue }
+            var name = String(parts[parts.count - 1])
+            if name.hasPrefix("*") { name.removeFirst() }
+            if name == file, parts[0].allSatisfy({ $0.isHexDigit }) { return parts[0].lowercased() }
+        }
+        return nil
+    }
+}
+
+/// The cloud-init "NoCloud" seed a cloud image reads on its first boot (a small FAT disk labelled `cidata`).
+public enum CloudSeed {
+    /// Printed on the serial console when the first boot has finished configuring the system.
+    public static let readyMarker = "3012-CLOUD-READY"
+    public static let failedMarker = "3012-CLOUD-FAILED"
+
+    public static func metaData(instanceID: String) -> String {
+        """
+        instance-id: \(instanceID)
+        local-hostname: cityiscoding-vm
+
+        """
+    }
+
+    public static func userData(publicKey: String) -> String {
+        let script = GuestScripts.cloudFirstBoot.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.isEmpty ? "" : "      " + $0 }.joined(separator: "\n")
+        let key = publicKey.replacingOccurrences(of: "\"", with: "")
+        let early = GuestScripts.cloudEarlyBoot.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { $0.isEmpty ? "" : "    " + $0 }.joined(separator: "\n")
+        return """
+        #cloud-config
+        bootcmd:
+          - |
+        \(early)
+        disable_root: false
+        ssh_pwauth: false
+        manage_etc_hosts: true
+        users:
+          - name: root
+            lock_passwd: true
+            ssh_authorized_keys:
+              - "\(key)"
+        write_files:
+          - path: /usr/local/sbin/cityiscoding-firstboot
+            permissions: '0755'
+            content: |
+        \(script)
+        runcmd:
+          - [ /usr/local/sbin/cityiscoding-firstboot ]
+
+        """
+    }
+}

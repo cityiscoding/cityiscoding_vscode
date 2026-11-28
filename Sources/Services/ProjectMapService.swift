@@ -267,7 +267,7 @@ public final class ProjectMapService: ObservableObject {
         let result = await VMGuestSSH.shared.run("""
         export PATH="$HOME/.local/bin:$PATH"
         if ! command -v graphify >/dev/null 2>&1; then
-          apk add --no-cache python3 py3-pip >/dev/null 2>&1
+          apk --wait 600 add --no-cache python3 py3-pip >/dev/null 2>&1
           pip install --break-system-packages --quiet graphifyy 2>&1 | tail -n 5
         fi
         cd \(guest) || exit 2

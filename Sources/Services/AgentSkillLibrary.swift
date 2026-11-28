@@ -122,7 +122,7 @@ public final class AgentSkillLibrary: ObservableObject {
         guard force || loadedRoot != projectRoot || Date().timeIntervalSince(loadedAt) > 15 else { return }
         loadedRoot = projectRoot
         loadedAt = Date()
-        let vmHome = VirtualMachineService.shared.primary.map { VirtualMachineService.shared.linuxFilesDirectory(for: $0).appendingPathComponent("root") }
+        let vmHome: URL? = VirtualMachineService.shared.primary == nil ? nil : VirtualMachineService.shared.linuxHomeDirectory
         let found = await Task.detached(priority: .utility) { () -> [LibrarySkill] in
             var result: [LibrarySkill] = []
             var seen: Set<String> = []
@@ -305,7 +305,7 @@ public final class AgentSkillLibrary: ObservableObject {
         note = "Đang chạy npx autoskills…"
         let quoted = SSHWorkspaceService.shellQuote(projectGuestPath)
         let result = await VMGuestSSH.shared.run("""
-        command -v npx >/dev/null 2>&1 || apk add --no-cache nodejs npm >/dev/null 2>&1
+        command -v npx >/dev/null 2>&1 || apk --wait 600 add --no-cache nodejs npm >/dev/null 2>&1
         cd \(quoted) || exit 2
         npx --yes autoskills -y --agent claude-code 2>&1 | tail -n 40
         """, timeout: 15 * 60)

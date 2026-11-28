@@ -32,10 +32,16 @@ public final class ProCodingAccessoryBar: UIInputView {
     private weak var compactToggleButton: UIButton?
     private weak var rowDividerView: UIView?
     private weak var row2ScrollView: UIScrollView?
-    private var isCompactBar: Bool = UserDefaults.standard.bool(forKey: "3012.compactCodingBar")
+    private var isCompactBar: Bool = ProCodingAccessoryBar.compactPreference
     private var accumulatedX: CGFloat = 0
     private var accumulatedY: CGFloat = 0
     private let feedback = UIImpactFeedbackGenerator(style: .light)
+
+    /// One row by default on iPhone (two rows covered too much of the code); the chevron toggles it.
+    static var compactPreference: Bool {
+        (UserDefaults.standard.object(forKey: "3012.compactCodingBar") as? Bool)
+            ?? (UIDevice.current.userInterfaceIdiom == .phone)
+    }
 
     public override var intrinsicContentSize: CGSize {
         CGSize(width: UIView.noIntrinsicMetric, height: isCompactBar ? 36 : 64)
@@ -49,7 +55,7 @@ public final class ProCodingAccessoryBar: UIInputView {
     }
 
     public init() {
-        let compact = UserDefaults.standard.bool(forKey: "3012.compactCodingBar")
+        let compact = ProCodingAccessoryBar.compactPreference
         super.init(frame: CGRect(x: 0, y: 0, width: 320, height: compact ? 36 : 64), inputViewStyle: .keyboard)
         self.allowsSelfSizing = true
         setupUI()

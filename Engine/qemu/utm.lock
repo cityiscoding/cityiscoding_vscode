@@ -7,3 +7,8 @@ UTM_JIT_SHA256=81a01267b5785e10e868e6ad8a471efa66e267fb8f189fd971c6511a48bcc0c5
 # SE build (TCI interpreter): runs without JIT, much slower.
 UTM_SE_ASSET=UTM-SE.ipa
 UTM_SE_SHA256=cb640d26b6edf710ef2469c05d88b3a19225ff3a3169fa7a966bd2031fe10330
+# EDK2 UEFI firmware for graphical VMs (Debian's build, BSD-2-Clause-Patent): UTM's firmware draws nothing on
+# ramfb, which Windows needs. snapshot.debian.org keeps the exact package after Debian moves on.
+EDK2_DEB_VERSION=2025.02-8+deb13u1
+EDK2_DEB_SHA256=a00b2411a79c8aeafd95a7c868ac3cd1aab592f1af9fff965f02d81a625276ed
+EDK2_DEB_SNAPSHOT=20260104T203950Z

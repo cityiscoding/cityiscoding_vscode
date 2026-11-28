@@ -21,6 +21,9 @@ public struct VirtualMachineConfig: Codable, Identifiable, Equatable {
         public var title: String { self == .x86_64 ? "x86_64 (PC)" : "ARM64 (aarch64)" }
     }
 
+    /// Terminal VMs run headless and power the editor's terminal; desktop VMs show their screen (like UTM).
+    public enum Mode: String, Codable { case terminal, desktop }
+
     public var id: UUID
     public var name: String
     public var architecture: Architecture
@@ -34,9 +37,17 @@ public struct VirtualMachineConfig: Codable, Identifiable, Equatable {
     public var installed: Bool
     /// Host port forwarded to the guest's SSH server (127.0.0.1 only).
     public var sshPort: Int
+    /// `LinuxDistro.id` of a terminal VM.
+    public var distro: String
+    /// "raw" (ISO installs) or "qcow2" (cloud images).
+    public var diskFormat: String
+    public var mode: Mode
+    public var desktopOS: DesktopVMProfile.GuestOS
 
     public init(id: UUID, name: String, architecture: Architecture, memoryMB: Int, cpuCount: Int, diskSizeGB: Int,
-                hasInstaller: Bool, installerName: String?, createdAt: Date, installed: Bool = false, sshPort: Int = 22022) {
+                hasInstaller: Bool, installerName: String?, createdAt: Date, installed: Bool = false, sshPort: Int = 22022,
+                distro: String = "alpine", diskFormat: String = "raw", mode: Mode = .terminal,
+                desktopOS: DesktopVMProfile.GuestOS = .linux) {
         self.id = id
         self.name = name
         self.architecture = architecture
@@ -48,6 +59,10 @@ public struct VirtualMachineConfig: Codable, Identifiable, Equatable {
         self.createdAt = createdAt
         self.installed = installed
         self.sshPort = sshPort
+        self.distro = distro
+        self.diskFormat = diskFormat
+        self.mode = mode
+        self.desktopOS = desktopOS
     }
 
     // VMs created by the previous build have no `installed` / `sshPort`.
@@ -64,7 +79,15 @@ public struct VirtualMachineConfig: Codable, Identifiable, Equatable {
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         installed = try c.decodeIfPresent(Bool.self, forKey: .installed) ?? false
         sshPort = try c.decodeIfPresent(Int.self, forKey: .sshPort) ?? 22022
+        distro = try c.decodeIfPresent(String.self, forKey: .distro) ?? "alpine"
+        diskFormat = try c.decodeIfPresent(String.self, forKey: .diskFormat) ?? "raw"
+        mode = try c.decodeIfPresent(Mode.self, forKey: .mode) ?? .terminal
+        desktopOS = try c.decodeIfPresent(DesktopVMProfile.GuestOS.self, forKey: .desktopOS) ?? .linux
     }
+
+    public var linuxDistro: LinuxDistro { LinuxDistro.find(distro) }
+    /// A cloud image still waiting for its first boot (it reads the `cidata` seed and grows the disk then).
+    public var needsCloudSeed: Bool { mode == .terminal && !installed && linuxDistro.kind == .cloudImage }
 }
 
 @MainActor
@@ -106,6 +129,8 @@ public final class VirtualMachineService: ObservableObject {
     private var qmp: UnixSocketStream?
     private var qmpBuffer = ""
     private var startedProcessCount = false
+    private var pendingResize: Int64?
+    private var lastEmergencyEnter = Date.distantPast
     @Published public private(set) var startInFlight = false
     /// What QEMU printed on stderr before it last stopped with an error, plus 3012's reading of it (shown by the
     /// setup screen; the full text is also in `Documents/VMs/qemu-last.log`).
@@ -154,7 +179,7 @@ public final class VirtualMachineService: ObservableObject {
 
     /// Guest folder of each share tag.
     static let shareGuestPaths: [String: String] = [
-        "workspace": "/workspace", "documents": "/documents", "ext3012": "/opt/3012-ext", "lroot": "/root", "lhome": "/home", "letc": "/etc", "lopt": "/opt", "lvar": "/var",
+        "workspace": "/workspace", "documents": "/documents", "ext3012": "/opt/3012-ext", "home3012": "/root",
     ]
 
     /// Proves the sharing works end to end: the guest writes a token into every shared folder and the app reads it
@@ -182,7 +207,8 @@ public final class VirtualMachineService: ObservableObject {
             try? FileManager.default.removeItem(at: file)
             if result.output.contains("ok:\(folder.tag)") && seen { good.append(Self.shareGuestPaths[folder.tag] ?? folder.tag) } else { bad.append(folder.tag) }
         }
-        _ = await VMGuestSSH.shared.run("rm -f /workspace/.cityiscoding-sync-check /documents/.cityiscoding-sync-check /opt/3012-ext/.cityiscoding-sync-check /root/.cityiscoding-sync-check /home/.cityiscoding-sync-check", timeout: 30)
+        let checkFiles = Self.shareGuestPaths.values.map { $0 + "/.cityiscoding-sync-check" }.joined(separator: " ")
+        _ = await VMGuestSSH.shared.run("rm -f " + checkFiles, timeout: 30)
         if bad.isEmpty {
             shareStatus = .ok(good)
             return
@@ -308,7 +334,13 @@ public final class VirtualMachineService: ObservableObject {
 
     private init() {
         resolveStorage()
+        if let scopedStorage {
+            // Older builds kept the guest's /root and /home next to the disks in the picked folder.
+            LinuxStorageLayout.foldVMFolders(in: scopedStorage.appendingPathComponent("Linux", isDirectory: true),
+                                             documents: Self.appDocuments, preferred: nil)
+        }
         reload()
+        rememberPrimaryName()
         // Guest page cache → disk image before iOS may suspend or end the app (the guest also flushes every ~1 s).
         for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willTerminateNotification] {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
@@ -327,7 +359,7 @@ public final class VirtualMachineService: ObservableObject {
 
     // MARK: - Paths
 
-    // MARK: - Storage folder (where VMs and the guest's /root and /home live)
+    // MARK: - Storage folder (virtual disks) and the shared Linux home
 
     private static let storageBookmarkKey = "3012.vm.storageBookmark"
     private static let storageNameKey = "3012.vm.storageName"
@@ -343,36 +375,26 @@ public final class VirtualMachineService: ObservableObject {
     /// The app's own folder in Files ("On My iPhone › Cityiscoding").
     public static var appDocuments: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
 
-    /// Folder that holds `VMs/` (disk images, ISO cache) and `Linux/<VM>/` (the guest's /root and /home).
-    public var storageFolder: URL { scopedStorage ?? Self.appDocuments }
+    /// Folder that holds `VMs/` (disk images, ISO cache).
+    public var storageFolder: URL { scopedStorage ?? LinuxStorageLayout.root(in: Self.appDocuments) }
     public var usesCustomStorage: Bool { scopedStorage != nil }
     public var storageDisplayName: String {
         if let scopedStorage {
             return (UserDefaults.standard.string(forKey: Self.storageNameKey) ?? scopedStorage.lastPathComponent)
         }
-        return "Tệp › Trên iPhone › " + AppBrand.name
+        return "Tệp › Trên iPhone › " + AppBrand.name + " › Linux"
     }
 
-    /// Default storage keeps VMs under `Linux/VMs` (one Linux folder in Files); a folder picked in Files keeps
-    /// its own `<picked>/VMs` so an existing library there is not moved.
-    public var rootDirectory: URL {
-        usesCustomStorage
-            ? storageFolder.appendingPathComponent("VMs", isDirectory: true)
-            : LinuxStorageLayout.defaultVMBundles(in: Self.appDocuments)
-    }
+    public var rootDirectory: URL { storageFolder.appendingPathComponent("VMs", isDirectory: true) }
 
-    /// The guest's /root and /home are folders on the iPhone (Files › … › Linux › <VM name>) instead of living
-    /// only inside disk.img. On by default.
+    /// The guest's home folder (~, /root) is a folder on the iPhone (Files › … › Linux › home) instead of living
+    /// only inside disk.img. On by default. Every terminal VM shares it, so switching distro keeps your files.
     @Published public var linuxHomesShared: Bool = UserDefaults.standard.object(forKey: "3012.vm.linuxHomesShared") as? Bool ?? true {
         didSet { UserDefaults.standard.set(linuxHomesShared, forKey: Self.linuxHomesKey) }
     }
 
-    public func linuxFilesDirectory(for vm: VirtualMachineConfig) -> URL {
-        let name = Self.safeName(vm.name)
-        return usesCustomStorage
-            ? storageFolder.appendingPathComponent("Linux", isDirectory: true).appendingPathComponent(name, isDirectory: true)
-            : LinuxStorageLayout.defaultVMFiles(named: name, in: Self.appDocuments)
-    }
+    /// Documents/Linux/home. Stays in the app's folder even when the disks are stored elsewhere.
+    public var linuxHomeDirectory: URL { LinuxStorageLayout.home(in: Self.appDocuments) }
 
     private func resolveStorage() {
         if let relative = UserDefaults.standard.string(forKey: Self.storageRelativeKey), !relative.isEmpty {
@@ -394,8 +416,8 @@ public final class VirtualMachineService: ObservableObject {
         scopedStorage = url
     }
 
-    /// Picks where VMs live: a folder from Files (nil = the app's own folder). Only while no VM runs; existing VMs and
-    /// Linux folders are moved along when `moveExisting` (a copy when the folders are on different volumes).
+    /// Picks where virtual disks live: a folder from Files (nil = the app's own folder). Only while no VM runs;
+    /// existing VMs are moved along when `moveExisting` (a copy when the folders are on different volumes).
     public func setStorageFolder(_ picked: URL?, moveExisting: Bool) async {
         guard !runState.isActive, !relocating else {
             storageNote = "Hãy tắt máy ảo trước khi đổi thư mục lưu."
@@ -404,7 +426,8 @@ public final class VirtualMachineService: ObservableObject {
         let oldFolder = storageFolder
         let documentsPath = Self.appDocuments.resolvingSymlinksInPath().standardizedFileURL.path
         let pickedPath = picked?.resolvingSymlinksInPath().standardizedFileURL.path ?? ""
-        if picked != nil, pickedPath == documentsPath {
+        let linuxPath = LinuxStorageLayout.root(in: Self.appDocuments).resolvingSymlinksInPath().standardizedFileURL.path
+        if picked != nil, pickedPath == documentsPath || pickedPath == linuxPath {
             // The app's own folder = the default location.
             return await setStorageFolder(nil, moveExisting: moveExisting)
         }
@@ -446,16 +469,14 @@ public final class VirtualMachineService: ObservableObject {
         let moved = await Task.detached(priority: .userInitiated) { () -> String in
             let fm = FileManager.default
             var problems: [String] = []
-            for name in ["VMs", "Linux"] {
-                let from = oldFolder.appendingPathComponent(name, isDirectory: true)
-                guard let items = try? fm.contentsOfDirectory(at: from, includingPropertiesForKeys: nil) else { continue }
-                let to = newFolder.appendingPathComponent(name, isDirectory: true)
-                try? fm.createDirectory(at: to, withIntermediateDirectories: true)
-                for item in items {
-                    let target = to.appendingPathComponent(item.lastPathComponent)
-                    if fm.fileExists(atPath: target.path) { problems.append(item.lastPathComponent + " (đã có ở thư mục mới)"); continue }
-                    do { try fm.moveItem(at: item, to: target) } catch { problems.append(item.lastPathComponent + ": " + error.localizedDescription) }
-                }
+            let from = oldFolder.appendingPathComponent("VMs", isDirectory: true)
+            let to = newFolder.appendingPathComponent("VMs", isDirectory: true)
+            let items = (try? fm.contentsOfDirectory(at: from, includingPropertiesForKeys: nil)) ?? []
+            try? fm.createDirectory(at: to, withIntermediateDirectories: true)
+            for item in items {
+                let target = to.appendingPathComponent(item.lastPathComponent)
+                if fm.fileExists(atPath: target.path) { problems.append(item.lastPathComponent + " (đã có ở thư mục mới)"); continue }
+                do { try fm.moveItem(at: item, to: target) } catch { problems.append(item.lastPathComponent + ": " + error.localizedDescription) }
             }
             return problems.joined(separator: "; ")
         }.value
@@ -505,8 +526,14 @@ public final class VirtualMachineService: ObservableObject {
         get { UserDefaults.standard.string(forKey: Self.primaryKey).flatMap(UUID.init(uuidString:)) }
         set {
             UserDefaults.standard.set(newValue?.uuidString, forKey: Self.primaryKey)
+            rememberPrimaryName()
             objectWillChange.send()
         }
+    }
+
+    /// Read by the launch-time layout migration, which runs before this service exists.
+    private func rememberPrimaryName() {
+        if let name = primary?.name { UserDefaults.standard.set(name, forKey: "3012.vm.primaryName") }
     }
 
     public var primary: VirtualMachineConfig? {
@@ -518,6 +545,11 @@ public final class VirtualMachineService: ObservableObject {
     public var primaryInstalled: Bool { primary?.installed == true }
 
     public var isPrimaryRunning: Bool { runningID != nil && runningID == primaryID && runState == .running }
+
+    /// The Linux of the terminal VM (Alpine when none is set up yet).
+    public var terminalDistro: LinuxDistro { primary?.linuxDistro ?? .alpine }
+
+    public var runningMachine: VirtualMachineConfig? { machines.first { $0.id == runningID } }
 
     // MARK: - Device-aware defaults ("support more devices")
 
@@ -581,11 +613,15 @@ public final class VirtualMachineService: ObservableObject {
     /// Creates the VM folder, a sparse disk of `diskSizeGB`, the UEFI vars store and copies the ISO in.
     @discardableResult
     public func create(name: String, architecture: VirtualMachineConfig.Architecture, memoryMB: Int, cpuCount: Int,
-                       diskSizeGB: Int, iso: URL?, moveISO: Bool = false) async -> VirtualMachineConfig? {
+                       diskSizeGB: Int, iso: URL?, moveISO: Bool = false, distro: String = "alpine",
+                       mode: VirtualMachineConfig.Mode = .terminal, desktopOS: DesktopVMProfile.GuestOS = .linux,
+                       cloudImage: URL? = nil) async -> VirtualMachineConfig? {
         lastError = ""
         var vm = VirtualMachineConfig(id: UUID(), name: Self.safeName(name), architecture: architecture,
                                       memoryMB: memoryMB, cpuCount: cpuCount, diskSizeGB: diskSizeGB,
-                                      hasInstaller: false, installerName: nil, createdAt: Date())
+                                      hasInstaller: false, installerName: nil, createdAt: Date(),
+                                      sshPort: nextSSHPort(), distro: distro, diskFormat: cloudImage == nil ? "raw" : "qcow2",
+                                      mode: mode, desktopOS: desktopOS)
         let fm = FileManager.default
         // A leftover folder (an earlier failed attempt) must not block a new setup: pick the next free name.
         var suffix = 2
@@ -594,21 +630,12 @@ public final class VirtualMachineService: ObservableObject {
             vm.name = "\(baseName) \(suffix)"
             suffix += 1
         }
+        retireRecoveredSystemFolder(named: vm.name)
         let bundle = bundleURL(for: vm)
         do {
             try fm.createDirectory(at: bundle, withIntermediateDirectories: true)
             busyMessage = "Đang tạo ổ đĩa \(diskSizeGB) GB…"
-            let disk = diskURL(for: vm)
-            let bytes = UInt64(max(1, diskSizeGB)) * 1_073_741_824
-            try await Task.detached(priority: .userInitiated) {
-                // A sparse file: APFS only allocates the blocks the guest actually writes.
-                guard FileManager.default.createFile(atPath: disk.path, contents: nil) else {
-                    throw CocoaError(.fileWriteUnknown)
-                }
-                let handle = try FileHandle(forWritingTo: disk)
-                defer { try? handle.close() }
-                try handle.truncate(atOffset: bytes)
-            }.value
+            try await makeDisk(for: vm, cloudImage: cloudImage)
             prepareEFIVars(for: vm)
             if let iso {
                 busyMessage = "Đang chép ISO vào máy ảo…"
@@ -637,56 +664,136 @@ public final class VirtualMachineService: ObservableObject {
         }
     }
 
-    /// Re-runs the first-run setup on an existing VM that is not installed yet (an earlier attempt failed or was
-    /// cancelled) instead of creating a second one: new settings, a fresh empty disk and the chosen ISO.
+    /// System folders set aside for an old VM of this name must not be restored into a fresh system: keep them,
+    /// under another name.
+    private func retireRecoveredSystemFolder(named name: String) {
+        let folder = linuxHomeDirectory.appendingPathComponent(LinuxStorageLayout.recoveredFolderName, isDirectory: true)
+            .appendingPathComponent(name, isDirectory: true)
+        guard LinuxStorageLayout.exists(folder) else { return }
+        LinuxStorageLayout.moveKeepingBoth(folder, to: folder.deletingLastPathComponent().appendingPathComponent(name + " - cũ"))
+    }
+
+    /// A free host port for this VM's SSH forward, so two VMs never share one.
+    private func nextSSHPort() -> Int {
+        let used = Set(machines.map { $0.sshPort })
+        return (22022...22122).first { !used.contains($0) } ?? 22022
+    }
+
+    /// The VM's disk: a fresh sparse raw file, or a copy of a cloud image (grown on its first boot). Cloud images
+    /// also get the cloud-init seed folder.
+    private func makeDisk(for vm: VirtualMachineConfig, cloudImage: URL?) async throws {
+        let disk = diskURL(for: vm)
+        let bytes = UInt64(max(1, vm.diskSizeGB)) * 1_073_741_824
+        try await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            try? fm.removeItem(at: disk)
+            if let cloudImage {
+                try fm.copyItem(at: cloudImage, to: disk)
+                return
+            }
+            // A sparse file: APFS only allocates the blocks the guest actually writes.
+            guard fm.createFile(atPath: disk.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
+            let handle = try FileHandle(forWritingTo: disk)
+            defer { try? handle.close() }
+            try handle.truncate(atOffset: bytes)
+        }.value
+        let seed = seedDirectory(for: vm)
+        try? FileManager.default.removeItem(at: seed)
+        guard cloudImage != nil else { return }
+        try FileManager.default.createDirectory(at: seed, withIntermediateDirectories: true)
+        try CloudSeed.metaData(instanceID: vm.id.uuidString)
+            .write(to: seed.appendingPathComponent("meta-data"), atomically: true, encoding: .utf8)
+        try CloudSeed.userData(publicKey: VMGuestSSH.shared.publicKeyLine)
+            .write(to: seed.appendingPathComponent("user-data"), atomically: true, encoding: .utf8)
+    }
+
+    public func seedDirectory(for vm: VirtualMachineConfig) -> URL {
+        bundleURL(for: vm).appendingPathComponent("seed", isDirectory: true)
+    }
+
+    /// Renames a stopped VM (its bundle folder follows).
+    @discardableResult
+    public func rename(_ vm: VirtualMachineConfig, to newName: String) -> Bool {
+        let clean = Self.safeName(newName)
+        guard clean != vm.name else { return true }
+        guard runningID != vm.id else {
+            lastError = "Hãy tắt máy ảo trước khi đổi tên."
+            return false
+        }
+        var updated = vm
+        updated.name = clean
+        let from = bundleURL(for: vm)
+        let to = bundleURL(for: updated)
+        guard !FileManager.default.fileExists(atPath: to.path) else {
+            lastError = "Đã có máy ảo tên “\(clean)”."
+            return false
+        }
+        do {
+            try FileManager.default.moveItem(at: from, to: to)
+            try save(updated)
+        } catch {
+            lastError = "Không đổi tên được: \(error.localizedDescription)"
+            reload()
+            return false
+        }
+        reload()
+        if primaryID == updated.id { rememberPrimaryName() }
+        return true
+    }
+
+    /// Runs the first-run setup again on an existing VM: new settings, a fresh disk and the chosen ISO or cloud
+    /// image (also switches distribution). The shared home and projects are not touched.
     public func prepareForReinstall(_ vm: VirtualMachineConfig, memoryMB: Int, cpuCount: Int, diskSizeGB: Int,
-                                    iso: URL?) async -> VirtualMachineConfig? {
+                                    iso: URL?, distro: String? = nil, cloudImage: URL? = nil) async -> VirtualMachineConfig? {
         lastError = ""
         guard !runState.isActive else {
             lastError = "Hãy tắt máy ảo trước khi cài lại."
             return nil
         }
+        retireRecoveredSystemFolder(named: vm.name)
         var updated = vm
         updated.memoryMB = memoryMB
         updated.cpuCount = cpuCount
         updated.diskSizeGB = diskSizeGB
         updated.installed = false
-        let disk = diskURL(for: vm)
+        if let distro { updated.distro = distro }
+        updated.diskFormat = cloudImage == nil ? "raw" : "qcow2"
         let installer = installerURL(for: vm)
-        let bytes = UInt64(max(1, diskSizeGB)) * 1_073_741_824
         do {
             busyMessage = "Đang làm mới ổ đĩa \(diskSizeGB) GB…"
-            let replaceISO: URL? = {
-                guard let iso else { return nil }
-                return iso.standardizedFileURL.path == installer.standardizedFileURL.path ? nil : iso
-            }()
-            try await Task.detached(priority: .userInitiated) {
-                let fm = FileManager.default
-                try? fm.removeItem(at: disk)
-                guard fm.createFile(atPath: disk.path, contents: nil) else { throw CocoaError(.fileWriteUnknown) }
-                let handle = try FileHandle(forWritingTo: disk)
-                defer { try? handle.close() }
-                try handle.truncate(atOffset: bytes)
-                if let source = replaceISO {
-                    let scoped = source.startAccessingSecurityScopedResource()
-                    defer { if scoped { source.stopAccessingSecurityScopedResource() } }
-                    try? fm.removeItem(at: installer)
-                    try fm.copyItem(at: source, to: installer)
+            if updated.linuxDistro.kind == .cloudImage, updated.mode == .terminal {
+                guard cloudImage != nil else {
+                    busyMessage = ""
+                    lastError = "Chưa tải ảnh đĩa của \(updated.linuxDistro.name)."
+                    return nil
                 }
-            }.value
-            if let iso, replaceISO != nil {
+                try? FileManager.default.removeItem(at: installer)
+                updated.hasInstaller = false
+                updated.installerName = nil
+            } else if let iso, iso.standardizedFileURL.path != installer.standardizedFileURL.path {
+                try await Task.detached(priority: .userInitiated) {
+                    let fm = FileManager.default
+                    let scoped = iso.startAccessingSecurityScopedResource()
+                    defer { if scoped { iso.stopAccessingSecurityScopedResource() } }
+                    try? fm.removeItem(at: installer)
+                    try fm.copyItem(at: iso, to: installer)
+                }.value
                 updated.hasInstaller = true
                 updated.installerName = iso.lastPathComponent
             }
-            // A fresh NVRAM too, so a boot entry from the failed attempt cannot win over the ISO.
+            try await makeDisk(for: updated, cloudImage: cloudImage)
+            // A fresh NVRAM too, so a boot entry from the previous system cannot win over the new one.
             try? FileManager.default.removeItem(at: efiVarsURL(for: vm))
             prepareEFIVars(for: updated)
-            guard updated.hasInstaller, FileManager.default.fileExists(atPath: installer.path) else {
-                busyMessage = ""
-                lastError = "Chưa có ISO cho máy ảo. Hãy tải Alpine hoặc chọn file ISO."
-                return nil
+            if updated.linuxDistro.kind == .alpineInstaller || updated.mode == .desktop {
+                guard updated.hasInstaller, FileManager.default.fileExists(atPath: installer.path) else {
+                    busyMessage = ""
+                    lastError = "Chưa có ISO cho máy ảo. Hãy tải Alpine hoặc chọn file ISO."
+                    return nil
+                }
             }
             try save(updated)
+            reload()
             busyMessage = ""
             return updated
         } catch {
@@ -696,12 +803,33 @@ public final class VirtualMachineService: ObservableObject {
         }
     }
 
+    /// UEFI firmware and its variable-store template. Graphical VMs use the bundled EDK2 build with a ramfb driver
+    /// (Windows draws nothing with the terminal firmware).
+    private func firmware(for vm: VirtualMachineConfig) -> (code: URL, vars: URL)? {
+        guard let data = QEMUEngine.dataDirectory else { return nil }
+        if vm.mode == .desktop {
+            let code = data.appendingPathComponent("edk2-desktop-code.fd")
+            if FileManager.default.fileExists(atPath: code.path) {
+                return (code, data.appendingPathComponent("edk2-desktop-vars.fd"))
+            }
+        }
+        return (data.appendingPathComponent("edk2-aarch64-code.fd"), data.appendingPathComponent("edk2-arm-vars.fd"))
+    }
+
     private func prepareEFIVars(for vm: VirtualMachineConfig) {
         let target = efiVarsURL(for: vm)
-        guard !FileManager.default.fileExists(atPath: target.path),
-              let template = QEMUEngine.dataDirectory?.appendingPathComponent("edk2-arm-vars.fd"),
-              FileManager.default.fileExists(atPath: template.path) else { return }
-        try? FileManager.default.copyItem(at: template, to: target)
+        guard !FileManager.default.fileExists(atPath: target.path), let found = firmware(for: vm) else { return }
+        let code = found.code
+        let template = found.vars
+        guard FileManager.default.fileExists(atPath: template.path),
+              (try? FileManager.default.copyItem(at: template, to: target)) != nil else { return }
+        // pflash wants the variable store as large as the firmware (64 MiB): pad the template with zeros, so boot
+        // entries written by installers survive reboots.
+        if let size = (try? FileManager.default.attributesOfItem(atPath: code.path))?[.size] as? NSNumber,
+           let handle = try? FileHandle(forWritingTo: target) {
+            try? handle.truncate(atOffset: size.uint64Value)
+            try? handle.close()
+        }
     }
 
     public func removeInstaller(_ vm: VirtualMachineConfig) {
@@ -727,7 +855,9 @@ public final class VirtualMachineService: ObservableObject {
     public func diskUsage(_ vm: VirtualMachineConfig) -> (allocated: Int64, virtual: Int64) {
         let url = diskURL(for: vm)
         let values = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileSizeKey])
-        return (Int64(values?.totalFileAllocatedSize ?? 0), Int64(values?.fileSize ?? 0))
+        // A qcow2 file is smaller than the disk it describes.
+        let virtual = vm.diskFormat == "qcow2" ? Int64(vm.diskSizeGB) * 1_073_741_824 : Int64(values?.fileSize ?? 0)
+        return (Int64(values?.totalFileAllocatedSize ?? 0), virtual)
     }
 
     // MARK: - Alpine ISO download
@@ -745,16 +875,20 @@ public final class VirtualMachineService: ObservableObject {
         return isos.last.map { isoCacheDirectory.appendingPathComponent($0) }
     }
 
-    nonisolated private static func sha256(of url: URL) throws -> String {
+    /// SHA-256 or SHA-512 of `url`, matching the length of the expected hex digest.
+    nonisolated private static func fileDigest(of url: URL, like expected: String) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
-        var hasher = SHA256()
+        let long = expected.count == 128
+        var sha256 = SHA256()
+        var sha512 = SHA512()
         while true {
             let chunk = handle.readData(ofLength: 4 * 1024 * 1024)
             if chunk.isEmpty { break }
-            hasher.update(data: chunk)
+            if long { sha512.update(data: chunk) } else { sha256.update(data: chunk) }
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let bytes: [UInt8] = long ? Array(sha512.finalize()) : Array(sha256.finalize())
+        return bytes.map { String(format: "%02x", $0) }.joined()
     }
 
     /// Whether `file` in the cache is the verified copy of `sha` (sidecar written after a successful check, plus the
@@ -768,8 +902,9 @@ public final class VirtualMachineService: ObservableObject {
             let parts = saved.split(separator: " ").map(String.init)
             if parts.count == 2, parts[0] == sha.lowercased(), Int(parts[1]) == size { return true }
         }
-        let digest = try? await Task.detached(priority: .userInitiated) { try Self.sha256(of: file) }.value
-        guard digest == sha.lowercased() else { return false }
+        let expected = sha.lowercased()
+        let digest = try? await Task.detached(priority: .userInitiated) { try Self.fileDigest(of: file, like: expected) }.value
+        guard digest == expected else { return false }
         try? "\(sha.lowercased()) \(size)".write(to: sidecar, atomically: true, encoding: .utf8)
         return true
     }
@@ -798,41 +933,104 @@ public final class VirtualMachineService: ObservableObject {
             }
             throw error
         }
-        let target = isoCacheDirectory.appendingPathComponent(entry.file)
-        if fm.fileExists(atPath: target.path) {
-            progress("Đã có \(entry.file), đang kiểm tra…")
-            if await cachedCopyMatches(target, sha: entry.sha256) {
-                progress("Dùng lại \(entry.file) đã tải trước đó (SHA-256 khớp).")
-                return target
-            }
-            try? fm.removeItem(at: target)
-            try? fm.removeItem(at: target.appendingPathExtension("sha256"))
-        }
-        progress("Đang tải \(entry.file)…")
-        let delegate = DownloadProgress { fraction in
-            progress(String(format: "Đang tải %@… %.0f%%", entry.file, fraction * 100))
-        }
-        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-        let downloaded = try await delegate.download(base.appendingPathComponent(entry.file), session: session)
-        let partial = isoCacheDirectory.appendingPathComponent(entry.file + ".part")
-        try? fm.removeItem(at: partial)
-        try fm.moveItem(at: downloaded, to: partial)
-        progress("Đang kiểm tra SHA-256…")
-        let digest = try await Task.detached(priority: .userInitiated) { try Self.sha256(of: partial) }.value
-        guard digest == entry.sha256.lowercased() else {
-            try? fm.removeItem(at: partial)
-            throw NSError(domain: "VM", code: 11, userInfo: [NSLocalizedDescriptionKey: "ISO tải về sai SHA-256, đã xoá."])
-        }
-        try fm.moveItem(at: partial, to: target)
-        let size = (try? target.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
-        try? "\(digest) \(size)".write(to: target.appendingPathExtension("sha256"), atomically: true, encoding: .utf8)
+        let target = try await fetchVerified(entry.file, from: base, digest: entry.sha256, progress: progress)
         // Keep only the newest release.
         for name in (try? fm.contentsOfDirectory(atPath: isoCacheDirectory.path)) ?? []
         where name.hasPrefix("alpine-virt-") && !name.hasPrefix(entry.file) {
             try? fm.removeItem(at: isoCacheDirectory.appendingPathComponent(name))
         }
         return target
+    }
+
+    /// `file` from `base` in the cache: reused when it matches `digest`, otherwise downloaded and verified.
+    private func fetchVerified(_ file: String, from base: URL, digest: String, progress: @escaping (String) -> Void) async throws -> URL {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: isoCacheDirectory, withIntermediateDirectories: true)
+        let expected = digest.lowercased()
+        let target = isoCacheDirectory.appendingPathComponent(file)
+        if fm.fileExists(atPath: target.path) {
+            progress("Đã có \(file), đang kiểm tra…")
+            if await cachedCopyMatches(target, sha: expected) {
+                progress("Dùng lại \(file) đã tải trước đó (mã kiểm tra khớp).")
+                return target
+            }
+            try? fm.removeItem(at: target)
+            try? fm.removeItem(at: target.appendingPathExtension("sha256"))
+        }
+        progress("Đang tải \(file)…")
+        let delegate = DownloadProgress { fraction in
+            progress(String(format: "Đang tải %@… %.0f%%", file, fraction * 100))
+        }
+        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let downloaded = try await delegate.download(base.appendingPathComponent(file), session: session)
+        let partial = isoCacheDirectory.appendingPathComponent(file + ".part")
+        try? fm.removeItem(at: partial)
+        try fm.moveItem(at: downloaded, to: partial)
+        progress("Đang kiểm tra mã băm…")
+        let actual = try await Task.detached(priority: .userInitiated) { try Self.fileDigest(of: partial, like: expected) }.value
+        guard actual == expected else {
+            try? fm.removeItem(at: partial)
+            throw NSError(domain: "VM", code: 11, userInfo: [NSLocalizedDescriptionKey: "File tải về sai mã kiểm tra, đã xoá."])
+        }
+        try fm.moveItem(at: partial, to: target)
+        let size = (try? target.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
+        try? "\(actual) \(size)".write(to: target.appendingPathExtension("sha256"), atomically: true, encoding: .utf8)
+        return target
+    }
+
+    private func checksumList(_ url: URL) async throws -> String {
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw NSError(domain: "VM", code: 10, userInfo: [NSLocalizedDescriptionKey: "Không tải được danh sách mã kiểm tra."])
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// The verified cloud image of `distro` already downloaded, if any.
+    public func cachedCloudImage(_ distro: LinuxDistro) -> URL? {
+        let file = isoCacheDirectory.appendingPathComponent(distro.fileName)
+        let fm = FileManager.default
+        guard distro.kind == .cloudImage, fm.fileExists(atPath: file.path),
+              fm.fileExists(atPath: file.appendingPathExtension("sha256").path) else { return nil }
+        return file
+    }
+
+    /// Downloads (or reuses) the official arm64 cloud image of `distro`, verified against its checksum list.
+    public func downloadCloudImage(_ distro: LinuxDistro, progress: @escaping (String) -> Void) async throws -> URL {
+        guard let base = URL(string: distro.baseURL), let list = URL(string: distro.checksumURL) else {
+            throw NSError(domain: "VM", code: 12, userInfo: [NSLocalizedDescriptionKey: "Địa chỉ tải không hợp lệ."])
+        }
+        progress("Đang lấy mã kiểm tra của \(distro.name)…")
+        let digest: String
+        do {
+            guard let found = LinuxDistro.digest(of: distro.fileName, inList: try await checksumList(list)) else {
+                throw NSError(domain: "VM", code: 10, userInfo: [NSLocalizedDescriptionKey: "Không thấy \(distro.fileName) trong danh sách mã kiểm tra."])
+            }
+            digest = found
+        } catch {
+            if let cached = cachedCloudImage(distro) {
+                progress("Không kết nối được máy chủ — dùng ảnh đã tải \(cached.lastPathComponent).")
+                return cached
+            }
+            throw error
+        }
+        return try await fetchVerified(distro.fileName, from: base, digest: digest, progress: progress)
+    }
+
+    /// The current Debian arm64 network installer (a small ISO that can install a graphical desktop).
+    public func downloadDebianNetinstISO(progress: @escaping (String) -> Void) async throws -> URL {
+        let base = URL(string: "https://cdimage.debian.org/debian-cd/current/arm64/iso-cd/")!
+        progress("Đang lấy bản cài Debian arm64 mới nhất…")
+        let list = try await checksumList(base.appendingPathComponent("SHA256SUMS"))
+        let names = list.split(whereSeparator: \.isNewline).compactMap { $0.split(separator: " ").last.map(String.init) }
+        guard let file = names.first(where: { $0.hasPrefix("debian-") && $0.hasSuffix("-arm64-netinst.iso") }),
+              let digest = LinuxDistro.digest(of: file, inList: list) else {
+            throw NSError(domain: "VM", code: 10, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy bản netinst trên máy chủ Debian."])
+        }
+        return try await fetchVerified(file, from: base, digest: digest, progress: progress)
     }
 
     /// Picks `file:` and `sha256:` of the given flavor from Alpine's latest-releases.yaml.
@@ -879,34 +1077,15 @@ public final class VirtualMachineService: ObservableObject {
                 ("ext3012", ExtensionPaths.root)]
     }
 
-    /// The common shares plus this VM's /root and /home (`lroot`, `lhome`) when those live on the iPhone.
+    /// The common shares plus the guest's home folder (`home3012` → /root) when it lives on the iPhone.
+    /// /etc, /opt and /var are deliberately not shared: iOS files cannot carry Linux ownership (sshd then refuses
+    /// to start) and a share on /opt hid /opt/3012-ext, which could not be mounted a second time.
     public func sharedFolders(for vm: VirtualMachineConfig) -> [(tag: String, url: URL)] {
         var list = sharedFolders
         if linuxHomesShared {
-            let base = linuxFilesDirectory(for: vm)
-            for (tag, sub) in [("lroot", "root"), ("lhome", "home"), ("letc", "etc"), ("lopt", "opt"), ("lvar", "var")] {
-                let dir = base.appendingPathComponent(sub, isDirectory: true)
-                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                list.append((tag, dir))
-            }
-            let readme = base.appendingPathComponent("README.txt")
-            let guide = """
-            Cityiscoding — đồng bộ máy ảo với Tệp trên iPhone
-
-            root/     = /root (home của root). Clone GitHub vào đây.
-            home/     = /home
-            etc/      = /etc
-            opt/      = /opt
-            var/      = /var
-            /dev /proc /sys /run /tmp chỉ tồn tại trong RAM, không hiện trên Tệp.
-            Dự án IDE: Alpine › workspace  (= /workspace)
-            Ổ đĩa: VMs/disk.img  (/usr và phần Linux không copy ra folder iOS)
-
-            Clone GitHub mở trong root/<tên-repo>. Tắt rồi mở lại máy ảo lần đầu để copy etc/opt/var.
-            """
-            try? guide.write(to: readme, atomically: true, encoding: .utf8)
-            let ws = AlpineRuntimeService.shared.workspaceHostDirectory.path
-            try? ("Projects: " + ws + "\n").write(to: base.appendingPathComponent("workspace-path.txt"), atomically: true, encoding: .utf8)
+            let home = linuxHomeDirectory
+            try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+            list.append(("home3012", home))
         }
         return list
     }
@@ -917,6 +1096,7 @@ public final class VirtualMachineService: ObservableObject {
     /// flushes the guest controls (the data is on the disk image, not in RAM).
     public func qemuArguments(_ vm: VirtualMachineConfig, bootInstaller: Bool, jitFromDebugger: Bool, shares: Bool, interpreter: Bool = false) -> [String] {
         let disk = Self.escape(diskURL(for: vm).path)
+        let desktop = vm.mode == .desktop
         var args: [String] = ["qemu-system-\(vm.architecture.rawValue)", "-name", "3012"]
         if let data = QEMUEngine.dataDirectory { args += ["-L", data.path] }
         // TXM: StikDebug prepares the whole RX alias of the code buffer page by page; keep it moderate.
@@ -928,8 +1108,8 @@ public final class VirtualMachineService: ObservableObject {
         if jitFromDebugger && !interpreter { accel += ",split-wx=on" }
         switch vm.architecture {
         case .aarch64:
-            args += ["-machine", "virt,gic-version=3", "-cpu", "cortex-a72"]
-            if let code = QEMUEngine.dataDirectory?.appendingPathComponent("edk2-aarch64-code.fd").path {
+            args += ["-machine", "virt,gic-version=3", "-cpu", desktop ? DesktopVMProfile.cpuModel(vm.desktopOS) : "cortex-a72"]
+            if let code = firmware(for: vm)?.code.path {
                 if FileManager.default.fileExists(atPath: efiVarsURL(for: vm).path) {
                     args += ["-drive", "if=pflash,format=raw,unit=0,file=\(Self.escape(code)),readonly=on",
                              "-drive", "if=pflash,format=raw,unit=1,file=\(Self.escape(efiVarsURL(for: vm).path))"]
@@ -942,31 +1122,44 @@ public final class VirtualMachineService: ObservableObject {
         }
         args += ["-accel", accel,
                  "-smp", "\(max(1, vm.cpuCount))", "-m", "\(max(256, vm.memoryMB))",
-                 "-rtc", "base=utc",
-                 "-device", "virtio-rng-pci",
-                 // During the first install the guest's flushes are ignored (cache=unsafe): setup-alpine, mkfs and apk
-                 // flush constantly and each flush costs a full round trip through the emulator. A failed install is
-                 // simply redone; the installed system always runs with write-back + real flushes.
-                 "-drive", "if=none,id=hd0,file=\(disk),format=raw,cache=\(bootInstaller && vm.hasInstaller ? "unsafe" : "writeback"),aio=threads,discard=unmap,detect-zeroes=unmap",
-                 "-device", "virtio-blk-pci,drive=hd0,bootindex=1"]
-        if bootInstaller && vm.hasInstaller {
-            args += ["-device", "virtio-scsi-pci,id=scsi0",
-                     "-drive", "if=none,id=cd0,file=\(Self.escape(installerURL(for: vm).path)),format=raw,media=cdrom,readonly=on",
-                     "-device", "scsi-cd,bus=scsi0.0,drive=cd0,bootindex=0"]
-        }
-        args += ["-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:\(vm.sshPort)-:22",
-                 "-device", "virtio-net-pci,netdev=net0,romfile="]
-        if shares {
-            for (index, share) in sharedFolders(for: vm).enumerated() {
-                args += ["-fsdev", "local,id=fs\(index),path=\(Self.escape(share.url.path)),security_model=none",
-                         "-device", "virtio-9p-pci,fsdev=fs\(index),mount_tag=\(share.tag)"]
+                 "-rtc", "base=\(desktop && vm.desktopOS == .windows ? "localtime" : "utc")",
+                 "-device", "virtio-rng-pci"]
+        if desktop {
+            let iso = bootInstaller && vm.hasInstaller ? installerURL(for: vm).path : nil
+            args += DesktopVMProfile.arguments(os: vm.desktopOS, disk: diskURL(for: vm).path, diskFormat: vm.diskFormat,
+                                               installerISO: iso, vncSocket: socketPath(kind: "v"))
+            if shares && vm.desktopOS == .linux { args += shareArguments(vm) }
+        } else {
+            // During the first install the guest's flushes are ignored (cache=unsafe): setup-alpine, mkfs and apk
+            // flush constantly and each flush costs a full round trip through the emulator. A failed install is
+            // simply redone; the installed system always runs with write-back + real flushes.
+            args += ["-drive", "if=none,id=hd0,file=\(disk),format=\(vm.diskFormat),cache=\(bootInstaller && vm.hasInstaller ? "unsafe" : "writeback"),aio=threads,discard=unmap,detect-zeroes=unmap",
+                     "-device", "virtio-blk-pci,drive=hd0,bootindex=1"]
+            if bootInstaller && vm.hasInstaller {
+                args += ["-device", "virtio-scsi-pci,id=scsi0",
+                         "-drive", "if=none,id=cd0,file=\(Self.escape(installerURL(for: vm).path)),format=raw,media=cdrom,readonly=on",
+                         "-device", "scsi-cd,bus=scsi0.0,drive=cd0,bootindex=0"]
             }
+            if vm.needsCloudSeed {
+                args += ["-drive", "if=none,id=seed,driver=vvfat,dir=\(Self.escape(seedDirectory(for: vm).path)),label=cidata,read-only=on",
+                         "-device", "virtio-blk-pci,drive=seed"]
+            }
+            args += ["-netdev", "user,id=net0,hostfwd=tcp:127.0.0.1:\(vm.sshPort)-:22",
+                     "-device", "virtio-net-pci,netdev=net0,romfile="]
+            if shares { args += shareArguments(vm) }
         }
         args += ["-display", "none", "-monitor", "none",
                  "-chardev", "socket,id=con0,path=\(Self.escape(socketPath(kind: "s"))),server=on,wait=off",
                  "-serial", "chardev:con0",
                  "-qmp", "unix:\(Self.escape(socketPath(kind: "q"))),server=on,wait=off"]
         return args
+    }
+
+    private func shareArguments(_ vm: VirtualMachineConfig) -> [String] {
+        sharedFolders(for: vm).enumerated().flatMap { index, share in
+            ["-fsdev", "local,id=fs\(index),path=\(Self.escape(share.url.path)),security_model=none",
+             "-device", "virtio-9p-pci,fsdev=fs\(index),mount_tag=\(share.tag)"]
+        }
     }
 
     public func commandLine(_ vm: VirtualMachineConfig, jit: Bool) -> String {
@@ -1048,11 +1241,18 @@ public final class VirtualMachineService: ObservableObject {
             throw error
         }
         busyMessage = ""
-        for kind in ["s", "q"] { unlink(socketPath(kind: kind)) }
+        for kind in ["s", "q", "v"] { unlink(socketPath(kind: kind)) }
+        if vm.mode == .desktop, let data = QEMUEngine.dataDirectory,
+           !FileManager.default.fileExists(atPath: data.appendingPathComponent("keymaps/en-us").path) {
+            throw failure(7, "Bản build này thiếu tệp bàn phím của QEMU (keymaps), nên không mở được màn hình đồ hoạ.")
+        }
         consoleBuffer.removeAll()
         consoleTail = ""
         jit.refresh()
-        let args = qemuArguments(vm, bootInstaller: bootInstaller, jitFromDebugger: jit.state == .debugged, shares: shares, interpreter: interpreter)
+        var args = qemuArguments(vm, bootInstaller: bootInstaller, jitFromDebugger: jit.state == .debugged, shares: shares, interpreter: interpreter)
+        // A cloud image's disk is grown before its first boot: start paused, resize over QMP, continue.
+        pendingResize = vm.needsCloudSeed ? Int64(vm.diskSizeGB) * 1_073_741_824 : nil
+        if pendingResize != nil { args.append("-S") }
         runningWithShares = shares
         guestHooksReady = false
         shareStatus = .unknown
@@ -1095,6 +1295,11 @@ public final class VirtualMachineService: ObservableObject {
                 if stream.connect(path: socketPath(kind: "q")) {
                     qmp = stream
                     stream.send(Array("{\"execute\":\"qmp_capabilities\"}\n".utf8))
+                    if let size = pendingResize {
+                        pendingResize = nil
+                        stream.send(Array("{\"execute\":\"block_resize\",\"arguments\":{\"device\":\"hd0\",\"size\":\(size)}}\n".utf8))
+                        stream.send(Array("{\"execute\":\"cont\"}\n".utf8))
+                    }
                 }
             }
             if console != nil && qmp != nil {
@@ -1183,12 +1388,29 @@ public final class VirtualMachineService: ObservableObject {
         IP=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1)
         [ -n "$IP" ] || IP=10.0.2.15
         pkill -f "socat TCP-LISTEN:\(port),bind=" 2>/dev/null
-        nohup timeout 600 socat TCP-LISTEN:\(port),bind=$IP,reuseaddr,fork TCP:127.0.0.1:\(port) >/dev/null 2>&1 &
+        # Node servers listening on "localhost" may only be on ::1.
+        TARGET=TCP:127.0.0.1:\(port)
+        socat -u /dev/null TCP:127.0.0.1:\(port) 2>/dev/null || { socat -u /dev/null 'TCP6:[::1]:\(port)' 2>/dev/null && TARGET='TCP6:[::1]:\(port)'; }
+        nohup timeout 21600 socat TCP-LISTEN:\(port),bind=$IP,reuseaddr,fork "$TARGET" >/dev/null 2>&1 &
         echo relay-ok
         """
         let result = await VMGuestSSH.shared.run(relay, timeout: 90)
         return result.output.contains("relay-ok")
     }
+
+    /// Desktop VM controls (the UTM toolbar's power / reset).
+    public func resetMachine() { sendQMP("system_reset") }
+    /// Unplugs the installer disc of a running desktop VM and boots from the disk from now on.
+    public func ejectInstaller(_ vm: VirtualMachineConfig) {
+        if runningID == vm.id {
+            qmp?.send(Array("{\"execute\":\"device_del\",\"arguments\":{\"id\":\"\(DesktopVMProfile.installerDeviceID)\"}}\n".utf8))
+        }
+        var updated = machines.first { $0.id == vm.id } ?? vm
+        updated.installed = true
+        self.update(updated)
+        reload()
+    }
+    public func pressPowerButton() { sendQMP("system_powerdown") }
 
     private func sendQMP(_ command: String) {
         qmp?.send(Array("{\"execute\":\"\(command)\"}\n".utf8))
@@ -1237,7 +1459,7 @@ public final class VirtualMachineService: ObservableObject {
             vm.memoryMB = limit
             changed = true
         }
-        if let code = QEMUEngine.dataDirectory?.appendingPathComponent("edk2-aarch64-code.fd") {
+        if let code = firmware(for: vm)?.code {
             let vars = efiVarsURL(for: vm)
             let size = { (url: URL) -> Int in
                 ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.intValue ?? -1
@@ -1339,6 +1561,13 @@ public final class VirtualMachineService: ObservableObject {
         let text = ClaudeCodeSSHService.stripANSI(String(decoding: bytes, as: UTF8.self)).replacingOccurrences(of: "\r", with: "")
         consoleTail = String((consoleTail + text).suffix(2000))
         for listener in consoleListeners.values { listener(bytes) }
+        // A slow emulated boot can make systemd give up on a partition and stop at an emergency prompt nobody can
+        // answer (root is locked): press Enter so the boot continues.
+        if let vm = runningMachine, vm.linuxDistro.kind == .cloudImage, consoleTail.hasSuffix("Press Enter to continue.\n"),
+           Date().timeIntervalSince(lastEmergencyEnter) > 60 {
+            lastEmergencyEnter = Date()
+            sendToConsole("\n")
+        }
     }
 }
 

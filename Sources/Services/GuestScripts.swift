@@ -1,0 +1,533 @@
+import Foundation
+
+/// Shell scripts that run inside the terminal VM. Kept apart from the Swift services (and free of iOS imports) so
+/// they can be extracted and tested against real Alpine / Debian userlands.
+public enum GuestScripts {
+
+    /// Everything the app keeps up to date inside the VM; runs over SSH after every boot and is idempotent.
+    /// `vmName` picks the system folders older builds had moved out of this VM's disk.
+    public static func hooks(vmName: String) -> String {
+        let safe = vmName.filter { $0.isLetter || $0.isNumber || "-_ .".contains($0) }
+        return """
+        A3012_VM_NAME='\(safe)'
+
+        """
+            + hooksShares
+            + hooksProfile
+            + "cat > /usr/local/bin/xdg-open <<'A3012_XDG'\n" + xdgOpen + "\nA3012_XDG\n"
+            + "cat > /usr/local/sbin/cityiscoding-node-setup <<'A3012_NODE'\n" + nodeSetup + "\nA3012_NODE\n"
+            + "cat > /usr/local/sbin/cityiscoding-node-deps <<'A3012_DEPS'\n" + nodeDeps + "\nA3012_DEPS\n"
+            + "chmod 755 /usr/local/bin/xdg-open /usr/local/sbin/cityiscoding-node-setup /usr/local/sbin/cityiscoding-node-deps\n"
+            + "if [ \"$OS_ID\" = alpine ]; then\n"
+            + "mkdir -p /usr/local/bin\ncat > /usr/local/bin/apt <<'A3012_APT'\n" + aptOnAlpine + "\nA3012_APT\n"
+            + "chmod 755 /usr/local/bin/apt; ln -sf /usr/local/bin/apt /usr/local/bin/apt-get\n"
+            + "else\n"
+            + "cat > /usr/local/bin/apk <<'A3012_APK'\n" + apkOnDebian + "\nA3012_APK\n"
+            + "chmod 755 /usr/local/bin/apk\n"
+            + "fi\n"
+            + hooksSystem
+    }
+
+    private static let hooksShares = #"""
+    set -u
+    OS_ID=$(. /etc/os-release 2>/dev/null; echo "${ID:-alpine}")
+    reload_sshd() {
+      if command -v systemctl >/dev/null 2>&1; then systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null
+      else rc-service sshd reload; fi >/dev/null 2>&1
+    }
+    for m in 9pnet_virtio 9p; do modprobe "$m" 2>/dev/null; done
+    # Older builds shared /etc, /opt, /var, /root and /home; their fstab lines must go.
+    if grep -qE '^(lroot|lhome|letc|lopt|lvar)[[:space:]]' /etc/fstab 2>/dev/null; then
+      sed -i -E '/^(lroot|lhome|letc|lopt|lvar)[[:space:]]/d' /etc/fstab
+    fi
+    # cache=mmap lets tools map files on the shares (SQLite WAL, bundlers); changes still show on the iPhone at once.
+    sed -i -E '/[[:space:]]9p[[:space:]]/ s/cache=none/cache=mmap/' /etc/fstab 2>/dev/null
+    tags=$(cat /sys/bus/virtio/drivers/9pnet_virtio/*/mount_tag 2>/dev/null | tr '\000' '\n')
+    has_tag() { printf '%s\n' "$tags" | grep -qx "$1"; }
+    share() {
+      has_tag "$1" || return 1
+      mkdir -p "$2"
+      mountpoint -q "$2" && return 0
+      mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=mmap "$1" "$2" 2>/dev/null ||
+        mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=none "$1" "$2"
+    }
+    share workspace /workspace
+    share documents /documents
+    share ext3012 /opt/3012-ext
+    if [ -d /opt/3012-ext/.host/app ]; then
+      mkdir -p /usr/share/cursor/resources
+      ln -sfn /opt/3012-ext/.host/app /usr/share/cursor/resources/app
+    fi
+    mkdir -p /var/lib/3012
+    # Files made in /workspace or /documents while the shares did not work stayed on the VM disk, hidden under the
+    # mount now: copy them into the shared folder once ("tu-may-ao"). The disk copy is kept.
+    mkdir -p /mnt/3012-rootfs
+    if mount -o bind / /mnt/3012-rootfs 2>/dev/null; then
+      for d in workspace documents; do
+        mountpoint -q "/$d" || continue
+        [ -e "/var/lib/3012/recovered-$d" ] && continue
+        src=/mnt/3012-rootfs/$d
+        if [ -d "$src" ] && [ -n "$(ls -A "$src" 2>/dev/null)" ]; then
+          mkdir -p "/$d/tu-may-ao" && cp -R "$src"/. "/$d/tu-may-ao"/ 2>/dev/null && touch "/var/lib/3012/recovered-$d"
+        else
+          touch "/var/lib/3012/recovered-$d"
+        fi
+      done
+      umount /mnt/3012-rootfs 2>/dev/null
+    fi
+    # The VM's home (~) is the iPhone folder Linux/home. sshd must keep accepting the app's key: files on the share
+    # are not owned by root, so the key also lives in /etc/ssh/authorized_keys/root.
+    if has_tag home3012 && ! mountpoint -q /root; then
+      mkdir -p /etc/ssh/authorized_keys
+      [ -s /root/.ssh/authorized_keys ] && cat /root/.ssh/authorized_keys >> /etc/ssh/authorized_keys/root
+      if [ -s /etc/ssh/authorized_keys/root ]; then
+        sort -u /etc/ssh/authorized_keys/root -o /etc/ssh/authorized_keys/root
+        chmod 755 /etc/ssh/authorized_keys; chmod 644 /etc/ssh/authorized_keys/root
+        SSHD=$(command -v sshd || echo /usr/sbin/sshd)
+        if ! "$SSHD" -T 2>/dev/null | grep -i '^authorizedkeysfile' | grep -q '/etc/ssh/authorized_keys/%u'; then
+          sed -i '/^AuthorizedKeysFile/d' /etc/ssh/sshd_config
+          sed -i '1i AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/authorized_keys/%u' /etc/ssh/sshd_config
+          reload_sshd
+        fi
+        if [ ! -e /var/lib/3012/home-seeded ]; then
+          # First time on this VM: copy its own dotfiles into the shared home without replacing anything there.
+          mkdir -p /mnt/3012-home
+          if mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=mmap home3012 /mnt/3012-home 2>/dev/null; then
+            copied=yes
+            for f in /root/* /root/.[!.]* /root/..?*; do
+              [ -e "$f" ] || [ -L "$f" ] || continue
+              n=${f##*/}
+              case "$n" in .npm|.cache|.3012-claude|.vscode-server|workspace) continue ;; esac
+              [ -e "/mnt/3012-home/$n" ] || [ -L "/mnt/3012-home/$n" ] || cp -R -P "$f" /mnt/3012-home/ 2>/dev/null || copied=no
+            done
+            umount /mnt/3012-home && [ "$copied" = yes ] && touch /var/lib/3012/home-seeded
+          fi
+        fi
+        [ -e /var/lib/3012/home-seeded ] && share home3012 /root
+      fi
+    fi
+    # System folders an older build had moved to the iPhone: give back what is missing (never overwrite).
+    rec="/root/.cityiscoding-recovered/$A3012_VM_NAME"
+    # busybox `cp -n` skips whole folders that already exist, so files are copied one by one.
+    copy_missing() {
+      [ -d "$1" ] || return 0
+      (cd "$1" && find . -type f -o -type l) | while IFS= read -r f; do
+        f=${f#./}
+        [ -e "$2/$f" ] || [ -L "$2/$f" ] && continue
+        mkdir -p "$2/$(dirname "$f")" && cp -P "$1/$f" "$2/$f" 2>/dev/null
+      done
+    }
+    if [ "$OS_ID" = alpine ] && mountpoint -q /root && [ -d "$rec" ] && [ ! -e /var/lib/3012/system-restored ]; then
+      # Only packages really installed on this disk go back into world: an unknown name would break every apk command.
+      if [ -f "$rec/etc/apk/world" ] && [ -f /etc/apk/world ]; then
+        while IFS= read -r p || [ -n "$p" ]; do
+          [ -n "$p" ] || continue
+          grep -qxF "$p" /etc/apk/world && continue
+          apk info -e "${p%%[<>=~@]*}" >/dev/null 2>&1 && echo "$p" >> /etc/apk/world
+        done < "$rec/etc/apk/world"
+      fi
+      for f in passwd group shadow; do
+        [ -f "$rec/etc/$f" ] || continue
+        awk -F: 'NR==FNR { seen[$1]=1; print; next } !($1 in seen)' "/etc/$f" "$rec/etc/$f" > "/tmp/3012-$f" &&
+          cat "/tmp/3012-$f" > "/etc/$f"
+        rm -f "/tmp/3012-$f"
+      done
+      copy_missing "$rec/etc" /etc
+      copy_missing "$rec/home" /home
+      if [ -d "$rec/opt" ]; then
+        for e in "$rec"/opt/*; do
+          [ -d "$e" ] && [ "${e##*/}" != 3012-ext ] && copy_missing "$e" "/opt/${e##*/}"
+          [ -f "$e" ] && [ ! -e "/opt/${e##*/}" ] && cp -P "$e" /opt/ 2>/dev/null
+        done
+      fi
+      if [ -d "$rec/var" ]; then
+        for e in "$rec"/var/*; do
+          case "${e##*/}" in cache|tmp|run|lock|empty|log) continue ;; esac
+          [ -d "$e" ] && copy_missing "$e" "/var/${e##*/}"
+        done
+      fi
+      touch /var/lib/3012/system-restored
+    fi
+    # Files on the shares belong to the iPhone user, not root: let git work there.
+    if command -v git >/dev/null 2>&1 && ! git config --system --get-all safe.directory 2>/dev/null | grep -qx '\*'; then
+      git config --system --add safe.directory '*'
+    fi
+
+    """#
+
+    private static let hooksProfile = #"""
+    mkdir -p /etc/profile.d /usr/local/sbin /root/.3012-claude /var/cache/npm /var/cache/pip /var/cache/xdg
+    cat > /etc/profile.d/3012.sh <<'A3012_PROFILE'
+    # Cityiscoding: terminal tabs open in the folder the app asked for.
+    PS1='\[\033]7;file://localhost${PWD}\007\]\[\033[1;32m\]cityiscoding\[\033[0m\]:\[\033[1;34m\]\w\[\033[0m\]\$ '
+    # bash dotfiles often replace PS1; keep reporting the folder to the app anyway.
+    [ -n "${BASH_VERSION:-}" ] && PROMPT_COMMAND='printf "\033]7;file://localhost%s\007" "$PWD"'
+    if [ -n "${A3012_CWD:-}" ] && [ -d "$A3012_CWD" ]; then cd "$A3012_CWD"; elif [ -d /workspace ]; then cd /workspace; fi
+    export USE_BUILTIN_RIPGREP=0
+    # Caches stay on the VM disk (fast) even when /root is a folder on the iPhone.
+    export npm_config_cache=/var/cache/npm PIP_CACHE_DIR=/var/cache/pip XDG_CACHE_HOME=/var/cache/xdg
+    # Chrome has no Linux ARM64 download: puppeteer uses the distribution's Chromium (cityiscoding-node-deps chromium).
+    export PUPPETEER_SKIP_DOWNLOAD=1 PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=1
+    for b in /usr/bin/chromium-browser /usr/bin/chromium; do
+      [ -x "$b" ] && export PUPPETEER_EXECUTABLE_PATH="$b" CHROME_BIN="$b"
+    done
+    # CLIs that open a browser (sign-in pages) ask the Cityiscoding terminal to open Safari on the iPhone.
+    export BROWSER=/usr/local/bin/xdg-open
+    # Claude Code's config and login on the VM disk when /root is the iPhone folder (same as the app uses).
+    if awk '$2=="/root" && $3=="9p" {f=1} END {exit !f}' /proc/mounts 2>/dev/null; then export CLAUDE_CONFIG_DIR=/var/lib/cityiscoding-home/.claude; fi
+    # Terminal tabs live in tmux sessions named by the app: their processes survive a dropped SSH connection,
+    # the app going to the background and closing/reopening the tab view; closing the tab ends the session.
+    if [ -n "${A3012_TMUX:-}" ] && [ -z "${TMUX:-}" ] && [ -t 0 ] && command -v tmux >/dev/null 2>&1; then
+      exec tmux -u new-session -A -s "$A3012_TMUX" -c "$PWD"
+    fi
+    A3012_PROFILE
+    cat > /etc/tmux.conf <<'A3012_TMUXCONF'
+    # 3012: tmux only keeps terminal tabs alive; the app's own terminal does scrollback, selection and keys.
+    set -g status off
+    set -g mouse off
+    set -g history-limit 20000
+    set -g default-terminal "screen-256color"
+    set -s escape-time 0
+    set -g set-titles off
+    set -g destroy-unattached off
+    setw -g aggressive-resize on
+    set -ga terminal-overrides ',xterm*:smcup@:rmcup@'
+    # Let "open in browser" requests (OSC 777) and clipboard copies (OSC 52) reach the app's terminal.
+    set -g allow-passthrough on
+    set -g set-clipboard on
+    A3012_TMUXCONF
+
+    """#
+
+    private static let xdgOpen = #"""
+    #!/bin/sh
+    # cityiscoding-open v1: asks the Cityiscoding terminal (on the iPhone) to open the URL in Safari.
+    url="$1"
+    [ -n "$url" ] || exit 1
+    seq=$(printf '\033]777;cityiscoding-open;%s\007' "$url")
+    [ -n "${TMUX:-}" ] && seq=$(printf '\033Ptmux;\033%s\033\\' "$seq")
+    for t in /dev/tty "/proc/$PPID/fd/1" "/proc/$PPID/fd/2"; do
+      if [ -w "$t" ] && { printf '%s' "$seq" > "$t"; } 2>/dev/null; then exit 0; fi
+    done
+    printf '%s' "$seq"
+    """#
+
+    /// npm tuned for a slow emulated CPU on a mobile network (run again once npm exists).
+    private static let nodeSetup = #"""
+    #!/bin/sh
+    command -v npm >/dev/null 2>&1 || exit 0
+    [ -e /var/lib/3012/npm-config-v1 ] && exit 0
+    npm config set --location=global fetch-retries=5 fetch-retry-mintimeout=20000 \
+      fetch-retry-maxtimeout=180000 fetch-timeout=900000 audit=false fund=false update-notifier=false &&
+      mkdir -p /var/lib/3012 && touch /var/lib/3012/npm-config-v1
+    """#
+
+    /// Compilers and headers native npm modules (node-gyp, canvas, sharp, bcrypt…) need; `chromium` adds a browser.
+    private static let nodeDeps = #"""
+    #!/bin/sh
+    # cityiscoding-node-deps [chromium]
+    ID=$(. /etc/os-release 2>/dev/null; echo "${ID:-alpine}")
+    if [ "$ID" = alpine ]; then
+      apk --wait 900 add --no-cache nodejs npm build-base python3 py3-setuptools pkgconf git nodejs-dev libc6-compat \
+        cairo-dev pango-dev jpeg-dev giflib-dev librsvg-dev pixman-dev || exit 1
+      [ "${1:-}" = chromium ] && { apk --wait 900 add --no-cache chromium nss freetype harfbuzz ttf-freefont || exit 1; }
+    else
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get -o DPkg::Lock::Timeout=900 update
+      apt-get -o DPkg::Lock::Timeout=900 install -y nodejs npm build-essential python3 python3-setuptools pkg-config git libnode-dev \
+        libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev libpixman-1-dev || exit 1
+      if [ "${1:-}" = chromium ]; then
+        apt-get -o DPkg::Lock::Timeout=900 install -y chromium || echo "Ubuntu chỉ có chromium qua snap: dùng Debian cho puppeteer." >&2
+      fi
+    fi
+    /usr/local/sbin/cityiscoding-node-setup
+    """#
+
+    /// `apt` / `apt-get` on Alpine, translated to apk.
+    private static let aptOnAlpine = #"""
+    #!/bin/sh
+    # cityiscoding-apt v1: apt on Alpine is apk underneath (common Debian package names are translated).
+    map() {
+      case "$1" in
+        build-essential) echo build-base ;;
+        python3-pip) echo py3-pip ;;
+        python3-venv|virtualenv) echo py3-virtualenv ;;
+        python3-setuptools) echo py3-setuptools ;;
+        python-is-python3) echo python3 ;;
+        pkg-config) echo pkgconf ;;
+        libssl-dev) echo openssl-dev ;;
+        golang-go|golang) echo go ;;
+        default-jdk) echo openjdk17-jdk ;;
+        openssh-server) echo openssh ;;
+        libcairo2-dev) echo cairo-dev ;;
+        libpango1.0-dev) echo pango-dev ;;
+        libjpeg-dev) echo jpeg-dev ;;
+        libgif-dev) echo giflib-dev ;;
+        librsvg2-dev) echo librsvg-dev ;;
+        dnsutils) echo bind-tools ;;
+        sqlite3) echo sqlite ;;
+        xz-utils) echo xz ;;
+        chromium-browser) echo chromium ;;
+        ninja-build) echo samurai ;;
+        libnode-dev) echo nodejs-dev ;;
+        lsb-release|apt-transport-https|software-properties-common) echo - ;;
+        *) echo "$1" ;;
+      esac
+    }
+    cmd=; names=
+    for a in "$@"; do
+      case "$a" in
+        -*) ;;
+        *) if [ -z "$cmd" ]; then cmd=$a; else names="$names $a"; fi ;;
+      esac
+    done
+    mapped() {
+      for n in $names; do
+        n=${n%%=*}; m=$(map "$n")
+        [ "$m" = - ] || printf '%s ' "$m"
+      done
+    }
+    case "$cmd" in
+      update) exec apk --wait 900 update ;;
+      upgrade|full-upgrade|dist-upgrade) apk --wait 900 update && exec apk --wait 900 upgrade ;;
+      install|reinstall) pkgs=$(mapped); [ -n "$pkgs" ] || exit 0; exec apk --wait 900 add $pkgs ;;
+      remove|purge) pkgs=$(mapped); [ -n "$pkgs" ] || exit 0; exec apk --wait 900 del $pkgs ;;
+      autoremove|clean|autoclean) exit 0 ;;
+      search) exec apk search $names ;;
+      show) exec apk info -a $names ;;
+      list) exec apk list $names ;;
+      *) echo "apt (Alpine): hỗ trợ update, upgrade, install, remove, search, show, list (hoặc dùng apk)." >&2; exit 1 ;;
+    esac
+    """#
+
+    /// Alpine-style `apk` on Debian / Ubuntu so app features and scripts written for Alpine work there too.
+    private static let apkOnDebian = #"""
+    #!/bin/sh
+    # cityiscoding-apk v1: apk on Debian/Ubuntu is apt/dpkg underneath (Alpine package names are translated).
+    export DEBIAN_FRONTEND=noninteractive
+    APT="apt-get -y -o DPkg::Lock::Timeout=900 -o Dpkg::Use-Pty=0"
+    map() {
+      case "$1" in
+        build-base) echo build-essential ;;
+        linux-headers) echo linux-libc-dev ;;
+        pkgconf) echo pkg-config ;;
+        samurai) echo ninja-build ;;
+        py3-pip) echo python3-pip ;;
+        py3-virtualenv) echo python3-venv ;;
+        py3-setuptools) echo python3-setuptools ;;
+        py3-wheel) echo python3-wheel ;;
+        py3-pytest) echo python3-pytest ;;
+        py3-requests) echo python3-requests ;;
+        py3-yaml) echo python3-yaml ;;
+        py3-flake8) echo flake8 ;;
+        py3-mypy) echo mypy ;;
+        openssl-dev) echo libssl-dev ;;
+        sqlite) echo sqlite3 ;;
+        xz) echo xz-utils ;;
+        bind-tools) echo dnsutils ;;
+        util-linux-misc) echo "bsdutils util-linux" ;;
+        libstdc++) echo libstdc++6 ;;
+        libgcc) echo libgcc-s1 ;;
+        icu-libs|ada-libs|libc6-compat|gcompat) echo - ;;
+        nodejs-dev) echo libnode-dev ;;
+        yarn) echo yarnpkg ;;
+        go) echo golang-go ;;
+        ruby-bundler) echo ruby-bundler ;;
+        php83) echo php-cli ;;
+        php83-mbstring) echo php-mbstring ;;
+        php83-curl) echo php-curl ;;
+        php83-xml|php83-dom) echo php-xml ;;
+        php83-*) echo - ;;
+        clang-extra-tools) echo clang-format ;;
+        ctags) echo universal-ctags ;;
+        typescript) echo node-typescript ;;
+        rust) echo rustc ;;
+        openjdk17-jdk) echo default-jdk ;;
+        fd) echo fd-find ;;
+        cairo-dev) echo libcairo2-dev ;;
+        pango-dev) echo libpango1.0-dev ;;
+        jpeg-dev) echo libjpeg-dev ;;
+        giflib-dev) echo libgif-dev ;;
+        librsvg-dev) echo librsvg2-dev ;;
+        pixman-dev) echo libpixman-1-dev ;;
+        openssh) echo openssh-server ;;
+        shadow) echo passwd ;;
+        *) echo "$1" ;;
+      esac
+    }
+    base() { n=${1%%@*}; n=${n%%=*}; n=${n%%<*}; n=${n%%>*}; n=${n%%~*}; printf '%s' "$n"; }
+    installed() { dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null | grep -qx installed; }
+    STAMP=/var/lib/apt/3012-updated
+    refresh() {
+      if [ ! -e "$STAMP" ] || [ -n "$(find "$STAMP" -mtime +0 2>/dev/null)" ]; then $APT update && touch "$STAMP"; fi
+    }
+    cmd=; names=; exists=; verbose=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --wait|-X|--repository|--virtual|-t|--repositories-file) shift ;;
+        -e|--installed) exists=1 ;;
+        -v|-vv|--verbose) verbose=1 ;;
+        -*) ;;
+        *) if [ -z "$cmd" ]; then cmd=$1; else names="$names $1"; fi ;;
+      esac
+      [ $# -gt 0 ] && shift
+    done
+    mapped() { for n in $names; do m=$(map "$(base "$n")"); [ "$m" = - ] || printf '%s ' "$m"; done; }
+    case "$cmd" in
+      add)
+        want=
+        for p in $(mapped); do installed "$p" || want="$want $p"; done
+        [ -n "$want" ] || exit 0
+        refresh
+        $APT install --no-install-recommends $want && exit 0
+        # Report names that do not exist here the way apk does, so callers can skip them and retry.
+        for n in $names; do
+          b=$(base "$n"); m=$(map "$b")
+          [ "$m" = - ] && continue
+          for p in $m; do apt-cache show "$p" >/dev/null 2>&1 || { echo "  $b (no such package):" >&2; break; }; done
+        done
+        exit 1 ;;
+      del) pkgs=$(mapped); [ -n "$pkgs" ] || exit 0; exec $APT remove $pkgs ;;
+      info)
+        if [ -n "$exists" ]; then
+          rc=0
+          for n in $names; do
+            b=$(base "$n"); m=$(map "$b"); ok=1
+            if [ "$m" != - ]; then for p in $m; do installed "$p" || ok=; done; fi
+            if [ -n "$ok" ]; then echo "$b"; else rc=1; fi
+          done
+          exit $rc
+        fi
+        if [ -z "$names" ]; then
+          if [ -n "$verbose" ]; then dpkg-query -W -f='${Package}-${Version}\n'; else dpkg-query -W -f='${Package}\n'; fi
+          exit 0
+        fi
+        exec apt-cache show $(mapped) ;;
+      update) $APT update && touch "$STAMP" ;;
+      upgrade) refresh; exec $APT upgrade ;;
+      search) exec apt-cache search $names ;;
+      list) exec dpkg -l $names ;;
+      *) echo "apk: lệnh '$cmd' không có trên Debian/Ubuntu, hãy dùng apt." >&2; exit 1 ;;
+    esac
+    """#
+
+    private static let hooksSystem = #"""
+    # Base tools terminal tabs rely on (one background transaction).
+    need=
+    for t in tmux sudo; do command -v "$t" >/dev/null 2>&1 || need="$need $t"; done
+    [ -n "$need" ] && ( apk --wait 600 add --no-cache $need </dev/null >/var/log/3012-base.log 2>&1 & )
+    # Near real-time disk: dirty pages leave the guest after ~1 s (default 30 s) and ext4 commits every second, so a
+    # killed app loses at most the last moment of writes. Data then sits in the disk image on the iPhone.
+    mkdir -p /etc/sysctl.d
+    cat > /etc/sysctl.d/3012.conf <<'A3012_SYSCTL'
+    vm.dirty_expire_centisecs = 100
+    vm.dirty_writeback_centisecs = 100
+    A3012_SYSCTL
+    sysctl -q -p /etc/sysctl.d/3012.conf >/dev/null 2>&1
+    mount -o remount,commit=1 / 2>/dev/null
+    if ! grep -q 'commit=1' /etc/fstab 2>/dev/null; then
+      sed -i -E '/[[:space:]]\/[[:space:]]+ext4[[:space:]]/ s/(ext4[[:space:]]+)([^[:space:]]+)/\1\2,commit=1/' /etc/fstab 2>/dev/null
+    fi
+    # A small /tmp in RAM runs out while compiling native modules.
+    if awk '$2=="/tmp" && $3=="tmpfs" {f=1} END {exit !f}' /proc/mounts; then mount -o remount,size=2G /tmp 2>/dev/null; fi
+    # Swap: npm and compilers were killed when RAM ran out (these VMs are installed without swap).
+    if [ "$(awk 'NR>1' /proc/swaps 2>/dev/null | wc -l)" -eq 0 ] && [ "$(df -Pk /var | awk 'NR==2 {print $4}')" -gt 3000000 ]; then
+      (
+        if [ ! -f /var/swapfile ]; then
+          fallocate -l 1G /var/swapfile 2>/dev/null || dd if=/dev/zero of=/var/swapfile bs=1M count=1024 2>/dev/null
+          chmod 600 /var/swapfile && mkswap /var/swapfile >/dev/null
+        fi
+        swapon /var/swapfile && ! grep -q '^/var/swapfile' /etc/fstab && echo '/var/swapfile none swap sw 0 0' >> /etc/fstab
+        command -v rc-update >/dev/null 2>&1 && rc-update add swap boot
+      ) </dev/null >/dev/null 2>&1 &
+    fi
+    ( /usr/local/sbin/cityiscoding-node-setup </dev/null >/dev/null 2>&1 & )
+    if ! grep -q 'cityiscoding-vm-claude v1' /usr/local/sbin/claude 2>/dev/null; then
+    cat > /usr/local/sbin/claude <<'A3012_CLAUDE'
+    #!/bin/sh
+    # cityiscoding-vm-claude v1: installs the official Claude Code npm package on first use, then runs it unchanged.
+    REAL=/usr/local/bin/claude
+    D="$HOME/.3012-claude"; mkdir -p "$D"
+    if [ ! -x "$REAL" ]; then
+      echo "3012: đang cài Claude Code (npm install -g @anthropic-ai/claude-code)…"
+      apk --wait 900 add --no-cache nodejs npm libgcc libstdc++ ripgrep bash util-linux-misc >/dev/null || { echo "3012: cài gói thất bại"; exit 1; }
+      npm install -g @anthropic-ai/claude-code || exit 1
+    fi
+    export USE_BUILTIN_RIPGREP=0
+    "$REAL" "$@"
+    RC=$?
+    touch "$D/touch"
+    exit $RC
+    A3012_CLAUDE
+    chmod 755 /usr/local/sbin/claude
+    fi
+    if ! grep -rqs 'A3012_' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; then
+      printf 'AcceptEnv LANG LC_* A3012_*\n' >> /etc/ssh/sshd_config
+      reload_sshd
+    fi
+    echo hooks-ok
+    """#
+
+    /// Runs early on a cloud image until done once. An emulated CPU makes udev so slow that systemd gives up on the
+    /// EFI partition after 90 s and drops into emergency mode (no SSH, no cloud-init): wait much longer from now on,
+    /// never block on /boot/efi, and resume the normal boot if it already gave up.
+    public static let cloudEarlyBoot = #"""
+    if [ ! -e /var/lib/cityiscoding-early ]; then
+      mkdir -p /etc/systemd/system.conf.d /var/lib
+      printf '[Manager]\nDefaultDeviceTimeoutSec=900s\nDefaultTimeoutStartSec=900s\n' > /etc/systemd/system.conf.d/10-cityiscoding.conf
+      sed -i -E '/[[:space:]]\/boot\/efi[[:space:]]/ s/(vfat[[:space:]]+)([^[:space:]]+)/\1\2,nofail,x-systemd.device-timeout=900s/' /etc/fstab
+      echo '3012: [0/4] máy ảo chậm: chờ thiết bị lâu hơn / slow VM: longer device timeouts' > /dev/ttyAMA0 2>/dev/null
+      systemctl daemon-reload
+      if ! mountpoint -q /boot/efi || systemctl --quiet is-active emergency.target; then
+        systemctl reset-failed
+        # Leaving emergency mode drops cloud-init's later stages from the queue: put them back.
+        systemctl --no-block start local-fs.target multi-user.target cloud-config.service cloud-final.service
+      fi
+      touch /var/lib/cityiscoding-early
+    fi
+    """#
+
+    /// First boot of a Debian / Ubuntu cloud image (run by cloud-init as root).
+    public static let cloudFirstBoot = #"""
+    #!/bin/sh
+    # cityiscoding first boot
+    say() { echo "3012: $*" > /dev/ttyAMA0 2>/dev/null; echo "3012: $*"; }
+    export DEBIAN_FRONTEND=noninteractive
+    say "[1/4] SSH…"
+    mkdir -p /etc/ssh/sshd_config.d /etc/ssh/authorized_keys
+    cat > /etc/ssh/sshd_config.d/00-cityiscoding.conf <<'EOF'
+    PermitRootLogin prohibit-password
+    UseDNS no
+    AcceptEnv LANG LC_* A3012_*
+    AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/authorized_keys/%u
+    EOF
+    grep -q '^Include /etc/ssh/sshd_config.d/' /etc/ssh/sshd_config || sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
+    cp /root/.ssh/authorized_keys /etc/ssh/authorized_keys/root && chmod 644 /etc/ssh/authorized_keys/root
+    systemctl reload ssh 2>/dev/null || systemctl restart ssh 2>/dev/null
+    say "[2/4] tắt dịch vụ nền nặng / disabling heavy background services…"
+    for u in apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service \
+             man-db.timer e2scrub_all.timer motd-news.timer snapd.service snapd.socket snapd.seeded.service fwupd.service \
+             fwupd-refresh.timer multipathd.service multipathd.socket ModemManager.service udisks2.service apport.service \
+             apparmor.service systemd-networkd-wait-online.service e2scrub_reap.service; do
+      systemctl mask --now "$u" >/dev/null 2>&1
+    done
+    # Rebuilding the manual-page index after every apt install takes minutes on an emulated CPU.
+    echo 'man-db man-db/auto-update boolean false' | debconf-set-selections 2>/dev/null
+    rm -f /var/lib/man-db/auto-update
+    say "[3/4] thư mục chia sẻ / shared folders…"
+    mkdir -p /workspace /documents /opt/3012-ext /etc/modules-load.d
+    printf '9p\n9pnet_virtio\n' > /etc/modules-load.d/3012.conf
+    modprobe 9pnet_virtio 2>/dev/null; modprobe 9p 2>/dev/null
+    for pair in workspace:/workspace documents:/documents ext3012:/opt/3012-ext; do
+      tag=${pair%%:*}; dir=${pair#*:}
+      grep -q "^$tag " /etc/fstab || echo "$tag $dir 9p trans=virtio,version=9p2000.L,msize=262144,cache=mmap,nofail,x-systemd.requires=systemd-modules-load.service 0 0" >> /etc/fstab
+    done
+    say "[4/4] sudo, git, tmux… (cần mạng / needs network)"
+    apt-get -o DPkg::Lock::Timeout=900 update &&
+      apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends sudo git curl ca-certificates tmux socat rsync procps psmisc nano less unzip ||
+      say "apt lỗi, bộ công cụ sẽ được cài lại sau / apt failed, tools will be retried later"
+    touch /etc/cloud/cloud-init.disabled
+    sync
+    echo "3012-CLOUD-READY" > /dev/ttyAMA0 2>/dev/null || echo "3012-CLOUD-READY" > /dev/console
+    """#
+}

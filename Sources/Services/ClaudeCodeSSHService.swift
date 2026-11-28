@@ -247,7 +247,7 @@ if [ ! -d "$WD" ]; then
   # Terminal VM: the shared folders may not be mounted yet (mounted on demand, same options as 3012's hooks).
   for pair in workspace:/workspace documents:/documents ext3012:/opt/3012-ext; do
     tag=${pair%%:*}; dir=${pair#*:}
-    mountpoint -q "$dir" 2>/dev/null || mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=none "$tag" "$dir" 2>/dev/null
+    mountpoint -q "$dir" 2>/dev/null || mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=mmap "$tag" "$dir" 2>/dev/null
   done
 fi
 if ! cd "$WD" 2>/dev/null; then
@@ -400,7 +400,7 @@ exit 0
         if isVM {
             // Alpine (musl): the official npm package with the system ripgrep, as Claude Code's docs describe.
             installLog += await ssh.executeCommandOnVPS(Scripts.prelude + """
-            apk add --no-cache nodejs npm libgcc libstdc++ ripgrep bash curl util-linux-misc 2>&1 | tail -n 5
+            apk --wait 900 add --no-cache nodejs npm libgcc libstdc++ ripgrep bash curl util-linux-misc 2>&1 | tail -n 5
             npm install -g @anthropic-ai/claude-code@latest 2>&1 | tail -n 15
             command -v claude >/dev/null 2>&1 && claude --version
             """)

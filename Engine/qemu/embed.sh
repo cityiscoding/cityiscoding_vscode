@@ -59,6 +59,29 @@ mkdir -p "$APP/qemu"
 for F in edk2-aarch64-code.fd edk2-arm-vars.fd; do
   if [ -f "$UTM_APP/qemu/$F" ]; then cp "$UTM_APP/qemu/$F" "$APP/qemu/"; else echo "::warning::firmware $F not found in UTM"; fi
 done
+# Graphical VMs: EDK2 with a ramfb driver (see utm.lock), already padded to the 64 MiB pflash size.
+EDK2_NAME="qemu-efi-aarch64_${EDK2_DEB_VERSION}_all.deb"
+EDK2_DEB="$CACHE/$EDK2_NAME"
+if [ ! -f "$EDK2_DEB" ] || ! echo "${EDK2_DEB_SHA256}  $EDK2_DEB" | shasum -a 256 -c - >/dev/null 2>&1; then
+  echo "Downloading $EDK2_NAME"
+  curl -fsSL --retry 3 -o "$EDK2_DEB.part" "https://deb.debian.org/debian/pool/main/e/edk2/$EDK2_NAME" \
+    || curl -fsSL --retry 3 -o "$EDK2_DEB.part" "https://snapshot.debian.org/archive/debian/${EDK2_DEB_SNAPSHOT}/pool/main/e/edk2/$EDK2_NAME"
+  echo "${EDK2_DEB_SHA256}  $EDK2_DEB.part" | shasum -a 256 -c -
+  mv "$EDK2_DEB.part" "$EDK2_DEB"
+fi
+mkdir -p "$WORK/edk2"
+(
+  cd "$WORK/edk2"
+  ar -x "$EDK2_DEB" data.tar.xz
+  tar -xf data.tar.xz ./usr/share/AAVMF/AAVMF_CODE.no-secboot.fd ./usr/share/AAVMF/AAVMF_VARS.fd
+)
+cp "$WORK/edk2/usr/share/AAVMF/AAVMF_CODE.no-secboot.fd" "$APP/qemu/edk2-desktop-code.fd"
+cp "$WORK/edk2/usr/share/AAVMF/AAVMF_VARS.fd" "$APP/qemu/edk2-desktop-vars.fd"
+# The VNC display of graphical VMs needs a keyboard layout file.
+mkdir -p "$APP/qemu/keymaps"
+if [ -f "$UTM_APP/qemu/keymaps/en-us" ]; then cp "$UTM_APP/qemu/keymaps/en-us" "$APP/qemu/keymaps/"; else echo "::warning::keymaps/en-us not found in UTM"; fi
+# ramfb's option ROM.
+if [ -f "$UTM_APP/qemu/vgabios-ramfb.bin" ]; then cp "$UTM_APP/qemu/vgabios-ramfb.bin" "$APP/qemu/"; else echo "::warning::vgabios-ramfb.bin not found in UTM"; fi
 # No-JIT engine: UTM SE's aarch64 emulator (QEMU with the threaded TCG interpreter, same QEMU version and the
 # same dependency versions as the JIT build; every symbol it imports is exported by the frameworks copied above).
 # It is renamed qemu-tci-aarch64 (install name and bundle id too) so the two images never share an identity; the
@@ -93,6 +116,7 @@ fi
   echo "QEMU system emulators ($ARCHS) from UTM ${UTM_TAG} (JIT build)${TCI_EMBEDDED}."
   echo "QEMU is licensed under the GNU GPL v2. Source: https://github.com/utmapp/qemu (the branch used by UTM ${UTM_TAG})."
   echo "UTM (Apache-2.0): https://github.com/utmapp/UTM/tree/${UTM_TAG}"
+  echo "EDK2 firmware for graphical VMs (BSD-2-Clause-Patent): Debian edk2 ${EDK2_DEB_VERSION}, https://tracker.debian.org/pkg/edk2"
 } > "$APP/qemu/SOURCE.txt"
 
 # Sign the nested code first (codesign --deep on the app does not reliably reach loose dylibs).

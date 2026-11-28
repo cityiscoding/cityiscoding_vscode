@@ -182,7 +182,7 @@ public final class CodeRunnerService: ObservableObject {
     /// the caller can fall back to the online compilers.
     private func executeViaLocalAlpine(language: CodeLanguage, code: String, stdin: String) async -> (output: String, failed: Bool)? {
         let alpine = AlpineRuntimeService.shared
-        guard let spec = Self.alpineSpec(for: language), alpine.isInstalled else { return nil }
+        guard let spec = Self.alpineSpec(for: language), alpine.isAvailable else { return nil }
         let fm = FileManager.default
         guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
         let dirName = ".3012-run-\(UUID().uuidString.prefix(8))"
@@ -195,7 +195,7 @@ public final class CodeRunnerService: ObservableObject {
             return nil
         }
         defer { try? fm.removeItem(at: dir) }
-        let install = spec.packages.isEmpty ? "" : "command -v \(spec.probe) >/dev/null 2>&1 || apk add --no-cache \(spec.packages) >&2; "
+        let install = spec.packages.isEmpty ? "" : "command -v \(spec.probe) >/dev/null 2>&1 || apk --wait 600 add --no-cache \(spec.packages) >&2; "
         let command = "\(install)cd /documents/\(dirName) && \(spec.command) < stdin.txt"
         let result = await alpine.exec(command, cwd: "/documents/\(dirName)", timeout: 300, maxBytes: 128 * 1024)
         if result.exitCode == -1 && !result.timedOut { return nil }

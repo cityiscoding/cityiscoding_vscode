@@ -9,6 +9,7 @@ enum AgentResponseParser {
         var text: String
         var edits: [AgentProposedEdit]
         var commands: [AgentProposedCommand]
+        var tools: [AgentToolCall]
         /// Indices (into `edits`) whose block just became complete in this parse.
         var completedEditIndices: [Int]
     }
@@ -17,12 +18,15 @@ enum AgentResponseParser {
     private static let editClose = "</file_edit>"
     private static let cmdOpen = "<run_command"
     private static let cmdClose = "</run_command>"
+    private static let patchOpen = "<file_patch"
+    private static let patchClose = "</file_patch>"
 
     static func parse(
         _ rawInput: String,
         partial: Bool,
         previousEdits: [AgentProposedEdit],
         previousCommands: [AgentProposedCommand],
+        previousTools: [AgentToolCall] = [],
         existingFileReader: (String) -> String?
     ) -> Output {
         let raw = rawInput.replacingOccurrences(of: "\r\n", with: "\n")
@@ -30,24 +34,48 @@ enum AgentResponseParser {
         var edits: [AgentProposedEdit] = []
         var commands: [AgentProposedCommand] = []
         var completed: [Int] = []
+        var tools: [AgentToolCall] = []
+        /// File contents after the edits earlier in this same reply (a second patch applies on top of the first).
+        var written: [String: String] = [:]
         var cursor = raw.startIndex
 
-        while cursor < raw.endIndex {
-            let e = raw.range(of: editOpen, range: cursor..<raw.endIndex)
-            let c = raw.range(of: cmdOpen, range: cursor..<raw.endIndex)
-            let next: (range: Range<String.Index>, isEdit: Bool)?
-            switch (e, c) {
-            case let (e?, c?): next = e.lowerBound <= c.lowerBound ? (e, true) : (c, false)
-            case let (e?, nil): next = (e, true)
-            case let (nil, c?): next = (c, false)
-            default: next = nil
+        func addTool(_ call: AgentToolCall) {
+            let index = tools.count
+            if index < previousTools.count, previousTools[index].name == call.name,
+               previousTools[index].attributes == call.attributes, previousTools[index].body == call.body {
+                tools.append(previousTools[index])
+            } else {
+                tools.append(call)
             }
+        }
+
+        while cursor < raw.endIndex {
+            let candidates: [(Range<String.Index>?, String)] = [
+                (raw.range(of: editOpen, range: cursor..<raw.endIndex), "edit"),
+                (raw.range(of: patchOpen, range: cursor..<raw.endIndex), "patch"),
+                (raw.range(of: cmdOpen, range: cursor..<raw.endIndex), "cmd"),
+                (AgentTools.nextTool(in: raw, from: cursor), "tool")
+            ]
+            let next = candidates.compactMap { range, kind in range.map { (range: $0, kind: kind) } }
+                .min { $0.range.lowerBound < $1.range.lowerBound }
             guard let hit = next else {
                 visible += raw[cursor...]
                 cursor = raw.endIndex
                 break
             }
             visible += raw[cursor..<hit.range.lowerBound]
+
+            if hit.kind == "tool" {
+                if let match = AgentTools.parse(raw, at: hit.range.lowerBound) {
+                    addTool(match.call)
+                    visible += "\n🔧 `\(match.call.summary)`\n"
+                    cursor = match.end
+                } else {
+                    if !partial { visible += raw[hit.range.lowerBound...] }
+                    cursor = raw.endIndex
+                }
+                continue
+            }
 
             // The opening tag must be complete (`>` present) before we can say anything about it.
             guard let gt = raw.range(of: ">", range: hit.range.upperBound..<raw.endIndex) else {
@@ -57,7 +85,44 @@ enum AgentResponseParser {
             }
             let tag = String(raw[hit.range.lowerBound..<gt.upperBound])
 
-            if hit.isEdit {
+            if hit.kind == "patch" {
+                guard let path = attribute("path", in: tag) else {
+                    visible += tag
+                    cursor = gt.upperBound
+                    continue
+                }
+                let normalized = path.hasPrefix("./") ? String(path.dropFirst(2)) : path
+                guard let close = raw.range(of: patchClose, range: gt.upperBound..<raw.endIndex) else {
+                    visible += partial ? "\n*Đang sửa `\(normalized)`…*\n" : "\n⚠️ Phản hồi bị cắt giữa bản vá `\(normalized)`.\n"
+                    cursor = raw.endIndex
+                    break
+                }
+                cursor = close.upperBound
+                guard !path.hasPrefix("/"), WorkspaceManager.isSafeRelativeSyncPath(normalized) else { continue }
+                let index = edits.count
+                let prev = index < previousEdits.count && previousEdits[index].relativePath == normalized ? previousEdits[index] : nil
+                let original = written[normalized] ?? prev?.previousContent ?? existingFileReader(normalized)
+                switch AgentTools.applyPatch(String(raw[gt.upperBound..<close.lowerBound]), to: original ?? "") {
+                case .success(let content):
+                    written[normalized] = content
+                    var edit: AgentProposedEdit
+                    if let prev, prev.newContent == content {
+                        edit = prev
+                    } else {
+                        edit = AgentProposedEdit(id: prev?.id ?? UUID(), relativePath: normalized, oldContent: original, newContent: content, partial: false)
+                        if let prev { edit.state = prev.state }
+                        completed.append(index)
+                    }
+                    edits.append(edit)
+                    visible += "\n*Đề xuất sửa `\(normalized)` (xem Diff bên dưới)*\n"
+                case .failure(let error):
+                    addTool(AgentToolCall(name: "patch_error", attributes: ["path": normalized], state: .failed, result: error.message))
+                    visible += "\n⚠️ Không vá được `\(normalized)`: \(error.message)\n"
+                }
+                continue
+            }
+
+            if hit.kind == "edit" {
                 guard let path = attribute("path", in: tag) else {
                     visible += tag
                     cursor = gt.upperBound
@@ -89,6 +154,7 @@ enum AgentResponseParser {
 
                 let index = edits.count
                 let prev = index < previousEdits.count && previousEdits[index].relativePath == normalized ? previousEdits[index] : nil
+                if closed { written[normalized] = body }
                 var edit: AgentProposedEdit
                 if let prev, !prev.isPartial, closed, prev.newContent == body {
                     edit = prev
@@ -130,6 +196,7 @@ enum AgentResponseParser {
             text: visible.trimmingCharacters(in: .whitespacesAndNewlines),
             edits: edits,
             commands: commands,
+            tools: tools,
             completedEditIndices: completed
         )
     }

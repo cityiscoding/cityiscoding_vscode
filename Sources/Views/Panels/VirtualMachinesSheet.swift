@@ -1,16 +1,14 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
-/// QEMU virtual machines: the terminal VM (installed by the first-run setup) and any extra VMs, each with its own
-/// disk on the iPhone. Start / stop, serial console, QEMU command line.
+/// All virtual machines: add (terminal Linux or graphical OS), rename and resize, switch the terminal VM, open a
+/// desktop VM's screen, reinstall another distribution, delete. One VM runs at a time.
 struct VirtualMachinesSheet: View {
     @ObservedObject var preferences: EditorPreferences
     @ObservedObject private var service = VirtualMachineService.shared
     @ObservedObject private var jit = JITStatusService.shared
     @Environment(\.dismiss) private var dismiss
 
-    @State private var showCreate = false
-    @State private var showSetup = false
+    @State private var showAdd = false
     @State private var pendingDelete: VirtualMachineConfig?
 
     var body: some View {
@@ -20,20 +18,19 @@ struct VirtualMachinesSheet: View {
                     engineBanner
                 } footer: {
                     Text(preferences.tr(
-                        "Terminal của Cityiscoding là máy ảo QEMU (giống UTM) có ổ đĩa riêng lưu trên iPhone (Tệp → Cityiscoding → VMs). Máy ảo đánh dấu “terminal” được dùng cho các tab terminal, extension và lệnh của agent. Cần JIT.",
-                        "Cityiscoding's terminal is a QEMU VM (like UTM) with its own disk on the iPhone (Files → Cityiscoding → VMs). The VM marked “terminal” runs the terminal tabs, extensions and agent commands. JIT is required."
+                        "Máy đánh dấu “terminal” chạy các tab terminal, extension và lệnh của agent. Mọi máy terminal dùng chung Linux/home (có dự án trong home/workspace), nên đổi bản Linux vẫn giữ file.",
+                        "The VM marked “terminal” runs the terminal tabs, extensions and agent commands. All terminal VMs share Linux/home (projects in home/workspace), so switching Linux keeps your files."
                     ))
                 }
 
                 Section(preferences.tr("Máy ảo (\(service.machines.count))", "Virtual machines (\(service.machines.count))")) {
                     if service.machines.isEmpty {
-                        Text(preferences.tr("Chưa có máy ảo. Bấm “Tạo máy ảo” và chọn file ISO (ví dụ alpine-virt-x86_64.iso).",
-                                            "No VM yet. Tap “New VM” and pick an ISO (e.g. alpine-virt-x86_64.iso)."))
+                        Text(preferences.tr("Chưa có máy ảo.", "No VM yet."))
                             .font(.system(size: 12)).foregroundColor(.secondary)
                     }
                     ForEach(service.machines) { vm in
                         NavigationLink {
-                            VirtualMachineDetail(vm: vm, preferences: preferences)
+                            VirtualMachineDetail(machineID: vm.id, preferences: preferences)
                         } label: {
                             machineRow(vm)
                         }
@@ -42,14 +39,9 @@ struct VirtualMachinesSheet: View {
                         if let first = offsets.first { pendingDelete = service.machines[first] }
                     }
                     Button {
-                        showCreate = true
+                        showAdd = true
                     } label: {
-                        Label(preferences.tr("Tạo máy ảo…", "New VM…"), systemImage: "plus.circle")
-                    }
-                    Button {
-                        showSetup = true
-                    } label: {
-                        Label(preferences.tr("Thiết lập máy ảo terminal…", "Set up the terminal VM…"), systemImage: "terminal")
+                        Label(preferences.tr("Thêm máy ảo…", "Add a VM…"), systemImage: "plus.circle.fill")
                     }
                     if !service.busyMessage.isEmpty {
                         HStack { ProgressView(); Text(service.busyMessage).font(.system(size: 12)) }
@@ -59,22 +51,20 @@ struct VirtualMachinesSheet: View {
                     }
                 }
             }
-            .navigationTitle(preferences.tr("Máy ảo QEMU (thử nghiệm)", "QEMU VMs (experimental)"))
+            .navigationTitle(preferences.tr("Máy ảo", "Virtual machines"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(preferences.tr("Xong", "Done")) { dismiss() }
                 }
             }
-            .sheet(isPresented: $showCreate) {
-                VirtualMachineCreateSheet(preferences: preferences)
-            }
-            .sheet(isPresented: $showSetup) {
-                VMSetupView(preferences: preferences, onSkip: { showSetup = false })
+            .sheet(isPresented: $showAdd) {
+                VMSetupView(preferences: preferences, purpose: .addMachine, embedded: true, onSkip: { showAdd = false })
             }
             .alert(item: $pendingDelete) { vm in
                 Alert(title: Text(preferences.tr("Xoá \(vm.name)?", "Delete \(vm.name)?")),
-                      message: Text(preferences.tr("Ổ đĩa và ISO của máy ảo sẽ bị xoá vĩnh viễn.", "The VM's disk and ISO are deleted permanently.")),
+                      message: Text(preferences.tr("Ổ đĩa và ISO của máy ảo bị xoá vĩnh viễn. Linux/home và dự án được giữ.",
+                                                   "The VM's disk and ISO are deleted permanently. Linux/home and projects are kept.")),
                       primaryButton: .destructive(Text(preferences.tr("Xoá", "Delete"))) { service.delete(vm) },
                       secondaryButton: .cancel())
             }
@@ -95,7 +85,7 @@ struct VirtualMachinesSheet: View {
             Label("QEMU: " + targets.joined(separator: ", "), systemImage: "checkmark.seal.fill")
                 .font(.system(size: 12.5)).foregroundColor(.green)
         }
-        Label(jit.isEnabled ? preferences.tr("JIT đang bật", "JIT is on") : preferences.tr("JIT đang tắt — QEMU sẽ rất chậm", "JIT is off — QEMU would be very slow"),
+        Label(jit.isEnabled ? preferences.tr("JIT đang bật", "JIT is on") : preferences.tr("JIT đang tắt — máy ảo sẽ rất chậm", "JIT is off — VMs will be very slow"),
               systemImage: jit.isEnabled ? "bolt.fill" : "bolt.slash")
             .font(.system(size: 12))
             .foregroundColor(jit.isEnabled ? .green : .secondary)
@@ -105,6 +95,7 @@ struct VirtualMachinesSheet: View {
         let usage = service.diskUsage(vm)
         return VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
+                Image(systemName: vm.mode == .desktop ? "display" : "terminal").font(.system(size: 12))
                 Text(vm.name).font(.system(size: 14, weight: .semibold))
                 if service.primaryID == vm.id {
                     Text("terminal").font(.system(size: 10, weight: .bold)).padding(.horizontal, 5).padding(.vertical, 1)
@@ -114,201 +105,262 @@ struct VirtualMachinesSheet: View {
                     Image(systemName: "play.circle.fill").foregroundColor(.green).font(.system(size: 12))
                 }
             }
-            Text(verbatim: "\(vm.architecture.title) · \(vm.memoryMB) MB RAM · \(vm.cpuCount) CPU")
+            Text(verbatim: (vm.mode == .desktop ? vm.desktopOS.title : vm.linuxDistro.name)
+                 + " · \(vm.memoryMB) MB · \(vm.cpuCount) CPU" + (vm.installed ? "" : preferences.tr(" · chưa cài", " · not installed")))
                 .font(.system(size: 11.5)).foregroundColor(.secondary)
-            Text(verbatim: "Disk \(ByteCountFormatter.string(fromByteCount: usage.allocated, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: usage.virtual, countStyle: .file))"
-                 + (vm.hasInstaller ? " · ISO: \(vm.installerName ?? "installer.iso")" : ""))
+            Text(verbatim: "Disk \(ByteCountFormatter.string(fromByteCount: usage.allocated, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: usage.virtual, countStyle: .file))")
                 .font(.system(size: 11)).foregroundColor(.secondary)
         }
     }
 }
 
-private struct VirtualMachineCreateSheet: View {
-    @ObservedObject var preferences: EditorPreferences
-    @ObservedObject private var service = VirtualMachineService.shared
-    @Environment(\.dismiss) private var dismiss
-
-    @State private var name = "Alpine"
-    @State private var architecture: VirtualMachineConfig.Architecture = .x86_64
-    @State private var memoryMB = 1024
-    @State private var cpuCount = 2
-    @State private var diskSizeGB = 8
-    @State private var iso: URL?
-    @State private var showImporter = false
-    @State private var creating = false
-
-    private static var isoTypes: [UTType] {
-        [UTType(filenameExtension: "iso"), UTType(filenameExtension: "img"), .diskImage, .data].compactMap { $0 }
-    }
-
-    var body: some View {
-        CompatibleNavigationContainer {
-            Form {
-                Section(preferences.tr("Máy ảo", "Machine")) {
-                    TextField(preferences.tr("Tên", "Name"), text: $name)
-                    Picker(preferences.tr("Kiến trúc", "Architecture"), selection: $architecture) {
-                        ForEach(VirtualMachineConfig.Architecture.allCases) { Text($0.title).tag($0) }
-                    }
-                    Stepper(value: $memoryMB, in: 256...4096, step: 256) {
-                        Text(verbatim: "RAM: \(memoryMB) MB")
-                    }
-                    Stepper(value: $cpuCount, in: 1...4) {
-                        Text(verbatim: "CPU: \(cpuCount)")
-                    }
-                    Stepper(value: $diskSizeGB, in: 1...128) {
-                        Text(verbatim: preferences.tr("Ổ đĩa: \(diskSizeGB) GB (thưa — chỉ chiếm chỗ khi ghi)", "Disk: \(diskSizeGB) GB (sparse — uses space only when written)"))
-                    }
-                }
-                Section {
-                    Button {
-                        showImporter = true
-                    } label: {
-                        Label(iso?.lastPathComponent ?? preferences.tr("Chọn file ISO từ Tệp…", "Choose an ISO from Files…"), systemImage: "opticaldisc")
-                    }
-                } header: {
-                    Text(preferences.tr("Đĩa cài đặt", "Installer"))
-                } footer: {
-                    Text(preferences.tr(
-                        "Với Alpine nên dùng bản “virt” (alpine-virt-…-x86_64.iso hoặc -aarch64.iso): nó xuất console ra cổng serial mà Cityiscoding hiển thị như một terminal.",
-                        "For Alpine use the “virt” image (alpine-virt-…-x86_64.iso or -aarch64.iso): it puts the console on the serial port, which Cityiscoding shows as a terminal."
-                    ))
-                }
-                if !service.lastError.isEmpty {
-                    Text(service.lastError).foregroundColor(.orange).font(.system(size: 12))
-                }
-            }
-            .navigationTitle(preferences.tr("Tạo máy ảo", "New VM"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(preferences.tr("Hủy", "Cancel")) { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    if creating {
-                        ProgressView()
-                    } else {
-                        Button(preferences.tr("Tạo", "Create")) {
-                            creating = true
-                            Task {
-                                let created = await service.create(name: name, architecture: architecture, memoryMB: memoryMB,
-                                                                   cpuCount: cpuCount, diskSizeGB: diskSizeGB, iso: iso)
-                                creating = false
-                                if created != nil { dismiss() }
-                            }
-                        }
-                        .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
-                    }
-                }
-            }
-            .fileImporter(isPresented: $showImporter, allowedContentTypes: Self.isoTypes) { result in
-                if case .success(let url) = result {
-                    iso = url
-                    let lower = url.lastPathComponent.lowercased()
-                    if lower.contains("aarch64") || lower.contains("arm64") { architecture = .aarch64 }
-                    if lower.contains("x86_64") || lower.contains("amd64") { architecture = .x86_64 }
-                }
-            }
-        }
-    }
-}
-
 private struct VirtualMachineDetail: View {
-    let vm: VirtualMachineConfig
+    let machineID: UUID
     @ObservedObject var preferences: EditorPreferences
     @ObservedObject private var service = VirtualMachineService.shared
     @ObservedObject private var jit = JITStatusService.shared
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var name = ""
+    @State private var memoryMB = 1024
+    @State private var cpuCount = 2
+    @State private var showReinstall = false
+    @State private var showDisplay = false
+    @State private var confirmDelete = false
+    @State private var working = ""
     @State private var copied = false
+
+    private var machine: VirtualMachineConfig? { service.machines.first { $0.id == machineID } }
 
     var body: some View {
         List {
-            Section {
-                if service.runningID == vm.id {
-                    Button(role: .destructive) {
-                        Task { await service.stop() }
-                    } label: {
-                        Label(preferences.tr("Tắt máy ảo", "Shut down"), systemImage: "stop.fill")
-                    }
-                } else {
-                    Button {
-                        Task {
-                            do {
-                                try await service.start(vm, bootInstaller: !vm.installed)
-                            } catch {
-                                service.lastError = error.localizedDescription
-                            }
-                        }
-                    } label: {
-                        Label(preferences.tr("Khởi động", "Start"), systemImage: "play.fill")
-                    }
-                    .disabled(!service.engineSupports(vm.architecture) || service.runState.isActive || service.startInFlight)
-                    if !service.busyMessage.isEmpty {
-                        Text(service.busyMessage).font(.system(size: 12)).foregroundColor(.secondary)
+            if let vm = machine {
+                runSection(vm)
+                editSection(vm)
+                maintenanceSection(vm)
+                if service.runningID == vm.id, vm.mode == .terminal {
+                    Section(preferences.tr("Console", "Console")) {
+                        VMConsoleView().frame(height: 260).listRowInsets(EdgeInsets())
                     }
                 }
-                if !service.lastError.isEmpty {
-                    Text(service.lastError).font(.system(size: 12)).foregroundColor(.orange)
-                }
-                if case .failed(let reason) = service.runState {
-                    Text(reason).font(.system(size: 11, design: .monospaced)).foregroundColor(.red)
-                }
-                if service.primaryID != vm.id {
-                    Button(preferences.tr("Dùng làm máy ảo terminal", "Use as the terminal VM")) {
-                        service.primaryID = vm.id
-                    }
-                }
-                Toggle(preferences.tr("Hệ thống đã cài trên ổ đĩa", "System installed on the disk"), isOn: Binding(
-                    get: { service.machines.first { $0.id == vm.id }?.installed ?? vm.installed },
-                    set: { value in
-                        if var current = service.machines.first(where: { $0.id == vm.id }) {
-                            current.installed = value
-                            service.update(current)
-                        }
-                    }))
-            } footer: {
-                Text(preferences.tr("Máy ảo chưa cài sẽ boot từ ISO; đã cài thì boot từ ổ đĩa. Máy ảo terminal cần khoá SSH của Cityiscoding cho root (trình thiết lập tự thêm).",
-                                    "A VM that is not installed boots the ISO; an installed one boots its disk. The terminal VM needs Cityiscoding's SSH key for root (the setup adds it)."))
+                infoSection(vm)
             }
+        }
+        .navigationTitle(machine?.name ?? "")
+        .onAppear { load() }
+        .sheet(isPresented: $showReinstall) {
+            if let vm = machine {
+                VMSetupView(preferences: preferences, purpose: .reinstall(vm), embedded: true, onSkip: { showReinstall = false })
+            }
+        }
+        .fullScreenCover(isPresented: $showDisplay) {
+            if let vm = machine {
+                VMDisplayScreen(machine: vm, preferences: preferences) { showDisplay = false }
+            }
+        }
+        .alert(isPresented: $confirmDelete) {
+            Alert(title: Text(preferences.tr("Xoá máy ảo này?", "Delete this VM?")),
+                  message: Text(preferences.tr("Ổ đĩa bị xoá vĩnh viễn. Linux/home và dự án được giữ.", "The disk is deleted permanently. Linux/home and projects are kept.")),
+                  primaryButton: .destructive(Text(preferences.tr("Xoá", "Delete"))) {
+                      if let vm = machine {
+                          service.delete(vm)
+                          dismiss()
+                      }
+                  },
+                  secondaryButton: .cancel())
+        }
+    }
+
+    private func load() {
+        guard let vm = machine else { return }
+        name = vm.name
+        memoryMB = vm.memoryMB
+        cpuCount = vm.cpuCount
+    }
+
+    @ViewBuilder
+    private func runSection(_ vm: VirtualMachineConfig) -> some View {
+        Section {
             if service.runningID == vm.id {
-                Section(preferences.tr("Console", "Console")) {
-                    VMConsoleView().frame(height: 280).listRowInsets(EdgeInsets())
+                Button(role: .destructive) {
+                    Task { await service.stop() }
+                } label: {
+                    Label(preferences.tr("Tắt máy ảo", "Shut down"), systemImage: "stop.fill")
                 }
             }
-            Section {
+            if vm.mode == .desktop {
+                Button {
+                    Task { await openDesktop(vm) }
+                } label: {
+                    Label(preferences.tr("Mở màn hình", "Open the screen"), systemImage: "display")
+                }
+                .disabled(service.startInFlight)
+            } else {
+                if service.primaryID != vm.id || service.runningID != vm.id {
+                    Button {
+                        Task { await useAsTerminal(vm) }
+                    } label: {
+                        Label(service.primaryID == vm.id ? preferences.tr("Khởi động terminal", "Start the terminal")
+                              : preferences.tr("Dùng làm terminal", "Use as the terminal"), systemImage: "terminal")
+                    }
+                    .disabled(!vm.installed || service.startInFlight)
+                }
+                if !vm.installed {
+                    Text(preferences.tr("Chưa cài xong: bấm “Cài lại” để chạy trình thiết lập.", "Not installed yet: tap “Reinstall” to run the setup."))
+                        .font(.system(size: 12)).foregroundColor(.secondary)
+                }
+            }
+            if !working.isEmpty {
+                Text(working).font(.system(size: 12)).foregroundColor(.secondary)
+            }
+            if !service.lastError.isEmpty {
+                Text(service.lastError).font(.system(size: 12)).foregroundColor(.orange)
+            }
+            if case .failed(let reason) = service.runState {
+                Text(reason).font(.system(size: 11, design: .monospaced)).foregroundColor(.red)
+            }
+        }
+    }
+
+    private func editSection(_ vm: VirtualMachineConfig) -> some View {
+        let locked = service.runningID == vm.id
+        return Section {
+            TextField(preferences.tr("Tên", "Name"), text: $name)
+                .disabled(locked)
+            Stepper(value: $memoryMB, in: 256...VirtualMachineService.maximumMemoryMB, step: 256) {
+                Text(verbatim: "RAM: \(memoryMB) MB")
+            }
+            .disabled(locked)
+            Stepper(value: $cpuCount, in: 1...max(1, min(8, ProcessInfo.processInfo.activeProcessorCount))) {
+                Text(verbatim: "CPU: \(cpuCount)")
+            }
+            .disabled(locked)
+            Button(preferences.tr("Lưu thay đổi", "Save changes")) {
+                var updated = vm
+                updated.memoryMB = memoryMB
+                updated.cpuCount = cpuCount
+                service.update(updated)
+                if service.rename(updated, to: name) { working = preferences.tr("Đã lưu.", "Saved.") }
+                service.reload()
+            }
+            .disabled(locked || name.trimmingCharacters(in: .whitespaces).isEmpty)
+        } header: {
+            Text(preferences.tr("Chỉnh sửa", "Edit"))
+        } footer: {
+            if locked {
+                Text(preferences.tr("Tắt máy ảo để chỉnh sửa.", "Shut the VM down to edit it."))
+            }
+        }
+    }
+
+    private func maintenanceSection(_ vm: VirtualMachineConfig) -> some View {
+        Section {
+            Button {
+                showReinstall = true
+            } label: {
+                Label(preferences.tr("Cài lại / đổi bản Linux…", "Reinstall / switch Linux…"), systemImage: "arrow.clockwise.circle")
+            }
+            .disabled(service.runState.isActive && service.runningID == vm.id)
+            if vm.mode == .terminal, service.runningID == vm.id, service.primaryID == vm.id {
+                Button {
+                    Task { await exportSystemFolders() }
+                } label: {
+                    Label(preferences.tr("Xuất bản sao /etc, /opt, /var ra Tệp", "Copy /etc, /opt, /var into Files"), systemImage: "square.and.arrow.up.on.square")
+                }
+            }
+            if vm.hasInstaller, vm.installed {
+                Button {
+                    service.removeInstaller(vm)
+                } label: {
+                    Label(preferences.tr("Gỡ ISO cài đặt", "Remove the installer ISO"), systemImage: "opticaldisc")
+                }
+                .disabled(service.runningID == vm.id)
+            }
+            Button(role: .destructive) {
+                confirmDelete = true
+            } label: {
+                Label(preferences.tr("Xoá máy ảo", "Delete VM"), systemImage: "trash")
+            }
+            .disabled(service.runningID == vm.id)
+        }
+    }
+
+    private func infoSection(_ vm: VirtualMachineConfig) -> some View {
+        Section {
+            let usage = service.diskUsage(vm)
+            Text(verbatim: "disk.img (\(vm.diskFormat)): \(ByteCountFormatter.string(fromByteCount: usage.allocated, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: usage.virtual, countStyle: .file))")
+                .font(.system(size: 12, design: .monospaced))
+            if vm.mode == .terminal {
                 Text(VMGuestSSH.shared.publicKeyLine)
                     .font(.system(size: 10, design: .monospaced))
                     .textSelection(.enabled)
-            } header: {
-                Text(preferences.tr("Khoá SSH của Cityiscoding (cho /root/.ssh/authorized_keys)", "Cityiscoding's SSH key (for /root/.ssh/authorized_keys)"))
             }
-            Section(preferences.tr("Lưu trữ", "Storage")) {
-                let usage = service.diskUsage(vm)
-                Text(verbatim: "disk.img: \(ByteCountFormatter.string(fromByteCount: usage.allocated, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: usage.virtual, countStyle: .file))")
-                    .font(.system(size: 12.5, design: .monospaced))
-                Text(service.bundleURL(for: vm).path)
-                    .font(.system(size: 10.5, design: .monospaced)).foregroundColor(.secondary)
-                if vm.hasInstaller {
-                    Button(role: .destructive) {
-                        service.removeInstaller(vm)
-                    } label: {
-                        Label(preferences.tr("Gỡ ISO (sau khi đã cài xong)", "Remove the ISO (after installing)"), systemImage: "opticaldisc")
-                    }
-                }
+            Button(copied ? preferences.tr("Đã chép lệnh QEMU", "QEMU command copied") : preferences.tr("Chép lệnh QEMU", "Copy the QEMU command")) {
+                UIPasteboard.general.string = service.commandLine(vm, jit: jit.isEnabled)
+                copied = true
             }
-            Section {
-                Text(service.commandLine(vm, jit: jit.isEnabled))
-                    .font(.system(size: 11, design: .monospaced))
-                    .textSelection(.enabled)
-                Button(copied ? preferences.tr("Đã chép", "Copied") : preferences.tr("Chép lệnh", "Copy command")) {
-                    UIPasteboard.general.string = service.commandLine(vm, jit: jit.isEnabled)
-                    copied = true
-                }
-            } header: {
-                Text(preferences.tr("Lệnh QEMU", "QEMU command"))
-            } footer: {
-                Text(preferences.tr("Không có màn hình đồ hoạ: console serial và QMP đi qua unix socket để hiện trong terminal của Cityiscoding.",
-                                    "Headless: the serial console and QMP use unix sockets so they can show up in a Cityiscoding terminal."))
+        } header: {
+            Text(preferences.tr("Thông tin", "Details"))
+        }
+    }
+
+    private func stopOtherMachine(_ vm: VirtualMachineConfig) async -> Bool {
+        guard service.runState.isActive, service.runningID != vm.id else { return true }
+        working = preferences.tr("Đang tắt máy ảo đang chạy…", "Shutting down the running VM…")
+        await service.flushGuest()
+        await service.stop()
+        let stopped = await service.waitForExit(timeout: 60)
+        working = ""
+        if !stopped || QEMUEngine.shared.requiresRelaunch {
+            service.lastError = preferences.tr("Không tắt gọn được. Đóng hẳn Cityiscoding rồi mở lại.", "It did not stop cleanly. Close Cityiscoding and reopen it.")
+            return false
+        }
+        return true
+    }
+
+    private func useAsTerminal(_ vm: VirtualMachineConfig) async {
+        service.lastError = ""
+        guard await stopOtherMachine(vm) else { return }
+        if service.primaryID != vm.id {
+            AlpineTerminalManager.shared.closeForMachineSwitch()
+            service.primaryID = vm.id
+        }
+        working = preferences.tr("Đang khởi động \(vm.name)…", "Starting \(vm.name)…")
+        let ok = await AlpineRuntimeService.shared.prepare()
+        working = ok ? preferences.tr("\(vm.name) đã sẵn sàng.", "\(vm.name) is ready.") : ""
+        if !ok, case .failed(let reason) = AlpineRuntimeService.shared.state { service.lastError = reason }
+    }
+
+    private func openDesktop(_ vm: VirtualMachineConfig) async {
+        service.lastError = ""
+        guard await stopOtherMachine(vm) else { return }
+        if service.runningID != vm.id {
+            do {
+                try await service.start(vm, bootInstaller: !vm.installed)
+            } catch {
+                service.lastError = error.localizedDescription
+                return
             }
         }
-        .navigationTitle(vm.name)
+        showDisplay = true
+    }
+
+    private func exportSystemFolders() async {
+        working = preferences.tr("Đang chép /etc, /opt, /var…", "Copying /etc, /opt, /var…")
+        let script = """
+        d="/root/he-thong-linux/$(date +%Y%m%d-%H%M%S)"
+        mkdir -p "$d/var" || exit 1
+        cp -R /etc "$d/etc" 2>/dev/null
+        mkdir -p "$d/opt"; for e in /opt/*; do [ -e "$e" ] && [ "$e" != /opt/3012-ext ] && cp -R "$e" "$d/opt/" 2>/dev/null; done
+        for e in lib log; do [ -d "/var/$e" ] && cp -R "/var/$e" "$d/var/$e" 2>/dev/null; done
+        # Password hashes and SSH host keys stay inside the VM.
+        rm -rf "$d"/etc/shadow* "$d"/etc/gshadow* "$d"/etc/ssh/ssh_host_*_key
+        echo "$d"
+        """
+        let result = await VMGuestSSH.shared.run(script, timeout: 900)
+        let folder = result.output.split(separator: "\n").last.map(String.init) ?? ""
+        working = folder.hasPrefix("/root/")
+            ? preferences.tr("Đã chép vào Tệp › Linux › home/", "Copied to Files › Linux › home/") + String(folder.dropFirst("/root/".count))
+            : preferences.tr("Không chép được.", "Copy failed.")
     }
 }

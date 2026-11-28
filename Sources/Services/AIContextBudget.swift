@@ -46,6 +46,79 @@ enum AIContextBudget {
         return result + marker
     }
 
+    /// Shrinks a huge pasted log without losing what matters: strips terminal colour codes, folds repeats, and, if
+    /// still too long, keeps the beginning, the end and the error lines in between. The full text stays readable
+    /// with `<read_paste lines="a-b"/>`.
+    static func condense(_ text: String, bytes: Int) -> String {
+        guard bytes > 0 else { return "" }
+        var cleaned = text
+        if let ansi = try? NSRegularExpression(pattern: "\u{1B}\\[[0-9;?]*[ -/]*[@-~]") {
+            cleaned = ansi.stringByReplacingMatches(in: cleaned, range: NSRange(location: 0, length: (cleaned as NSString).length), withTemplate: "")
+        }
+        var lines: [String] = []
+        var previous: String?
+        var repeats = 0
+        func flushRepeats() {
+            if repeats > 0 { lines.append("… (dòng trên lặp lại \(repeats) lần)") }
+            repeats = 0
+        }
+        for raw in cleaned.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
+            var line = raw
+            while line.hasSuffix(" ") || line.hasSuffix("\r") { line.removeLast() }
+            if line.count > 20, let first = line.first, "=-_*~#".contains(first), line.allSatisfy({ $0 == first }) {
+                line = String(repeating: first, count: 12)
+            }
+            if line.count > 600 { line = String(line.prefix(600)) + "…" }
+            if line == previous { repeats += 1; continue }
+            flushRepeats()
+            lines.append(line)
+            previous = line
+        }
+        flushRepeats()
+        let joined = lines.joined(separator: "\n")
+        if joined.utf8.count <= bytes { return joined }
+
+        let numbered = lines.count
+        func take(_ indices: [Int], budget: Int) -> [Int] {
+            var used = 0
+            var result: [Int] = []
+            for i in indices {
+                let cost = lines[i].utf8.count + 1
+                if used + cost > budget { break }
+                used += cost
+                result.append(i)
+            }
+            return result
+        }
+        let room = bytes - 400
+        guard room > 200 else { return clipped(joined, bytes: bytes) }
+        var keep = Set(take(Array(0..<numbered), budget: room * 3 / 10))
+        keep.formUnion(take(Array((0..<numbered).reversed()), budget: room / 2))
+        let errorWords = ["error", "exception", "failed", "failure", "fatal", "panic", "traceback", "cannot", "can't",
+                          "not found", "denied", "undefined", "unsupported", "lỗi", "✗", "×", "warn"]
+        var errorLines: [Int] = []
+        for (i, line) in lines.enumerated() where !keep.contains(i) {
+            let lower = line.lowercased()
+            if errorWords.contains(where: { lower.contains($0) }) {
+                errorLines.append(contentsOf: [i - 1, i, i + 1].filter { $0 >= 0 && $0 < numbered && !keep.contains($0) })
+            }
+        }
+        keep.formUnion(take(errorLines, budget: room / 5))
+        var out: [String] = []
+        var skipped = 0
+        for i in 0..<numbered {
+            if keep.contains(i) {
+                if skipped > 0 { out.append("[… lược \(skipped) dòng …]"); skipped = 0 }
+                out.append(lines[i])
+            } else {
+                skipped += 1
+            }
+        }
+        if skipped > 0 { out.append("[… lược \(skipped) dòng …]") }
+        out.append("[Nội dung dài (\(text.components(separatedBy: "\n").count) dòng) đã được rút gọn. Xem phần khác bằng <read_paste lines=\"a-b\"/>.]")
+        return clipped(out.joined(separator: "\n"), bytes: bytes)
+    }
+
     static func prepare(
         system: String, history: [AIChatTurn], baseURL: String, format: AIAPIFormat,
         reduced: Bool = false, systemBuilder: ((Int) -> String)? = nil
@@ -54,8 +127,13 @@ enum AIContextBudget {
         guard let latestIndex = history.lastIndex(where: { $0.role == .user }) else {
             return Request(system: clipped(system, bytes: ceiling / 2), history: [])
         }
-        let latest = history[latestIndex]
+        var latest = history[latestIndex]
         let textOnly = isPollinations(baseURL)
+        // A huge paste (terminal log, whole file) is condensed to fit instead of failing with HTTP 413.
+        let room = ceiling * 6 / 10
+        if cost(system: "", history: [AIChatTurn(role: .user, text: latest.text)]) > room {
+            latest = AIChatTurn(role: .user, text: condense(latest.text, bytes: room - 400), attachments: latest.attachments)
+        }
         let imageNote = textOnly && !latest.attachments.isEmpty
             ? "\n[This endpoint receives screenshot OCR text in context, not image pixels. Do not infer unseen visual details.]" : ""
         let required = AIChatTurn(role: .user, text: latest.text + imageNote,

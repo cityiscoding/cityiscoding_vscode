@@ -65,7 +65,8 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
         }
         restoredTranscript = nil
         let inVM = AlpineRuntimeService.shared.usesVM
-        tv.feed(text: "\u{001B}[1;36mAlpine Linux\u{001B}[0m " + (inVM ? "(máy ảo QEMU, ổ đĩa riêng)" : "on Cityiscoding") + "\r\n")
+        let system = inVM ? VirtualMachineService.shared.terminalDistro.name : "Alpine Linux"
+        tv.feed(text: "\u{001B}[1;36m" + system + "\u{001B}[0m " + (inVM ? "(máy ảo QEMU, ổ đĩa riêng)" : "on Cityiscoding") + "\r\n")
         Task { @MainActor in
             let service = AlpineRuntimeService.shared
             let ok = await service.prepare { [weak tv] message in
@@ -143,6 +144,19 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
         }
     }
 
+    /// Stops whatever is in the foreground (Ctrl+C) and runs `line`; used by the Run button's tab.
+    public func runAgain(_ line: String) {
+        guard let process, isRunning else {
+            typeWhenReady(line)
+            return
+        }
+        process.write([0x03])
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            process.write(Array(("clear\r" + line + "\r").utf8))
+        }
+    }
+
     @MainActor
     public func restart(cwd: String) {
         guard !isRunning else { return }
@@ -163,6 +177,12 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
             Task { _ = await VMGuestSSH.shared.run("tmux kill-session -t \(name) 2>/dev/null; true", timeout: 20) }
         }
         process?.signal(9)
+        process?.hangup()
+    }
+
+    /// Drops the tab's shell without killing its tmux session (the app is switching to another VM).
+    public func detach() {
+        closing = true
         process?.hangup()
     }
 
@@ -423,7 +443,8 @@ public final class AlpineTerminalManager: ObservableObject {
     @discardableResult
     public func newSession(cwd: String) -> AlpineTerminalSession {
         counter += 1
-        let session = AlpineTerminalSession(title: "Alpine \(counter)")
+        let name = AlpineRuntimeService.shared.usesVM ? VirtualMachineService.shared.terminalDistro.shortName : "Alpine"
+        let session = AlpineTerminalSession(title: "\(name) \(counter)")
         sessions.append(session)
         selectedID = session.id
         session.start(cwd: cwd)
@@ -444,6 +465,15 @@ public final class AlpineTerminalManager: ObservableObject {
         session.terminate()
         sessions.removeAll { $0.id == session.id }
         if selectedID == session.id { selectedID = sessions.last?.id }
+        persistSessions()
+    }
+
+    /// Closes every tab when another VM becomes the terminal (their shells belong to the old one).
+    public func closeForMachineSwitch() {
+        sessions.forEach { $0.detach() }
+        sessions = []
+        selectedID = nil
+        counter = 0
         persistSessions()
     }
 
@@ -652,7 +682,7 @@ struct TerminalTabsHost<SSHView: View>: View {
                             Button {
                                 showVMSheet = true
                             } label: {
-                                Label(preferences.tr("Máy ảo QEMU (boot ISO, thử nghiệm)…", "QEMU VMs (boot an ISO, experimental)…"), systemImage: "desktopcomputer")
+                                Label(preferences.tr("Máy ảo (Linux, Windows)…", "Virtual machines (Linux, Windows)…"), systemImage: "desktopcomputer")
                             }
                         }
                         if !alpine.isAvailable {

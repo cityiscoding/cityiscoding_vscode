@@ -207,9 +207,11 @@ enum TerminalLinkActions {
             return
         }
         UIPasteboard.general.string = link
+        // A server inside the VM prints 0.0.0.0 or [::]; Safari needs 127.0.0.1.
+        let target = fromVM ? TerminalLoopbackBridge.reachable(url) : url
         Task { @MainActor in
-            if fromVM { await TerminalLoopbackBridge.prepare(for: url) }
-            _ = await UIApplication.shared.open(url)
+            if fromVM { await TerminalLoopbackBridge.prepare(for: target) }
+            _ = await UIApplication.shared.open(target)
         }
     }
 
@@ -255,8 +257,21 @@ enum TerminalLoopbackBridge {
         return nil
     }
 
+    /// Port of a web server running inside the VM that the link points at (dev servers started by Run).
+    static func serverPort(of url: URL) -> Int? {
+        guard let host = url.host?.lowercased(), ["127.0.0.1", "localhost", "0.0.0.0", "::1", "::"].contains(host) else { return nil }
+        return url.port
+    }
+
+    static func reachable(_ url: URL) -> URL {
+        guard let host = url.host?.lowercased(), ["0.0.0.0", "::"].contains(host),
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        components.host = "127.0.0.1"
+        return components.url ?? url
+    }
+
     static func prepare(for url: URL) async {
-        guard let port = callbackPort(in: url), AlpineRuntimeService.shared.usesVM else { return }
+        guard AlpineRuntimeService.shared.usesVM, let port = serverPort(of: url) ?? callbackPort(in: url) else { return }
         _ = await VirtualMachineService.shared.bridgeLoopbackPort(port)
     }
 }

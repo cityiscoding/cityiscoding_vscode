@@ -178,6 +178,11 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
         let token = UUID().uuidString.prefix(12).lowercased()
         backend.pidFile = "/tmp/.3012-proc/\(token)"
         var env = AlpineRuntimeService.defaultEnvironment
+        // Same cache and puppeteer settings as terminal tabs (/etc/profile.d/3012.sh), so agent commands behave alike.
+        env["npm_config_cache"] = "/var/cache/npm"
+        env["PIP_CACHE_DIR"] = "/var/cache/pip"
+        env["XDG_CACHE_HOME"] = "/var/cache/xdg"
+        env["PUPPETEER_SKIP_DOWNLOAD"] = "1"
         for (k, v) in environment { env[k] = v }
         let envPart = env.sorted { $0.key < $1.key }.map { "\($0.key)=\(Self.quote($0.value))" }.joined(separator: " ")
         let command = ([program] + arguments).map(Self.quote).joined(separator: " ")

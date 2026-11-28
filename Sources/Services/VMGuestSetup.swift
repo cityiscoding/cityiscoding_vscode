@@ -31,6 +31,8 @@ public final class VMGuestSetup: ObservableObject {
 
     @Published public private(set) var phase: Phase = .idle
     @Published public private(set) var step = ""
+    /// The setup screen is already open from the machine list, so the launch gate must not cover it.
+    @Published public var externalSetupVisible = false
 
     private var listener: UUID?
     /// The last ~64 KB of console text, and how many UTF-8 bytes were dropped before it. Marks are absolute byte
@@ -138,6 +140,10 @@ public final class VMGuestSetup: ObservableObject {
     }
 
     private func run(_ vm: VirtualMachineConfig) async {
+        if vm.linuxDistro.kind == .cloudImage {
+            await runCloudImage(vm)
+            return
+        }
         let vms = VirtualMachineService.shared
         startListening()
         phase = .booting
@@ -188,6 +194,57 @@ public final class VMGuestSetup: ObservableObject {
             await vms.stop(force: true)
         }
         // The saved config may have been corrected by the start preflight (SSH port, RAM): build on it.
+        var installed = vms.machines.first { $0.id == vm.id } ?? vm
+        installed.installed = true
+        vms.update(installed)
+        await bootInstalled(installed)
+    }
+
+    /// Debian / Ubuntu cloud images need no installer: the first boot reads the cloud-init seed (SSH key, shares,
+    /// base tools) and prints `CloudSeed.readyMarker` on the console when done.
+    private func runCloudImage(_ vm: VirtualMachineConfig) async {
+        let vms = VirtualMachineService.shared
+        let name = vm.linuxDistro.name
+        startListening()
+        phase = .booting
+        step = "Đang khởi động \(name) lần đầu (tự cấu hình, thường mất 5–20 phút)…"
+        do {
+            try await vms.start(vm, bootInstaller: false)
+        } catch {
+            if !Task.isCancelled { fail(error.localizedDescription) }
+            return
+        }
+        if Task.isCancelled { return }
+        let stages = [("3012: [1/4]", "Đang cấu hình SSH…"),
+                      ("3012: [2/4]", "Đang tắt dịch vụ nền nặng…"),
+                      ("3012: [3/4]", "Đang tạo thư mục chia sẻ…"),
+                      ("3012: [4/4]", "Đang cài sudo, git, tmux… (tải từ mạng)")]
+        var seen = 0
+        let mark = position
+        let deadline = Date().addingTimeInterval(90 * 60)
+        var emergencySince: Date?
+        var didReset = false
+        while true {
+            if Task.isCancelled { return }
+            let output = text(since: mark)
+            if output.contains(CloudSeed.readyMarker) { break }
+            // Emergency mode can also cancel cloud-init before it configured anything: one reset then retries.
+            if output.contains("emergency mode") && emergencySince == nil { emergencySince = Date() }
+            if !didReset, seen == 0, !output.contains("3012: [0/4]"), let since = emergencySince,
+               Date().timeIntervalSince(since) > 15 * 60 {
+                didReset = true
+                step = "\(name): khởi động lại một lần để cấu hình…"
+                vms.resetMachine()
+            }
+            for (index, stage) in stages.enumerated() where index >= seen && output.contains(stage.0) {
+                seen = index + 1
+                phase = index >= 3 ? .installing : .loggingIn
+                step = "\(name): " + stage.1
+            }
+            guard vms.runState.isActive else { fail(stopped("Máy ảo đã dừng khi đang cấu hình lần đầu.")); return }
+            guard Date() < deadline else { fail("Cấu hình lần đầu chưa xong sau 90 phút (xem console)."); return }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
         var installed = vms.machines.first { $0.id == vm.id } ?? vm
         installed.installed = true
         vms.update(installed)
@@ -275,9 +332,9 @@ public final class VMGuestSetup: ObservableObject {
         mkdir -p /tmp/r/workspace /tmp/r/documents /tmp/r/opt/3012-ext
         for m in 9pnet_virtio 9p; do grep -qx "$m" /tmp/r/etc/modules || echo "$m" >> /tmp/r/etc/modules; done
         grep -q ' /workspace 9p ' /tmp/r/etc/fstab || cat >> /tmp/r/etc/fstab <<'EOF'
-        workspace /workspace 9p trans=virtio,version=9p2000.L,msize=262144,cache=none,nofail 0 0
-        documents /documents 9p trans=virtio,version=9p2000.L,msize=262144,cache=none,nofail 0 0
-        ext3012 /opt/3012-ext 9p trans=virtio,version=9p2000.L,msize=262144,cache=none,nofail 0 0
+        workspace /workspace 9p trans=virtio,version=9p2000.L,msize=262144,cache=mmap,nofail 0 0
+        documents /documents 9p trans=virtio,version=9p2000.L,msize=262144,cache=mmap,nofail 0 0
+        ext3012 /opt/3012-ext 9p trans=virtio,version=9p2000.L,msize=262144,cache=mmap,nofail 0 0
         EOF
         umount /tmp/r
         # UEFI fallback path, so the disk boots even if the firmware forgets its boot entry.
@@ -294,199 +351,11 @@ public final class VMGuestSetup: ObservableObject {
         """
     }
 
-    /// Hooks refreshed over SSH after every boot (idempotent): shares mounted, starting folder for terminal tabs,
-    /// and `claude`, which installs the official npm package the first time it is typed and then runs it unchanged
-    /// (the CLI does its own sign-in: Claude subscription, Console account or a gateway).
-    nonisolated static let guestHooks = #"""
-    set -u
-    for m in 9pnet_virtio 9p; do modprobe "$m" 2>/dev/null; done
-    for pair in workspace:/workspace documents:/documents ext3012:/opt/3012-ext; do
-      tag=${pair%%:*}; dir=${pair#*:}
-      mkdir -p "$dir"
-      mountpoint -q "$dir" || mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=none "$tag" "$dir" 2>/dev/null
-    done
-    if [ -d /opt/3012-ext/.host/app ]; then
-      mkdir -p /usr/share/cursor/resources
-      ln -sfn /opt/3012-ext/.host/app /usr/share/cursor/resources/app
-    fi
-    # Files made in /workspace or /documents while the shares did not work stayed on the VM disk, hidden under the
-    # mount now: copy them into the shared folder (subfolder "tu-may-ao-<time>", visible in the Files app), then free
-    # the disk copy. Runs in the background once per boot; a failed copy keeps the originals and is not retried.
-    if mkdir /run/3012-migrate 2>/dev/null; then
-      (
-        mkdir -p /mnt/3012-rootfs /var/lib/3012
-        if mount -o bind / /mnt/3012-rootfs 2>/dev/null; then
-          for d in workspace documents; do
-            src=/mnt/3012-rootfs/$d
-            mountpoint -q "/$d" || continue
-            [ -e "/var/lib/3012/migrate-failed-$d" ] && continue
-            [ -d "$src" ] && [ -n "$(ls -A "$src" 2>/dev/null)" ] || continue
-            dest="/$d/tu-may-ao-$(date +%Y%m%d-%H%M%S)"
-            if mkdir -p "$dest" && cp -R "$src"/. "$dest"/; then
-              rm -rf "$src"/* "$src"/.[!.]* "$src"/..?* 2>/dev/null
-            else
-              touch "/var/lib/3012/migrate-failed-$d"
-            fi
-          done
-          umount /mnt/3012-rootfs
-        fi
-      ) </dev/null >/dev/null 2>&1 &
-    fi
-    # The guest's /root and /home as folders on the iPhone (Files › … › Linux › <VM>) when the app shares them
-    # (tags lroot / lhome). /dev, /proc, /sys, /run and /tmp are kernel/RAM filesystems; /usr, /etc, /var stay in
-    # disk.img (Linux ownership, permissions and device files cannot live on an iOS folder).
-    tags=$(cat /sys/bus/virtio/drivers/9pnet_virtio/*/mount_tag 2>/dev/null | tr '\000' '\n')
-    if printf '%s\n' "$tags" | grep -qx lroot; then
-      # The app's SSH key must not depend on /root: files on the share are not owned by root (sshd StrictModes).
-      mkdir -p /etc/ssh/authorized_keys
-      if [ -s /root/.ssh/authorized_keys ]; then cat /root/.ssh/authorized_keys >> /etc/ssh/authorized_keys/root; fi
-      if [ -s /etc/ssh/authorized_keys/root ]; then
-        sort -u /etc/ssh/authorized_keys/root -o /etc/ssh/authorized_keys/root
-        chmod 755 /etc/ssh/authorized_keys; chmod 644 /etc/ssh/authorized_keys/root
-        if ! grep -q '^AuthorizedKeysFile .*/etc/ssh/authorized_keys/%u' /etc/ssh/sshd_config; then
-          sed -i '/^AuthorizedKeysFile/d' /etc/ssh/sshd_config
-          sed -i '1i AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/authorized_keys/%u' /etc/ssh/sshd_config
-          rc-service sshd reload >/dev/null 2>&1
-        fi
-      fi
-    fi
-    for pair in lroot:/root lhome:/home letc:/etc lopt:/opt lvar:/var; do
-      tag=${pair%%:*}; dir=${pair#*:}
-      printf '%s\n' "$tags" | grep -qx "$tag" || continue
-      if [ "$tag" = lroot ] && [ ! -s /etc/ssh/authorized_keys/root ]; then continue; fi
-      mountpoint -q "$dir" && continue
-      tmp=/mnt/3012-$tag; mkdir -p "$tmp"
-      mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=none "$tag" "$tmp" 2>/dev/null || continue
-      # Recopy when the iPhone folder is empty or only has the marker (first mount raced before packages existed).
-      marker="$tmp/.cityiscoding-linux"
-      real=$(find "$tmp" -mindepth 1 -maxdepth 1 ! -name '.cityiscoding-linux' 2>/dev/null | head -n 1)
-      if [ ! -e "$marker" ] || [ -z "$real" ]; then
-        mkdir -p /mnt/3012-rootfs
-        if mount -o bind / /mnt/3012-rootfs 2>/dev/null; then
-          src=/mnt/3012-rootfs$dir
-          if [ -d "$src" ]; then
-            for f in "$src"/* "$src"/.[!.]* "$src"/..?*; do
-              [ -e "$f" ] || [ -L "$f" ] || continue
-              case "${f##*/}" in .npm|.cache|.3012-claude|.vscode-server) continue ;; esac
-              [ -e "$tmp/${f##*/}" ] || cp -a "$f" "$tmp/" 2>/dev/null
-            done
-          fi
-          umount /mnt/3012-rootfs 2>/dev/null
-        else
-          for f in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
-            [ -e "$f" ] || [ -L "$f" ] || continue
-            case "${f##*/}" in .npm|.cache|.3012-claude|.vscode-server) continue ;; esac
-            [ -e "$tmp/${f##*/}" ] || cp -a "$f" "$tmp/" 2>/dev/null
-          done
-        fi
-        echo "Thư mục $dir của máy ảo Linux (Cityiscoding). Sửa ở đây = sửa trong máy ảo. /usr /etc /var nằm trong disk.img (Tệp → VMs)." > "$tmp/.cityiscoding-linux"
-      fi
-      umount "$tmp"
-      mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=none "$tag" "$dir" 2>/dev/null
-      grep -q "^$tag " /etc/fstab || echo "$tag $dir 9p trans=virtio,version=9p2000.L,msize=262144,cache=none,nofail 0 0" >> /etc/fstab
-    done
-    # The lopt share mounts /opt, which hides its child /opt/3012-ext (extensions). Re-mount the child on top of
-    # the parent every refresh so "Chưa gắn được /opt/3012-ext" clears and the extension host stays reachable.
-    if printf '%s\n' "$tags" | grep -qx ext3012; then
-      mkdir -p /opt/3012-ext
-      mountpoint -q /opt/3012-ext || mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=none ext3012 /opt/3012-ext 2>/dev/null
-      if [ -d /opt/3012-ext/.host/app ]; then
-        mkdir -p /usr/share/cursor/resources
-        ln -sfn /opt/3012-ext/.host/app /usr/share/cursor/resources/app
-      fi
-    fi
-    # Files on the shares belong to the iPhone user, not root: let git work there.
-    if command -v git >/dev/null 2>&1 && ! git config --system --get-all safe.directory 2>/dev/null | grep -qx '\*'; then
-      git config --system --add safe.directory '*'
-    fi
-    mkdir -p /etc/profile.d /usr/local/sbin /root/.3012-claude /var/cache/npm /var/cache/pip /var/cache/xdg
-    cat > /etc/profile.d/3012.sh <<'EOF'
-    # Cityiscoding: terminal tabs open in the folder the app asked for.
-    PS1='\[\033]7;file://localhost${PWD}\007\]\[\033[1;32m\]cityiscoding\[\033[0m\]:\[\033[1;34m\]\w\[\033[0m\]\$ '
-    if [ -n "${A3012_CWD:-}" ] && [ -d "$A3012_CWD" ]; then cd "$A3012_CWD"; elif [ -d /workspace ]; then cd /workspace; fi
-    export USE_BUILTIN_RIPGREP=0
-    # Caches stay on the VM disk (fast) even when /root is a folder on the iPhone.
-    export npm_config_cache=/var/cache/npm PIP_CACHE_DIR=/var/cache/pip XDG_CACHE_HOME=/var/cache/xdg
-    # CLIs that open a browser (sign-in pages) ask the Cityiscoding terminal to open Safari on the iPhone.
-    export BROWSER=/usr/local/bin/xdg-open
-    # Claude Code's config and login on the VM disk when /root is the iPhone folder (same as the app uses).
-    if awk '$2=="/root" && $3=="9p" {f=1} END {exit !f}' /proc/mounts 2>/dev/null; then export CLAUDE_CONFIG_DIR=/var/lib/cityiscoding-home/.claude; fi
-    # Terminal tabs live in tmux sessions named by the app: their processes survive a dropped SSH connection,
-    # the app going to the background and closing/reopening the tab view; closing the tab ends the session.
-    if [ -n "${A3012_TMUX:-}" ] && [ -z "${TMUX:-}" ] && [ -t 0 ] && command -v tmux >/dev/null 2>&1; then
-      exec tmux -u new-session -A -s "$A3012_TMUX" -c "$PWD"
-    fi
-    EOF
-    cat > /etc/tmux.conf <<'EOF'
-    # 3012: tmux only keeps terminal tabs alive; the app's own terminal does scrollback, selection and keys.
-    set -g status off
-    set -g mouse off
-    set -g history-limit 20000
-    set -g default-terminal "screen-256color"
-    set -s escape-time 0
-    set -g set-titles off
-    set -g destroy-unattached off
-    setw -g aggressive-resize on
-    set -ga terminal-overrides ',xterm*:smcup@:rmcup@'
-    # Let "open in browser" requests (OSC 777) and clipboard copies (OSC 52) reach the app's terminal.
-    set -g allow-passthrough on
-    set -g set-clipboard on
-    EOF
-    cat > /usr/local/bin/xdg-open <<'EOF'
-    #!/bin/sh
-    # cityiscoding-open v1: asks the Cityiscoding terminal (on the iPhone) to open the URL in Safari.
-    url="$1"
-    [ -n "$url" ] || exit 1
-    seq=$(printf '\033]777;cityiscoding-open;%s\007' "$url")
-    [ -n "${TMUX:-}" ] && seq=$(printf '\033Ptmux;\033%s\033\\' "$seq")
-    for t in /dev/tty "/proc/$PPID/fd/1" "/proc/$PPID/fd/2"; do
-      if [ -w "$t" ] && { printf '%s' "$seq" > "$t"; } 2>/dev/null; then exit 0; fi
-    done
-    printf '%s' "$seq"
-    EOF
-    chmod 755 /usr/local/bin/xdg-open
-    ln -sf /usr/local/bin/xdg-open /usr/local/bin/sensible-browser
-    ln -sf /usr/local/bin/xdg-open /usr/local/bin/www-browser
-    command -v tmux >/dev/null 2>&1 || ( apk add --no-cache tmux </dev/null >/dev/null 2>&1 & )
-    # Near real-time disk: dirty pages leave the guest after ~1 s (default 30 s) and ext4 commits every second, so a
-    # killed app loses at most the last moment of writes. Data then sits in the disk image on the iPhone.
-    cat > /etc/sysctl.d/3012.conf <<'EOF'
-    vm.dirty_expire_centisecs = 100
-    vm.dirty_writeback_centisecs = 100
-    EOF
-    sysctl -q -p /etc/sysctl.d/3012.conf >/dev/null 2>&1
-    mount -o remount,commit=1 / 2>/dev/null
-    if ! grep -q 'commit=1' /etc/fstab 2>/dev/null; then
-      sed -i -E '/[[:space:]]\/[[:space:]]+ext4[[:space:]]/ s/(ext4[[:space:]]+)([^[:space:]]+)/\1\2,commit=1/' /etc/fstab 2>/dev/null
-    fi
-    if ! grep -q 'cityiscoding-vm-claude v1' /usr/local/sbin/claude 2>/dev/null; then
-    cat > /usr/local/sbin/claude <<'EOF'
-    #!/bin/sh
-    # cityiscoding-vm-claude v1: installs the official Claude Code npm package on first use, then runs it unchanged.
-    REAL=/usr/local/bin/claude
-    D="$HOME/.3012-claude"; mkdir -p "$D"
-    if [ ! -x "$REAL" ]; then
-      echo "3012: đang cài Claude Code (npm install -g @anthropic-ai/claude-code)…"
-      apk add --no-cache nodejs npm libgcc libstdc++ ripgrep bash util-linux-misc >/dev/null || { echo "3012: apk add thất bại"; exit 1; }
-      npm install -g @anthropic-ai/claude-code || exit 1
-    fi
-    export USE_BUILTIN_RIPGREP=0
-    "$REAL" "$@"
-    RC=$?
-    touch "$D/touch"
-    exit $RC
-    EOF
-    chmod 755 /usr/local/sbin/claude
-    fi
-    if ! grep -q 'A3012_' /etc/ssh/sshd_config 2>/dev/null; then
-      printf 'AcceptEnv LANG LC_* A3012_*\n' >> /etc/ssh/sshd_config
-      rc-service sshd reload >/dev/null 2>&1
-    fi
-    echo hooks-ok
-    """#
-
+    /// Hooks refreshed over SSH after every boot (idempotent, see `GuestScripts.hooks`): shares mounted, starting
+    /// folder for terminal tabs, package-command shims, swap and npm settings.
     public static func refreshGuestHooks() async {
-        _ = await VMGuestSSH.shared.run(guestHooks, timeout: 180)
+        let name = VirtualMachineService.shared.primary?.name ?? "Alpine"
+        _ = await VMGuestSSH.shared.run(GuestScripts.hooks(vmName: name), timeout: 240)
         VirtualMachineService.shared.markGuestHooksReady()
     }
 }

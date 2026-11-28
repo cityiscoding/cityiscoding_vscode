@@ -503,7 +503,7 @@ return{isPure:a,proof:a,isAllowedCpp:a,handleTextDelta:a,verifyExtension:a,regis
         printf '%s' "$MACHINE_ID" > "$UD/machineid"
         DB="$GS/state.vscdb"
         if [ ! -f "$DB" ]; then
-          command -v sqlite3 >/dev/null 2>&1 || apk add --no-cache --no-progress sqlite >/dev/null 2>&1
+          command -v sqlite3 >/dev/null 2>&1 || apk --wait 300 add --no-cache --no-progress sqlite >/dev/null 2>&1
         fi
         # The patch-mode flag also lives in state.vscdb (written by the python helper above): a Cursor plugin
         # reads it from the Cursor user-data, not from the VS Code settings.

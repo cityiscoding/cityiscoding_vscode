@@ -140,6 +140,9 @@ public struct MainIDEWorkspaceView: View {
     @State private var showQuickNewFileAlert: Bool = false
     @State private var quickNewFileName: String = ""
     @State private var showInlineFindBar: Bool = false
+    /// What Run can do with the open file (refreshed when the tab changes); the first one is the tap action.
+    @State private var runPlans: [RunPlan] = []
+    @State private var runSessionID: UUID?
     @State private var showReplaceRow: Bool = false
     @State private var findQuery: String = ""
     @State private var replaceQuery: String = ""
@@ -181,7 +184,8 @@ public struct MainIDEWorkspaceView: View {
                         if !isFullScreenZenMode {
                             // 1. Ultra-Slim Top Header Bar (Responsive down to 320pt iPad Slide Over & 375pt iPhone 7/8)
                             // (steps aside while typing in the terminal on a short screen, e.g. landscape iPhone)
-                            if !(terminalTakesOver && geo.size.height < 460) {
+                            // (and, on a phone, while typing code: the tab strip keeps Run and "done")
+                            if !editorTakesOver, !(terminalTakesOver && geo.size.height < 460) {
                                 topHeaderBar(palette: palette, containerWidth: geo.size.width)
                             }
 
@@ -192,7 +196,7 @@ public struct MainIDEWorkspaceView: View {
 
                             // 3. Slim 27pt Breadcrumb, Diagnostics, Quick Toggles & Markdown/Timeline Strip
                             if !terminalTakesOver, extensionManager.activeWebviewPanel == nil, let activeTab = workspace.activeTab {
-                                editorSubToolbar(activeTab: activeTab, palette: palette)
+                                if !editorTakesOver { editorSubToolbar(activeTab: activeTab, palette: palette) }
                                 if showInlineFindBar {
                                     inlineFindReplaceBar(activeTab: activeTab, palette: palette)
                                 }
@@ -221,7 +225,7 @@ public struct MainIDEWorkspaceView: View {
                                 .clipped()
                                 .allowsHitTesting(!terminalTakesOver)
 
-                                if !isFullScreenZenMode && showBottomPanel {
+                                if !isFullScreenZenMode && showBottomPanel && !editorTakesOver {
                                     bottomSplitSection(totalHeight: geo.size.height, palette: palette)
                                 }
                             }
@@ -234,7 +238,10 @@ public struct MainIDEWorkspaceView: View {
 
                         // iPhone activity bar stays on screen with the software keyboard (GeometryReader does not
                         // shrink for it). Compact while the keyboard is up; hide-keyboard lives on the bar.
-                        if !isFullScreenZenMode && horizontalSizeClass != .regular {
+                        if editorTakesOver {
+                            // Only the keyboard's space: the code stays visible above it.
+                            Color.clear.frame(height: max(0, terminalFocus.keyboardHeight - geo.safeAreaInsets.bottom))
+                        } else if !isFullScreenZenMode && horizontalSizeClass != .regular {
                             activityBar(
                                 vertical: false,
                                 palette: palette,
@@ -295,6 +302,8 @@ public struct MainIDEWorkspaceView: View {
                 .container,
                 edges: (!isFullScreenZenMode && (showBottomPanel || horizontalSizeClass != .regular)) ? [] : .bottom
             )
+            // Keyboard space is laid out by hand (activity bar padding / editor spacer).
+            .ignoresSafeArea(.keyboard, edges: .bottom)
 
             // Portrait Overlay Drawers Layer (Respects Safe Area & Keyboard)
             GeometryReader { overlayGeo in
@@ -851,6 +860,13 @@ public struct MainIDEWorkspaceView: View {
         } else {
             editorWithAutocompleteOverlay(activeTab: activeTab, palette: palette)
         }
+    }
+
+    /// The software keyboard is up for the code editor on a phone: everything except the tabs and the code steps
+    /// aside, so the file being edited is not covered by panels and toolbars.
+    private var editorTakesOver: Bool {
+        isEditorKeyboardActive && !terminalFocus.active && terminalFocus.keyboardHeight > 1 && !isFullScreenZenMode
+            && (horizontalSizeClass != .regular || UIDevice.current.userInterfaceIdiom == .phone)
     }
 
     /// The software keyboard is up for a terminal shown in the bottom panel.
@@ -2014,9 +2030,22 @@ public struct MainIDEWorkspaceView: View {
                 .cornerRadius(6)
             }
 
-            // 1-Tap Smart Run Button
-            Button {
-                triggerSmartRun()
+            // 1-Tap Smart Run Button (long press: other ways to run this file or project)
+            Menu {
+                ForEach(runPlans) { plan in
+                    Button {
+                        workspace.saveAllTabs()
+                        runInTerminal(plan)
+                    } label: {
+                        Label(plan.title, systemImage: plan.port == nil ? "terminal" : "globe")
+                    }
+                }
+                if !runPlans.isEmpty { Divider() }
+                Button {
+                    runInOutputPanel()
+                } label: {
+                    Label(preferences.tr("Chạy ở ô Kết quả", "Run into the Output panel"), systemImage: "text.alignleft")
+                }
             } label: {
                 HStack(spacing: 3) {
                     if runner.isRunning {
@@ -2034,7 +2063,12 @@ public struct MainIDEWorkspaceView: View {
                 .foregroundColor(.black)
                 .cornerRadius(6)
                 .fixedSize(horizontal: true, vertical: false)
+            } primaryAction: {
+                triggerSmartRun()
             }
+            .onAppear { refreshRunPlans() }
+            .onChange(of: workspace.activeTabID) { _ in refreshRunPlans() }
+            .onChange(of: workspace.rootURL) { _ in refreshRunPlans() }
 
             // Tools & Intelligence Menu (Equatable wrapper prevents scroll reset on high-frequency updates)
             HeaderToolsMenuView(
@@ -2182,6 +2216,7 @@ public struct MainIDEWorkspaceView: View {
     @ViewBuilder
     private func openFilesTabStrip(palette: IDEColorPalette) -> some View {
         HStack(spacing: 4) {
+            if !editorTakesOver {
             // Quick '+' New File Button
             Button {
                 quickNewFileName = ""
@@ -2222,6 +2257,8 @@ public struct MainIDEWorkspaceView: View {
                         .cornerRadius(6)
                 }
                 .buttonStyle(.plain)
+            }
+
             }
 
             ScrollViewReader { scrollProxy in
@@ -2374,6 +2411,30 @@ public struct MainIDEWorkspaceView: View {
                         }
                     }
                 }
+            }
+            if editorTakesOver {
+                Button {
+                    triggerSmartRun()
+                } label: {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.black)
+                        .frame(width: 30, height: 26)
+                        .background(Color.green.opacity(0.88))
+                        .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+                Button {
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                } label: {
+                    Image(systemName: "keyboard.chevron.compact.down")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(Color(hex: palette.foreground))
+                        .frame(width: 30, height: 26)
+                        .background(Color(hex: palette.currentLineBackground))
+                        .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
             }
         }
         .padding(.horizontal, 8)
@@ -3191,7 +3252,16 @@ public struct MainIDEWorkspaceView: View {
             return
         }
 
-        if active.language == .html || active.language == .css || active.language == .scss {
+        // Real toolchains in the terminal: the open script, or the project it belongs to.
+        let isWebPage = active.language == .html || active.language == .css || active.language == .scss
+        refreshRunPlans()
+        if canRunInTerminal, let plan = runPlans.first, !isWebPage || plan.id.hasPrefix("npm:") {
+            workspace.saveAllTabs()
+            runInTerminal(plan)
+            return
+        }
+
+        if isWebPage {
             if !liveServer.isRunning {
                 // Split Preview runs in-app; keep-alive activates lazily on Safari/Share
                 liveServer.start(serving: workspace.rootURL, keepAliveInBackground: false)
@@ -3206,6 +3276,52 @@ public struct MainIDEWorkspaceView: View {
             Task { @MainActor () -> Void in
                 await runner.runCode(code: active.content, language: active.language, fileName: active.title, sshService: sshService)
             }
+        }
+    }
+
+    /// The terminal can run files it can see: projects, Linux/home and the app's Documents.
+    private var canRunInTerminal: Bool {
+        guard AlpineRuntimeService.shared.isAvailable, !sshService.isConnected, let url = workspace.activeTab?.fileURL else { return false }
+        let path = url.standardizedFileURL.path
+        let folders = [FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0],
+                       AlpineRuntimeService.shared.workspaceHostDirectory,
+                       VirtualMachineService.shared.linuxHomeDirectory]
+        return folders.contains { path.hasPrefix($0.standardizedFileURL.path + "/") }
+    }
+
+    private func refreshRunPlans() {
+        guard canRunInTerminal, let active = workspace.activeTab else {
+            runPlans = []
+            return
+        }
+        runPlans = ProjectRunDetector.plans(activeFile: active.fileURL, projectRoot: workspace.rootURL)
+    }
+
+    /// Runs in one reused "Run" terminal tab (Ctrl+C stops the previous run first).
+    private func runInTerminal(_ plan: RunPlan) {
+        bottomTab = .terminal
+        withAnimation { showBottomPanel = true }
+        let manager = AlpineTerminalManager.shared
+        let folder = AlpineRuntimeService.shared.guestPath(for: plan.directory)
+        let line = "cd \(VMGuestSSH.quote(folder)) && \(plan.command)"
+        if let id = runSessionID, let session = manager.sessions.first(where: { $0.id == id }) {
+            manager.selectedID = id
+            session.runAgain(line)
+        } else {
+            let session = manager.newSession(cwd: folder)
+            session.title = "▶ Run"
+            session.typeWhenReady(line)
+            runSessionID = session.id
+        }
+    }
+
+    private func runInOutputPanel() {
+        guard let active = workspace.activeTab else { return }
+        workspace.saveActiveTab()
+        bottomTab = .output
+        withAnimation { showBottomPanel = true }
+        Task { @MainActor () -> Void in
+            await runner.runCode(code: active.content, language: active.language, fileName: active.title, sshService: sshService)
         }
     }
 

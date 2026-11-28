@@ -23,6 +23,7 @@ enum AlpineStorageKeys {
 /// Runs in App.init, before storage consumers. Failures and collisions remain retryable each launch.
 enum AlpineStorageBootstrap {
     private static let pendingProjectsKey = "3012.linux.pendingLegacyProjects"
+    private static let primaryNameKey = "3012.vm.primaryName"
 
     static func migrateIfNeeded() {
         let defaults = UserDefaults.standard
@@ -30,34 +31,26 @@ enum AlpineStorageBootstrap {
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let hidden = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("3012/alpine", isDirectory: true)
+        LinuxStorageLayout.migrate(documents: docs, preferredVMName: defaults.string(forKey: primaryNameKey) ?? "Alpine", fileManager: fm)
+        LinuxStorageLayout.ensureFolders(documents: docs, fileManager: fm)
         let selected = defaults.string(forKey: AlpineStorageKeys.location)
-        LinuxStorageLayout.migrateVMStorage(documents: docs, fileManager: fm)
-        // An explicitly selected external Alpine stays external, even if its bookmark is temporarily unavailable.
+        // An explicitly selected external folder stays external, even if its bookmark is temporarily unavailable.
         guard selected != AlpineStorageLocation.custom.rawValue else { return }
-        let legacy = docs.appendingPathComponent("Alpine", isDirectory: true)
-        let destination = LinuxStorageLayout.alpineRoot(in: docs)
-        LinuxStorageLayout.migrateItem(from: legacy, to: destination, fileManager: fm)
-
+        let destination = LinuxStorageLayout.emulatorRoot(in: docs)
         let usingHidden = selected == AlpineStorageLocation.appSupport.rawValue
-            || (selected == nil && LinuxStorageLayout.installed(hidden) && !LinuxStorageLayout.installed(legacy))
+            || (selected == nil && LinuxStorageLayout.installed(hidden) && !LinuxStorageLayout.installed(destination))
         if usingHidden, LinuxStorageLayout.installed(hidden) {
-            // Never replace an existing install, even an empty shell or the files of a VM named Alpine.
-            defaults.set(true, forKey: pendingProjectsKey)
-            if !LinuxStorageLayout.migrateItem(from: hidden, to: destination, fileManager: fm) {
+            // Two installs: never guess which one the user wants, keep the one they already use.
+            if LinuxStorageLayout.exists(destination) || LinuxStorageLayout.moveKeepingBoth(hidden, to: destination, fileManager: fm) == nil {
                 defaults.set(AlpineStorageLocation.appSupport.rawValue, forKey: AlpineStorageKeys.location)
                 return
             }
-        } else if LinuxStorageLayout.looksLikeVMFiles(destination, fileManager: fm) {
-            // A blocked legacy VM folder must not become an Alpine root on first install.
-            defaults.set(AlpineStorageLocation.appSupport.rawValue, forKey: AlpineStorageKeys.location)
-            return
+            defaults.set(true, forKey: pendingProjectsKey)
         }
         defaults.set(AlpineStorageLocation.documents.rawValue, forKey: AlpineStorageKeys.location)
-        if defaults.bool(forKey: pendingProjectsKey) {
-            let workspace = LinuxStorageLayout.defaultAlpineRoot(in: docs).appendingPathComponent("workspace", isDirectory: true)
-            if LinuxStorageLayout.migrateProjects(from: docs, to: workspace, fileManager: fm) {
-                defaults.removeObject(forKey: pendingProjectsKey)
-            }
+        if defaults.bool(forKey: pendingProjectsKey),
+           LinuxStorageLayout.migrateProjects(from: docs, to: LinuxStorageLayout.projects(in: docs), fileManager: fm) {
+            defaults.removeObject(forKey: pendingProjectsKey)
         }
     }
 }
@@ -106,34 +99,21 @@ public final class AlpineStorage: ObservableObject {
     public var usesSharedLayout: Bool { location != .appSupport }
 
     nonisolated static func projects(location: AlpineStorageLocation, root: URL) -> URL {
-        if location == .appSupport {
-            return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        switch location {
+        case .appSupport: return documents
+        case .documents: return LinuxStorageLayout.projects(in: documents)
+        case .custom: return root.appendingPathComponent("workspace", isDirectory: true)
         }
-        return root.appendingPathComponent("workspace", isDirectory: true)
     }
 
-    /// Creates `workspace/` and a README that explains the layout (idempotent).
+    /// Creates the projects folder (idempotent).
     public func ensureLayout() {
         guard usesSharedLayout else { return }
-        let fm = FileManager.default
-        try? fm.createDirectory(at: projectsDirectory, withIntermediateDirectories: true)
-        let readme = rootDirectory.appendingPathComponent("README.txt")
-        guard !fm.fileExists(atPath: readme.path) else { return }
-        let text = """
-        3012 — Alpine Linux (shared storage)
-
-        data/       The Alpine filesystem: /usr, /etc, /root (home of root), /home (users), /opt, /var ...
-                    Safe to browse and back up. Edit files here only when 3012 is closed.
-        meta.db     File permissions/ownership for data/ (SQLite). Keep it together with data/ — and with
-                    meta.db-wal / meta.db-shm when they exist (3012 folds them into meta.db every time it goes
-                    to the background, so copying while the app is closed is safe).
-        workspace/  Alpine's /workspace: every project lives here (one sub-folder per project).
-
-        To reuse this Alpine after re-signing the IPA (ESign, AltStore, Sideloadly...):
-        open 3012 > Terminal > + > "Alpine data location" > pick the folder that contains this file.
-        Do not run two copies of the app on this folder at the same time.
-        """
-        try? text.write(to: readme, atomically: true, encoding: .utf8)
+        try? FileManager.default.createDirectory(at: projectsDirectory, withIntermediateDirectories: true)
+        if location == .documents {
+            LinuxStorageLayout.ensureFolders(documents: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
+        }
     }
 
     /// Folder that contains `data/` and `meta.db`.
@@ -148,7 +128,7 @@ public final class AlpineStorage: ObservableObject {
     public var displayPath: String {
         switch location {
         case .appSupport: return "App › Application Support/3012/alpine"
-        case .documents: return "Files › On My iPhone › Cityiscoding › Linux › Alpine"
+        case .documents: return "Files › On My iPhone › Cityiscoding › Linux › home"
         case .custom: return "Files › " + (customFolderName ?? "?") + " › " + Self.subfolder
         }
     }
@@ -159,7 +139,7 @@ public final class AlpineStorage: ObservableObject {
     }
 
     private static var documentsRoot: URL {
-        LinuxStorageLayout.defaultAlpineRoot(in: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
+        LinuxStorageLayout.emulatorRoot(in: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
     }
 
     private static func resolveBookmark(keepScope: (URL) -> Void) -> URL? {
@@ -297,7 +277,6 @@ public final class AlpineStorage: ObservableObject {
         try? fm.removeItem(at: probe)
 
         guard fm.fileExists(atPath: old.appendingPathComponent("data").path) else {
-            try fm.createDirectory(at: new, withIntermediateDirectories: true)
             return false  // nothing installed yet: the next install goes straight to the new place
         }
         // Same volume (app container -> Documents): a rename is instant and needs no extra disk space.

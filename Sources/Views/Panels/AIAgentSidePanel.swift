@@ -334,13 +334,6 @@ public struct AIAgentSidePanel: View {
                         }
                     }
                     Divider()
-                    Toggle(isOn: $aiService.autoApplyEdits) {
-                        Label(preferences.tr("Tự áp dụng sửa file", "Auto-apply file edits"), systemImage: "bolt")
-                    }
-                    Toggle(isOn: $aiService.autoRunCommands) {
-                        Label(preferences.tr("Tự chạy lệnh terminal", "Auto-run terminal commands"), systemImage: "terminal")
-                    }
-                    Divider()
                     Button {
                         showSkillCreatorSheet = true
                     } label: {
@@ -677,6 +670,7 @@ public struct AIAgentSidePanel: View {
                 AlpineRuntimeService.shared.guestPath(for: workspace?.rootURL)
             }
             aiService.projectRootProvider = { [weak workspace] in workspace?.rootURL }
+            aiService.toolHost = Self.toolHost(for: workspace)
             lastPromptInput = promptInput
             let root = workspace.rootURL
             Task {
@@ -973,7 +967,22 @@ public struct AIAgentSidePanel: View {
     // MARK: - Message Bubbles & Diff Cards
     @ViewBuilder
     private func messageBubble(_ msg: AIChatMessage, palette: IDEColorPalette) -> some View {
-        if msg.role == .system {
+        if msg.isToolReport {
+            DisclosureGroup {
+                Text(String(msg.text.prefix(6000)))
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundColor(Color(hex: palette.gutterForeground))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } label: {
+                Label(preferences.tr("Kết quả công cụ gửi lại model", "Tool results sent back to the model"), systemImage: "arrow.uturn.up")
+                    .font(.system(size: 10.5, weight: .semibold))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Color(hex: palette.currentLineBackground).opacity(0.6))
+            .cornerRadius(8)
+        } else if msg.role == .system {
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: "arrow.triangle.2.circlepath")
                     .font(.system(size: 10, weight: .semibold))
@@ -994,7 +1003,70 @@ public struct AIAgentSidePanel: View {
 
     private func renderedMarkdown(_ text: String) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+        // A single "~" (as in ~/project) would otherwise strike text through up to the next one.
+        let escaped = text.replacingOccurrences(of: "(?<!~)~(?!~)", with: "\\\\~", options: .regularExpression)
+        return (try? AttributedString(markdown: escaped, options: options)) ?? AttributedString(text)
+    }
+
+    /// What the user typed or pasted, as plain text (terminal output is not markdown); very long pastes are folded.
+    private func userText(_ text: String) -> AttributedString {
+        guard text.count > 1600 else { return AttributedString(text) }
+        return AttributedString(String(text.prefix(1200)) + "\n… (+\(text.count - 1200) ký tự, model đọc được toàn bộ)")
+    }
+
+    /// The agent's file and project tools, bound to the editor.
+    @MainActor
+    static func toolHost(for workspace: WorkspaceManager) -> AgentToolHost {
+        func projects(_ workspace: WorkspaceManager?) -> [URL] {
+            workspace?.refreshAvailableWorkspaces()
+            return workspace?.availableWorkspaces ?? []
+        }
+        return AgentToolHost(
+            projectRoot: { [weak workspace] in workspace?.rootURL },
+            projectsFolder: { [weak workspace] in workspace?.documentsDirectory ?? AlpineStorage.shared.projectsDirectory },
+            homeFolder: { VirtualMachineService.shared.linuxHomeDirectory },
+            editorContent: { [weak workspace] url in
+                workspace?.openTabs.first { $0.fileURL.standardizedFileURL == url.standardizedFileURL }?.content
+            },
+            filesChanged: { [weak workspace] in workspace?.reloadTree() },
+            listProjects: { [weak workspace] in
+                let current = workspace?.rootURL.standardizedFileURL.path
+                let names = projects(workspace).map { $0.standardizedFileURL.path == current ? $0.lastPathComponent + " (đang mở)" : $0.lastPathComponent }
+                return names.isEmpty ? "(chưa có dự án)" : names.joined(separator: ", ")
+            },
+            createProject: { [weak workspace] name in
+                let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !clean.isEmpty, let workspace else { return "Thiếu tên dự án." }
+                workspace.createNewProjectWorkspace(named: clean)
+                return "Đã tạo và mở dự án \(workspace.rootURL.lastPathComponent)."
+            },
+            openProject: { [weak workspace] name in
+                let wanted = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let workspace,
+                      let folder = projects(workspace).first(where: { $0.lastPathComponent.caseInsensitiveCompare(wanted) == .orderedSame }) else {
+                    return "Không có dự án “\(wanted)”."
+                }
+                workspace.switchWorkspaceFolder(to: folder)
+                return "Đã mở dự án \(folder.lastPathComponent)."
+            },
+            deleteProject: { [weak workspace] name in
+                let wanted = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard let workspace,
+                      let folder = projects(workspace).first(where: { $0.lastPathComponent.caseInsensitiveCompare(wanted) == .orderedSame }) else {
+                    return "Không có dự án “\(wanted)”."
+                }
+                if folder.standardizedFileURL.path == workspace.rootURL.standardizedFileURL.path {
+                    workspace.switchWorkspaceFolder(to: workspace.documentsDirectory.appendingPathComponent("Workspace", isDirectory: true))
+                }
+                do {
+                    _ = try AgentTools.moveToTrash(folder, trash: workspace.documentsDirectory.appendingPathComponent(".trash", isDirectory: true))
+                    workspace.refreshAvailableWorkspaces()
+                    return "Đã chuyển dự án \(folder.lastPathComponent) vào thùng rác (.trash, khôi phục được)."
+                } catch {
+                    return "Không xoá được: \(error.localizedDescription)"
+                }
+            }
+        )
     }
 
     @ViewBuilder
@@ -1041,7 +1113,7 @@ public struct AIAgentSidePanel: View {
                         .foregroundColor(Color(hex: palette.gutterForeground))
                 }
             } else {
-                Text(renderedMarkdown(msg.isStreaming ? msg.text + " ▍" : msg.text))
+                Text(msg.role == .user ? userText(msg.text) : renderedMarkdown(msg.isStreaming ? msg.text + " ▍" : msg.text))
                     .font(.system(size: 12.5))
                     .foregroundColor(Color(hex: palette.foreground))
                     .textSelection(.enabled)
@@ -1079,6 +1151,10 @@ public struct AIAgentSidePanel: View {
 
             ForEach(msg.proposedEdits) { edit in
                 diffCard(messageID: msg.id, edit: edit, palette: palette)
+            }
+
+            ForEach(msg.toolCalls) { call in
+                toolRow(call, palette: palette)
             }
 
             ForEach(msg.proposedCommands) { command in
@@ -1336,6 +1412,25 @@ public struct AIAgentSidePanel: View {
         .cornerRadius(8)
     }
 
+    private func toolRow(_ call: AgentToolCall, palette: IDEColorPalette) -> some View {
+        HStack(spacing: 6) {
+            switch call.state {
+            case .pending: ProgressView().scaleEffect(0.6)
+            case .done: Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
+            case .failed: Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
+            }
+            Text(call.summary)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundColor(Color(hex: palette.foreground))
+                .lineLimit(2)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(Color(hex: palette.currentLineBackground))
+        .cornerRadius(6)
+    }
+
     private func stopCurrent() {
         if claudeActive, let ssh = claudeHost {
             Task { await claude.stop(ssh: ssh) }
@@ -1360,8 +1455,9 @@ public struct AIAgentSidePanel: View {
         // First prompt of a conversation: tell Claude where it runs, so it skips commands that cannot work here.
         if claudeVMActive, claude.messages.isEmpty {
             let alpine = AlpineRuntimeService.shared
-            var env = "Môi trường (Cityiscoding tự phát hiện): Alpine Linux aarch64 trong máy ảo QEMU trên iPhone/iPad (CPU giả lập, chậm hơn PC nhiều lần), root, apk/npm/pip/git dùng được. /workspace là thư mục dự án chia sẻ trực tiếp với app. Không có GUI/X11, Docker, systemd (dùng rc-service), KVM, sudo, công cụ iOS/Xcode: đừng thử các lệnh đó."
-            let tools = alpine.environmentSummary.split(separator: "\n").filter { $0.hasPrefix("alpine ") || $0.hasPrefix("tools:") || $0.hasPrefix("versions:") || $0.hasPrefix("network:") }
+            let distro = VirtualMachineService.shared.terminalDistro
+            var env = "Môi trường (Cityiscoding tự phát hiện): \(distro.name) aarch64 trong máy ảo QEMU trên iPhone/iPad (CPU giả lập, chậm hơn PC nhiều lần), root, \(distro.packageManager)/npm/pip/git dùng được. /workspace là thư mục dự án, ~ là Tệp Linux/home (chia sẻ trực tiếp với app). Không có GUI/X11, Docker, KVM, công cụ iOS/Xcode: đừng thử các lệnh đó."
+            let tools = alpine.environmentSummary.split(separator: "\n").filter { $0.contains(" kernel ") || $0.hasPrefix("tools:") || $0.hasPrefix("versions:") || $0.hasPrefix("network:") }
             if !tools.isEmpty { env += "\n" + tools.joined(separator: "\n") }
             parts.append(env)
         }
@@ -1389,6 +1485,10 @@ public struct AIAgentSidePanel: View {
         }
         if let snippet = workspace.selectedSnippetInActiveTab() {
             parts.append("Đoạn đang chọn:\n```\n" + snippet + "\n```")
+        }
+        if claudeVMActive, let terminal = AlpineTerminalManager.shared.selectedSession {
+            let tail = terminal.transcriptTail(maxLines: 40, maxChars: 3000)
+            if !tail.isEmpty { parts.append("Output mới nhất của tab terminal “\(terminal.title)”:\n```\n" + tail + "\n```") }
         }
         parts.append(expanded)
         return parts.joined(separator: "\n\n")

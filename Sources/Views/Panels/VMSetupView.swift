@@ -3,11 +3,21 @@ import UIKit
 import UniformTypeIdentifiers
 import SwiftTerm
 
-/// Mandatory first-run setup of the terminal VM (UTM-style): choose a command-line ISO (Alpine is downloaded and
-/// verified automatically, or pick one from Files), set RAM / CPU / disk, then wait while Cityiscoding boots it, installs
-/// the system onto the VM's disk and boots that disk. The terminal is only available once this succeeded.
+/// Mandatory first-run setup of the terminal VM (UTM-style) and the "new / reinstall machine" screen. The user first
+/// says what the VM is for: a terminal that powers the code editor (Alpine, Debian or Ubuntu installed automatically)
+/// or a graphical operating system with its own screen (any ARM64 installer ISO).
 struct VMSetupView: View {
+    enum Purpose: Equatable {
+        case firstRun, addMachine
+        case reinstall(VirtualMachineConfig)
+    }
+
+    enum Usage: Hashable { case terminal, desktop }
+
     @ObservedObject var preferences: EditorPreferences
+    var purpose: Purpose = .firstRun
+    /// Opened from the machine list (not the launch gate), so it can always be closed.
+    var embedded = false
     /// Lets the user leave only when the VM cannot work on this device/build (no engine, no JIT, failure).
     var onSkip: () -> Void
 
@@ -15,8 +25,10 @@ struct VMSetupView: View {
     @ObservedObject private var setup = VMGuestSetup.shared
     @ObservedObject private var jit = JITStatusService.shared
 
+    @State private var usage: Usage = .terminal
+    @State private var distroID = LinuxDistro.alpine.id
+    @State private var desktopOS: DesktopVMProfile.GuestOS = .linux
     @State private var isoURL: URL?
-    @State private var isoIsDownloaded = false
     @State private var downloading = false
     @State private var downloadNote = ""
     @State private var showImporter = false
@@ -25,10 +37,16 @@ struct VMSetupView: View {
     @State private var diskGB = 16
     @State private var preparing = false
     @State private var showConsole = true
+    @State private var displayMachine: VirtualMachineConfig?
 
     private var engineReady: Bool { vms.engineSupports(.aarch64) }
-
+    private var distro: LinuxDistro { LinuxDistro.find(distroID) }
     private var existingPrimary: VirtualMachineConfig? { vms.primary }
+
+    private var reinstalling: VirtualMachineConfig? {
+        if case .reinstall(let vm) = purpose { return vm }
+        return nil
+    }
 
     var body: some View {
         CompatibleNavigationContainer {
@@ -40,11 +58,17 @@ struct VMSetupView: View {
                               systemImage: "exclamationmark.triangle.fill")
                             .foregroundColor(.orange)
                     }
-                } else if setup.phase == .idle || isFailed {
-                    if let vm = existingPrimary, vm.installed {
+                } else if setup.phase == .idle || setup.phase == .done || isFailed {
+                    if purpose == .firstRun, let vm = existingPrimary, vm.installed {
                         resumeSection(vm)
                     } else {
-                        isoSection
+                        if reinstalling == nil { usageSection }
+                        if usage == .terminal {
+                            distroSection
+                            if distro.kind == .alpineInstaller { isoSection }
+                        } else {
+                            desktopSection
+                        }
                         configSection
                     }
                     storageSection
@@ -54,7 +78,7 @@ struct VMSetupView: View {
                 if setup.phase != .idle {
                     progressSection
                 }
-                if setup.phase != .idle || vms.runState.isActive {
+                if usage == .terminal, setup.phase != .idle || vms.runState.isActive {
                     Section {
                         Toggle(preferences.tr("Hiện console", "Show console"), isOn: $showConsole)
                         if showConsole {
@@ -67,41 +91,86 @@ struct VMSetupView: View {
                                             "The VM's serial console. You can type here if the installer asks something."))
                     }
                 }
-                if canSkip {
+                if !embedded, canSkip {
                     Section {
                         Button(preferences.tr("Để sau (chưa có terminal)", "Later (no terminal yet)"), role: .cancel) { onSkip() }
                     } footer: {
-                        Text(preferences.tr("Editor vẫn dùng được; terminal, extension và agent chạy lệnh cần máy ảo này.",
-                                            "The editor still works; the terminal, extensions and agent commands need this VM."))
+                        Text(preferences.tr("Editor vẫn dùng được; terminal, extension và agent chạy lệnh cần máy ảo terminal.",
+                                            "The editor still works; the terminal, extensions and agent commands need a terminal VM."))
                     }
                 }
             }
-            .navigationTitle(preferences.tr("Thiết lập máy ảo terminal", "Set up the terminal VM"))
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
-            .fileImporter(isPresented: $showImporter, allowedContentTypes: Self.isoTypes) { result in
-                if case .success(let url) = result {
-                    isoURL = url
-                    isoIsDownloaded = false
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    if embedded {
+                        Button(preferences.tr("Đóng", "Close")) { onSkip() }
+                    }
                 }
             }
+            .fileImporter(isPresented: $showImporter, allowedContentTypes: Self.isoTypes) { result in
+                if case .success(let url) = result { isoURL = url }
+            }
+            .fullScreenCover(item: $displayMachine) { machine in
+                VMDisplayScreen(machine: machine, preferences: preferences) { displayMachine = nil }
+            }
             .onAppear {
+                if embedded { setup.externalSetupVisible = true }
                 jit.refresh()
-                // Keep what the last attempt saved (Cityiscoding lowers RAM after an out-of-memory QEMU exit).
-                if let vm = existingPrimary, !vm.installed {
-                    memoryMB = min(vm.memoryMB, VirtualMachineService.maximumMemoryMB)
-                    cpuCount = max(1, vm.cpuCount)
-                }
-                if isoURL == nil, let cached = vms.cachedAlpineISO() {
-                    isoURL = cached
-                    downloadNote = preferences.tr("Dùng lại ISO đã tải trước đó.", "Reusing the ISO downloaded earlier.")
-                }
+                prefill()
+            }
+            .onDisappear {
+                if embedded { setup.externalSetupVisible = false }
+            }
+            .onChange(of: distroID) { _ in applyMinimums() }
+            .onChange(of: usage) { value in
+                isoURL = value == .terminal ? vms.cachedAlpineISO() : nil
+                downloadNote = ""
+                diskGB = value == .desktop ? max(diskGB, 40) : 16
+                applyMinimums()
             }
         }
     }
 
+    private var title: String {
+        switch purpose {
+        case .firstRun: return preferences.tr("Thiết lập máy ảo", "Set up the VM")
+        case .addMachine: return preferences.tr("Thêm máy ảo", "Add a VM")
+        case .reinstall(let vm): return preferences.tr("Cài lại \(vm.name)", "Reinstall \(vm.name)")
+        }
+    }
+
+    private func prefill() {
+        if let vm = reinstalling {
+            usage = vm.mode == .desktop ? .desktop : .terminal
+            distroID = vm.distro
+            desktopOS = vm.desktopOS
+            memoryMB = min(vm.memoryMB, VirtualMachineService.maximumMemoryMB)
+            cpuCount = max(1, vm.cpuCount)
+            diskGB = vm.diskSizeGB
+        } else if purpose == .firstRun, let vm = existingPrimary, !vm.installed {
+            // Keep what the last attempt saved (Cityiscoding lowers RAM after an out-of-memory QEMU exit).
+            distroID = vm.distro
+            memoryMB = min(vm.memoryMB, VirtualMachineService.maximumMemoryMB)
+            cpuCount = max(1, vm.cpuCount)
+        }
+        if isoURL == nil, usage == .terminal, let cached = vms.cachedAlpineISO() {
+            isoURL = cached
+            downloadNote = preferences.tr("Dùng lại ISO đã tải trước đó.", "Reusing the ISO downloaded earlier.")
+        }
+        applyMinimums()
+    }
+
+    private func applyMinimums() {
+        guard usage == .terminal else { return }
+        memoryMB = min(VirtualMachineService.maximumMemoryMB, max(memoryMB, distro.minMemoryMB))
+        diskGB = max(diskGB, distro.minDiskGB)
+    }
+
     /// Anything already running: a second tap must not create or start a second VM.
     private var isBusy: Bool {
-        preparing || downloading || setup.phase.isWorking || vms.startInFlight || vms.runState.isActive
+        preparing || downloading || setup.phase.isWorking || vms.startInFlight
     }
 
     private var isFailed: Bool {
@@ -110,7 +179,7 @@ struct VMSetupView: View {
     }
 
     private var canSkip: Bool {
-        !engineReady || isFailed || setup.phase == .needsRelaunch
+        !engineReady || isFailed || setup.phase == .needsRelaunch || usage == .desktop
             || (!jit.isEnabled && !vms.interpreterAvailable() && !setup.phase.isWorking)
     }
 
@@ -122,11 +191,70 @@ struct VMSetupView: View {
 
     private var intro: some View {
         Section {
-            Text(preferences.tr(
-                "Terminal của Cityiscoding là một máy ảo Linux thật (QEMU, giống UTM). Lần đầu cần cài một hệ điều hành dòng lệnh từ ISO vào ổ đĩa ảo lưu trên iPhone (Tệp → Cityiscoding → VMs). Hệ thống chạy từ ổ đĩa, không chạy từ RAM, nên mọi gói và file đều còn sau khi tắt app.",
-                "Cityiscoding's terminal is a real Linux virtual machine (QEMU, like UTM). The first time, a command-line OS is installed from an ISO onto a virtual disk stored on the iPhone (Files → Cityiscoding → VMs). It runs from that disk, not from RAM, so packages and files survive closing the app."
-            ))
-            .font(.system(size: 13))
+            if let vm = reinstalling {
+                Label(preferences.tr("Cài lại sẽ xoá ổ đĩa của “\(vm.name)” (gói đã cài). Thư mục Linux/home và dự án được giữ nguyên.",
+                                     "Reinstalling erases “\(vm.name)”'s disk (installed packages). Linux/home and your projects are kept."),
+                      systemImage: "exclamationmark.triangle")
+                    .font(.system(size: 13))
+                    .foregroundColor(.orange)
+            } else {
+                Text(preferences.tr(
+                    "Máy ảo QEMU (giống UTM) chạy từ ổ đĩa ảo trên iPhone (Tệp → Cityiscoding → Linux → VMs). Mọi gói và file còn nguyên sau khi tắt app.",
+                    "QEMU virtual machines (like UTM) run from a virtual disk on the iPhone (Files → Cityiscoding → Linux → VMs). Packages and files survive closing the app."
+                ))
+                .font(.system(size: 13))
+            }
+        }
+    }
+
+    private var usageSection: some View {
+        Section {
+            Picker(preferences.tr("Mục đích", "Use"), selection: $usage) {
+                Text(preferences.tr("Terminal cho code", "Terminal for code")).tag(Usage.terminal)
+                Text(preferences.tr("Hệ điều hành đồ hoạ", "Graphical OS")).tag(Usage.desktop)
+            }
+            .pickerStyle(.segmented)
+        } footer: {
+            Text(usage == .terminal
+                 ? preferences.tr("Giống terminal trong VS Code: chạy code, cài thư viện, extension và agent. Cài đặt tự động.",
+                                  "Like the VS Code terminal: run code, install libraries, extensions and the agent. Installed automatically.")
+                 : preferences.tr("Máy ảo có màn hình, chuột và bàn phím như UTM, cho Windows ARM64 hoặc Linux có giao diện. Chậm hơn máy thật nhiều lần.",
+                                  "A VM with a screen, mouse and keyboard like UTM, for Windows ARM64 or Linux desktops. Far slower than real hardware."))
+        }
+    }
+
+    private var distroSection: some View {
+        Section {
+            ForEach(LinuxDistro.all) { item in
+                Button {
+                    distroID = item.id
+                } label: {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: item.id == distroID ? "largecircle.fill.circle" : "circle")
+                            .foregroundColor(item.id == distroID ? .accentColor : .secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text(item.name).font(.system(size: 14, weight: .semibold)).foregroundColor(.primary)
+                                Text(item.packageManager).font(.system(size: 10, design: .monospaced)).foregroundColor(.secondary)
+                                Spacer()
+                                if vms.cachedCloudImage(item) != nil {
+                                    Image(systemName: "checkmark.circle.fill").foregroundColor(.green).font(.system(size: 12))
+                                } else {
+                                    Text("\(item.downloadMB) MB").font(.system(size: 11)).foregroundColor(.secondary)
+                                }
+                            }
+                            Text(preferences.tr(item.viSummary, item.enSummary))
+                                .font(.system(size: 11.5)).foregroundColor(.secondary)
+                        }
+                    }
+                }
+                .disabled(isBusy)
+            }
+        } header: {
+            Text(preferences.tr("1. Bản Linux", "1. Linux"))
+        } footer: {
+            Text(preferences.tr("Debian / Ubuntu là ảnh đĩa chính thức (cloud image), tự cấu hình lần đầu qua mạng. Lệnh apk cũng chạy được trên chúng.",
+                                "Debian / Ubuntu use the official cloud images, configured over the network on first boot. The apk command works there too."))
         }
     }
 
@@ -135,33 +263,67 @@ struct VMSetupView: View {
             Button {
                 Task { await downloadAlpine() }
             } label: {
-                Label(preferences.tr("Tải Alpine Linux (virt, aarch64) — khuyên dùng", "Download Alpine Linux (virt, aarch64) — recommended"),
+                Label(preferences.tr("Tải Alpine Linux (virt, aarch64)", "Download Alpine Linux (virt, aarch64)"),
                       systemImage: "arrow.down.circle")
             }
             .disabled(downloading)
             Button {
                 showImporter = true
             } label: {
-                Label(preferences.tr("Chọn file ISO từ Tệp…", "Choose an ISO from Files…"), systemImage: "opticaldisc")
+                Label(preferences.tr("Chọn file ISO Alpine từ Tệp…", "Choose an Alpine ISO from Files…"), systemImage: "opticaldisc")
             }
             .disabled(downloading)
-            if downloading || !downloadNote.isEmpty {
-                HStack {
-                    if downloading { ProgressView() }
-                    Text(downloadNote).font(.system(size: 12)).foregroundColor(.secondary)
-                }
-            }
-            if let isoURL {
-                Label(isoURL.lastPathComponent, systemImage: "checkmark.circle.fill")
-                    .font(.system(size: 13, weight: .semibold)).foregroundColor(.green)
-            }
-        } header: {
-            Text(preferences.tr("1. Đĩa cài đặt (ISO)", "1. Installer (ISO)"))
+            downloadStatus
         } footer: {
-            Text(preferences.tr(
-                "Chỉ hỗ trợ ISO dòng lệnh cho ARM64 (aarch64). Với Alpine, Cityiscoding tự cài vào ổ đĩa. ISO khác: cài thủ công trong console vào /dev/vda, thêm khoá SSH của Cityiscoding cho root rồi khởi động lại.",
-                "Command-line ARM64 (aarch64) ISOs only. Alpine is installed onto the disk automatically. Other ISOs: install manually in the console onto /dev/vda, add Cityiscoding's SSH key for root, then reboot."
-            ))
+            Text(preferences.tr("Bỏ trống cũng được: bấm Cài đặt sẽ tự tải.", "Optional: Install downloads it when empty."))
+        }
+    }
+
+    @ViewBuilder
+    private var downloadStatus: some View {
+        if downloading || !downloadNote.isEmpty {
+            HStack {
+                if downloading { ProgressView() }
+                Text(downloadNote).font(.system(size: 12)).foregroundColor(.secondary)
+            }
+        }
+        if let isoURL {
+            Label(isoURL.lastPathComponent, systemImage: "checkmark.circle.fill")
+                .font(.system(size: 13, weight: .semibold)).foregroundColor(.green)
+        }
+    }
+
+    private var desktopSection: some View {
+        Section {
+            Picker(preferences.tr("Hệ điều hành", "Operating system"), selection: $desktopOS) {
+                ForEach(DesktopVMProfile.GuestOS.allCases) { Text($0.title).tag($0) }
+            }
+            Button {
+                showImporter = true
+            } label: {
+                Label(preferences.tr("Chọn file ISO cài đặt (ARM64)…", "Choose an installer ISO (ARM64)…"), systemImage: "opticaldisc")
+            }
+            .disabled(downloading)
+            if desktopOS == .linux {
+                Button {
+                    Task { await downloadDebianNetinst() }
+                } label: {
+                    Label(preferences.tr("Tải Debian netinst arm64 (chọn được giao diện khi cài)", "Download Debian netinst arm64 (pick a desktop while installing)"),
+                          systemImage: "arrow.down.circle")
+                }
+                .disabled(downloading)
+            }
+            downloadStatus
+        } header: {
+            Text(preferences.tr("1. Đĩa cài đặt", "1. Installer"))
+        } footer: {
+            Text(desktopOS == .windows
+                 ? preferences.tr(
+                    "Cần ISO Windows 11/10 bản ARM64 (tải từ microsoft.com). Nếu báo máy không đủ yêu cầu: bấm Shift+F10 rồi chọn “Bỏ kiểm tra TPM” trong menu ⌘. Windows chạy giả lập nên rất chậm; macOS thì không chạy được (cần ảo hoá phần cứng Apple).",
+                    "Needs a Windows 11/10 ARM64 ISO (from microsoft.com). If setup says the PC is unsupported: Shift+F10, then “Skip TPM checks” in the ⌘ menu. Emulated Windows is very slow; macOS cannot run at all (it needs Apple hardware virtualization).")
+                 : preferences.tr(
+                    "Dùng ISO Linux bản arm64/aarch64 (Debian, Ubuntu, Fedora…). Giao diện nhẹ như XFCE hoặc LXQt chạy mượt hơn GNOME. macOS không chạy được (cần ảo hoá phần cứng Apple).",
+                    "Use an arm64/aarch64 Linux ISO (Debian, Ubuntu, Fedora…). Light desktops such as XFCE or LXQt run much better than GNOME. macOS cannot run (it needs Apple hardware virtualization)."))
         }
     }
 
@@ -180,8 +342,8 @@ struct VMSetupView: View {
             Text(preferences.tr("2. Cấu hình", "2. Configuration"))
         } footer: {
             Text(preferences.tr(
-                "Mặc định được chọn theo máy này (\(ByteCountFormatter.string(fromByteCount: Int64(ProcessInfo.processInfo.physicalMemory), countStyle: .memory)) RAM, \(ProcessInfo.processInfo.activeProcessorCount) nhân). Máy ảo dùng CPU Cortex-A72 giả lập với TCG đa luồng — nhanh nhất cho iPhone.",
-                "Defaults are picked for this device (\(ByteCountFormatter.string(fromByteCount: Int64(ProcessInfo.processInfo.physicalMemory), countStyle: .memory)) RAM, \(ProcessInfo.processInfo.activeProcessorCount) cores). The VM uses an emulated Cortex-A72 with multi-threaded TCG — the fastest setup on iPhone."
+                "Mặc định được chọn theo máy này (\(ByteCountFormatter.string(fromByteCount: Int64(ProcessInfo.processInfo.physicalMemory), countStyle: .memory)) RAM, \(ProcessInfo.processInfo.activeProcessorCount) nhân).",
+                "Defaults are picked for this device (\(ByteCountFormatter.string(fromByteCount: Int64(ProcessInfo.processInfo.physicalMemory), countStyle: .memory)) RAM, \(ProcessInfo.processInfo.activeProcessorCount) cores)."
             ))
         }
     }
@@ -209,18 +371,18 @@ struct VMSetupView: View {
                 }
                 .disabled(vms.runState.isActive || vms.relocating)
             }
-            Toggle(preferences.tr("Lưu /root và /home ra thư mục chia sẻ", "Keep /root and /home in the shared folder"), isOn: $vms.linuxHomesShared)
+            Toggle(preferences.tr("Thư mục nhà Linux (~) nằm trong Tệp: Linux/home", "Keep Linux's home (~) in Files: Linux/home"), isOn: $vms.linuxHomesShared)
                 .disabled(vms.runState.isActive)
             if vms.relocating { ProgressView() }
             if !vms.storageNote.isEmpty {
                 Text(vms.storageNote).font(.system(size: 12)).foregroundColor(.secondary)
             }
         } header: {
-            Text(preferences.tr("Thư mục lưu máy ảo", "VM storage folder"))
+            Text(preferences.tr("Thư mục lưu ổ đĩa ảo", "Virtual disk folder"))
         } footer: {
             Text(preferences.tr(
-                "Mặc định: Tệp › Trên iPhone › \(AppBrand.name) › Linux (gói gọn mọi thứ: Linux/VMs = ổ đĩa, ISO; Linux/Files/<tên máy> = /root và /home của Linux, thêm/sửa/xoá được ngay trong app Tệp; Linux/Alpine = terminal Alpine). /workspace là thư mục dự án. /dev, /proc, /sys, /run, /tmp là hệ thống ảo của nhân Linux, chỉ có trong RAM; /usr, /etc, /var (gói đã cài) nằm trong disk.img vì cần quyền sở hữu và file thiết bị của Linux.",
-                "Default: Files › On My iPhone › \(AppBrand.name) › Linux (one folder for everything: Linux/VMs = disk, ISO; Linux/Files/<VM name> = Linux's /root and /home, editable right in the Files app; Linux/Alpine = the Alpine terminal). /workspace is the projects folder. /dev, /proc, /sys, /run, /tmp are kernel/RAM filesystems; /usr, /etc, /var (installed packages) stay in disk.img because they need Linux ownership and device files."
+                "Tệp › Trên iPhone › \(AppBrand.name) › Linux chỉ gồm 2 thư mục: home (thư mục nhà ~ của Linux, dự án nằm trong home/workspace, sửa hai chiều) và VMs (ổ đĩa ảo, ISO). /usr, /etc, /var nằm trong ổ đĩa ảo vì cần quyền sở hữu của Linux.",
+                "Files › On My iPhone › \(AppBrand.name) › Linux holds two folders: home (Linux's home ~, with your projects in home/workspace, shared both ways) and VMs (virtual disks, ISOs). /usr, /etc and /var stay inside the virtual disk because they need Linux ownership."
             ))
         }
     }
@@ -293,6 +455,12 @@ struct VMSetupView: View {
         }
     }
 
+    private var startDisabled: Bool {
+        if isBusy { return true }
+        if purpose == .firstRun, existingPrimary?.installed == true { return true }
+        return usage == .desktop && isoURL == nil && reinstalling?.hasInstaller != true
+    }
+
     private var startSection: some View {
         Section {
             Button {
@@ -300,11 +468,12 @@ struct VMSetupView: View {
             } label: {
                 HStack {
                     if preparing { ProgressView() }
-                    Label(preferences.tr("Cài đặt và khởi động", "Install and boot"), systemImage: "play.circle.fill")
+                    Label(usage == .desktop ? preferences.tr("Tạo và mở màn hình", "Create and open the screen")
+                          : preferences.tr("Cài đặt và khởi động", "Install and boot"), systemImage: "play.circle.fill")
                         .font(.system(size: 15, weight: .semibold))
                 }
             }
-            .disabled(isBusy || (isoURL == nil && existingPrimary?.hasInstaller != true) || existingPrimary?.installed == true)
+            .disabled(startDisabled)
             if !vms.busyMessage.isEmpty {
                 HStack { ProgressView(); Text(vms.busyMessage).font(.system(size: 12)).foregroundColor(.secondary) }
             }
@@ -337,7 +506,7 @@ struct VMSetupView: View {
             if setup.phase.isWorking {
                 Button(preferences.tr("Huỷ", "Cancel"), role: .destructive) { setup.cancel() }
             }
-            if case .failed = setup.phase, existingPrimary?.installed != true {
+            if case .failed = setup.phase {
                 if QEMUEngine.shared.requiresRelaunch {
                     Text(preferences.tr("QEMU đã thoát trong phiên này: hãy vuốt tắt hẳn Cityiscoding rồi mở lại, sau đó bấm Cài đặt và khởi động. Cityiscoding đã tự chỉnh cấu hình theo lỗi trên.",
                                         "QEMU exited in this session: swipe Cityiscoding away, reopen it, then tap Install and boot. Cityiscoding already adjusted the settings for the error above."))
@@ -368,15 +537,37 @@ struct VMSetupView: View {
         downloading = true
         defer { downloading = false }
         do {
-            let url = try await vms.downloadAlpineISO { note in downloadNote = note }
-            isoURL = url
-            isoIsDownloaded = true
-            if !downloadNote.contains("Dùng lại") && !downloadNote.contains("đã tải") {
-                downloadNote = preferences.tr("Đã tải và kiểm tra SHA-256.", "Downloaded and SHA-256 verified.")
-            }
+            isoURL = try await vms.downloadAlpineISO { note in downloadNote = note }
+            downloadNote = preferences.tr("Đã tải và kiểm tra mã băm.", "Downloaded and verified.")
         } catch {
             downloadNote = error.localizedDescription
         }
+    }
+
+    private func downloadDebianNetinst() async {
+        guard !downloading else { return }
+        downloading = true
+        defer { downloading = false }
+        do {
+            isoURL = try await vms.downloadDebianNetinstISO { note in downloadNote = note }
+            downloadNote = preferences.tr("Đã tải và kiểm tra mã băm.", "Downloaded and verified.")
+        } catch {
+            downloadNote = error.localizedDescription
+        }
+    }
+
+    /// Only one VM runs per QEMU instance: switching machines shuts the running one down cleanly first.
+    private func stopRunningMachine() async -> Bool {
+        guard vms.runState.isActive else { return true }
+        await vms.flushGuest()
+        await vms.stop()
+        let stopped = await vms.waitForExit(timeout: 60)
+        if QEMUEngine.shared.requiresRelaunch || !stopped {
+            vms.lastError = preferences.tr("Không tắt gọn được máy ảo đang chạy. Hãy đóng hẳn Cityiscoding rồi mở lại.",
+                                           "The running VM did not stop cleanly. Close Cityiscoding completely and reopen it.")
+            return false
+        }
+        return true
     }
 
     private func startInstall() async {
@@ -389,24 +580,71 @@ struct VMSetupView: View {
                                            "QEMU stopped abruptly in this session. Close Cityiscoding completely and reopen it to continue.")
             return
         }
-        let vm: VirtualMachineConfig
-        if let existing = existingPrimary {
-            guard !existing.installed else { return }
-            // Same VM again (failed / cancelled attempt): fresh disk + chosen ISO, no duplicate "Alpine 2".
-            guard let reused = await vms.prepareForReinstall(existing, memoryMB: memoryMB, cpuCount: cpuCount,
-                                                             diskSizeGB: diskGB, iso: isoURL) else { return }
-            vm = reused
+        if usage == .desktop {
+            await startDesktop()
         } else {
-            guard let isoURL else {
-                vms.lastError = preferences.tr("Hãy tải Alpine hoặc chọn file ISO trước.", "Download Alpine or choose an ISO first.")
-                return
-            }
-            guard let created = await vms.create(name: "Alpine", architecture: .aarch64, memoryMB: memoryMB, cpuCount: cpuCount,
-                                                 diskSizeGB: diskGB, iso: isoURL) else { return }
-            vms.primaryID = created.id
-            vm = created
+            await startTerminal()
         }
+    }
+
+    private func startTerminal() async {
+        let chosen = distro
+        var image: URL?
+        var iso = isoURL
+        downloading = true
+        do {
+            if chosen.kind == .cloudImage {
+                image = try await vms.downloadCloudImage(chosen) { note in downloadNote = note }
+                iso = nil
+            } else if iso == nil {
+                iso = try await vms.downloadAlpineISO { note in downloadNote = note }
+            }
+        } catch {
+            downloading = false
+            vms.lastError = error.localizedDescription
+            return
+        }
+        downloading = false
+        guard await stopRunningMachine() else { return }
+        let target: VirtualMachineConfig?
+        if let existing = reinstalling ?? (purpose == .firstRun ? existingPrimary : nil), existing.mode == .terminal {
+            // The same machine again (reinstall, or a failed first attempt): fresh disk, no duplicate.
+            var machine = existing
+            // A machine still carrying its old distribution's default name takes the new one.
+            if existing.distro != chosen.id, existing.name == existing.linuxDistro.shortName, vms.rename(existing, to: chosen.shortName) {
+                machine = vms.machines.first { $0.id == existing.id } ?? existing
+            }
+            target = await vms.prepareForReinstall(machine, memoryMB: memoryMB, cpuCount: cpuCount, diskSizeGB: diskGB,
+                                                   iso: iso, distro: chosen.id, cloudImage: image)
+        } else {
+            target = await vms.create(name: chosen.shortName, architecture: .aarch64, memoryMB: memoryMB, cpuCount: cpuCount,
+                                      diskSizeGB: diskGB, iso: chosen.kind == .alpineInstaller ? iso : nil,
+                                      distro: chosen.id, cloudImage: image)
+        }
+        guard let vm = target else { return }
+        AlpineTerminalManager.shared.closeForMachineSwitch()
+        vms.primaryID = vm.id
         setup.install(vm)
+    }
+
+    private func startDesktop() async {
+        guard await stopRunningMachine() else { return }
+        let target: VirtualMachineConfig?
+        if let existing = reinstalling {
+            target = await vms.prepareForReinstall(existing, memoryMB: memoryMB, cpuCount: cpuCount, diskSizeGB: diskGB, iso: isoURL)
+        } else {
+            guard let isoURL else { return }
+            target = await vms.create(name: desktopOS == .windows ? "Windows" : "Linux Desktop", architecture: .aarch64,
+                                      memoryMB: memoryMB, cpuCount: cpuCount, diskSizeGB: diskGB, iso: isoURL,
+                                      mode: .desktop, desktopOS: desktopOS)
+        }
+        guard let vm = target else { return }
+        do {
+            try await vms.start(vm, bootInstaller: true)
+            displayMachine = vm
+        } catch {
+            vms.lastError = error.localizedDescription
+        }
     }
 }
 
@@ -467,7 +705,9 @@ struct VMSetupGate: ViewModifier {
     @State private var skipped = false
 
     private var presented: Bool {
-        guard !skipped, vms.engineStatus.isAvailable else { return false }
+        guard !skipped, !setup.externalSetupVisible, vms.engineStatus.isAvailable else { return false }
+        // Someone who only set up graphical VMs is not forced to install a terminal VM.
+        if vms.primary == nil, vms.machines.contains(where: { $0.mode == .desktop }) { return false }
         return !vms.primaryInstalled || (setup.phase != .idle && setup.phase != .done)
     }
 
