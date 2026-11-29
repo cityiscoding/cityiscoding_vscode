@@ -367,15 +367,35 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
     /// Set by the agent panel: the open project as the VM sees it, plus save/reload of the editor around a run.
     public struct WorkspaceBridge {
         public var guestDirectory: () -> String?
+        public var hostRoot: () -> URL?
         public var saveEditors: () -> Void
         public var reloadFromDisk: () -> Void
-        public init(guestDirectory: @escaping () -> String?, saveEditors: @escaping () -> Void, reloadFromDisk: @escaping () -> Void) {
+        public init(guestDirectory: @escaping () -> String?, hostRoot: @escaping () -> URL?,
+                    saveEditors: @escaping () -> Void, reloadFromDisk: @escaping () -> Void) {
             self.guestDirectory = guestDirectory
+            self.hostRoot = hostRoot
             self.saveEditors = saveEditors
             self.reloadFromDisk = reloadFromDisk
         }
     }
     public static var workspaceBridge: WorkspaceBridge?
+    /// Set by the agent for the reply being written: (project-relative path, content before the run or nil for a
+    /// new file, content now) for every file Cursor changed — shown as diff cards.
+    public static var editSink: ((String, String?, String) -> Void)?
+
+    /// Project-relative path for a path Cursor printed (absolute guest path or relative to the project).
+    nonisolated static func relativePath(_ raw: String, directory: String) -> String? {
+        var path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else { return nil }
+        let prefix = directory.hasSuffix("/") ? directory : directory + "/"
+        if path.hasPrefix(prefix) {
+            path = String(path.dropFirst(prefix.count))
+        } else if path.hasPrefix("/") {
+            return nil
+        }
+        while path.hasPrefix("./") { path.removeFirst(2) }
+        return path.isEmpty || path.hasPrefix("../") ? nil : path
+    }
 
     /// Replaces the app's tag-protocol rules (Cursor edits with its own tools here) and keeps the context sections.
     nonisolated static func agentModePrompt(system: String, directory: String) -> String {
@@ -439,6 +459,34 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
         """
         bridge.saveEditors()
         defer { bridge.reloadFromDisk() }
+        // What the project looks like before Cursor touches it: every change becomes a diff card (with Undo).
+        let hostRoot = bridge.hostRoot()
+        let snapshot: (files: [String: String], truncated: Bool) = await {
+            guard let hostRoot else { return ([:], true) }
+            return await Task.detached(priority: .userInitiated) {
+                WorkspaceManager.diskTextSnapshot(root: hostRoot, limitFiles: 3000, limitBytes: 24 * 1024 * 1024)
+            }.value
+        }()
+        var startedBefore: [String: String] = [:]
+        var startedNew: Set<String> = []
+        func before(_ rel: String) -> String? { snapshot.files[rel] ?? startedBefore[rel] }
+        func noteStart(_ rel: String) {
+            guard let hostRoot, snapshot.files[rel] == nil, startedBefore[rel] == nil, !startedNew.contains(rel) else { return }
+            if let text = try? String(contentsOf: hostRoot.appendingPathComponent(rel), encoding: .utf8) {
+                startedBefore[rel] = text
+            } else {
+                startedNew.insert(rel)
+            }
+        }
+        func report(_ rel: String) {
+            guard let hostRoot else { return }
+            let url = hostRoot.appendingPathComponent(rel)
+            let now = try? String(contentsOf: url, encoding: .utf8)
+            let old = before(rel)
+            if now == nil && FileManager.default.fileExists(atPath: url.path) { return } // binary
+            guard now != old else { return }
+            editSink?(rel, old, now ?? "")
+        }
 
         final class RunState {
             var buffer: [UInt8] = []
@@ -470,11 +518,14 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
             case "tool_call":
                 guard let call = event["tool_call"] as? [String: Any], let tool = toolSummary(call) else { return }
                 let subtype = event["subtype"] as? String ?? ""
+                let rel = tool.writes ? relativePath(tool.detail, directory: directory) : nil
                 if subtype == "started" {
+                    if let rel { noteStart(rel) }
                     emit("\n\n" + (tool.writes ? "✏️" : "🔧") + " `\(tool.name)\(tool.detail.isEmpty ? "" : " " + tool.detail)`")
                     state.emittedText = true
-                } else if subtype == "completed", tool.writes, !tool.detail.isEmpty, !state.changed.contains(tool.detail) {
-                    state.changed.append(tool.detail)
+                } else if subtype == "completed", tool.writes, !tool.detail.isEmpty {
+                    if !state.changed.contains(tool.detail) { state.changed.append(tool.detail) }
+                    if let rel { report(rel) }
                     bridge.reloadFromDisk()
                 }
             case "result":
@@ -515,8 +566,20 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
         try Task.checkCancellation()
 
         if !state.emittedText, !state.resultText.isEmpty { emit(state.resultText) }
-        if !state.changed.isEmpty {
-            emit("\n\n_Cursor đã sửa: " + state.changed.map { "`\($0)`" }.joined(separator: ", ") + "_")
+        // The disk is the truth: changes made through shell commands, or whose events were lost, still get a card.
+        if let hostRoot {
+            let after = await Task.detached(priority: .userInitiated) {
+                WorkspaceManager.diskTextSnapshot(root: hostRoot, limitFiles: 3000, limitBytes: 24 * 1024 * 1024)
+            }.value
+            var touched = Set(snapshot.files.keys).union(startedBefore.keys).union(startedNew)
+            if !snapshot.truncated && !after.truncated { touched.formUnion(after.files.keys) }
+            for rel in touched.sorted() {
+                let old = before(rel)
+                let now = after.files[rel] ?? (try? String(contentsOf: hostRoot.appendingPathComponent(rel), encoding: .utf8))
+                if now == nil, old == nil { continue }
+                if now == nil, after.truncated || FileManager.default.fileExists(atPath: hostRoot.appendingPathComponent(rel).path) { continue }
+                if now != old { editSink?(rel, old, now ?? "") }
+            }
         }
         guard code == 0, !state.isError else {
             let text = ([state.resultText] + state.plain).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)

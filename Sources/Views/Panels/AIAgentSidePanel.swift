@@ -682,6 +682,7 @@ public struct AIAgentSidePanel: View {
                 guestDirectory: { [weak workspace] in
                     workspace.map { AlpineRuntimeService.shared.guestPath(for: $0.rootURL) }
                 },
+                hostRoot: { [weak workspace] in workspace?.rootURL },
                 saveEditors: { [weak workspace] in workspace?.saveAllTabs() },
                 reloadFromDisk: { [weak workspace] in
                     workspace?.reloadOpenTabsFromDisk()
@@ -1179,6 +1180,17 @@ public struct AIAgentSidePanel: View {
                 }
             }
 
+            if msg.proposedEdits.count > 1 {
+                // Cursor-style summary of the whole change set.
+                HStack(spacing: 6) {
+                    Image(systemName: "doc.on.doc")
+                    Text(preferences.tr("\(msg.proposedEdits.count) file đã sửa", "\(msg.proposedEdits.count) files changed"))
+                    Text("+\(msg.proposedEdits.reduce(0) { $0 + $1.addedCount })").foregroundColor(.green)
+                    Text("−\(msg.proposedEdits.reduce(0) { $0 + $1.removedCount })").foregroundColor(.red)
+                }
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                .foregroundColor(Color(hex: palette.gutterForeground))
+            }
             ForEach(msg.proposedEdits) { edit in
                 diffCard(messageID: msg.id, edit: edit, palette: palette)
             }
@@ -1210,9 +1222,29 @@ public struct AIAgentSidePanel: View {
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
                     .foregroundColor(Color(hex: palette.foreground))
                     .lineLimit(1)
-                Text("+\(edit.addedCount) -\(edit.removedCount)")
-                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                    .foregroundColor(Color(hex: palette.gutterForeground))
+                    .truncationMode(.head)
+                    .onTapGesture { openEditedFile(edit.relativePath, line: edit.hunks.first?.oldLine) }
+                if !edit.existedBeforeEdit {
+                    Text(preferences.tr("mới", "new"))
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 4)
+                        .background(Color.green.opacity(0.25))
+                        .foregroundColor(.green)
+                        .cornerRadius(3)
+                } else if edit.newContent.isEmpty && !edit.isPartial {
+                    Text(preferences.tr("đã xoá", "deleted"))
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 4)
+                        .background(Color.red.opacity(0.25))
+                        .foregroundColor(.red)
+                        .cornerRadius(3)
+                }
+                Text("+\(edit.addedCount)")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(.green)
+                Text("−\(edit.removedCount)")
+                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(.red)
                 if edit.isPartial {
                     ProgressView().scaleEffect(0.6)
                     Text(preferences.tr("đang viết", "writing"))
@@ -1263,22 +1295,29 @@ public struct AIAgentSidePanel: View {
                 }
             }
 
-            ScrollView([.horizontal, .vertical], showsIndicators: true) {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(edit.diffPreviewLines.enumerated()), id: \.offset) { _, line in
-                        Text(line)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundColor(
-                                line.hasPrefix("+") ? Color.green :
-                                (line.hasPrefix("-") ? Color.red : Color(hex: palette.gutterForeground))
-                            )
-                    }
+            if !edit.isPartial && !edit.diffRows.isEmpty {
+                // Numbered unified diff: which lines were removed (red) and added (green), with context.
+                AgentDiffView(rows: edit.diffRows, palette: palette) { line in
+                    openEditedFile(edit.relativePath, line: line)
                 }
-                .padding(6)
+            } else {
+                ScrollView([.horizontal, .vertical], showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(edit.diffPreviewLines.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundColor(
+                                    line.hasPrefix("+") ? Color.green :
+                                    (line.hasPrefix("-") ? Color.red : Color(hex: palette.gutterForeground))
+                                )
+                        }
+                    }
+                    .padding(6)
+                }
+                .frame(maxHeight: 150)
+                .background(Color.black.opacity(0.28))
+                .cornerRadius(6)
             }
-            .frame(maxHeight: 150)
-            .background(Color.black.opacity(0.28))
-            .cornerRadius(6)
 
             if edit.state == .pending && !edit.isPartial && edit.hunks.count > 1 {
                 hunkList(messageID: messageID, edit: edit, palette: palette)
@@ -1316,6 +1355,24 @@ public struct AIAgentSidePanel: View {
         .padding(8)
         .background(Color(hex: palette.currentLineBackground))
         .cornerRadius(8)
+    }
+
+    /// Opens a file the agent changed and puts the cursor on `line` (1-based).
+    private func openEditedFile(_ relativePath: String, line: Int?) {
+        let url = workspace.rootURL.appendingPathComponent(relativePath)
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        workspace.openFile(at: url)
+        guard let line, line > 1,
+              let tab = workspace.openTabs.first(where: { $0.fileURL.standardizedFileURL == url.standardizedFileURL }) else { return }
+        let ns = tab.content as NSString
+        var location = 0
+        var current = 1
+        while current < line, location < ns.length {
+            let range = ns.lineRange(for: NSRange(location: location, length: 0))
+            location = NSMaxRange(range)
+            current += 1
+        }
+        workspace.updateSelectionOnly(NSRange(location: min(location, ns.length), length: 0))
     }
 
     /// Accept/reject each independent change of a file separately.

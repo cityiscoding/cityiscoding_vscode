@@ -117,6 +117,8 @@ public struct AgentProposedEdit: Identifiable, Codable, Equatable {
     public var hunks: [DiffHunk] = []
     public var acceptedHunks: [Int] = []
     public var rejectedHunks: [Int] = []
+    /// Numbered unified diff (context + changes) for the Cursor / Claude Code style view.
+    public var diffRows: [DiffRow] = []
 
     public init(id: UUID = UUID(), relativePath: String, oldContent: String?, newContent: String, partial: Bool = false) {
         self.id = id
@@ -137,6 +139,7 @@ public struct AgentProposedEdit: Identifiable, Codable, Equatable {
             self.addedCount = added
             self.removedCount = removed
             self.hunks = AgentDiffEngine.hunks(old: oldContent ?? "", new: newContent)
+            self.diffRows = AgentDiffEngine.rows(old: oldContent ?? "", new: newContent)
         }
         self.state = .pending
     }
@@ -162,6 +165,12 @@ public struct AgentProposedEdit: Identifiable, Codable, Equatable {
         self.hunks = try container.decodeIfPresent([DiffHunk].self, forKey: .hunks) ?? []
         self.acceptedHunks = try container.decodeIfPresent([Int].self, forKey: .acceptedHunks) ?? []
         self.rejectedHunks = try container.decodeIfPresent([Int].self, forKey: .rejectedHunks) ?? []
+        if let rows = try container.decodeIfPresent([DiffRow].self, forKey: .diffRows) {
+            self.diffRows = rows
+        } else if (prev?.utf8.count ?? 0) + self.newContent.utf8.count < 200_000 {
+            // Chats saved before the numbered view: rebuild it once.
+            self.diffRows = AgentDiffEngine.rows(old: prev ?? "", new: self.newContent)
+        }
     }
 
     private static func computeOrderedDiff(oldText: String, newText: String) -> ([String], Int, Int) {
@@ -431,6 +440,8 @@ public final class AIAgentService: ObservableObject {
     private var nudgedThisRequest = false
     /// The user pressed Stop: a command or tool that finishes afterwards must not start another round.
     private var loopStopped = false
+    /// Edits made outside the reply text (Cursor CLI edits the files itself), per assistant message.
+    private var externalEdits: [UUID: [UUID]] = [:]
     private var lastRun: (profileID: UUID, apiKey: String, context: PromptContext, reader: (String) -> String?)?
 
     private var generationTask: Task<Void, Never>?
@@ -1854,6 +1865,10 @@ public final class AIAgentService: ObservableObject {
         let placeholder = AIChatMessage(role: .assistant, text: "", isStreaming: true, modelLabel: displayModel)
         messages.append(placeholder)
         let messageID = placeholder.id
+        // Cursor CLI changes the files itself; each change it makes becomes a diff card of this reply.
+        CursorCLIService.editSink = { [weak self] rel, before, after in
+            self?.upsertExternalEdit(messageID: messageID, relativePath: rel, before: before, after: after)
+        }
 
         let hops = AIFailoverRouter.queue(
             primary: profile,
@@ -2321,7 +2336,8 @@ public final class AIAgentService: ObservableObject {
             ? parsed.text.replacingOccurrences(of: #"<task_complete\s*/?>(</task_complete>)?"#, with: "", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             : parsed.text
-        messages[idx].proposedEdits = parsed.edits
+        let externalIDs = Set(externalEdits[messageID] ?? [])
+        messages[idx].proposedEdits = parsed.edits + messages[idx].proposedEdits.filter { externalIDs.contains($0.id) }
         messages[idx].proposedCommands = parsed.commands
         messages[idx].toolCalls = parsed.tools
         if autoApplyEdits, let applier = editApplier {
@@ -2332,6 +2348,30 @@ public final class AIAgentService: ObservableObject {
                 messages[idx].proposedEdits[i].acceptedHunks = edit.hunks.map { $0.id }
             }
         }
+    }
+
+    /// A file another agent (Cursor CLI) already changed on disk: shown as an applied, undoable diff card.
+    /// Several changes to one file are folded into one card that keeps the original content.
+    private func upsertExternalEdit(messageID: UUID, relativePath: String, before: String?, after: String) {
+        guard let idx = messages.firstIndex(where: { $0.id == messageID }) else { return }
+        let ids = externalEdits[messageID] ?? []
+        let existing = messages[idx].proposedEdits.firstIndex { ids.contains($0.id) && $0.relativePath == relativePath }
+        let original: String? = existing.map { messages[idx].proposedEdits[$0].previousContent } ?? before
+        guard original != after else {
+            if let existing { messages[idx].proposedEdits.remove(at: existing) }
+            return
+        }
+        var edit = AgentProposedEdit(id: existing.map { messages[idx].proposedEdits[$0].id } ?? UUID(),
+                                     relativePath: relativePath, oldContent: original, newContent: after)
+        edit.state = .applied
+        edit.acceptedHunks = edit.hunks.map { $0.id }
+        if let existing {
+            messages[idx].proposedEdits[existing] = edit
+        } else {
+            messages[idx].proposedEdits.append(edit)
+            externalEdits[messageID, default: []].append(edit.id)
+        }
+        streamRevision &+= 1
     }
 
     public func acceptHunk(messageID: UUID, editID: UUID, hunkID: Int, applyHandler: (String, String) -> Void) {
@@ -2468,6 +2508,12 @@ public final class AIAgentService: ObservableObject {
               !edits.contains(where: { $0.state == .pending && !$0.isPartial && !autoApplyEdits }) else { return }
         // Only the newest assistant message may continue the loop.
         guard messages.last(where: { $0.role == .assistant })?.id == messageID else { return }
+        // Cursor CLI already ran its own agent loop to the end (its edits are on disk): do not start it again.
+        if profile(id: run.profileID)?.format == .cursorCLI {
+            if !isThinking { activityStatus = "" }
+            persistSessions()
+            return
+        }
         let declaredDone = completedMessageIDs.contains(messageID)
         let ranSomething = !tools.isEmpty || commands.contains(where: { $0.state == .done })
         let edited = edits.contains { $0.state == .applied }

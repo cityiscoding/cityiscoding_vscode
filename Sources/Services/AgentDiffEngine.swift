@@ -9,8 +9,69 @@ public struct DiffHunk: Identifiable, Codable, Equatable {
     public let added: [String]
 }
 
+/// One line of a unified diff as Cursor / Claude Code show it: numbered, coloured, with context around changes.
+public struct DiffRow: Codable, Equatable {
+    public enum Kind: String, Codable { case context, added, removed, gap }
+    public let kind: Kind
+    /// 1-based line numbers in the old / new file (nil where the line does not exist on that side).
+    public let oldLine: Int?
+    public let newLine: Int?
+    public let text: String
+}
+
 /// Line based diff with hunk-level merge. Pure functions, no UI.
 public enum AgentDiffEngine {
+    /// Unified diff rows: every change with `context` unchanged lines around it, folded gaps in between.
+    public static func rows(old: String, new: String, context: Int = 3, limit: Int = 800) -> [DiffRow] {
+        let ops = operations(old: splitLines(old), new: splitLines(new))
+        guard !ops.isEmpty else { return [] }
+        var isChange = [Bool](repeating: false, count: ops.count)
+        for (i, op) in ops.enumerated() {
+            if case .equal = op { continue }
+            isChange[i] = true
+        }
+        guard isChange.contains(true) else { return [] }
+        // Lines to show: changes plus `context` lines on each side.
+        var show = [Bool](repeating: false, count: ops.count)
+        for i in ops.indices where isChange[i] {
+            for j in max(0, i - context)...min(ops.count - 1, i + context) { show[j] = true }
+        }
+        var result: [DiffRow] = []
+        var oldNo = 1
+        var newNo = 1
+        var hidden = 0
+        func clean(_ s: String) -> String { s.replacingOccurrences(of: "\t", with: "    ") }
+        for (i, op) in ops.enumerated() {
+            if !show[i] {
+                hidden += 1
+                if case .equal = op { oldNo += 1; newNo += 1 }
+                continue
+            }
+            if hidden > 0 {
+                result.append(DiffRow(kind: .gap, oldLine: nil, newLine: nil, text: "⋯ \(hidden) dòng không đổi"))
+                hidden = 0
+            }
+            if result.count >= limit {
+                let left = ops[i...].filter { if case .equal = $0 { return false } else { return true } }.count
+                result.append(DiffRow(kind: .gap, oldLine: nil, newLine: nil, text: "⋯ còn \(left) dòng thay đổi (mở file để xem)"))
+                return result
+            }
+            switch op {
+            case .equal(let line):
+                result.append(DiffRow(kind: .context, oldLine: oldNo, newLine: newNo, text: clean(line)))
+                oldNo += 1; newNo += 1
+            case .remove(let line):
+                result.append(DiffRow(kind: .removed, oldLine: oldNo, newLine: nil, text: clean(line)))
+                oldNo += 1
+            case .add(let line):
+                result.append(DiffRow(kind: .added, oldLine: nil, newLine: newNo, text: clean(line)))
+                newNo += 1
+            }
+        }
+        if hidden > 0 { result.append(DiffRow(kind: .gap, oldLine: nil, newLine: nil, text: "⋯ \(hidden) dòng không đổi")) }
+        return result
+    }
+
     enum Op {
         case equal(String)
         case remove(String)
