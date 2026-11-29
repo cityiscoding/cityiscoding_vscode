@@ -75,7 +75,7 @@ public enum GuestScripts {
       done
       umount /mnt/3012-rootfs 2>/dev/null
     fi
-    # The VM's home (~) is the iPhone folder Linux/home. sshd must keep accepting the app's key: files on the share
+    # The VM's home (~) is the iPhone folder Cityiscoding/root. sshd must keep accepting the app's key: files on the share
     # are not owned by root, so the key also lives in /etc/ssh/authorized_keys/root.
     if has_tag home3012 && ! mountpoint -q /root; then
       mkdir -p /etc/ssh/authorized_keys
@@ -107,6 +107,28 @@ public enum GuestScripts {
         share home3012 /root
       fi
     fi
+    # /home and /var/www are the iPhone folders Cityiscoding/home and Cityiscoding/var/www. What the VM disk already
+    # had there is copied in once (best effort, nothing replaced), then the folder is mounted on top.
+    share_seeded() {
+      has_tag "$1" || return 0
+      mountpoint -q "$2" && return 0
+      mkdir -p "$2" /var/lib/3012
+      if [ ! -e "/var/lib/3012/seeded-$1" ]; then
+        mkdir -p /mnt/3012-seed
+        if mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=mmap "$1" /mnt/3012-seed 2>/dev/null; then
+          for f in "$2"/* "$2"/.[!.]* "$2"/..?*; do
+            [ -e "$f" ] || [ -L "$f" ] || continue
+            n=${f##*/}
+            [ -e "/mnt/3012-seed/$n" ] || [ -L "/mnt/3012-seed/$n" ] || cp -R -P "$f" /mnt/3012-seed/ 2>/dev/null
+          done
+          umount /mnt/3012-seed
+          touch "/var/lib/3012/seeded-$1"
+        fi
+      fi
+      share "$1" "$2"
+    }
+    share_seeded syshome3012 /home
+    share_seeded www3012 /var/www
     # There is no workspace folder any more: projects are /root/<repo>. /workspace stays only as a link to /root so
     # old scripts and extensions keep working. Files an old VM kept on its own disk under /workspace are copied
     # into /root/tu-may-ao once (the disk copy is kept until that succeeded).

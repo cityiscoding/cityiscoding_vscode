@@ -18,8 +18,8 @@ struct VirtualMachinesSheet: View {
                     engineBanner
                 } footer: {
                     Text(preferences.tr(
-                        "Máy đánh dấu “terminal” chạy các tab terminal, extension và lệnh của agent. Mọi máy terminal dùng chung Linux/home = /root (chứa các dự án), nên đổi bản Linux vẫn giữ file.",
-                        "The VM marked “terminal” runs the terminal tabs, extensions and agent commands. All terminal VMs share Linux/home = /root (your projects), so switching Linux keeps your files."
+                        "Máy đánh dấu “terminal” chạy các tab terminal, extension và lệnh của agent. Mọi máy terminal dùng chung Cityiscoding/root = /root (chứa các dự án), nên đổi bản Linux vẫn giữ file.",
+                        "The VM marked “terminal” runs the terminal tabs, extensions and agent commands. All terminal VMs share Cityiscoding/root = /root (your projects), so switching Linux keeps your files."
                     ))
                 }
 
@@ -63,8 +63,8 @@ struct VirtualMachinesSheet: View {
             }
             .alert(item: $pendingDelete) { vm in
                 Alert(title: Text(preferences.tr("Xoá \(vm.name)?", "Delete \(vm.name)?")),
-                      message: Text(preferences.tr("Ổ đĩa và ISO của máy ảo bị xoá vĩnh viễn. Linux/home và dự án được giữ.",
-                                                   "The VM's disk and ISO are deleted permanently. Linux/home and projects are kept.")),
+                      message: Text(preferences.tr("Ổ đĩa và ISO của máy ảo bị xoá vĩnh viễn. Cityiscoding/root và dự án được giữ.",
+                                                   "The VM's disk and ISO are deleted permanently. Cityiscoding/root and projects are kept.")),
                       primaryButton: .destructive(Text(preferences.tr("Xoá", "Delete"))) { service.delete(vm) },
                       secondaryButton: .cancel())
             }
@@ -160,7 +160,7 @@ private struct VirtualMachineDetail: View {
         }
         .alert(isPresented: $confirmDelete) {
             Alert(title: Text(preferences.tr("Xoá máy ảo này?", "Delete this VM?")),
-                  message: Text(preferences.tr("Ổ đĩa bị xoá vĩnh viễn. Linux/home và dự án được giữ.", "The disk is deleted permanently. Linux/home and projects are kept.")),
+                  message: Text(preferences.tr("Ổ đĩa bị xoá vĩnh viễn. Cityiscoding/root và dự án được giữ.", "The disk is deleted permanently. Cityiscoding/root and projects are kept.")),
                   primaryButton: .destructive(Text(preferences.tr("Xoá", "Delete"))) {
                       if let vm = machine {
                           service.delete(vm)
@@ -360,7 +360,7 @@ private struct VirtualMachineDetail: View {
         let result = await VMGuestSSH.shared.run(script, timeout: 900)
         let folder = result.output.split(separator: "\n").last.map(String.init) ?? ""
         working = folder.hasPrefix("/root/")
-            ? preferences.tr("Đã chép vào Tệp › Linux › home/", "Copied to Files › Linux › home/") + String(folder.dropFirst("/root/".count))
+            ? preferences.tr("Đã chép vào Tệp › Cityiscoding › root/", "Copied to Files › Cityiscoding › root/") + String(folder.dropFirst("/root/".count))
             : preferences.tr("Không chép được.", "Copy failed.")
     }
 }

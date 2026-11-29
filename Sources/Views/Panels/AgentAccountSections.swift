@@ -309,7 +309,7 @@ struct AgentKnowledgeSection: View {
         } header: {
             Text("Skill & bản đồ dự án")
         } footer: {
-            Text("Mỗi yêu cầu chỉ gửi mục lục skill + tối đa 3 skill khớp nhất, và các file liên quan nhất trong bản đồ dự án, nên tiết kiệm token hơn gửi cả cây thư mục. Skill dùng chung đặt ở Tệp › Cityiscoding › Skills.")
+            Text("Mỗi yêu cầu chỉ gửi mục lục skill + tối đa 3 skill khớp nhất, và các file liên quan nhất trong bản đồ dự án, nên tiết kiệm token hơn gửi cả cây thư mục. Skill dùng chung đặt ở Tệp › Cityiscoding › root › .cityiscoding › skills.")
         }
     }
 }

@@ -430,11 +430,14 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
     /// it reads, edits and runs commands itself; its messages and tool calls stream into the chat as they happen.
     public static func streamAgent(system: String, history: [AIChatTurn], model: String,
                                    emit: @escaping (String) -> Void) async throws {
-        guard let bridge = workspaceBridge, let directory = bridge.guestDirectory(), !directory.isEmpty else {
+        guard let bridge = workspaceBridge, var directory = bridge.guestDirectory(), !directory.isEmpty else {
             // No project open: the old read-only answer.
             emit(try await answerForAgent(system: system, history: history, model: model))
             return
         }
+        // A project folder that no longer exists (moved by the layout migration, deleted in Files) must not end the
+        // run with "can't cd": Cursor then works in /root, where every project lives.
+        if let host = bridge.hostRoot(), !FileManager.default.fileExists(atPath: host.path) { directory = "/root" }
         let service = CursorCLIService.shared
         guard await service.vmReady() else {
             throw NSError(domain: "Cursor", code: 1, userInfo: [NSLocalizedDescriptionKey: "Máy ảo terminal chưa sẵn sàng."])
@@ -453,7 +456,7 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
         let id = "a" + String(UUID().uuidString.prefix(8)).lowercased()
         let script = prelude + """
         printf %s '\(b64)' | base64 -d > "$D/\(id).prompt"
-        cd \(SSHWorkspaceService.shellQuote(directory)) || exit 3
+        cd \(SSHWorkspaceService.shellQuote(directory)) 2>/dev/null || cd /root
         NO_COLOR=1 cursor-agent -p --output-format stream-json --force --trust\(modelArg) "$(cat "$D/\(id).prompt")"
         RC=$?; rm -f "$D/\(id).prompt"; exit $RC
         """

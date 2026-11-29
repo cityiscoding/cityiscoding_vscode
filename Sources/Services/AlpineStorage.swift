@@ -93,7 +93,7 @@ public final class AlpineStorage: ObservableObject {
         }
     }
 
-    /// Folder that holds all projects: Linux's /root (Files › Linux › home); each repo is a folder in it.
+    /// Folder that holds all projects: Linux's /root (Files › Cityiscoding › root); each repo is a folder in it.
     /// With the default in-app storage the legacy layout stays: every project is a folder in Documents.
     public var projectsDirectory: URL {
         // The terminal VM only sees the Linux home (/root): projects always live there in VM builds.
@@ -135,7 +135,7 @@ public final class AlpineStorage: ObservableObject {
     public var displayPath: String {
         switch location {
         case .appSupport: return "App › Application Support/3012/alpine"
-        case .documents: return "Files › On My iPhone › Cityiscoding › Linux › home"
+        case .documents: return "Files › On My iPhone › Cityiscoding › root"
         case .custom: return "Files › " + (customFolderName ?? "?") + " › " + Self.subfolder
         }
     }

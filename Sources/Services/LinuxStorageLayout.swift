@@ -1,28 +1,46 @@
 import Foundation
 
-/// The one place that decides where Linux things live in Files. There are only two folders:
+/// The one place that decides where Linux things live in Files. The app's folder in Files *is* the Linux file
+/// system, with the same folder names as in the VM and nothing in between:
 ///
-///     Documents/Linux/home/   Linux's home folder (`~` = /root in the VM), shared live both ways. Every project /
-///                             cloned repository is a folder directly in it (/root/<repo>); there is no workspace folder.
-///     Documents/Linux/VMs/    virtual disks and installer images
+///     Cityiscoding/root/      /root (~): every project / cloned repository is a folder in it (/root/<repo>)
+///     Cityiscoding/home/      /home
+///     Cityiscoding/var/www/   /var/www (web root)
+///     Cityiscoding/.VMs/      virtual disks and installer images (hidden: not part of Linux)
 ///
-/// Older layouts (Documents/Alpine, Documents/VMs, Linux/Alpine, Linux/Files/<vm>, Linux/home/workspace,
-/// _ExternalFolders) are folded into it at launch.
-/// Nothing is overwritten: a name that already exists gets a "(2)" suffix. Only files this app generated itself
-/// (two README files and a path note) are removed.
+/// /etc, /usr, /var/lib… stay inside the VM's disk: iOS files cannot carry Linux owners, permissions or device
+/// files, and sshd / the package manager stop working when those folders are shared.
+/// Older layouts (Linux/home, Linux/VMs, Documents/Alpine, Documents/VMs, Linux/Files/<vm>, home/workspace,
+/// _ExternalFolders, Documents/Skills) are folded into it at launch. Nothing is overwritten: a name that already
+/// exists gets a "(2)" suffix. Only files this app generated itself (README files, a path note) are removed.
 enum LinuxStorageLayout {
     /// Where system folders that older builds had moved out of a VM's disk are kept until the VM takes them back.
     static let recoveredFolderName = ".cityiscoding-recovered"
-    /// Folder names directly under `Linux/` that are never an old per-VM folder.
+    /// Folder names directly under the old `Linux/` folder that are never an old per-VM folder.
     private static let reservedNames: Set<String> = ["home", "VMs", "Files", "Extensions"]
     private static let generatedFiles = ["README.txt", "workspace-path.txt"]
 
-    static func root(in documents: URL) -> URL {
+    /// The Linux "/" as seen in Files: the app's Documents folder itself.
+    static func root(in documents: URL) -> URL { documents }
+
+    /// The `Linux/` folder of older builds (folded away at launch).
+    static func legacyLinux(in documents: URL) -> URL {
         documents.appendingPathComponent("Linux", isDirectory: true)
     }
 
+    /// /root (`~` of the VM) — the projects folder.
     static func home(in documents: URL) -> URL {
-        root(in: documents).appendingPathComponent("home", isDirectory: true)
+        documents.appendingPathComponent("root", isDirectory: true)
+    }
+
+    /// /home of the VM (other users' homes).
+    static func systemHome(in documents: URL) -> URL {
+        documents.appendingPathComponent("home", isDirectory: true)
+    }
+
+    /// /var/www of the VM (web root for nginx / lighttpd / apache).
+    static func www(in documents: URL) -> URL {
+        documents.appendingPathComponent("var", isDirectory: true).appendingPathComponent("www", isDirectory: true)
     }
 
     /// Projects live directly in the Linux home (/root): `git clone` there and in the app land in the same place.
@@ -117,8 +135,9 @@ enum LinuxStorageLayout {
         }
     }
 
+    /// Virtual disks of the default storage: hidden, so the app's folder only shows Linux folders.
     static func vmBundles(in documents: URL) -> URL {
-        root(in: documents).appendingPathComponent("VMs", isDirectory: true)
+        documents.appendingPathComponent(".VMs", isDirectory: true)
     }
 
     /// Root filesystem of the iSH emulator (only builds without QEMU boot it; old installs are kept here).
@@ -259,13 +278,23 @@ enum LinuxStorageLayout {
 
     /// Brings every older layout into `Linux/{home,VMs}`. Cheap when there is nothing to do; safe to repeat.
     static func migrate(documents: URL, preferredVMName: String? = nil, fileManager fm: FileManager = .default) {
-        let linux = root(in: documents)
+        let linux = legacyLinux(in: documents)
         // Virtual disks first, so nothing below can mistake them for something else.
-        let oldVMs = documents.appendingPathComponent("VMs", isDirectory: true)
-        if isDirectory(oldVMs, fileManager: fm) {
+        for oldVMs in [documents.appendingPathComponent("VMs", isDirectory: true), linux.appendingPathComponent("VMs", isDirectory: true)]
+        where isDirectory(oldVMs, fileManager: fm) {
             let destination = vmBundles(in: documents)
             moveContents(of: oldVMs.appendingPathComponent("ISO"), into: destination.appendingPathComponent("ISO"), fileManager: fm)
             moveContents(of: oldVMs, into: destination, fileManager: fm)
+        }
+        // Linux/home (the VM's /root in the previous layout) becomes Cityiscoding/root.
+        let oldHome = linux.appendingPathComponent("home", isDirectory: true)
+        if isDirectory(oldHome, fileManager: fm) {
+            let home = home(in: documents)
+            try? fm.createDirectory(at: home, withIntermediateDirectories: true)
+            for item in children(of: oldHome, fileManager: fm) where item.lastPathComponent != ".DS_Store" {
+                moveProject(item, to: home.appendingPathComponent(item.lastPathComponent), fileManager: fm)
+            }
+            removeIfEmpty(oldHome, fileManager: fm)
         }
         let files = linux.appendingPathComponent("Files", isDirectory: true)
         let staged = documents.appendingPathComponent(".3012-legacy-vm-Files", isDirectory: true)
@@ -281,29 +310,28 @@ enum LinuxStorageLayout {
         foldExternalMirrors(in: home.appendingPathComponent("_ExternalFolders", isDirectory: true), documents: documents, fileManager: fm)
         foldExternalMirrors(in: documents.appendingPathComponent("_ExternalFolders", isDirectory: true), documents: documents, fileManager: fm)
         foldClonesInDocuments(documents: documents, fileManager: fm)
+        // Global skills are ~/.cityiscoding/skills now (same place for the app and the VM).
+        moveContents(of: documents.appendingPathComponent("Skills", isDirectory: true),
+                     into: home.appendingPathComponent(".cityiscoding/skills", isDirectory: true), fileManager: fm)
+        for file in generatedFiles {
+            let url = linux.appendingPathComponent(file)
+            if exists(url, fileManager: fm) { try? fm.removeItem(at: url) }
+        }
+        let ds = linux.appendingPathComponent(".DS_Store")
+        if exists(ds, fileManager: fm) { try? fm.removeItem(at: ds) }
+        removeIfEmpty(linux, fileManager: fm)
     }
 
-    /// Creates the two folders and the note that explains them (idempotent).
+    /// Creates /root, /home and /var/www (idempotent). No README: the folder names are the Linux paths.
     static func ensureFolders(documents: URL, fileManager fm: FileManager = .default) {
-        try? fm.createDirectory(at: home(in: documents), withIntermediateDirectories: true)
-        let readme = root(in: documents).appendingPathComponent("README.txt")
-        let text = """
-        Cityiscoding — Linux
-
-        home/   Thư mục /root (~) của máy ảo Linux, đồng bộ hai chiều. Mỗi dự án / repo clone về là một thư mục
-                ngay trong đây (/root/<repo>), cả khi clone trong app lẫn `git clone` trong terminal.
-        VMs/    Ổ đĩa ảo và file ISO. /usr, /etc, /var nằm trong ổ đĩa ảo vì cần quyền sở hữu của Linux.
-
-        home/   The Linux VM's /root (~), synced both ways. Every project / cloned repo is a folder in it.
-        VMs/    Virtual disks and installer images. /usr, /etc and /var live inside the disks.
-        """
-        if (try? String(contentsOf: readme, encoding: .utf8)) != text {
-            try? text.write(to: readme, atomically: true, encoding: .utf8)
+        for folder in [home(in: documents), systemHome(in: documents), www(in: documents)] {
+            try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
         }
     }
 
     /// Top-level projects of the very old layout (folders directly in Documents) move into the workspace.
-    static let projectSkip: Set<String> = ["Alpine", "Linux", "VMs", "Inbox", "_RemoteVPS", "Extensions", "Skills"]
+    static let projectSkip: Set<String> = ["Alpine", "Linux", "VMs", "Inbox", "_RemoteVPS", "Extensions", "Skills",
+                                           "root", "home", "var", "www"]
 
     @discardableResult
     static func migrateProjects(from documents: URL, to workspace: URL, fileManager fm: FileManager = .default) -> Bool {

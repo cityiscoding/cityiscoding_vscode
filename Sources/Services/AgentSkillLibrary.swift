@@ -97,9 +97,10 @@ public final class AgentSkillLibrary: ObservableObject {
 
     private init() {}
 
-    /// Global skills, visible in Files (On My iPhone › Cityiscoding › Skills) and in the VM at /documents/Skills.
+    /// Global skills: ~/.cityiscoding/skills (Files › Cityiscoding › root › .cityiscoding › skills, /root/... in the VM).
     nonisolated public static var globalSkillsFolder: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Skills", isDirectory: true)
+        LinuxStorageLayout.home(in: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
+            .appendingPathComponent(".cityiscoding/skills", isDirectory: true)
     }
 
     nonisolated static func folders(projectRoot: URL, vmHome: URL?) -> [(URL, String, Bool)] {

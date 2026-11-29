@@ -1440,7 +1440,7 @@ public struct LeftExplorerDrawer: View {
                     Button {
                         let repoStr = cloneRepoInput
                         Task {
-                            // Repos are cloned into the projects folder = Linux /root (Files › Linux › home).
+                            // Repos are cloned into the projects folder = Linux /root (Files › Cityiscoding › root).
                             let parent = AlpineRuntimeService.shared.gitCloneParentDirectory
                             if let clonedURL = await gitService.cloneGitHubRepository(repoInput: repoStr, into: parent) {
                                 workspace.switchWorkspaceFolder(to: clonedURL)
@@ -2056,12 +2056,6 @@ private struct FileNodeRow: View {
                 }
             }
         }
-        .onAppear {
-            // Only the first level opens by itself: rendering the whole tree is what froze big projects.
-            if !didSetInitialExpansion {
-                didSetInitialExpansion = true
-                if node.isDirectory && depth == 0 && !node.isLazy { isExpanded = true }
-            }
-        }
+        // Folders start collapsed (also the first level): expanding every folder on open froze big projects / ~.
     }
 }

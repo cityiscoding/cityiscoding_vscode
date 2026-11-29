@@ -180,6 +180,7 @@ public final class VirtualMachineService: ObservableObject {
     /// Guest folder of each share tag.
     static let shareGuestPaths: [String: String] = [
         "documents": "/documents", "ext3012": "/opt/3012-ext", "home3012": "/root",
+        "syshome3012": "/home", "www3012": "/var/www",
     ]
 
     /// Proves the sharing works end to end: the guest writes a token into every shared folder and the app reads it
@@ -375,22 +376,32 @@ public final class VirtualMachineService: ObservableObject {
     public static var appDocuments: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
 
     /// Folder that holds `VMs/` (disk images, ISO cache).
-    public var storageFolder: URL { scopedStorage ?? LinuxStorageLayout.root(in: Self.appDocuments) }
+    public var storageFolder: URL { scopedStorage ?? Self.appDocuments }
     public var usesCustomStorage: Bool { scopedStorage != nil }
     public var storageDisplayName: String {
         if let scopedStorage {
             return (UserDefaults.standard.string(forKey: Self.storageNameKey) ?? scopedStorage.lastPathComponent)
         }
-        return "Tệp › Trên iPhone › " + AppBrand.name + " › Linux"
+        return "Tệp › Trên iPhone › " + AppBrand.name + " (thư mục ẩn .VMs)"
     }
 
-    public var rootDirectory: URL { storageFolder.appendingPathComponent("VMs", isDirectory: true) }
+    public var rootDirectory: URL { Self.vmsDirectory(in: storageFolder) }
 
-    /// The guest's home folder (~, /root) is always a folder on the iPhone (Files › … › Linux › home) instead of
+    /// `VMs/` in a folder the user picked; the hidden `.VMs/` in the app's own folder, which only shows the Linux
+    /// folders (root, home, var).
+    nonisolated static func vmsDirectory(in folder: URL) -> URL {
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        if folder.standardizedFileURL.path == documents.standardizedFileURL.path {
+            return LinuxStorageLayout.vmBundles(in: documents)
+        }
+        return folder.appendingPathComponent("VMs", isDirectory: true)
+    }
+
+    /// The guest's home folder (~, /root) is always a folder on the iPhone (Files › Cityiscoding › root) instead of
     /// living only inside disk.img: every project lives there, and switching distro keeps your files.
     public var linuxHomesShared: Bool { true }
 
-    /// Documents/Linux/home. Stays in the app's folder even when the disks are stored elsewhere.
+    /// Documents/root (= /root). Stays in the app's folder even when the disks are stored elsewhere.
     public var linuxHomeDirectory: URL { LinuxStorageLayout.home(in: Self.appDocuments) }
 
     private func resolveStorage() {
@@ -423,7 +434,7 @@ public final class VirtualMachineService: ObservableObject {
         let oldFolder = storageFolder
         let documentsPath = Self.appDocuments.resolvingSymlinksInPath().standardizedFileURL.path
         let pickedPath = picked?.resolvingSymlinksInPath().standardizedFileURL.path ?? ""
-        let linuxPath = LinuxStorageLayout.root(in: Self.appDocuments).resolvingSymlinksInPath().standardizedFileURL.path
+        let linuxPath = LinuxStorageLayout.legacyLinux(in: Self.appDocuments).resolvingSymlinksInPath().standardizedFileURL.path
         if picked != nil, pickedPath == documentsPath || pickedPath == linuxPath {
             // The app's own folder = the default location.
             return await setStorageFolder(nil, moveExisting: moveExisting)
@@ -466,8 +477,8 @@ public final class VirtualMachineService: ObservableObject {
         let moved = await Task.detached(priority: .userInitiated) { () -> String in
             let fm = FileManager.default
             var problems: [String] = []
-            let from = oldFolder.appendingPathComponent("VMs", isDirectory: true)
-            let to = newFolder.appendingPathComponent("VMs", isDirectory: true)
+            let from = Self.vmsDirectory(in: oldFolder)
+            let to = Self.vmsDirectory(in: newFolder)
             let items = (try? fm.contentsOfDirectory(at: from, includingPropertiesForKeys: nil)) ?? []
             try? fm.createDirectory(at: to, withIntermediateDirectories: true)
             for item in items {
@@ -1076,9 +1087,13 @@ public final class VirtualMachineService: ObservableObject {
     /// to start) and a share on /opt hid /opt/3012-ext, which could not be mounted a second time.
     public func sharedFolders(for vm: VirtualMachineConfig) -> [(tag: String, url: URL)] {
         var list = sharedFolders
-        let home = linuxHomeDirectory
-        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        list.append(("home3012", home))
+        let documents = Self.appDocuments
+        for (tag, folder) in [("home3012", linuxHomeDirectory),
+                              ("syshome3012", LinuxStorageLayout.systemHome(in: documents)),
+                              ("www3012", LinuxStorageLayout.www(in: documents))] {
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            list.append((tag, folder))
+        }
         return list
     }
 

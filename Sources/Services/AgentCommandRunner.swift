@@ -231,7 +231,7 @@ enum AgentCommandRunner {
         case "skills":
             let library = AgentSkillLibrary.shared.skills
             let text = library.isEmpty
-                ? tr("Chưa có SKILL.md. Dùng /autoskills, /learn, hoặc thêm thư mục .claude/skills/<tên>/SKILL.md, Tệp › Cityiscoding › Skills.", "No SKILL.md yet. Use /autoskills, /learn, or add .claude/skills/<name>/SKILL.md or Files › Cityiscoding › Skills.")
+                ? tr("Chưa có SKILL.md. Dùng /autoskills, /learn, hoặc thêm thư mục .claude/skills/<tên>/SKILL.md, Tệp › Cityiscoding › root › .cityiscoding › skills.", "No SKILL.md yet. Use /autoskills, /learn, or add .claude/skills/<name>/SKILL.md or Files › Cityiscoding › root › .cityiscoding › skills.")
                 : library.map { "/\($0.name) (\($0.source)) — \($0.description.prefix(90))" }.joined(separator: "\n")
             ctx.note(text + "\n" + tr("Tự dùng skill phù hợp: ", "Auto-use matching skills: ") + (AgentSkillLibrary.shared.autoUse ? "on" : "off"))
             return .handled

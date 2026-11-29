@@ -1327,7 +1327,11 @@ public final class AIAgentService: ObservableObject {
         if activeGenerationID == generationID {
             generationTask = nil
             isThinking = false
-            if activityStatus == "Đang suy luận…" { activityStatus = "" }
+            // Phases of the request itself end with it (an error used to leave "Đang nhận phản hồi…" and the Stop
+            // button up forever). The tool loop sets its own status before this point.
+            let requestPhases = ["Đang suy luận", "Đang gửi yêu cầu", "Đang chờ ", "Đang nhận phản hồi",
+                                 "Mất kết nối giữa chừng", "Phản hồi chạm giới hạn"]
+            if requestPhases.contains(where: { activityStatus.hasPrefix($0) }) { activityStatus = "" }
         }
     }
 
@@ -1953,10 +1957,30 @@ public final class AIAgentService: ObservableObject {
                     append(Self.trimContinuationOverlap(base: hopText, next: held))
                     held = ""
                 }
+                // Until the first text arrives, show who is being waited on and for how long: a CLI agent in the VM
+                // can take a minute to start, and a silent spinner looks like a frozen app.
+                let waiting = WaitFlag()
+                let label = hop.format.isAgentHosted || hop.model.isEmpty ? hop.profileName : hop.model
+                let slowHint = hop.format.isAgentHosted ? " · agent CLI chạy trong máy ảo nên khởi động chậm" : ""
+                if !isContinuation { activityStatus = "Đang gửi yêu cầu tới \(label)…" }
+                let ticker = Task { @MainActor [weak self] in
+                    var seconds = 0
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        seconds += 1
+                        guard !waiting.done, let self, self.activeGenerationID == generationID else { return }
+                        self.activityStatus = "Đang chờ \(label) trả lời… \(seconds)s" + (seconds >= 15 ? slowHint : "")
+                    }
+                }
+                defer { waiting.done = true; ticker.cancel() }
                 do {
-                    if !isContinuation { activityStatus = "Đang nhận phản hồi từ model…" }
                     for try await chunk in stream {
                         guard self.activeGenerationID == generationID else { return }
+                        if !waiting.done {
+                            waiting.done = true
+                            ticker.cancel()
+                            activityStatus = "Đang nhận phản hồi từ \(label)…"
+                        }
                         if holding {
                             held += chunk
                             if held.count >= 160 { releaseHeld() }
@@ -2047,6 +2071,9 @@ public final class AIAgentService: ObservableObject {
 
     private func friendlyErrorText(_ error: Error, profileName: String, baseURL: String, model: String) -> String {
         let raw = error.localizedDescription
+        if AIFailoverRouter.isPolicyRefusal(error) {
+            return "\(profileName) · `\(model)` từ chối yêu cầu này theo chính sách sử dụng của nhà cung cấp, nên agent dừng ở đây (không tự chuyển sang model khác).\n\n\(raw)"
+        }
         switch (error as? AIProviderError)?.statusCode {
         case 401, 403:
             return "Lỗi xác thực với \(profileName): API Key không hợp lệ hoặc không có quyền dùng model `\(model)`.\n\n\(raw)"
@@ -2123,6 +2150,9 @@ public final class AIAgentService: ObservableObject {
                      " tối ưu", " nâng cấp", " triển khai", " chuyển", " dịch ", " migrate", " port "]
         return verbs.contains { lower.contains($0) }
     }
+
+    /// Set once the first text of a request arrived (stops the "waiting… Ns" ticker).
+    private final class WaitFlag: @unchecked Sendable { var done = false }
 
     // MARK: - Continuing a cut-off reply
 
@@ -2730,7 +2760,7 @@ public final class AIAgentService: ObservableObject {
             default: vm += ", boots on first command"
             }
             if alpine.usesVM { vm += VirtualMachineService.shared.runningWithoutJIT ? ", no JIT (slow)" : ", JIT" }
-            lines.append("- Terminal: " + vm + "; project at \(commandWorkingDirectory?() ?? "/root"); ~ = /root is the iPhone folder Linux/home.")
+            lines.append("- Terminal: " + vm + "; project at \(commandWorkingDirectory?() ?? "/root"); ~ = /root is the iPhone folder Cityiscoding/root.")
             let tabs = AlpineTerminalManager.shared.sessions.map { $0.title }
             if !tabs.isEmpty { lines.append("- Open terminal tabs: " + tabs.joined(separator: ", ") + ".") }
         }
@@ -2805,7 +2835,7 @@ public final class AIAgentService: ObservableObject {
             let install = distro.family == .alpine ? "`apk add <pkg>` (`apt install` is translated to apk)" : "`apt-get install -y <pkg>` (`apk add` also works)"
             machine = """
             Terminal: a real \(distro.name) virtual machine (\(status)): aarch64 under QEMU (emulated on an iPhone/iPad), root shell, install with \(install). Several times slower than a PC: prefer short, non-interactive commands.
-            Projects are /root/<name> (~ = /root = Files › Linux › home on the iPhone, shared live; there is no /workspace folder, `git clone` in /root). Native npm modules: run `cityiscoding-node-deps` first; puppeteer needs `cityiscoding-node-deps chromium`.
+            Projects are /root/<name> (~ = /root = Files › Cityiscoding › root on the iPhone, shared live; there is no /workspace folder, `git clone` in /root). Native npm modules: run `cityiscoding-node-deps` first; puppeteer needs `cityiscoding-node-deps chromium`.
             Cannot work here: GUI apps, Docker, KVM, sudo password prompts (you are already root), iOS/Xcode tooling, USB/Bluetooth.
             """
         } else {

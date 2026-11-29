@@ -107,7 +107,7 @@ public final class WorkspaceManager: ObservableObject {
     public var onWorkspaceMutation: ((WorkspaceMutationEvent) -> Void)?
     public var suppressOutboundSyncEvents: Bool = false
 
-    /// Folder that contains every project: Linux's /root (Files › Linux › home). Each repo is a folder in it.
+    /// Folder that contains every project: Linux's /root (Files › Cityiscoding › root). Each repo is a folder in it.
     public var documentsDirectory: URL {
         AlpineStorage.shared.projectsDirectory
     }
@@ -240,10 +240,29 @@ public final class WorkspaceManager: ObservableObject {
     ]
     /// Directory levels scanned eagerly; deeper folders become lazy stubs.
     nonisolated static let eagerTreeLevels = 8
+    /// At most this many entries are listed up front; folders after that load when expanded.
+    nonisolated static let eagerTreeBudget = 4000
+
+    /// Shared entry budget of one tree scan (so a huge project cannot freeze the explorer).
+    final class TreeBudget: @unchecked Sendable {
+        var remaining: Int
+        init(_ limit: Int) { remaining = limit }
+    }
+
+    /// True while the open folder is the projects folder itself (~ = /root with every repo): it is only listed
+    /// one level deep and gets no baseline / change scan (that read every file of every repo).
+    var isShowingProjectsFolder: Bool {
+        canonicalPath(rootURL) == canonicalPath(documentsDirectory)
+    }
+
+    nonisolated static func eagerLevels(root: URL, projects: URL) -> Int {
+        canonicalPath(root) == canonicalPath(projects) ? 1 : eagerTreeLevels
+    }
 
     /// Quick synchronous rebuild (file operations). Statuses are recomputed in the background.
     public func reloadTree() {
-        var tree = Self.buildTree(directory: rootURL, eagerLevels: Self.eagerTreeLevels, expandedLazy: loadedLazyPaths)
+        var tree = Self.buildTree(directory: rootURL, eagerLevels: Self.eagerLevels(root: rootURL, projects: documentsDirectory),
+                                  expandedLazy: loadedLazyPaths, budget: TreeBudget(Self.eagerTreeBudget))
         tree = Self.injectingGhosts(into: tree, root: rootURL, ghostKeys: Set(deletedGhostContents.keys), baselineKeys: baselineSnapshots.keys)
         fileTree = tree
         recomputeAllFileStatuses()
@@ -253,10 +272,11 @@ public final class WorkspaceManager: ObservableObject {
         Self.buildTree(directory: directory, eagerLevels: Self.eagerTreeLevels, expandedLazy: [])
     }
 
-    nonisolated static func buildTree(directory: URL, eagerLevels: Int, expandedLazy: Set<String>) -> [FileNode] {
+    nonisolated static func buildTree(directory: URL, eagerLevels: Int, expandedLazy: Set<String>, budget: TreeBudget? = nil) -> [FileNode] {
         let fm = FileManager.default
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
         let items = (try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys), options: [])) ?? []
+        budget?.remaining -= items.count
         var dirs: [FileNode] = []
         var files: [FileNode] = []
         for url in items {
@@ -268,11 +288,11 @@ public final class WorkspaceManager: ObservableObject {
             if isDir && !isSym {
                 let expanded = expandedLazy.contains(url.standardizedFileURL.path)
                 if expanded {
-                    dirs.append(FileNode(url: url, isDirectory: true, children: buildTree(directory: url, eagerLevels: 1, expandedLazy: expandedLazy)))
-                } else if eagerLevels <= 0 || lazyDirectoryNames.contains(name) {
+                    dirs.append(FileNode(url: url, isDirectory: true, children: buildTree(directory: url, eagerLevels: 1, expandedLazy: expandedLazy, budget: budget)))
+                } else if eagerLevels <= 1 || lazyDirectoryNames.contains(name) || (budget?.remaining ?? 1) <= 0 {
                     dirs.append(FileNode(url: url, isDirectory: true, children: [], isLazy: true))
                 } else {
-                    dirs.append(FileNode(url: url, isDirectory: true, children: buildTree(directory: url, eagerLevels: eagerLevels - 1, expandedLazy: expandedLazy)))
+                    dirs.append(FileNode(url: url, isDirectory: true, children: buildTree(directory: url, eagerLevels: eagerLevels - 1, expandedLazy: expandedLazy, budget: budget)))
                 }
             } else if !isDir {
                 files.append(FileNode(url: url, isDirectory: false, isDeletedGhost: false, children: nil))
@@ -378,9 +398,14 @@ public final class WorkspaceManager: ObservableObject {
         loadedLazyPaths = []
         fileStatuses = [:]
         fileTree = []
+        let projects = documentsDirectory
         Task.detached(priority: .userInitiated) { [weak self] in
-            let meta = Self.loadOrSeedMeta(root: root)
-            var tree = Self.buildTree(directory: root, eagerLevels: Self.eagerTreeLevels, expandedLazy: [])
+            // ~ itself (every repo): list it, but do not read every file of every repo for change markers.
+            let wholeHome = canonicalPath(root) == canonicalPath(projects)
+            let meta: (baseline: [String: String], ghosts: [String: String], partial: Bool, seeded: Bool) =
+                wholeHome ? ([:], [:], true, true) : Self.loadOrSeedMeta(root: root)
+            var tree = Self.buildTree(directory: root, eagerLevels: Self.eagerLevels(root: root, projects: projects),
+                                      expandedLazy: [], budget: TreeBudget(Self.eagerTreeBudget))
             tree = Self.injectingGhosts(into: tree, root: root, ghostKeys: Set(meta.ghosts.keys), baselineKeys: meta.baseline.keys)
             let statuses = meta.seeded
                 ? [:]
@@ -1694,7 +1719,7 @@ public final class WorkspaceManager: ObservableObject {
 
     /// Recomputes diff decorations on a background queue (reads files); the latest request wins.
     public func recomputeAllFileStatuses() {
-        guard !isLoadingWorkspace else { return }
+        guard !isLoadingWorkspace, !isShowingProjectsFolder else { return }
         statusGeneration &+= 1
         let generation = statusGeneration
         let root = rootURL

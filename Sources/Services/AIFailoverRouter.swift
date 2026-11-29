@@ -16,8 +16,24 @@ public enum AIFailoverRouter {
         public let customConfig: AICustomPostConfig?
     }
 
+    /// A provider refused the request on content grounds: never route the same request around that refusal.
+    public static func isPolicyRefusal(_ error: Error) -> Bool {
+        let text = error.localizedDescription.lowercased()
+        return text.contains("usage guidelines") || text.contains("usage policy") || text.contains("content policy")
+            || text.contains("request blocked") || text.contains("safety reasons")
+    }
+
     public static func isRetryable(_ error: Error, producedText: Bool) -> Bool {
         if error is CancellationError { return false }
+        if isPolicyRefusal(error) { return false }
+        // Errors of the CLI agents (Cursor / Copilot / Claude Code): another model only helps when this one is not
+        // on the plan; login, project or install errors are the same for every model (and each run takes minutes).
+        if let ns = error as NSError?, ["Cursor", "Copilot", "ClaudeCode"].contains(ns.domain) {
+            let text = ns.localizedDescription.lowercased()
+            return !producedText && text.contains("model")
+                && (text.contains("unavailable") || text.contains("not available") || text.contains("switch to")
+                    || text.contains("not supported") || text.contains("upgrade"))
+        }
         if let url = error as? URLError {
             switch url.code {
             case .cancelled: return false
@@ -78,6 +94,11 @@ public enum AIFailoverRouter {
                 return ids
             }
             if !resolved.isEmpty { ids.append(resolved) }
+            // CLI agents: one run takes minutes, so do not walk the whole catalogue: the chosen model, then the
+            // plan's own default ("auto" for Cursor, the account default for Copilot).
+            if profile.format == .cursorCLI { return resolved == "auto" ? ids : ids + ["auto"] }
+            if profile.format == .copilotCLI { return resolved == "default" ? ids : ids + ["default"] }
+            if profile.format.isAgentHosted { return ids }
             let ranked = AIModelRanker.rankedCandidates(
                 from: profile.cachedModels,
                 presetID: profile.presetID,

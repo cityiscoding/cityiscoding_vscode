@@ -406,6 +406,10 @@ public final class AlpineRuntimeService: ObservableObject {
             return nil
         } else if usesVM, VirtualMachineService.shared.linuxHomesShared, guest == "/root" || guest.hasPrefix("/root/") {
             host = VirtualMachineService.shared.linuxHomeDirectory.path + String(guest.dropFirst("/root".count))
+        } else if usesVM, guest == "/home" || guest.hasPrefix("/home/") {
+            host = LinuxStorageLayout.systemHome(in: VirtualMachineService.appDocuments).path + String(guest.dropFirst("/home".count))
+        } else if usesVM, guest == "/var/www" || guest.hasPrefix("/var/www/") {
+            host = LinuxStorageLayout.www(in: VirtualMachineService.appDocuments).path + String(guest.dropFirst("/var/www".count))
         } else if usesVM {
             // The guest's own disk is not visible from iOS; the shell falls back to $HOME if the folder is gone.
             return guest
@@ -417,7 +421,7 @@ public final class AlpineRuntimeService: ObservableObject {
         return exists && isDirectory.boolValue ? guest : nil
     }
 
-    /// Folder GitHub Clone writes into: the projects folder = Linux's /root (Files › Linux › home), the same
+    /// Folder GitHub Clone writes into: the projects folder = Linux's /root (Files › Cityiscoding › root), the same
     /// folder the project list reads, so a clone is opened in place (never copied to _ExternalFolders).
     public var gitCloneParentDirectory: URL {
         let folder = AlpineStorage.shared.projectsDirectory
@@ -426,7 +430,7 @@ public final class AlpineRuntimeService: ObservableObject {
     }
 
     /// The iOS folder that holds the projects (iSH: mounted at /workspace).
-    /// In the terminal VM this is the projects folder = Linux's /root (Files › Linux › home).
+    /// In the terminal VM this is the projects folder = Linux's /root (Files › Cityiscoding › root).
     public var workspaceHostDirectory: URL {
         usesVM || AlpineStorage.shared.usesSharedLayout
             ? AlpineStorage.shared.projectsDirectory
@@ -434,7 +438,7 @@ public final class AlpineRuntimeService: ObservableObject {
     }
 
     /// Maps a host URL inside Documents to the path it has inside Alpine.
-    /// Projects are folders of Linux's /root (Files › Linux › home): `/root/<repo>` in the terminal VM. The iSH
+    /// Projects are folders of Linux's /root (Files › Cityiscoding › root): `/root/<repo>` in the terminal VM. The iSH
     /// emulator (builds without QEMU) still mounts the projects folder at /workspace.
     public func guestPath(for host: URL?) -> String {
         let fallback = usesVM ? "/root" : "/workspace"
@@ -442,9 +446,14 @@ public final class AlpineRuntimeService: ObservableObject {
         let h = host.standardizedFileURL.path
         let docs = documentsDirectory.standardizedFileURL.path
         if usesVM {
-            let home = VirtualMachineService.shared.linuxHomeDirectory.standardizedFileURL.path
-            if h == home { return "/root" }
-            if h.hasPrefix(home + "/") { return "/root" + String(h.dropFirst(home.count)) }
+            let documents = VirtualMachineService.appDocuments
+            for (folder, guest) in [(VirtualMachineService.shared.linuxHomeDirectory, "/root"),
+                                    (LinuxStorageLayout.systemHome(in: documents), "/home"),
+                                    (LinuxStorageLayout.www(in: documents), "/var/www")] {
+                let base = folder.standardizedFileURL.path
+                if h == base { return guest }
+                if h.hasPrefix(base + "/") { return guest + String(h.dropFirst(base.count)) }
+            }
         } else {
             let storage = AlpineStorage.shared
             let ws = (storage.usesSharedLayout

@@ -585,7 +585,7 @@ struct VMDisplayScreen: View {
                 }
             }
             Button(preferences.tr("Vừa khít màn hình", "Fit to screen")) { handle.view?.resetZoom() }
-            Button(preferences.tr("Chụp màn hình vào Linux/home", "Screenshot into Linux/home")) { saveScreenshot() }
+            Button(preferences.tr("Chụp màn hình vào Cityiscoding/root", "Screenshot into Cityiscoding/root")) { saveScreenshot() }
         } label: {
             Image(systemName: "command")
         }
@@ -692,7 +692,7 @@ struct VMDisplayScreen: View {
         let url = folder.appendingPathComponent("vm-\(formatter.string(from: Date())).png")
         do {
             try data.write(to: url)
-            note = preferences.tr("Đã lưu Linux/home/screenshots", "Saved to Linux/home/screenshots")
+            note = preferences.tr("Đã lưu Cityiscoding/root/screenshots", "Saved to Cityiscoding/root/screenshots")
         } catch {
             note = error.localizedDescription
         }

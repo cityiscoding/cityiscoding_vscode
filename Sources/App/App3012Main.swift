@@ -3284,7 +3284,7 @@ public struct MainIDEWorkspaceView: View {
         }
     }
 
-    /// The terminal can run files it can see: projects, Linux/home and the app's Documents.
+    /// The terminal can run files it can see: projects, Cityiscoding/root and the app's Documents.
     private var canRunInTerminal: Bool {
         guard AlpineRuntimeService.shared.isAvailable, !sshService.isConnected, let url = workspace.activeTab?.fileURL else { return false }
         let path = url.standardizedFileURL.path

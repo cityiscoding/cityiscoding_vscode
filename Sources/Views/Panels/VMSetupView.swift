@@ -192,8 +192,8 @@ struct VMSetupView: View {
     private var intro: some View {
         Section {
             if let vm = reinstalling {
-                Label(preferences.tr("Cài lại sẽ xoá ổ đĩa của “\(vm.name)” (gói đã cài). Thư mục Linux/home và dự án được giữ nguyên.",
-                                     "Reinstalling erases “\(vm.name)”'s disk (installed packages). Linux/home and your projects are kept."),
+                Label(preferences.tr("Cài lại sẽ xoá ổ đĩa của “\(vm.name)” (gói đã cài). Thư mục Cityiscoding/root và dự án được giữ nguyên.",
+                                     "Reinstalling erases “\(vm.name)”'s disk (installed packages). Cityiscoding/root and your projects are kept."),
                       systemImage: "exclamationmark.triangle")
                     .font(.system(size: 13))
                     .foregroundColor(.orange)
@@ -371,8 +371,8 @@ struct VMSetupView: View {
                 }
                 .disabled(vms.runState.isActive || vms.relocating)
             }
-            Label(preferences.tr("/root (~) = Tệp › Linux › home. Mỗi repo / dự án là một thư mục trong đó.",
-                                 "/root (~) = Files › Linux › home. Every repo / project is a folder in it."),
+            Label(preferences.tr("/root (~) = Tệp › Cityiscoding › root. Mỗi repo / dự án là một thư mục trong đó.",
+                                 "/root (~) = Files › Cityiscoding › root. Every repo / project is a folder in it."),
                   systemImage: "folder.badge.person.crop")
                 .font(.system(size: 12))
                 .foregroundColor(.secondary)
@@ -384,8 +384,8 @@ struct VMSetupView: View {
             Text(preferences.tr("Thư mục lưu ổ đĩa ảo", "Virtual disk folder"))
         } footer: {
             Text(preferences.tr(
-                "Tệp › Trên iPhone › \(AppBrand.name) › Linux chỉ gồm 2 thư mục: home (= /root của Linux, mỗi dự án / repo là một thư mục trong đó, sửa hai chiều) và VMs (ổ đĩa ảo, ISO). /usr, /etc, /var nằm trong ổ đĩa ảo vì cần quyền sở hữu của Linux.",
-                "Files › On My iPhone › \(AppBrand.name) › Linux holds two folders: home (= Linux's /root, every project / repo is a folder in it, shared both ways) and VMs (virtual disks, ISOs). /usr, /etc and /var stay inside the virtual disk because they need Linux ownership."
+                "Tệp › Trên iPhone › \(AppBrand.name) chính là hệ thống tệp Linux: root (= /root, mỗi dự án / repo là một thư mục), home (= /home), var/www (= /var/www), sửa hai chiều. Ổ đĩa ảo nằm trong thư mục ẩn .VMs. /etc, /usr, /var/lib vẫn ở trong ổ đĩa ảo vì iOS không giữ được quyền sở hữu của Linux.",
+                "Files › On My iPhone › \(AppBrand.name) is the Linux file system: root (= /root, every project / repo is a folder), home (= /home), var/www (= /var/www), shared both ways. Virtual disks are in the hidden .VMs folder. /etc, /usr and /var/lib stay inside the virtual disk because iOS cannot keep Linux ownership."
             ))
         }
     }
