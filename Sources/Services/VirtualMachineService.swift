@@ -155,6 +155,44 @@ public final class VirtualMachineService: ObservableObject {
     }
     private static let cpuModeKey = "3012.vm.cpuMode"
     private static let jitFailedKey = "3012.vm.jitFailedAt"
+    /// Set while a JIT start has not printed anything yet; still set at the next launch = the app died in it.
+    private static let jitStartingKey = "3012.vm.jitStarting"
+    private static let jitCrashedKey = "3012.vm.jitCrashedAt"
+    private var jitStartUnproven = false
+    /// Why the VM was moved to the interpreter after a crash (shown above the terminal).
+    @Published public private(set) var jitCrashNote = ""
+
+    private var jitCrashedRecently: Bool {
+        let crashed = UserDefaults.standard.double(forKey: Self.jitCrashedKey)
+        return crashed > 0 && Date().timeIntervalSince1970 - crashed < 12 * 3600
+    }
+
+    private func forgetJITCrash() {
+        UserDefaults.standard.removeObject(forKey: Self.jitCrashedKey)
+        jitCrashNote = ""
+    }
+
+    private func noteCrashedJITStart() {
+        let defaults = UserDefaults.standard
+        if defaults.bool(forKey: Self.jitStartingKey) {
+            defaults.removeObject(forKey: Self.jitStartingKey)
+            defaults.set(Date().timeIntervalSince1970, forKey: Self.jitCrashedKey)
+        }
+        if jitCrashedRecently {
+            jitCrashNote = "Lần trước app bị tắt đúng lúc khởi động máy ảo bằng JIT, nên máy ảo tạm chạy không JIT (an toàn, chậm hơn). Muốn thử lại JIT: Cài đặt → Máy ảo → Chế độ CPU → “Luôn dùng JIT”."
+        }
+    }
+
+    private func setJITStartPending(_ pending: Bool) {
+        jitStartUnproven = pending
+        if pending {
+            UserDefaults.standard.set(true, forKey: Self.jitStartingKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.jitStartingKey)
+        }
+        // The point is to survive a crash a moment later.
+        UserDefaults.standard.synchronize()
+    }
     @Published public var cpuMode: CPUMode = CPUMode(rawValue: UserDefaults.standard.string(forKey: "3012.vm.cpuMode") ?? "") ?? .automatic {
         didSet { UserDefaults.standard.set(cpuMode.rawValue, forKey: Self.cpuModeKey) }
     }
@@ -180,7 +218,7 @@ public final class VirtualMachineService: ObservableObject {
     /// Guest folder of each share tag.
     static let shareGuestPaths: [String: String] = [
         "documents": "/documents", "ext3012": "/opt/3012-ext", "home3012": "/root",
-        "syshome3012": "/home", "www3012": "/var/www",
+        "syshome3012": "/home", "www3012": "/var/www", "srv3012": "/srv",
     ]
 
     /// Proves the sharing works end to end: the guest writes a token into every shared folder and the app reads it
@@ -249,6 +287,7 @@ public final class VirtualMachineService: ObservableObject {
         defer { switchingToJIT = false }
         cpuMode = mode
         if mode != .interpreter { UserDefaults.standard.removeObject(forKey: Self.jitFailedKey) }
+        if mode == .jit { forgetJITCrash() }
         AlpineTerminalManager.shared.persistSessions()
         _ = await AlpinePersistenceService.shared.saveNow(reason: "cpu-mode")
         if runState.isActive {
@@ -280,6 +319,7 @@ public final class VirtualMachineService: ObservableObject {
         switchingToJIT = true
         cpuMode = .automatic
         UserDefaults.standard.removeObject(forKey: Self.jitFailedKey)
+        forgetJITCrash()
         AlpineTerminalManager.shared.persistSessions()
         _ = await AlpinePersistenceService.shared.saveNow(reason: "switch-to-jit")
         if runState.isActive {
@@ -304,6 +344,7 @@ public final class VirtualMachineService: ObservableObject {
         case .interpreter: return true
         case .jit: return false
         case .automatic:
+            if jitCrashedRecently { return true }
             let jit = JITStatusService.shared
             jit.refresh()
             if jit.state == .entitled { return false }
@@ -342,6 +383,7 @@ public final class VirtualMachineService: ObservableObject {
         }
         reload()
         rememberPrimaryName()
+        noteCrashedJITStart()
         // Guest page cache → disk image before iOS may suspend or end the app (the guest also flushes every ~1 s).
         for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willTerminateNotification] {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
@@ -577,6 +619,14 @@ public final class VirtualMachineService: ObservableObject {
         return gb >= 7.5 ? 4096 : (gb >= 5.5 ? 3072 : (gb >= 3.5 ? 2048 : 1024))
     }
 
+    /// Virtual size of a new disk. Sparse, so it only needs to be generous when the iPhone has room.
+    public static func recommendedDiskGB(desktop: Bool) -> Int {
+        let values = try? appDocuments.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        let freeGB = Int((values?.volumeAvailableCapacityForImportantUsage ?? 0) / 1_073_741_824)
+        if desktop { return freeGB > 100 ? 64 : 40 }
+        return freeGB > 64 ? 32 : 16
+    }
+
     /// vCPUs: multi-threaded TCG maps one host thread per vCPU; keep cores free for the UI.
     public static var recommendedCPUCount: Int {
         min(4, max(1, ProcessInfo.processInfo.activeProcessorCount - 2))
@@ -708,10 +758,11 @@ public final class VirtualMachineService: ObservableObject {
         let seed = seedDirectory(for: vm)
         try? FileManager.default.removeItem(at: seed)
         guard cloudImage != nil else { return }
+        let family = vm.linuxDistro.family
         try FileManager.default.createDirectory(at: seed, withIntermediateDirectories: true)
         try CloudSeed.metaData(instanceID: vm.id.uuidString)
             .write(to: seed.appendingPathComponent("meta-data"), atomically: true, encoding: .utf8)
-        try CloudSeed.userData(publicKey: VMGuestSSH.shared.publicKeyLine)
+        try CloudSeed.userData(publicKey: VMGuestSSH.shared.publicKeyLine, family: family)
             .write(to: seed.appendingPathComponent("user-data"), atomically: true, encoding: .utf8)
     }
 
@@ -999,25 +1050,48 @@ public final class VirtualMachineService: ObservableObject {
 
     /// The verified cloud image of `distro` already downloaded, if any.
     public func cachedCloudImage(_ distro: LinuxDistro) -> URL? {
-        let file = isoCacheDirectory.appendingPathComponent(distro.fileName)
         let fm = FileManager.default
-        guard distro.kind == .cloudImage, fm.fileExists(atPath: file.path),
+        var name = distro.fileName
+        if let pattern = distro.filePattern {
+            let names = (try? fm.contentsOfDirectory(atPath: isoCacheDirectory.path)) ?? []
+            name = names.filter { $0.range(of: "^" + pattern + "$", options: .regularExpression) != nil }
+                .max { $0.compare($1, options: .numeric) == .orderedAscending } ?? ""
+        }
+        let file = isoCacheDirectory.appendingPathComponent(name)
+        guard !name.isEmpty, distro.kind == .cloudImage, fm.fileExists(atPath: file.path),
               fm.fileExists(atPath: file.appendingPathExtension("sha256").path) else { return nil }
         return file
     }
 
     /// Downloads (or reuses) the official arm64 cloud image of `distro`, verified against its checksum list.
     public func downloadCloudImage(_ distro: LinuxDistro, progress: @escaping (String) -> Void) async throws -> URL {
-        guard let base = URL(string: distro.baseURL), let list = URL(string: distro.checksumURL) else {
+        guard let base = URL(string: distro.baseURL) else {
             throw NSError(domain: "VM", code: 12, userInfo: [NSLocalizedDescriptionKey: "Địa chỉ tải không hợp lệ."])
         }
         progress("Đang lấy mã kiểm tra của \(distro.name)…")
+        let file: String
         let digest: String
         do {
-            guard let found = LinuxDistro.digest(of: distro.fileName, inList: try await checksumList(list)) else {
-                throw NSError(domain: "VM", code: 10, userInfo: [NSLocalizedDescriptionKey: "Không thấy \(distro.fileName) trong danh sách mã kiểm tra."])
+            if let pattern = distro.filePattern {
+                guard let newest = LinuxDistro.newestFile(matching: pattern, inIndex: try await checksumList(base)) else {
+                    throw NSError(domain: "VM", code: 10, userInfo: [NSLocalizedDescriptionKey: "Không tìm thấy ảnh đĩa trên máy chủ."])
+                }
+                file = newest
+                // `<file>.sha512` holds the bare digest.
+                let text = try await checksumList(base.appendingPathComponent(newest + ".sha512"))
+                let found = text.split(whereSeparator: { $0.isWhitespace }).first.map { $0.lowercased() } ?? ""
+                guard found.count == 128, found.allSatisfy({ $0.isHexDigit }) else {
+                    throw NSError(domain: "VM", code: 10, userInfo: [NSLocalizedDescriptionKey: "Mã kiểm tra của \(newest) không hợp lệ."])
+                }
+                digest = found
+            } else {
+                file = distro.fileName
+                guard let list = URL(string: distro.checksumURL),
+                      let found = LinuxDistro.digest(of: file, inList: try await checksumList(list)) else {
+                    throw NSError(domain: "VM", code: 10, userInfo: [NSLocalizedDescriptionKey: "Không thấy \(file) trong danh sách mã kiểm tra."])
+                }
+                digest = found
             }
-            digest = found
         } catch {
             if let cached = cachedCloudImage(distro) {
                 progress("Không kết nối được máy chủ — dùng ảnh đã tải \(cached.lastPathComponent).")
@@ -1025,7 +1099,18 @@ public final class VirtualMachineService: ObservableObject {
             }
             throw error
         }
-        return try await fetchVerified(distro.fileName, from: base, digest: digest, progress: progress)
+        return try await fetchVerified(file, from: base, digest: digest, progress: progress)
+    }
+
+    /// The current Alpine "standard" ISO for aarch64 (the lightest base for a graphical desktop: `setup-desktop`).
+    public func downloadAlpineStandardISO(progress: @escaping (String) -> Void) async throws -> URL {
+        let base = URL(string: "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/")!
+        progress("Đang lấy bản Alpine standard mới nhất…")
+        let yaml = try await checksumList(base.appendingPathComponent("latest-releases.yaml"))
+        guard let entry = Self.parseAlpineRelease(yaml, flavor: "alpine-standard") else {
+            throw NSError(domain: "VM", code: 10, userInfo: [NSLocalizedDescriptionKey: "Không đọc được latest-releases.yaml của Alpine."])
+        }
+        return try await fetchVerified(entry.file, from: base, digest: entry.sha256, progress: progress)
     }
 
     /// The current Debian arm64 network installer (a small ISO that can install a graphical desktop).
@@ -1083,14 +1168,16 @@ public final class VirtualMachineService: ObservableObject {
     }
 
     /// The common shares plus the guest's home folder (`home3012` → /root) when it lives on the iPhone.
-    /// /etc, /opt and /var are deliberately not shared: iOS files cannot carry Linux ownership (sshd then refuses
-    /// to start) and a share on /opt hid /opt/3012-ext, which could not be mounted a second time.
+    /// /etc, /opt and /var are deliberately not live shares: iOS files cannot carry Linux ownership (sshd then refuses
+    /// to start) and a share on /opt hid /opt/3012-ext, which could not be mounted a second time. They are copied to
+    /// the iPhone one way instead (`GuestScripts.systemMirror`).
     public func sharedFolders(for vm: VirtualMachineConfig) -> [(tag: String, url: URL)] {
         var list = sharedFolders
         let documents = Self.appDocuments
         for (tag, folder) in [("home3012", linuxHomeDirectory),
                               ("syshome3012", LinuxStorageLayout.systemHome(in: documents)),
-                              ("www3012", LinuxStorageLayout.www(in: documents))] {
+                              ("www3012", LinuxStorageLayout.www(in: documents)),
+                              ("srv3012", LinuxStorageLayout.srv(in: documents))] {
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             list.append((tag, folder))
         }
@@ -1139,13 +1226,15 @@ public final class VirtualMachineService: ObservableObject {
         } else {
             // During the first install the guest's flushes are ignored (cache=unsafe): setup-alpine, mkfs and apk
             // flush constantly and each flush costs a full round trip through the emulator. A failed install is
-            // simply redone; the installed system always runs with write-back + real flushes.
+            // simply redone. The installed system keeps this mode until the app is next opened (the install ends
+            // with a reset of the same QEMU); its writes still reach the host's page cache, so they survive the app
+            // being closed. Every later start runs with write-back + real flushes.
             args += ["-drive", "if=none,id=hd0,file=\(disk),format=\(vm.diskFormat),cache=\(bootInstaller && vm.hasInstaller ? "unsafe" : "writeback"),aio=threads,discard=unmap,detect-zeroes=unmap",
                      "-device", "virtio-blk-pci,drive=hd0,bootindex=1"]
             if bootInstaller && vm.hasInstaller {
                 args += ["-device", "virtio-scsi-pci,id=scsi0",
                          "-drive", "if=none,id=cd0,file=\(Self.escape(installerURL(for: vm).path)),format=raw,media=cdrom,readonly=on",
-                         "-device", "scsi-cd,bus=scsi0.0,drive=cd0,bootindex=0"]
+                         "-device", "scsi-cd,bus=scsi0.0,drive=cd0,bootindex=0,id=\(DesktopVMProfile.installerDeviceID)"]
             }
             if vm.needsCloudSeed {
                 args += ["-drive", "if=none,id=seed,driver=vvfat,dir=\(Self.escape(seedDirectory(for: vm).path)),label=cidata,read-only=on",
@@ -1269,11 +1358,13 @@ public final class VirtualMachineService: ObservableObject {
         runningID = vm.id
         QEMUStderrCapture.shared.onLine = { [weak self] line in self?.qemuPrinted(line) }
         writeLastLog("$ " + args.joined(separator: " ") + "\n")
+        if !interpreter { setJITStartPending(true) }
         do {
             try QEMUEngine.shared.start(arch: arch, interpreter: interpreter, arguments: args) { [weak self] report in
                 self?.engineDidExit(report)
             }
         } catch {
+            setJITStartPending(false)
             runState = .failed(error.localizedDescription)
             runningID = nil
             throw error
@@ -1321,6 +1412,8 @@ public final class VirtualMachineService: ObservableObject {
     }
 
     private func engineDidExit(_ report: QEMUEngine.ExitReport) {
+        // QEMU ended and the app is still here: whatever went wrong did not take the app with it.
+        if jitStartUnproven { setJITStartPending(false) }
         console?.close()
         qmp?.close()
         console = nil
@@ -1337,7 +1430,7 @@ public final class VirtualMachineService: ObservableObject {
             if !tail.isEmpty { detail += (detail.isEmpty ? "" : "\n") + "QEMU: " + tail }
             if detail.isEmpty {
                 detail = consoleTail.isEmpty
-                    ? "QEMU không in lý do. Log: Tệp → Cityiscoding → VMs → qemu-last.log."
+                    ? "QEMU không in lý do. Log: Cityiscoding/.VMs/qemu-last.log."
                     : "Console cuối: " + String(consoleTail.suffix(300))
             }
             lastExitDetail = detail
@@ -1407,6 +1500,16 @@ public final class VirtualMachineService: ObservableObject {
 
     /// Desktop VM controls (the UTM toolbar's power / reset).
     public func resetMachine() { sendQMP("system_reset") }
+
+    /// Ends an install inside the running QEMU: takes the installer disc out and resets the machine, which then boots
+    /// from its disk. Starting a second QEMU in the same process needs a new JIT region (on iOS 26 another trip to
+    /// StikDebug) and runs on the first run's global state, which crashed the app. Returns false without QMP.
+    public func rebootFromDisk() -> Bool {
+        guard runState.isActive, let qmp else { return false }
+        qmp.send(Array("{\"execute\":\"eject\",\"arguments\":{\"id\":\"\(DesktopVMProfile.installerDeviceID)\",\"force\":true}}\n".utf8))
+        resetMachine()
+        return true
+    }
     /// Unplugs the installer disc of a running desktop VM and boots from the disk from now on.
     public func ejectInstaller(_ vm: VirtualMachineConfig) {
         if runningID == vm.id {
@@ -1563,6 +1666,8 @@ public final class VirtualMachineService: ObservableObject {
     }
 
     private func consoleReceived(_ bytes: [UInt8]) {
+        // Guest output means translated code runs: this JIT start worked.
+        if jitStartUnproven { setJITStartPending(false) }
         consoleBuffer.append(contentsOf: bytes)
         if consoleBuffer.count > 512 * 1024 { consoleBuffer.removeFirst(consoleBuffer.count - 384 * 1024) }
         let text = ClaudeCodeSSHService.stripANSI(String(decoding: bytes, as: UTF8.self)).replacingOccurrences(of: "\r", with: "")

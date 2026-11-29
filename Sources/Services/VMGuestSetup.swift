@@ -188,15 +188,22 @@ public final class VMGuestSetup: ObservableObject {
         }
 
         phase = .rebooting
-        step = "Đã cài xong, đang tắt máy ảo để khởi động từ ổ đĩa…"
-        type("poweroff\n")
-        if !(await vms.waitForExit(timeout: 180)) {
-            await vms.stop(force: true)
-        }
+        step = "Đã cài xong, đang khởi động lại từ ổ đĩa…"
         // The saved config may have been corrected by the start preflight (SSH port, RAM): build on it.
         var installed = vms.machines.first { $0.id == vm.id } ?? vm
         installed.installed = true
         vms.update(installed)
+        // Reset inside the running QEMU (no second engine start, no second JIT request).
+        if vms.rebootFromDisk() {
+            // The installer's own sshd must be gone before the SSH wait below starts.
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+        } else {
+            type("poweroff\n")
+            if !(await vms.waitForExit(timeout: 180)) {
+                await vms.stop(force: true)
+            }
+        }
+        if Task.isCancelled { return }
         await bootInstalled(installed)
     }
 

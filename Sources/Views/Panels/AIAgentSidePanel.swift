@@ -45,6 +45,12 @@ public struct AIAgentSidePanel: View {
     /// Highlighted row of the `/` or `@` list (▲▼ / arrow keys, ↵ picks it).
     @State private var triggerSelection: Int = 0
     @State private var lastPromptInput: String = ""
+    /// The chat scrolls along with new content only while the reader is at the bottom.
+    @State private var followingChat = true
+    @State private var chatScroll = ChatScrollBox()
+    @State private var showRunDetails = false
+    @State private var showBrowser = false
+    @ObservedObject private var browser = AgentBrowser.shared
     @ObservedObject private var skillLibrary = AgentSkillLibrary.shared
 
     /// Cityiscoding's agent colour (assistant header, command names).
@@ -466,51 +472,7 @@ public struct AIAgentSidePanel: View {
             Divider().overlay(Color.white.opacity(0.08))
 
             // Messages Stream
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        if claudeActive {
-                            claudeConversation(palette: palette)
-                        } else {
-                            ForEach(aiService.messages) { msg in
-                                messageBubble(msg, palette: palette)
-                                    .id(msg.id)
-                            }
-                            if aiService.isThinking || !aiService.activityStatus.isEmpty {
-                                HStack(spacing: 8) {
-                                    ProgressView()
-                                        .scaleEffect(0.8)
-                                    Text(aiService.activityStatus.isEmpty
-                                         ? preferences.tr("Agent đang làm việc…", "Agent is working…")
-                                         : aiService.activityStatus)
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundColor(Color(hex: palette.gutterForeground))
-                                    Spacer()
-                                }
-                                .padding(.horizontal, 10)
-                                .id("thinking-indicator")
-                            }
-                        }
-                    }
-                    .padding(10)
-                }
-                .onChange(of: aiService.messages.count) { _ in
-                    if let lastID = aiService.messages.last?.id {
-                        withAnimation { proxy.scrollTo(lastID, anchor: .bottom) }
-                    }
-                }
-                .onChange(of: aiService.streamRevision) { _ in
-                    if let lastID = aiService.messages.last?.id {
-                        proxy.scrollTo(lastID, anchor: .bottom)
-                    }
-                }
-                .onChange(of: claude.messages.count) { _ in
-                    if claudeActive { withAnimation { proxy.scrollTo("claude-end", anchor: .bottom) } }
-                }
-                .onChange(of: claude.messages.last?.text) { _ in
-                    if claudeActive { proxy.scrollTo("claude-end", anchor: .bottom) }
-                }
-            }
+            chatStream(palette: palette)
 
             // Live /Skill and @Mention Autocomplete Popover
             if let trigger = activeTrigger {
@@ -741,6 +703,7 @@ public struct AIAgentSidePanel: View {
         ForEach(claude.messages) { message in
             claudeBubble(message, palette: palette)
                 .id(message.id)
+                .trackChatRow(message.id, space: Self.chatSpace)
         }
         if claude.isRunning {
             HStack(spacing: 8) {
@@ -762,7 +725,6 @@ public struct AIAgentSidePanel: View {
                 .foregroundColor(.green)
                 .padding(.horizontal, 10)
         }
-        Color.clear.frame(height: 1).id("claude-end")
     }
 
     private func claudeBubble(_ message: ClaudeCodeMessage, palette: IDEColorPalette) -> some View {
@@ -983,6 +945,127 @@ public struct AIAgentSidePanel: View {
 
     // MARK: - Message Bubbles & Diff Cards
     @ViewBuilder
+    @ViewBuilder
+    private func chatStream(palette: IDEColorPalette) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    if claudeActive {
+                        claudeConversation(palette: palette)
+                    } else {
+                        ForEach(aiService.messages) { msg in
+                            messageBubble(msg, palette: palette)
+                                .id(msg.id)
+                                .trackChatRow(msg.id, space: Self.chatSpace)
+                        }
+                        if aiService.isThinking || !aiService.activityStatus.isEmpty {
+                            AgentStatusLine(status: aiService.activityStatus.isEmpty
+                                                ? preferences.tr("Agent đang làm việc…", "Agent is working…")
+                                                : aiService.activityStatus,
+                                            monitor: aiService.monitor, palette: palette, tint: Self.agentTint) {
+                                showRunDetails = true
+                            }
+                            .id("thinking-indicator")
+                        }
+                    }
+                    Color.clear.frame(height: 1).id("chat-end")
+                }
+                .padding(10)
+                .background(ChatScrollProbe { byReader, distance in
+                    guard chatScroll.ready else { return }
+                    if byReader {
+                        let atBottom = distance < 60
+                        if followingChat != atBottom { followingChat = atBottom }
+                    } else if distance < 24, !followingChat {
+                        followingChat = true
+                    }
+                })
+            }
+            .coordinateSpace(name: Self.chatSpace)
+            .background(GeometryReader { geometry in
+                Color.clear
+                    .onAppear { chatScroll.height = geometry.size.height }
+                    .onChange(of: geometry.size.height) { chatScroll.height = $0 }
+            })
+            .onPreferenceChange(ChatRowFramesKey.self) { frames in
+                guard chatScroll.ready else { return }
+                ChatScrollMemory.shared.remember(
+                    followingChat ? nil : ChatScrollMemory.topPosition(frames: frames, viewportHeight: chatScroll.height),
+                    for: chatScroll.chat)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !followingChat {
+                    Button {
+                        followingChat = true
+                        ChatScrollMemory.shared.remember(nil, for: chatScroll.chat)
+                        withAnimation { proxy.scrollTo("chat-end", anchor: .bottom) }
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 34, height: 34)
+                            .background(Circle().fill(Self.agentTint.opacity(0.92)))
+                            .shadow(color: .black.opacity(0.35), radius: 4, y: 2)
+                    }
+                    .padding(10)
+                    .accessibilityLabel(preferences.tr("Xuống cuối", "Scroll to bottom"))
+                }
+            }
+            .onAppear { restoreChat(proxy) }
+            .onDisappear { ChatScrollMemory.shared.save() }
+            .onChange(of: chatKey) { _ in restoreChat(proxy) }
+            .onChange(of: aiService.messages.count) { _ in
+                guard !claudeActive, chatScroll.ready else { return }
+                // Sending a message always jumps to it.
+                if aiService.messages.last?.role == .user { followingChat = true }
+                if followingChat { withAnimation { proxy.scrollTo("chat-end", anchor: .bottom) } }
+            }
+            .onChange(of: aiService.streamRevision) { _ in
+                if !claudeActive, followingChat { proxy.scrollTo("chat-end", anchor: .bottom) }
+            }
+            .onChange(of: claude.messages.count) { _ in
+                guard claudeActive, chatScroll.ready else { return }
+                if claude.messages.last?.role == .user { followingChat = true }
+                if followingChat { withAnimation { proxy.scrollTo("chat-end", anchor: .bottom) } }
+            }
+            .onChange(of: claude.messages.last?.text) { _ in
+                if claudeActive, followingChat { proxy.scrollTo("chat-end", anchor: .bottom) }
+            }
+        }
+        .sheet(isPresented: $showRunDetails) { AgentRunDetailSheet(monitor: aiService.monitor, status: aiService.activityStatus) }
+        .sheet(isPresented: $showBrowser) { AgentBrowserSheet() }
+    }
+
+    // MARK: - Scroll position
+
+    private static let chatSpace = "agentChat"
+
+    private var chatKey: String {
+        claudeActive ? (claude.isVM ? "claude-vm" : "claude-ssh") : (aiService.activeSessionID?.uuidString ?? "chat")
+    }
+
+    /// Puts the chat back where it was left; a chat left at the bottom opens at the bottom and follows.
+    private func restoreChat(_ proxy: ScrollViewProxy) {
+        let chat = chatKey
+        chatScroll.ready = false
+        chatScroll.chat = chat
+        let saved = ChatScrollMemory.shared.position(for: chat)
+        followingChat = saved == nil
+        let scroll = {
+            if let saved {
+                proxy.scrollTo(saved.message, anchor: UnitPoint(x: 0.5, y: saved.anchor))
+            } else {
+                proxy.scrollTo("chat-end", anchor: .bottom)
+            }
+        }
+        // Rows are laid out lazily: once to get near, once more when their real heights are known.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { scroll() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            scroll()
+            if chatScroll.chat == chat { chatScroll.ready = true }
+        }
+    }
+
     private func messageBubble(_ msg: AIChatMessage, palette: IDEColorPalette) -> some View {
         if msg.isToolReport {
             DisclosureGroup {
@@ -1143,11 +1226,13 @@ public struct AIAgentSidePanel: View {
                         .font(.system(size: 11))
                         .foregroundColor(Color(hex: palette.gutterForeground))
                 }
-            } else {
-                Text(msg.role == .user ? userText(msg.text) : renderedMarkdown(msg.isStreaming ? msg.text + " ▍" : msg.text))
+            } else if msg.role == .user {
+                Text(userText(msg.text))
                     .font(.system(size: 12.5))
                     .foregroundColor(Color(hex: palette.foreground))
                     .textSelection(.enabled)
+            } else {
+                AgentTranscriptView(text: msg.text, isStreaming: msg.isStreaming, palette: palette, markdown: renderedMarkdown)
             }
 
             if pendingEditsCount > 1 {
@@ -1463,6 +1548,11 @@ public struct AIAgentSidePanel: View {
                 .cornerRadius(6)
             }
             if command.state == .pending {
+                if aiService.browsedThisRequest, command.reachesNetwork, !command.isRisky {
+                    Label(preferences.tr("Agent vừa đọc nội dung web: kiểm tra lệnh dùng mạng này trước khi chạy", "The agent just read web content: check this network command before running it"), systemImage: "hand.raised.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.orange)
+                }
                 if command.isRisky {
                     Label(preferences.tr("Lệnh có thể xóa dữ liệu — hãy kiểm tra kỹ", "Potentially destructive — review carefully"), systemImage: "exclamationmark.triangle.fill")
                         .font(.system(size: 10, weight: .semibold))
@@ -1500,17 +1590,29 @@ public struct AIAgentSidePanel: View {
     }
 
     private func toolRow(_ call: AgentToolCall, palette: IDEColorPalette) -> some View {
-        HStack(spacing: 6) {
-            switch call.state {
-            case .pending: ProgressView().scaleEffect(0.6)
-            case .done: Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
-            case .failed: Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
+        let state: AgentStepRow.State = call.state == .pending ? .running : (call.state == .done ? .done : .failed)
+        let detail = call.summary.hasPrefix(call.name + " ") ? String(call.summary.dropFirst(call.name.count + 1)) : ""
+        return VStack(alignment: .leading, spacing: 5) {
+            AgentStepRow(name: call.name, detail: detail, state: state, palette: palette)
+            if call.name == "browse" {
+                Button {
+                    showBrowser = true
+                } label: {
+                    HStack(spacing: 8) {
+                        if call.state == .done, let picture = browser.thumbnail, browser.address.contains(URL(string: detail)?.host ?? detail) {
+                            Image(uiImage: picture)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 64, height: 44, alignment: .top)
+                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                        }
+                        Label(preferences.tr("Mở trình duyệt của agent", "Open the agent's browser"), systemImage: "safari")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(Color(hex: palette.accent))
+                    }
+                }
+                .buttonStyle(.plain)
             }
-            Text(call.summary)
-                .font(.system(size: 10.5, design: .monospaced))
-                .foregroundColor(Color(hex: palette.foreground))
-                .lineLimit(2)
-            Spacer(minLength: 0)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
@@ -1643,6 +1745,14 @@ public struct AIAgentSidePanel: View {
 }
 
 /// ▲▼ / ↵ from a hardware keyboard while the `/` or `@` list is open (iOS 17+; the on-screen ▲▼↵ buttons work everywhere).
+/// Scroll bookkeeping that must not redraw the panel while it changes.
+private final class ChatScrollBox {
+    var chat = ""
+    var height: CGFloat = 0
+    /// False while the saved position is being restored.
+    var ready = false
+}
+
 private struct ArrowKeySelection: ViewModifier {
     let active: Bool
     let move: (Int) -> Void

@@ -259,9 +259,9 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
             stack.heightAnchor.constraint(equalTo: bar.frameLayoutGuide.heightAnchor)
         ])
         let keys: [(String, [UInt8])] = [
-            ("KB", []), ("ESC", [0x1B]), ("TAB", [0x09]), ("CTRL", []),
+            ("KB", []), ("COPY", []), ("^V", []), ("ESC", [0x1B]), ("TAB", [0x09]), ("CTRL", []),
             ("↑", [0x1B, 0x5B, 0x41]), ("↓", [0x1B, 0x5B, 0x42]), ("←", [0x1B, 0x5B, 0x44]), ("→", [0x1B, 0x5B, 0x43]),
-            ("^C", [0x03]), ("^V", []), ("LINK", []), ("COPY", []), ("^D", [0x04]), ("^L", [0x0C]), ("^Z", [0x1A]),
+            ("^C", [0x03]), ("LINK", []), ("^D", [0x04]), ("^L", [0x0C]), ("^Z", [0x1A]),
             ("-", Array("-".utf8)), ("/", Array("/".utf8)), ("|", Array("|".utf8)), ("~", Array("~".utf8)),
             ("&&", Array(" && ".utf8)), (">", Array(" > ".utf8))
         ]
@@ -305,11 +305,18 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
                     self.showRecentLinks(from: button)
                 }, for: .touchUpInside)
             } else if label == "COPY" {
-                button.accessibilityLabel = "Sao chép"
+                // Tap: the text in a selectable view. Hold: one-tap copies.
+                button.accessibilityLabel = "Chọn và sao chép văn bản"
+                button.configuration?.image = UIImage(systemName: "doc.on.doc")
+                button.configuration?.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+                button.configuration?.imagePadding = 4
+                button.configuration?.title = "CHÉP"
+                button.configuration?.baseBackgroundColor = UIColor.systemGreen.withAlphaComponent(0.45)
                 button.addAction(UIAction { [weak self, weak button] _ in
                     guard let self, let button else { return }
-                    self.showCopyMenu(from: button)
+                    self.showTextSheet(from: button)
                 }, for: .touchUpInside)
+                button.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(copyKeyHeld(_:))))
             } else {
                 button.addAction(UIAction { [weak self] _ in self?.process?.write(seq) }, for: .touchUpInside)
             }
@@ -339,30 +346,45 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
         TerminalLinkActions.show(alert, from: view)
     }
 
-    /// COPY key: copy without having to select text by hand (selection with a long press still works).
-    private func showCopyMenu(from view: UIView) {
-        let alert = UIAlertController(title: "Sao chép", message: nil, preferredStyle: .actionSheet)
-        if let newest = linkHarvester.links.last {
-            alert.addAction(UIAlertAction(title: "Liên kết mới nhất", style: .default) { _ in
-                UIPasteboard.general.string = newest
-            })
+    /// What is on screen now, without the padding spaces of each row.
+    private func screenText() -> String {
+        let terminal = terminalView.getTerminal()
+        let data = terminal.getBufferAsData(kind: .active, encoding: .utf8)
+        var lines = String(decoding: data, as: UTF8.self).components(separatedBy: "\n")
+        while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty { lines.removeLast() }
+        return lines.suffix(max(terminal.rows, 1))
+            .map { $0.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression) }
+            .joined(separator: "\n")
+    }
+
+    private func trimmedTranscript(maxLines: Int) -> String {
+        transcriptTail(maxLines: maxLines, maxChars: 400_000).components(separatedBy: "\n")
+            .map { $0.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression) }
+            .joined(separator: "\n")
+    }
+
+    /// COPY key: the terminal's text where selecting works like in any app.
+    private func showTextSheet(from view: UIView) {
+        let all = trimmedTranscript(maxLines: 3000)
+        let content = TerminalTextSheet.Content(lastCommand: TerminalTextSheet.lastCommand(in: all), screen: screenText(), all: all)
+        terminalView.resignFirstResponder()
+        TerminalTextSheet.present(content, from: view)
+    }
+
+    /// COPY key held: copy without opening anything.
+    @objc private func copyKeyHeld(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began, let view = gesture.view else { return }
+        let alert = UIAlertController(title: "Sao chép nhanh", message: nil, preferredStyle: .actionSheet)
+        let all = trimmedTranscript(maxLines: 200)
+        let last = TerminalTextSheet.lastCommand(in: all)
+        func add(_ title: String, _ text: String) {
+            guard !text.isEmpty else { return }
+            alert.addAction(UIAlertAction(title: title, style: .default) { _ in UIPasteboard.general.string = text })
         }
-        alert.addAction(UIAlertAction(title: "Màn hình hiện tại", style: .default) { [weak self] _ in
-            guard let self else { return }
-            let terminal = self.terminalView.getTerminal()
-            let data = terminal.getBufferAsData(kind: .active, encoding: .utf8)
-            var lines = String(decoding: data, as: UTF8.self).components(separatedBy: "\n")
-            while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty { lines.removeLast() }
-            let visible = lines.suffix(max(terminal.rows, 1)).map { $0.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression) }
-            UIPasteboard.general.string = visible.joined(separator: "\n")
-        })
-        alert.addAction(UIAlertAction(title: "200 dòng cuối", style: .default) { [weak self] _ in
-            guard let self else { return }
-            UIPasteboard.general.string = self.transcriptTail(maxLines: 200)
-        })
-        alert.addAction(UIAlertAction(title: "Dán vào terminal", style: .default) { [weak self] _ in
-            self?.pasteClipboard()
-        })
+        add("Lệnh cuối và kết quả", last)
+        add("Màn hình hiện tại", screenText())
+        add("200 dòng cuối", all)
+        add("Liên kết mới nhất", linkHarvester.links.last ?? "")
         alert.addAction(UIAlertAction(title: "Huỷ", style: .cancel))
         TerminalLinkActions.show(alert, from: view)
     }
@@ -758,9 +780,11 @@ struct TerminalTabsHost<SSHView: View>: View {
             } else if alpine.usesVM, vms.runningWithoutJIT, vms.runState.isActive {
                 HStack(spacing: 6) {
                     Image(systemName: "tortoise.fill")
-                    Text(preferences.tr("Máy ảo đang chạy không JIT (chậm). Bật JIT bằng StikDebug / StosDebug để nhanh hơn nhiều lần.",
-                                        "The VM runs without JIT (slow). Enable JIT with StikDebug / StosDebug for a large speed-up."))
-                        .lineLimit(2)
+                    Text(vms.jitCrashNote.isEmpty
+                         ? preferences.tr("Máy ảo đang chạy không JIT (chậm). Bật JIT bằng StikDebug / StosDebug để nhanh hơn nhiều lần.",
+                                          "The VM runs without JIT (slow). Enable JIT with StikDebug / StosDebug for a large speed-up.")
+                         : vms.jitCrashNote)
+                        .lineLimit(vms.jitCrashNote.isEmpty ? 2 : 5)
                     Spacer(minLength: 0)
                 }
                 .font(.system(size: 10.5))

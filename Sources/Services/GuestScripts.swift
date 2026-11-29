@@ -18,6 +18,10 @@ public enum GuestScripts {
             + "cat > /usr/local/sbin/cityiscoding-node-setup <<'A3012_NODE'\n" + nodeSetup + "\nA3012_NODE\n"
             + "cat > /usr/local/sbin/cityiscoding-node-deps <<'A3012_DEPS'\n" + nodeDeps + "\nA3012_DEPS\n"
             + "chmod 755 /usr/local/bin/xdg-open /usr/local/sbin/cityiscoding-node-setup /usr/local/sbin/cityiscoding-node-deps\n"
+            + "cat > /usr/local/sbin/cityiscoding-mirror <<'A3012_MIRROR'\n" + systemMirror + "\nA3012_MIRROR\n"
+            + "chmod 755 /usr/local/sbin/cityiscoding-mirror\n"
+            + "mkdir -p /usr/local/bin\ncat > /usr/local/bin/lightpanda <<'A3012_LIGHTPANDA'\n" + lightpanda + "\nA3012_LIGHTPANDA\n"
+            + "chmod 755 /usr/local/bin/lightpanda\n"
             + "if [ \"$OS_ID\" = alpine ]; then\n"
             + "mkdir -p /usr/local/bin\ncat > /usr/local/bin/apt <<'A3012_APT'\n" + aptOnAlpine + "\nA3012_APT\n"
             + "chmod 755 /usr/local/bin/apt; ln -sf /usr/local/bin/apt /usr/local/bin/apt-get\n"
@@ -129,6 +133,7 @@ public enum GuestScripts {
     }
     share_seeded syshome3012 /home
     share_seeded www3012 /var/www
+    share_seeded srv3012 /srv
     # There is no workspace folder any more: projects are /root/<repo>. /workspace stays only as a link to /root so
     # old scripts and extensions keep working. Files an old VM kept on its own disk under /workspace are copied
     # into /root/tu-may-ao once (the disk copy is kept until that succeeded).
@@ -448,6 +453,87 @@ public enum GuestScripts {
     esac
     """#
 
+    /// One-way copy of the system folders that cannot be live shares (iOS files carry no Linux ownership) into
+    /// Cityiscoding/etc, opt, usr/local and var/log, so they can be read from Files. Secrets stay in the VM.
+    static let systemMirror = #"""
+    #!/bin/sh
+    D=/documents
+    mountpoint -q "$D" || exit 0
+    mkdir -p /var/lib/3012
+    STAMP=/var/lib/3012/mirror.stamp
+    : > "$STAMP.new"
+    for top in /etc /opt /usr/local /var/log; do
+      [ -d "$top" ] || continue
+      find "$top" \( -name node_modules -o -name __pycache__ -o -name .git -o -name 3012-ext -o -name 'cityiscoding-*' -o -name private \) -prune -o \
+        -type f -size -1024k ! -name 'shadow*' ! -name 'gshadow*' ! -name '*_key' ! -name '*.key' ! -name '*.pem' ! -name 'authorized_keys*' -print 2>/dev/null |
+      head -n 3000 | while IFS= read -r f; do
+        copy="$D$f"
+        # Only what changed since the last pass (or is missing).
+        if [ -e "$copy" ] && [ -f "$STAMP" ] && [ ! "$f" -nt "$STAMP" ]; then continue; fi
+        mkdir -p "${copy%/*}" 2>/dev/null && cp "$f" "$copy" 2>/dev/null
+      done
+    done
+    if [ -d "$D/etc" ] && [ ! -e "$D/etc/_BAN-SAO-CHI-DOC.txt" ]; then
+      echo 'Ban sao mot chieu tu may ao (etc, opt, usr/local, var/log): sua o day KHONG anh huong may ao. / One-way copy from the VM: edits here do not reach it.' > "$D/etc/_BAN-SAO-CHI-DOC.txt"
+    fi
+    mv "$STAMP.new" "$STAMP"
+    """#
+
+    /// `lightpanda`: the official Lightpanda headless browser for AI agents (AGPL-3.0, github.com/lightpanda-io/browser),
+    /// downloaded on first use (pinned release and SHA-256), telemetry off. Its arm64 build needs glibc 2.38: used
+    /// directly on Debian 13, otherwise inside a small Debian trixie rootfs.
+    static let lightpanda = #"""
+    #!/bin/sh
+    # cityiscoding-lightpanda 1.0.6
+    VER=1.0.6
+    SHA=26e0042a52f493d8cc1b04faef42aea9b46bef9ccfcc86170098bd330c19a890
+    DIR=/opt/cityiscoding-lightpanda
+    BIN="$DIR/lightpanda-$VER"
+    export LIGHTPANDA_DISABLE_TELEMETRY=true
+    note() { echo "3012: $*" >&2; }
+    [ "$(uname -m)" = aarch64 ] || { note "Lightpanda: chỉ có bản arm64 cho máy ảo này"; exit 4; }
+    command -v curl >/dev/null 2>&1 || apk --wait 300 add --no-cache curl >&2 || apt-get install -y curl >&2
+    if [ ! -x "$BIN" ]; then
+      note "tải Lightpanda $VER (~70 MB, một lần)…"
+      mkdir -p "$DIR"
+      curl -fL --retry 3 -s -o "$BIN.part" "https://github.com/lightpanda-io/browser/releases/download/$VER/lightpanda-aarch64-linux" ||
+        { note "không tải được Lightpanda"; rm -f "$BIN.part"; exit 8; }
+      echo "$SHA  $BIN.part" | sha256sum -c - >/dev/null 2>&1 || { note "sai SHA256, huỷ"; rm -f "$BIN.part"; exit 8; }
+      chmod 755 "$BIN.part" && mv "$BIN.part" "$BIN"
+      find "$DIR" -type f -name 'lightpanda-*' ! -name "lightpanda-$VER" -delete
+    fi
+    glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')
+    if [ -n "$glibc" ] && [ "$(printf '%s\n2.38\n' "$glibc" | sort -V | head -n 1)" = 2.38 ]; then
+      exec "$BIN" "$@"
+    fi
+    R=/opt/cityiscoding-trixie
+    if [ ! -x "$R/bin/sh" ]; then
+      note "cài Debian trixie tối giản (~30 MB, một lần) để chạy bản glibc…"
+      T=$(mktemp -d)
+      RB=https://raw.githubusercontent.com/debuerreotype/docker-debian-artifacts/dist-arm64v8/trixie/slim/oci/blobs
+      curl -fsL --retry 3 -o "$T/manifest.json" "$RB/image-manifest.json" || { note "không tải được manifest Debian"; rm -rf "$T"; exit 8; }
+      DIG=$(tr -d '\n' < "$T/manifest.json" | sed 's/.*"layers":\[//' | grep -o 'sha256:[0-9a-f]\{64\}' | head -n 1 | cut -d: -f2)
+      curl -fsL --retry 3 -o "$T/rootfs.tar.gz" "$RB/rootfs.tar.gz" || { note "không tải được rootfs Debian"; rm -rf "$T"; exit 8; }
+      echo "$DIG  $T/rootfs.tar.gz" | sha256sum -c - >/dev/null 2>&1 || { note "sai SHA256 rootfs Debian"; rm -rf "$T"; exit 8; }
+      rm -rf "$R.part"; mkdir -p "$R.part"
+      tar -xzf "$T/rootfs.tar.gz" -C "$R.part" 2>/dev/null || { note "giải nén thất bại"; rm -rf "$R.part" "$T"; exit 8; }
+      rm -rf "$R" "$T"; mv "$R.part" "$R"
+    fi
+    mountpoint -q "$R/proc" 2>/dev/null || { mkdir -p "$R/proc"; mount -t proc proc "$R/proc" 2>/dev/null; }
+    for p in /sys /dev /tmp /root "$DIR"; do
+      [ -e "$p" ] || continue
+      mkdir -p "$R$p"
+      mountpoint -q "$R$p" 2>/dev/null || mount --bind "$p" "$R$p" 2>/dev/null
+    done
+    cp -f /etc/resolv.conf "$R/etc/resolv.conf" 2>/dev/null
+    cp -f /etc/hosts "$R/etc/hosts" 2>/dev/null
+    [ -s /etc/ssl/certs/ca-certificates.crt ] || apk --wait 120 add --no-cache ca-certificates >&2 2>/dev/null
+    mkdir -p "$R/etc/ssl/certs"
+    cp -f /etc/ssl/certs/ca-certificates.crt "$R/etc/ssl/certs/ca-certificates.crt" 2>/dev/null
+    WD=$(pwd)
+    exec chroot "$R" /bin/sh -c 'cd "$1" 2>/dev/null || cd /tmp; shift; exec "$@"' sh "$WD" "$BIN" "$@"
+    """#
+
     private static let hooksSystem = #"""
     # Base tools terminal tabs rely on (one background transaction).
     need=
@@ -501,6 +587,11 @@ public enum GuestScripts {
     if ! grep -rqs 'A3012_' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; then
       printf 'AcceptEnv LANG LC_* A3012_*\n' >> /etc/ssh/sshd_config
       reload_sshd
+    fi
+    # System folders → iPhone, one way, every 10 minutes at the lowest priority.
+    if [ ! -f /run/3012-mirror.pid ] || ! kill -0 "$(cat /run/3012-mirror.pid 2>/dev/null)" 2>/dev/null; then
+      nohup sh -c 'sleep 60; while :; do nice -n 19 /usr/local/sbin/cityiscoding-mirror; sleep 600; done' </dev/null >/dev/null 2>&1 &
+      echo $! > /run/3012-mirror.pid
     fi
     echo hooks-ok
     """#
@@ -563,6 +654,47 @@ public enum GuestScripts {
     apt-get -o DPkg::Lock::Timeout=900 update &&
       apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends sudo git curl ca-certificates tmux socat rsync procps psmisc nano less unzip ||
       say "apt lỗi, bộ công cụ sẽ được cài lại sau / apt failed, tools will be retried later"
+    touch /etc/cloud/cloud-init.disabled
+    sync
+    echo "3012-CLOUD-READY" > /dev/ttyAMA0 2>/dev/null || echo "3012-CLOUD-READY" > /dev/console
+    """#
+
+    /// First boot of the Alpine cloud image (OpenRC, apk). Leaves the system like the one `setup-alpine` installs;
+    /// the hooks run after each boot do the rest.
+    public static let cloudFirstBootAlpine = #"""
+    #!/bin/sh
+    # cityiscoding first boot (Alpine)
+    say() { echo "3012: $*" > /dev/ttyAMA0 2>/dev/null; echo "3012: $*"; }
+    say "[1/4] SSH…"
+    command -v sshd >/dev/null 2>&1 || apk add openssh
+    # A locked root account ("!") is refused by sshd even with a key.
+    sed -i 's/^root:!\*\{0,1\}:/root:*:/' /etc/shadow
+    mkdir -p /etc/ssh/sshd_config.d /etc/ssh/authorized_keys
+    cat > /etc/ssh/sshd_config.d/00-cityiscoding.conf <<'EOF'
+    PermitRootLogin prohibit-password
+    UseDNS no
+    AcceptEnv LANG LC_* A3012_*
+    AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/authorized_keys/%u
+    EOF
+    grep -q '^Include /etc/ssh/sshd_config.d/' /etc/ssh/sshd_config || sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
+    cp /root/.ssh/authorized_keys /etc/ssh/authorized_keys/root && chmod 644 /etc/ssh/authorized_keys/root
+    rc-update add sshd default >/dev/null 2>&1
+    ssh-keygen -A >/dev/null 2>&1
+    rc-service sshd restart
+    say "[2/4] …"
+    grep -q '^ttyAMA0' /etc/inittab || echo 'ttyAMA0::respawn:/sbin/getty -L 0 ttyAMA0 vt100' >> /etc/inittab
+    say "[3/4] thư mục chia sẻ / shared folders…"
+    mkdir -p /documents /opt/3012-ext
+    for m in 9pnet_virtio 9p; do grep -qx "$m" /etc/modules 2>/dev/null || echo "$m" >> /etc/modules; modprobe "$m" 2>/dev/null; done
+    for pair in documents:/documents ext3012:/opt/3012-ext; do
+      tag=${pair%%:*}; dir=${pair#*:}
+      grep -q "^$tag " /etc/fstab || echo "$tag $dir 9p trans=virtio,version=9p2000.L,msize=262144,cache=mmap,nofail 0 0" >> /etc/fstab
+    done
+    rc-update add netmount default >/dev/null 2>&1
+    mount -a 2>/dev/null
+    say "[4/4] sudo, git, tmux… (cần mạng / needs network)"
+    apk update && apk add sudo bash git curl ca-certificates tmux socat rsync procps nano less unzip ||
+      say "apk lỗi, bộ công cụ sẽ được cài lại sau / apk failed, tools will be retried later"
     touch /etc/cloud/cloud-init.disabled
     sync
     echo "3012-CLOUD-READY" > /dev/ttyAMA0 2>/dev/null || echo "3012-CLOUD-READY" > /dev/console

@@ -423,3 +423,78 @@ struct CursorCLISection: View {
         .task { if VMGuestSSH.shared.isConnected, case .unknown = cursor.status { await cursor.refreshStatus() } }
     }
 }
+
+/// What is installed, whether it is current, and one button to update everything now.
+struct AgentUpdateSection: View {
+    @ObservedObject private var updater = AgentAutoUpdater.shared
+
+    var body: some View {
+        Section {
+            Toggle("Tự động cập nhật", isOn: $updater.enabled)
+            ForEach(AgentAutoUpdater.Kind.allCases) { kind in
+                row(kind, updater.items[kind] ?? AgentAutoUpdater.Item())
+            }
+            Button {
+                Task { await updater.run(force: true) }
+            } label: {
+                Label(updater.running ? "Đang kiểm tra…" : "Kiểm tra và cập nhật ngay", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .disabled(updater.running)
+        } header: {
+            Text("Cập nhật Cursor, Copilot, Agent free")
+        } footer: {
+            Text("Kiểm tra khi mở app: model miễn phí mỗi 6 giờ, Cursor / Copilot CLI và danh sách model mỗi ngày. Bản CLI mới chỉ tải khi có Wi-Fi, máy ảo đang chạy và agent không bận (bấm nút để cập nhật ngay trên mọi mạng).")
+        }
+    }
+
+    private func row(_ kind: AgentAutoUpdater.Kind, _ item: AgentAutoUpdater.Item) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: kind.icon)
+                .frame(width: 22)
+                .foregroundColor(.accentColor)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(kind.title).font(.system(size: 13.5, weight: .semibold))
+                Text(subtitle(item))
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 4)
+            badge(item.state)
+        }
+    }
+
+    private func subtitle(_ item: AgentAutoUpdater.Item) -> String {
+        var parts: [String] = []
+        if case .waiting(let reason) = item.state { parts.append(reason) }
+        if case .failed(let reason) = item.state { parts.append(reason) }
+        if !item.detail.isEmpty { parts.append(item.detail) }
+        if let at = item.checkedAt {
+            let formatter = RelativeDateTimeFormatter()
+            formatter.locale = Locale(identifier: "vi_VN")
+            parts.append("kiểm tra " + formatter.localizedString(for: at, relativeTo: Date()))
+        }
+        return parts.isEmpty ? "Chưa kiểm tra" : parts.joined(separator: " · ")
+    }
+
+    @ViewBuilder
+    private func badge(_ state: AgentAutoUpdater.State) -> some View {
+        switch state {
+        case .checking, .updating:
+            HStack(spacing: 4) {
+                ProgressView().scaleEffect(0.7)
+                Text(state == .updating ? "đang cài" : "đang xem").font(.system(size: 10))
+            }
+        case .upToDate:
+            Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
+        case .waiting:
+            Image(systemName: "clock.fill").foregroundColor(.orange)
+        case .failed:
+            Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
+        case .notInstalled:
+            Text("chưa cài").font(.system(size: 10)).foregroundColor(.secondary)
+        case .idle:
+            Image(systemName: "circle.dashed").foregroundColor(.secondary)
+        }
+    }
+}

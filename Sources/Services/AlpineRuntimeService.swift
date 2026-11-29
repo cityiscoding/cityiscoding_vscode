@@ -278,7 +278,7 @@ public final class AlpineRuntimeService: ObservableObject {
                 await ClaudeCodeSSHService.vm.syncAfterConnect(ssh: VMGuestSSH.shared)
                 Task { @MainActor in
                     await CursorCLIService.shared.refreshStatus()
-                    await CursorCLIService.shared.updateIfStale()
+                    await AgentAutoUpdater.shared.run()
                 }
                 await AlpineProvisioner.shared.runIfNeeded()
             }
@@ -410,6 +410,8 @@ public final class AlpineRuntimeService: ObservableObject {
             host = LinuxStorageLayout.systemHome(in: VirtualMachineService.appDocuments).path + String(guest.dropFirst("/home".count))
         } else if usesVM, guest == "/var/www" || guest.hasPrefix("/var/www/") {
             host = LinuxStorageLayout.www(in: VirtualMachineService.appDocuments).path + String(guest.dropFirst("/var/www".count))
+        } else if usesVM, guest == "/srv" || guest.hasPrefix("/srv/") {
+            host = LinuxStorageLayout.srv(in: VirtualMachineService.appDocuments).path + String(guest.dropFirst("/srv".count))
         } else if usesVM {
             // The guest's own disk is not visible from iOS; the shell falls back to $HOME if the folder is gone.
             return guest
@@ -449,7 +451,8 @@ public final class AlpineRuntimeService: ObservableObject {
             let documents = VirtualMachineService.appDocuments
             for (folder, guest) in [(VirtualMachineService.shared.linuxHomeDirectory, "/root"),
                                     (LinuxStorageLayout.systemHome(in: documents), "/home"),
-                                    (LinuxStorageLayout.www(in: documents), "/var/www")] {
+                                    (LinuxStorageLayout.www(in: documents), "/var/www"),
+                                    (LinuxStorageLayout.srv(in: documents), "/srv")] {
                 let base = folder.standardizedFileURL.path
                 if h == base { return guest }
                 if h.hasPrefix(base + "/") { return guest + String(h.dropFirst(base.count)) }

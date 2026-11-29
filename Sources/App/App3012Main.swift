@@ -21,6 +21,10 @@ struct App3012Main: App {
             let vms = VirtualMachineService.shared
             if let vm = vms.primary, vm.installed {
                 let interpreter = vms.plannedInterpreter(for: vm.architecture)
+                // Preload only the engine the start will certainly use: one process can hold just one of them, and
+                // the JIT engine is not certain until JIT is on (on iOS 26 not until StikDebug attaches).
+                let jit = JITStatusService.shared
+                guard interpreter || jit.state == .entitled || (jit.isEnabled && !jit.usesScript) else { return }
                 let arch = vm.architecture.rawValue
                 Task.detached(priority: .utility) {
                     try? QEMUEngine.shared.preload(arch: arch, interpreter: interpreter)
@@ -577,9 +581,10 @@ public struct MainIDEWorkspaceView: View {
             }
         }
         .task {
-            // Pick up newly released models in the background shortly after launch (Settings > model update).
+            // Newly released models and agent CLIs, in the background shortly after launch (AI settings › updates).
+            AgentAutoUpdater.shared.agent = aiService
             try? await Task.sleep(nanoseconds: 8_000_000_000)
-            await ModelCatalogService.shared.autoUpdateIfNeeded(aiService: aiService)
+            await AgentAutoUpdater.shared.run()
         }
         .task {
             // Extensions the user marked "activate when the app starts" (their webview tabs open like in VS Code).

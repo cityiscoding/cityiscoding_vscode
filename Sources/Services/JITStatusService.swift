@@ -17,6 +17,7 @@ public final class JITStatusService: ObservableObject {
     @Published public private(set) var detail: String = ""
 
     private static let csDebugged: UInt32 = 0x10000000
+    private static let probeKey = "3012.jit.probing"
 
     public var isEnabled: Bool { state == .debugged || state == .entitled }
 
@@ -161,15 +162,24 @@ public final class JITStatusService: ObservableObject {
         var url: URL?
         switch activeEnabler {
         case .stosDebug?:
-            url = Self.url(scheme: "stosdebug", host: "enableJIT",
-                           query: [("bundleId", bundleID), ("appName", AppBrand.name), ("relaunchApp", "true")])
+            var query = [("bundleId", bundleID), ("appName", AppBrand.name), ("relaunchApp", "true")]
+            if usesScript { query.append(("script", StikDebugJITScript.base64)) }
+            url = Self.url(scheme: "stosdebug", host: "enableJIT", query: query)
         case .some:
-            url = Self.url(scheme: "stikdebug", host: "enable-jit", query: [("bundle-id", bundleID)])
+            var query = [("bundle-id", bundleID)]
+            // The relaunched process gets a debugger it did not ask for: make sure it runs Cityiscoding's script.
+            if usesScript { query.append(("script-data", StikDebugJITScript.base64)) }
+            url = Self.url(scheme: "stikdebug", host: "enable-jit", query: query)
         case nil:
             url = nil
         }
         if let url { UIApplication.shared.open(url) }
-        DispatchQueue.main.asyncAfter(deadline: .now() + (url == nil ? 0.3 : 1.5)) { exit(0) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (url == nil ? 0.3 : 1.5)) {
+            UserDefaults.standard.synchronize()
+            // `_exit`, not `exit`: the loaded QEMU libraries register exit handlers that are not safe to run from
+            // here, which showed up as a crash on the way out.
+            _exit(0)
+        }
     }
 
     private static func installed(_ scheme: String) -> Bool {
@@ -212,7 +222,18 @@ public final class JITStatusService: ObservableObject {
                 // StikDebug launched 3012 itself (usually with universal.js): hand it 3012's brk #0x69 handler.
                 status("Debugger (StikDebug / StosDebug) đang gắn sẵn: đang trao cho script của nó cách chuẩn bị vùng JIT của QEMU…")
                 var adopted = adoptedScript
-                if !adopted { adopted = await StikDebugJITScript.adoptAttachedScript() }
+                if !adopted {
+                    // The probe is a `brk`: a debugger whose script does not answer it can take the app down. If that
+                    // happened (the mark is still there), do not try again for a while.
+                    let crashed = UserDefaults.standard.double(forKey: Self.probeKey)
+                    if crashed > 0, Date().timeIntervalSince1970 - crashed < 12 * 3600 {
+                        return "Lần trước app bị tắt khi nhận script JIT của debugger đang gắn sẵn. Hãy đóng hẳn Cityiscoding, mở thẳng từ màn hình chính (không mở từ StikDebug) rồi khởi động máy ảo để Cityiscoding tự gửi script của mình."
+                    }
+                    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.probeKey)
+                    UserDefaults.standard.synchronize()
+                    adopted = await StikDebugJITScript.adoptAttachedScript()
+                    UserDefaults.standard.removeObject(forKey: Self.probeKey)
+                }
                 if adopted {
                     adoptedScript = true
                     scriptAttachSeen = true

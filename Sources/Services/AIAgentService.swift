@@ -270,6 +270,15 @@ public struct AgentProposedCommand: Identifiable, Codable, Equatable {
         let needles = ["rm -rf", "rm -fr", "rm -r ", "mkfs", "dd if=", ":(){", "> /dev/", "chmod -r 777 /", "shutdown", "reboot"]
         return needles.contains { c.contains($0) }
     }
+
+    /// Could send data out or run something fetched from the network. Held for a tap once the agent has read a web
+    /// page in this request: page text can try to give the model orders.
+    public var reachesNetwork: Bool {
+        let c = " " + command.lowercased()
+        let needles = ["curl ", "wget ", "| sh", "|sh", "| bash", "|bash", " nc ", "ncat ", "ssh ", "scp ", "sftp ", "rsync ",
+                       "git push", "ftp ", "base64 -d", "eval ", "/dev/tcp/", "lightpanda "]
+        return needles.contains { c.contains($0) }
+    }
 }
 
 public struct AIChatMessage: Identifiable, Codable, Equatable {
@@ -396,6 +405,8 @@ public final class AIAgentService: ObservableObject {
     @Published public private(set) var activityStatus: String = ""
     @Published public private(set) var refreshingProfileIDs: Set<UUID> = []
     @Published public var lastRefreshMessage: [UUID: String] = [:]
+    /// Details of the running request (status line → tap).
+    public let monitor = AgentRunMonitor()
     /// Bumped while streaming so the chat view can keep scrolled to the bottom.
     @Published public private(set) var streamRevision: Int = 0
 
@@ -438,6 +449,8 @@ public final class AIAgentService: ObservableObject {
     private var completedMessageIDs: Set<UUID> = []
     /// A reply that only talked (no tool, edit or command) mid-task gets one reminder to keep going.
     private var nudgedThisRequest = false
+    /// The agent opened a web page while working on this request (see `AgentProposedCommand.reachesNetwork`).
+    @Published public private(set) var browsedThisRequest = false
     /// The user pressed Stop: a command or tool that finishes afterwards must not start another round.
     private var loopStopped = false
     /// Edits made outside the reply text (Cursor CLI edits the files itself), per assistant message.
@@ -1282,7 +1295,9 @@ public final class AIAgentService: ObservableObject {
         commandRounds = 0
         nudgedThisRequest = false
         loopStopped = false
+        browsedThisRequest = false
         completedMessageIDs.removeAll()
+        monitor.beginTask()
         let context = PromptContext(
             workspaceTree: workspaceTree,
             activeFilePath: activeFilePath,
@@ -1873,6 +1888,9 @@ public final class AIAgentService: ObservableObject {
         CursorCLIService.editSink = { [weak self] rel, before, after in
             self?.upsertExternalEdit(messageID: messageID, relativePath: rel, before: before, after: after)
         }
+        CursorCLIService.activitySink = { [weak self] tool, finished in
+            if finished { self?.monitor.toolFinished(ok: true) } else { self?.monitor.toolStarted(tool) }
+        }
 
         let hops = AIFailoverRouter.queue(
             primary: profile,
@@ -1920,6 +1938,9 @@ public final class AIAgentService: ObservableObject {
             var isContinuation = false
             pieceLoop: while true {
                 let probe = AIStreamProbe()
+                monitor.beginRequest(provider: hop.profileName, model: hop.model, format: hop.format.displayName,
+                                     baseURL: hop.baseURL, charsSent: systemPrompt.count + requestHistory.reduce(0) { $0 + $1.text.count },
+                                     round: commandRounds, hop: index + 1, hops: hops.count, continuation: continuationCount)
                 let stream = AIProviderClient.streamChat(
                     format: hop.format,
                     baseURL: hop.baseURL,
@@ -1976,6 +1997,7 @@ public final class AIAgentService: ObservableObject {
                 do {
                     for try await chunk in stream {
                         guard self.activeGenerationID == generationID else { return }
+                        monitor.received(chunk)
                         if !waiting.done {
                             waiting.done = true
                             ticker.cancel()
@@ -1994,16 +2016,19 @@ public final class AIAgentService: ObservableObject {
                        !hopText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         continuationCount += 1
                         activityStatus = "Phản hồi chạm giới hạn token — đang viết tiếp (\(continuationCount))…"
+                        monitor.warning("Phản hồi chạm giới hạn token")
                         applyParsed(accumulated, partial: true, messageID: messageID, reader: existingFileReader)
                         requestHistory = Self.continuationHistory(hopHistory, partial: hopText)
                         isContinuation = true
                         continue pieceLoop
                     }
                     lastError = nil
+                    monitor.requestFinished(error: nil)
                     break hopLoop
                 } catch {
                     releaseHeld()
                     lastError = error
+                    monitor.requestFinished(error: error.localizedDescription)
                     if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
                         finishStopped(messageID, accumulated: accumulated)
                         return
@@ -2457,6 +2482,7 @@ public final class AIAgentService: ObservableObject {
         messages[m].proposedCommands[c].output = ""
         let command = messages[m].proposedCommands[c].command
         activityStatus = "Đang chạy lệnh trong terminal…"
+        monitor.toolStarted("$ " + command, command: true)
         let cwd = commandWorkingDirectory?() ?? "/root"
         let result = await AlpineRuntimeService.shared.exec(command, cwd: cwd, timeout: 180, maxBytes: 64 * 1024) { [weak self] bytes in
             let text = String(decoding: bytes, as: UTF8.self)
@@ -2469,6 +2495,7 @@ public final class AIAgentService: ObservableObject {
             messages[m2].proposedCommands[c2].exitCode = result.exitCode
             messages[m2].proposedCommands[c2].timedOut = result.timedOut
         }
+        monitor.toolFinished(ok: result.exitCode == 0 && !result.timedOut, note: result.timedOut ? "timeout" : "exit \(result.exitCode)")
         streamRevision &+= 1
         persistSessions()
         let lowered = command.lowercased()
@@ -2485,7 +2512,9 @@ public final class AIAgentService: ObservableObject {
         guard activeGenerationID == generation, let m = messages.firstIndex(where: { $0.id == messageID }) else { return }
         for call in messages[m].toolCalls where call.state == .pending {
             activityStatus = "Đang thực hiện công cụ: \(call.summary)…"
+            monitor.toolStarted(call.summary)
             let outcome = await execute(call)
+            monitor.toolFinished(ok: outcome.ok)
             guard let m2 = messages.firstIndex(where: { $0.id == messageID }),
                   let t = messages[m2].toolCalls.firstIndex(where: { $0.id == call.id }) else { return }
             messages[m2].toolCalls[t].state = outcome.ok ? .done : .failed
@@ -2513,7 +2542,8 @@ public final class AIAgentService: ObservableObject {
               let m = messages.firstIndex(where: { $0.id == messageID }) else { return }
         // Project/file/terminal access is automatic; irreversible shell commands still stay behind a visible
         // Run button so a model cannot erase the project or VM without the user seeing the exact command.
-        let runnable = messages[m].proposedCommands.filter { $0.state == .pending && !$0.isRisky }.map { $0.id }
+        let held = browsedThisRequest
+        let runnable = messages[m].proposedCommands.filter { $0.state == .pending && !$0.isRisky && !(held && $0.reachesNetwork) }.map { $0.id }
         guard !runnable.isEmpty else { return }
         Task { [weak self] in
             for id in runnable {
@@ -2643,6 +2673,9 @@ public final class AIAgentService: ObservableObject {
             return (true, AgentTools.format(lastLargePaste, name: "paste", lines: attributes["lines"], maxBytes: 8000))
         case "new_terminal":
             return await openTerminal(command: attributes["command"] ?? call.body, cwd: attributes["cwd"])
+        case "browse":
+            browsedThisRequest = true
+            return await AgentBrowser.shared.read(attributes["url"] ?? call.body)
         default:
             break
         }
@@ -2835,7 +2868,7 @@ public final class AIAgentService: ObservableObject {
             let install = distro.family == .alpine ? "`apk add <pkg>` (`apt install` is translated to apk)" : "`apt-get install -y <pkg>` (`apk add` also works)"
             machine = """
             Terminal: a real \(distro.name) virtual machine (\(status)): aarch64 under QEMU (emulated on an iPhone/iPad), root shell, install with \(install). Several times slower than a PC: prefer short, non-interactive commands.
-            Projects are /root/<name> (~ = /root = Files › Cityiscoding › root on the iPhone, shared live; there is no /workspace folder, `git clone` in /root). Native npm modules: run `cityiscoding-node-deps` first; puppeteer needs `cityiscoding-node-deps chromium`.
+            Projects are /root/<name> (~ = /root = Files › Cityiscoding › root on the iPhone, shared live; there is no /workspace folder, `git clone` in /root). Native npm modules: run `cityiscoding-node-deps` first; puppeteer needs `cityiscoding-node-deps chromium`. Headless browser in the VM: `lightpanda fetch --dump markdown <url>` (downloads itself on first use); <browse url="…"/> is faster.
             Cannot work here: GUI apps, Docker, KVM, sudo password prompts (you are already root), iOS/Xcode tooling, USB/Bluetooth.
             """
         } else {

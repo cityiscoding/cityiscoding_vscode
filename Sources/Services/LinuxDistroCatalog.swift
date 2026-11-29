@@ -23,6 +23,9 @@ public struct LinuxDistro: Identifiable, Equatable {
     public let minMemoryMB: Int
     public let viSummary: String
     public let enSummary: String
+    /// For servers that put the release number in the file name: a regular expression the newest image is picked
+    /// with from the `baseURL` index. `fileName` is then empty and the checksum is `<file>.sha512`.
+    public var filePattern: String? = nil
 
     public var packageManager: String { family == .alpine ? "apk" : "apt" }
     /// "Alpine", "Debian 13", "Ubuntu 24.04": machine names and terminal tab titles.
@@ -40,6 +43,22 @@ public struct LinuxDistro: Identifiable, Equatable {
         checksumFileName: "latest-releases.yaml", downloadMB: 80, minDiskGB: 4, minMemoryMB: 512,
         viSummary: "Nhẹ và nhanh nhất. apk, sudo, lệnh apt tương thích. Thư viện cần glibc có thể không chạy.",
         enSummary: "Lightest and fastest. apk, sudo and an apt-compatible command. Some glibc-only binaries will not run.")
+
+    /// The official Alpine cloud image: a ready disk, so there is no installer to wait for.
+    public static let alpineCloud = LinuxDistro(
+        id: "alpine-cloud", name: "Alpine (ảnh đĩa sẵn)", family: .alpine, kind: .cloudImage,
+        baseURL: "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/cloud/", fileName: "",
+        checksumFileName: "", downloadMB: 184, minDiskGB: 4, minMemoryMB: 512,
+        viSummary: "Alpine chính thức đã cài sẵn trên ổ đĩa: tải xong là chạy, không qua trình cài đặt.",
+        enSummary: "Official Alpine already installed on a disk image: boots right after the download, no installer.",
+        filePattern: "alpine-[0-9]+\\.[0-9]+\\.[0-9]+-aarch64-cloudinit-r[0-9]+\\.qcow2")
+
+    public static let debian11 = LinuxDistro(
+        id: "debian-11", name: "Debian 11 (bullseye)", family: .debian, kind: .cloudImage,
+        baseURL: "https://cloud.debian.org/images/cloud/bullseye/latest/", fileName: "debian-11-generic-arm64.qcow2",
+        checksumFileName: "SHA512SUMS", downloadMB: 317, minDiskGB: 8, minMemoryMB: 768,
+        viSummary: "Debian nhẹ nhất, cho script yêu cầu Debian 11. Đã hết hỗ trợ bảo mật (LTS) từ 8/2026.",
+        enSummary: "The lightest Debian, for scripts that require Debian 11. Long-term support ended in August 2026.")
 
     public static let debian12 = LinuxDistro(
         id: "debian-12", name: "Debian 12 (bookworm)", family: .debian, kind: .cloudImage,
@@ -69,10 +88,21 @@ public struct LinuxDistro: Identifiable, Equatable {
         viSummary: "Ubuntu Server cũ hơn, cho script yêu cầu 22.04.",
         enSummary: "Older Ubuntu Server, for scripts that require 22.04.")
 
-    public static let all: [LinuxDistro] = [alpine, debian12, debian13, ubuntu2404, ubuntu2204]
+    /// What the setup screen offers.
+    public static let selectable: [LinuxDistro] = [alpine, alpineCloud, debian13, debian11]
+    /// Every system a VM on disk may be: machines made by earlier builds keep working.
+    public static let all: [LinuxDistro] = selectable + [debian12, ubuntu2404, ubuntu2204]
 
     public static func find(_ id: String?) -> LinuxDistro {
         all.first { $0.id == id } ?? alpine
+    }
+
+    /// The newest file of an index page matching `pattern` (version numbers compared numerically).
+    public static func newestFile(matching pattern: String, inIndex html: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: "href=\"(" + pattern + ")\"") else { return nil }
+        let text = html as NSString
+        let names = regex.matches(in: html, range: NSRange(location: 0, length: text.length)).map { text.substring(with: $0.range(at: 1)) }
+        return names.max { $0.compare($1, options: .numeric) == .orderedAscending }
     }
 
     /// The digest of `file` in a `sha256sum`/`sha512sum` list (`<hex>  name` or `<hex> *name`).
@@ -102,18 +132,18 @@ public enum CloudSeed {
         """
     }
 
-    public static func userData(publicKey: String) -> String {
-        let script = GuestScripts.cloudFirstBoot.split(separator: "\n", omittingEmptySubsequences: false)
+    public static func userData(publicKey: String, family: LinuxDistro.Family = .debian) -> String {
+        let body = family == .alpine ? GuestScripts.cloudFirstBootAlpine : GuestScripts.cloudFirstBoot
+        let script = body.split(separator: "\n", omittingEmptySubsequences: false)
             .map { $0.isEmpty ? "" : "      " + $0 }.joined(separator: "\n")
         let key = publicKey.replacingOccurrences(of: "\"", with: "")
         let early = GuestScripts.cloudEarlyBoot.split(separator: "\n", omittingEmptySubsequences: false)
             .map { $0.isEmpty ? "" : "    " + $0 }.joined(separator: "\n")
+        // The early script only concerns systemd.
+        let bootcommands = family == .alpine ? "" : "bootcmd:\n  - |\n" + early + "\n"
         return """
         #cloud-config
-        bootcmd:
-          - |
-        \(early)
-        disable_root: false
+        \(bootcommands)disable_root: false
         ssh_pwauth: false
         manage_etc_hosts: true
         users:

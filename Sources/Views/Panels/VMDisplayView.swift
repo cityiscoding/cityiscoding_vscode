@@ -352,6 +352,29 @@ final class VMScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         layoutScreen()
     }
 
+    func zoomBy(_ factor: CGFloat) {
+        zoom = max(1, min(5, zoom * factor))
+        layoutScreen()
+    }
+
+    // MARK: On-screen mouse buttons
+
+    /// 1 left, 2 middle, 4 right, 8 wheel up, 16 wheel down: at the pointer's position.
+    func pressButton(_ mask: UInt8, times: Int = 1) {
+        for _ in 0..<times {
+            send(buttons: mask)
+            send(buttons: dragging ? 1 : 0)
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    /// Keeps the left button down (drag windows, select text) until switched off.
+    func setDragLock(_ on: Bool) {
+        dragging = on
+        send(buttons: on ? 1 : 0)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
     // MARK: Keyboard
 
     override var canBecomeFirstResponder: Bool { true }
@@ -470,6 +493,10 @@ struct VMDisplayScreen: View {
     @State private var showBars = true
     @State private var note = ""
     @State private var handle = VMScreenHandle()
+    @AppStorage("3012.vm.mouseBar") private var showMouseBar = true
+    @AppStorage("3012.vm.gestureHelpSeen") private var helpSeen = false
+    @State private var showHelp = false
+    @State private var dragLocked = false
 
     private var current: VirtualMachineConfig { vms.machines.first { $0.id == machine.id } ?? machine }
     private var running: Bool { vms.runningID == machine.id }
@@ -485,6 +512,15 @@ struct VMDisplayScreen: View {
                     Text(session.status)
                         .font(.system(size: 13)).foregroundColor(.white)
                         .padding(10).background(Color.black.opacity(0.7)).cornerRadius(8)
+                }
+                if showMouseBar && running && showBars {
+                    VStack {
+                        Spacer()
+                        mouseBar
+                    }
+                }
+                if showHelp {
+                    gestureHelp
                 }
                 if !showBars {
                     VStack {
@@ -506,6 +542,7 @@ struct VMDisplayScreen: View {
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             if running { session.connect(to: current) }
+            if !helpSeen { showHelp = true }
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
@@ -535,6 +572,10 @@ struct VMDisplayScreen: View {
             } label: {
                 Image(systemName: session.pointerMode == .direct ? "hand.tap" : "rectangle.and.hand.point.up.left")
             }
+            Button { showMouseBar.toggle() } label: {
+                Image(systemName: showMouseBar ? "computermouse.fill" : "computermouse")
+            }
+            Button { showHelp.toggle() } label: { Image(systemName: "questionmark.circle") }
             Button { session.keyboardVisible.toggle() } label: {
                 Image(systemName: session.keyboardVisible ? "keyboard.chevron.compact.down" : "keyboard")
             }
@@ -546,6 +587,64 @@ struct VMDisplayScreen: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(Color(white: 0.08))
+    }
+
+    private var mouseBar: some View {
+        HStack(spacing: 6) {
+            mouseKey("cursorarrow.click", preferences.tr("Trái", "Left")) { handle.view?.pressButton(1) }
+            mouseKey("cursorarrow.click.2", preferences.tr("Đúp", "Double")) { handle.view?.pressButton(1, times: 2) }
+            mouseKey("contextualmenu.and.cursorarrow", preferences.tr("Phải", "Right")) { handle.view?.pressButton(4) }
+            mouseKey(dragLocked ? "lock.fill" : "hand.draw", preferences.tr("Kéo", "Drag"), active: dragLocked) {
+                dragLocked.toggle()
+                handle.view?.setDragLock(dragLocked)
+            }
+            mouseKey("chevron.up", nil) { handle.view?.pressButton(8, times: 3) }
+            mouseKey("chevron.down", nil) { handle.view?.pressButton(16, times: 3) }
+            mouseKey("plus.magnifyingglass", nil) { handle.view?.zoomBy(1.35) }
+            mouseKey("minus.magnifyingglass", nil) { handle.view?.zoomBy(1 / 1.35) }
+        }
+        .padding(6)
+        .background(Color.black.opacity(0.55))
+        .cornerRadius(12)
+        .padding(.bottom, 6)
+    }
+
+    private func mouseKey(_ icon: String, _ title: String?, active: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 1) {
+                Image(systemName: icon).font(.system(size: 15, weight: .semibold))
+                if let title { Text(title).font(.system(size: 8.5)) }
+            }
+            .frame(width: 36, height: 36)
+            .background(active ? Color.orange.opacity(0.75) : Color.white.opacity(0.14))
+            .foregroundColor(.white)
+            .cornerRadius(8)
+        }
+    }
+
+    private var gestureHelp: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(preferences.tr("Điều khiển bằng cảm ứng", "Touch controls")).font(.system(size: 15, weight: .bold))
+            ForEach([
+                preferences.tr("Chạm: nhấp trái · 2 ngón chạm: nhấp phải · 3 ngón: nút giữa", "Tap: left click · two fingers: right click · three: middle"),
+                preferences.tr("Chế độ trực tiếp: kéo 1 ngón = kéo thả, giữ = chuột phải", "Direct mode: one-finger drag = drag, hold = right click"),
+                preferences.tr("Chế độ trackpad (nút ✋): kéo = di chuột, giữ rồi kéo = kéo thả", "Trackpad mode (✋ button): pan = move, hold then pan = drag"),
+                preferences.tr("2 ngón kéo: cuộn · chụm / mở: thu phóng", "Two-finger pan: scroll · pinch: zoom"),
+                preferences.tr("⌨︎ bàn phím iPhone; hàng phím dưới có Ctrl, Alt, ⊞, F1–F12; menu ⌘ có phím tắt", "⌨︎ iPhone keyboard; the key row has Ctrl, Alt, ⊞, F1–F12; ⌘ has shortcuts")
+            ], id: \.self) { line in
+                Text("• " + line).font(.system(size: 12.5))
+            }
+            Button(preferences.tr("Đã hiểu", "Got it")) {
+                helpSeen = true
+                showHelp = false
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .foregroundColor(.white)
+        .padding(16)
+        .background(Color.black.opacity(0.86))
+        .cornerRadius(14)
+        .padding(20)
     }
 
     /// X11 keysym of a letter key.
@@ -583,6 +682,17 @@ struct VMDisplayScreen: View {
                         session.type("reg add HKLM\\SYSTEM\\Setup\\LabConfig /v \(name) /t REG_DWORD /d 1 /f\n")
                     }
                 }
+            }
+            if current.desktopOS == .linux {
+                Divider()
+                Button(preferences.tr("Alpine: bắt đầu cài (setup-alpine)", "Alpine: start the install (setup-alpine)")) {
+                    session.type("setup-alpine\n")
+                }
+                Button(preferences.tr("Alpine: cài giao diện XFCE", "Alpine: install the XFCE desktop")) {
+                    session.type("setup-apkrepos -c -1 && setup-desktop xfce && reboot\n")
+                    note = preferences.tr("Chạy trong Alpine đã cài vào ổ đĩa (đăng nhập root trước).", "Run it in the installed Alpine (log in as root first).")
+                }
+                Divider()
             }
             Button(preferences.tr("Vừa khít màn hình", "Fit to screen")) { handle.view?.resetZoom() }
             Button(preferences.tr("Chụp màn hình vào Cityiscoding/root", "Screenshot into Cityiscoding/root")) { saveScreenshot() }

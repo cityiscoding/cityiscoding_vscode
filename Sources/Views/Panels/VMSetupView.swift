@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 import SwiftTerm
 
 /// Mandatory first-run setup of the terminal VM (UTM-style) and the "new / reinstall machine" screen. The user first
-/// says what the VM is for: a terminal that powers the code editor (Alpine, Debian or Ubuntu installed automatically)
+/// says what the VM is for: a terminal that powers the code editor (Alpine or Debian, installed automatically)
 /// or a graphical operating system with its own screen (any ARM64 installer ISO).
 struct VMSetupView: View {
     enum Purpose: Equatable {
@@ -34,7 +34,8 @@ struct VMSetupView: View {
     @State private var showImporter = false
     @State private var memoryMB = VirtualMachineService.recommendedMemoryMB
     @State private var cpuCount = VirtualMachineService.recommendedCPUCount
-    @State private var diskGB = 16
+    @State private var diskGB = VirtualMachineService.recommendedDiskGB(desktop: false)
+    @State private var showAdvanced = false
     @State private var preparing = false
     @State private var showConsole = true
     @State private var displayMachine: VirtualMachineConfig?
@@ -127,7 +128,10 @@ struct VMSetupView: View {
             .onChange(of: usage) { value in
                 isoURL = value == .terminal ? vms.cachedAlpineISO() : nil
                 downloadNote = ""
-                diskGB = value == .desktop ? max(diskGB, 40) : 16
+                diskGB = VirtualMachineService.recommendedDiskGB(desktop: value == .desktop)
+                // A graphical system needs more memory than a terminal.
+                memoryMB = VirtualMachineService.recommendedMemoryMB
+                if value == .desktop { memoryMB = min(VirtualMachineService.maximumMemoryMB, memoryMB + 512) }
                 applyMinimums()
             }
         }
@@ -199,8 +203,8 @@ struct VMSetupView: View {
                     .foregroundColor(.orange)
             } else {
                 Text(preferences.tr(
-                    "Máy ảo QEMU (giống UTM) chạy từ ổ đĩa ảo trên iPhone (Tệp → Cityiscoding → Linux → VMs). Mọi gói và file còn nguyên sau khi tắt app.",
-                    "QEMU virtual machines (like UTM) run from a virtual disk on the iPhone (Files → Cityiscoding → Linux → VMs). Packages and files survive closing the app."
+                    "Máy ảo QEMU (giống UTM) chạy từ ổ đĩa ảo trên iPhone (thư mục ẩn .VMs trong Cityiscoding). Mọi gói và file còn nguyên sau khi tắt app.",
+                    "QEMU virtual machines (like UTM) run from a virtual disk on the iPhone (the hidden .VMs folder inside Cityiscoding). Packages and files survive closing the app."
                 ))
                 .font(.system(size: 13))
             }
@@ -225,7 +229,8 @@ struct VMSetupView: View {
 
     private var distroSection: some View {
         Section {
-            ForEach(LinuxDistro.all) { item in
+            // A machine being reinstalled keeps its old system in the list.
+            ForEach(LinuxDistro.selectable + (LinuxDistro.selectable.contains(distro) ? [] : [distro])) { item in
                 Button {
                     distroID = item.id
                 } label: {
@@ -253,8 +258,8 @@ struct VMSetupView: View {
         } header: {
             Text(preferences.tr("1. Bản Linux", "1. Linux"))
         } footer: {
-            Text(preferences.tr("Debian / Ubuntu là ảnh đĩa chính thức (cloud image), tự cấu hình lần đầu qua mạng. Lệnh apk cũng chạy được trên chúng.",
-                                "Debian / Ubuntu use the official cloud images, configured over the network on first boot. The apk command works there too."))
+            Text(preferences.tr("Ảnh đĩa là bản chính thức (cloud image), tải từ máy chủ của Alpine / Debian, kiểm tra mã băm rồi tự cấu hình lần đầu qua mạng. Trên Debian, lệnh apk cũng chạy được.",
+                                "Disk images are the official cloud images, downloaded from Alpine / Debian, checksum-verified and configured over the network on first boot. On Debian the apk command works too."))
         }
     }
 
@@ -306,10 +311,27 @@ struct VMSetupView: View {
             .disabled(downloading)
             if desktopOS == .linux {
                 Button {
+                    Task { await downloadAlpineStandard() }
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label(preferences.tr("Tải Alpine standard (~395 MB) — nhẹ nhất", "Download Alpine standard (~395 MB) — lightest"),
+                              systemImage: "arrow.down.circle.fill")
+                        Text(preferences.tr("Cài xong, chọn menu ⌘ › “Cài giao diện XFCE”. XFCE chạy mượt nhất khi giả lập.",
+                                            "After installing, use ⌘ › “Install the XFCE desktop”. XFCE is the smoothest under emulation."))
+                            .font(.system(size: 11)).foregroundColor(.secondary)
+                    }
+                }
+                .disabled(downloading)
+                Button {
                     Task { await downloadDebianNetinst() }
                 } label: {
-                    Label(preferences.tr("Tải Debian netinst arm64 (chọn được giao diện khi cài)", "Download Debian netinst arm64 (pick a desktop while installing)"),
-                          systemImage: "arrow.down.circle")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label(preferences.tr("Tải Debian netinst arm64 (~700 MB)", "Download Debian netinst arm64 (~700 MB)"),
+                              systemImage: "arrow.down.circle")
+                        Text(preferences.tr("Khi trình cài hỏi, chọn LXQt hoặc Xfce (nhẹ hơn GNOME nhiều).",
+                                            "Pick LXQt or Xfce when the installer asks (far lighter than GNOME)."))
+                            .font(.system(size: 11)).foregroundColor(.secondary)
+                    }
                 }
                 .disabled(downloading)
             }
@@ -322,70 +344,63 @@ struct VMSetupView: View {
                     "Cần ISO Windows 11/10 bản ARM64 (tải từ microsoft.com). Nếu báo máy không đủ yêu cầu: bấm Shift+F10 rồi chọn “Bỏ kiểm tra TPM” trong menu ⌘. Windows chạy giả lập nên rất chậm; macOS thì không chạy được (cần ảo hoá phần cứng Apple).",
                     "Needs a Windows 11/10 ARM64 ISO (from microsoft.com). If setup says the PC is unsupported: Shift+F10, then “Skip TPM checks” in the ⌘ menu. Emulated Windows is very slow; macOS cannot run at all (it needs Apple hardware virtualization).")
                  : preferences.tr(
-                    "Dùng ISO Linux bản arm64/aarch64 (Debian, Ubuntu, Fedora…). Giao diện nhẹ như XFCE hoặc LXQt chạy mượt hơn GNOME. macOS không chạy được (cần ảo hoá phần cứng Apple).",
-                    "Use an arm64/aarch64 Linux ISO (Debian, Ubuntu, Fedora…). Light desktops such as XFCE or LXQt run much better than GNOME. macOS cannot run (it needs Apple hardware virtualization)."))
+                    "Tải sẵn ở trên (kiểm tra mã băm, lưu lại để dùng lần sau) hoặc chọn ISO arm64/aarch64 của bạn. Máy ảo chạy giả lập nên giao diện nặng như GNOME sẽ rất chậm. macOS không chạy được (cần ảo hoá phần cứng Apple).",
+                    "Download one above (checksum-verified, kept for next time) or pick your own arm64/aarch64 ISO. The VM is emulated, so heavy desktops like GNOME are very slow. macOS cannot run (it needs Apple hardware virtualization)."))
         }
     }
 
+    /// Picked for this iPhone; nothing to set. The steppers stay available, folded away.
     private var configSection: some View {
         Section {
-            Stepper(value: $memoryMB, in: 256...VirtualMachineService.maximumMemoryMB, step: 256) {
-                Text(verbatim: "RAM: \(memoryMB) MB")
+            Label(preferences.tr("RAM \(memoryMB) MB · CPU \(cpuCount) · Ổ đĩa \(diskGB) GB",
+                                 "RAM \(memoryMB) MB · CPU \(cpuCount) · Disk \(diskGB) GB"),
+                  systemImage: "wand.and.stars")
+                .font(.system(size: 13.5, weight: .semibold))
+            DisclosureGroup(preferences.tr("Tuỳ chỉnh nâng cao", "Advanced"), isExpanded: $showAdvanced) {
+                Stepper(value: $memoryMB, in: 256...VirtualMachineService.maximumMemoryMB, step: 256) {
+                    Text(verbatim: "RAM: \(memoryMB) MB")
+                }
+                Stepper(value: $cpuCount, in: 1...max(1, min(8, ProcessInfo.processInfo.activeProcessorCount))) {
+                    Text(verbatim: "CPU: \(cpuCount)")
+                }
+                Stepper(value: $diskGB, in: 4...256, step: 4) {
+                    Text(verbatim: preferences.tr("Ổ đĩa: \(diskGB) GB", "Disk: \(diskGB) GB"))
+                }
             }
-            Stepper(value: $cpuCount, in: 1...max(1, min(8, ProcessInfo.processInfo.activeProcessorCount))) {
-                Text(verbatim: "CPU: \(cpuCount)")
-            }
-            Stepper(value: $diskGB, in: 4...256, step: 4) {
-                Text(verbatim: preferences.tr("Ổ đĩa: \(diskGB) GB (thưa — chỉ chiếm chỗ khi ghi)", "Disk: \(diskGB) GB (sparse — uses space only when written)"))
-            }
+            .font(.system(size: 13))
         } header: {
-            Text(preferences.tr("2. Cấu hình", "2. Configuration"))
+            Text(preferences.tr("2. Cấu hình (tự động)", "2. Configuration (automatic)"))
         } footer: {
             Text(preferences.tr(
-                "Mặc định được chọn theo máy này (\(ByteCountFormatter.string(fromByteCount: Int64(ProcessInfo.processInfo.physicalMemory), countStyle: .memory)) RAM, \(ProcessInfo.processInfo.activeProcessorCount) nhân).",
-                "Defaults are picked for this device (\(ByteCountFormatter.string(fromByteCount: Int64(ProcessInfo.processInfo.physicalMemory), countStyle: .memory)) RAM, \(ProcessInfo.processInfo.activeProcessorCount) cores)."
+                "Tự chọn theo máy này (\(ByteCountFormatter.string(fromByteCount: Int64(ProcessInfo.processInfo.physicalMemory), countStyle: .memory)) RAM, \(ProcessInfo.processInfo.activeProcessorCount) nhân), chừa lại tài nguyên cho iOS và app để không khựng. Ổ đĩa thưa: chỉ chiếm chỗ khi ghi.",
+                "Picked for this device (\(ByteCountFormatter.string(fromByteCount: Int64(ProcessInfo.processInfo.physicalMemory), countStyle: .memory)) RAM, \(ProcessInfo.processInfo.activeProcessorCount) cores), leaving room for iOS and the app. The disk is sparse: it uses space only when written."
             ))
         }
     }
 
-    /// Where the VM (disk image, ISO cache) and the guest's /root and /home are kept. Files opens in the app's own
-    /// "Cityiscoding" folder; any folder of Files can be chosen (On My iPhone, iCloud Drive, a USB drive…).
+    /// Virtual disks always live in the app's own folder; a folder chosen in an earlier build can be moved back.
     private var storageSection: some View {
         Section {
             Label(vms.storageDisplayName, systemImage: vms.usesCustomStorage ? "folder.badge.gearshape" : "folder")
                 .font(.system(size: 13, weight: .semibold))
-            Button {
-                NativeDocumentPickerPresenter.shared.presentResourcePicker(mode: .folder, startDirectory: VirtualMachineService.appDocuments) { resources in
-                    guard let folder = resources.first?.url else { return }
-                    Task { await vms.setStorageFolder(folder, moveExisting: true) }
-                }
-            } label: {
-                Label(preferences.tr("Chọn thư mục khác…", "Choose another folder…"), systemImage: "folder.badge.plus")
-            }
-            .disabled(vms.runState.isActive || vms.relocating)
             if vms.usesCustomStorage {
                 Button {
                     Task { await vms.setStorageFolder(nil, moveExisting: true) }
                 } label: {
-                    Label(preferences.tr("Dùng thư mục của app (mặc định)", "Use the app's folder (default)"), systemImage: "arrow.uturn.backward")
+                    Label(preferences.tr("Chuyển về thư mục \(AppBrand.name)", "Move to the \(AppBrand.name) folder"), systemImage: "arrow.uturn.backward")
                 }
                 .disabled(vms.runState.isActive || vms.relocating)
             }
-            Label(preferences.tr("/root (~) = Tệp › Cityiscoding › root. Mỗi repo / dự án là một thư mục trong đó.",
-                                 "/root (~) = Files › Cityiscoding › root. Every repo / project is a folder in it."),
-                  systemImage: "folder.badge.person.crop")
-                .font(.system(size: 12))
-                .foregroundColor(.secondary)
             if vms.relocating { ProgressView() }
             if !vms.storageNote.isEmpty {
                 Text(vms.storageNote).font(.system(size: 12)).foregroundColor(.secondary)
             }
         } header: {
-            Text(preferences.tr("Thư mục lưu ổ đĩa ảo", "Virtual disk folder"))
+            Text(preferences.tr("Thư mục lưu", "Storage"))
         } footer: {
             Text(preferences.tr(
-                "Tệp › Trên iPhone › \(AppBrand.name) chính là hệ thống tệp Linux: root (= /root, mỗi dự án / repo là một thư mục), home (= /home), var/www (= /var/www), sửa hai chiều. Ổ đĩa ảo nằm trong thư mục ẩn .VMs. /etc, /usr, /var/lib vẫn ở trong ổ đĩa ảo vì iOS không giữ được quyền sở hữu của Linux.",
-                "Files › On My iPhone › \(AppBrand.name) is the Linux file system: root (= /root, every project / repo is a folder), home (= /home), var/www (= /var/www), shared both ways. Virtual disks are in the hidden .VMs folder. /etc, /usr and /var/lib stay inside the virtual disk because iOS cannot keep Linux ownership."
+                "Tự động lưu trong Tệp › Trên iPhone › \(AppBrand.name): root (= /root, mỗi dự án / repo là một thư mục), home (= /home), var/www, srv — sửa hai chiều. Ổ đĩa ảo nằm trong thư mục ẩn .VMs. /etc, /usr, /var/lib ở trong ổ đĩa ảo vì iOS không giữ được quyền sở hữu của Linux (etc, opt, usr/local, var/log được sao một chiều sang đây mỗi 10 phút).",
+                "Saved automatically in Files › On My iPhone › \(AppBrand.name): root (= /root, every project / repo is a folder), home, var/www, srv — shared both ways. Virtual disks are in the hidden .VMs folder. /etc, /usr and /var/lib stay inside the disk because iOS cannot keep Linux ownership (etc, opt, usr/local and var/log are copied here one way every 10 minutes)."
             ))
         }
     }
@@ -523,8 +538,8 @@ struct VMSetupView: View {
                 Button {
                     UIPasteboard.general.string = vms.lastExitDetail
                 } label: {
-                    Label(preferences.tr("Sao chép lỗi QEMU (log đầy đủ: Tệp → Cityiscoding → VMs → qemu-last.log)",
-                                         "Copy the QEMU error (full log: Files → Cityiscoding → VMs → qemu-last.log)"), systemImage: "doc.on.doc")
+                    Label(preferences.tr("Sao chép lỗi QEMU (log đầy đủ: Cityiscoding/.VMs/qemu-last.log)",
+                                         "Copy the QEMU error (full log: Cityiscoding/.VMs/qemu-last.log)"), systemImage: "doc.on.doc")
                         .font(.system(size: 12))
                 }
             }
@@ -541,6 +556,18 @@ struct VMSetupView: View {
         defer { downloading = false }
         do {
             isoURL = try await vms.downloadAlpineISO { note in downloadNote = note }
+            downloadNote = preferences.tr("Đã tải và kiểm tra mã băm.", "Downloaded and verified.")
+        } catch {
+            downloadNote = error.localizedDescription
+        }
+    }
+
+    private func downloadAlpineStandard() async {
+        guard !downloading else { return }
+        downloading = true
+        defer { downloading = false }
+        do {
+            isoURL = try await vms.downloadAlpineStandardISO { note in downloadNote = note }
             downloadNote = preferences.tr("Đã tải và kiểm tra mã băm.", "Downloaded and verified.")
         } catch {
             downloadNote = error.localizedDescription

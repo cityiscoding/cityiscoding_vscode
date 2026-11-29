@@ -382,6 +382,8 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
     /// Set by the agent for the reply being written: (project-relative path, content before the run or nil for a
     /// new file, content now) for every file Cursor changed — shown as diff cards.
     public static var editSink: ((String, String?, String) -> Void)?
+    /// Each tool Cursor starts ("name detail", false) and finishes (true), for the run detail panel.
+    public static var activitySink: ((String, Bool) -> Void)?
 
     /// Project-relative path for a path Cursor printed (absolute guest path or relative to the project).
     nonisolated static func relativePath(_ raw: String, directory: String) -> String? {
@@ -523,6 +525,11 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
                 guard let call = event["tool_call"] as? [String: Any], let tool = toolSummary(call) else { return }
                 let subtype = event["subtype"] as? String ?? ""
                 let rel = tool.writes ? relativePath(tool.detail, directory: directory) : nil
+                if subtype == "started" {
+                    activitySink?("\(tool.name) \(tool.detail)", false)
+                } else if subtype == "completed" {
+                    activitySink?("\(tool.name) \(tool.detail)", true)
+                }
                 if subtype == "started" {
                     if let rel { noteStart(rel) }
                     emit("\n\n" + (tool.writes ? "✏️" : "🔧") + " `\(tool.name)\(tool.detail.isEmpty ? "" : " " + tool.detail)`")

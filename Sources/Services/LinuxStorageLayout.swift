@@ -43,6 +43,11 @@ enum LinuxStorageLayout {
         documents.appendingPathComponent("var", isDirectory: true).appendingPathComponent("www", isDirectory: true)
     }
 
+    /// /srv of the VM (served data).
+    static func srv(in documents: URL) -> URL {
+        documents.appendingPathComponent("srv", isDirectory: true)
+    }
+
     /// Projects live directly in the Linux home (/root): `git clone` there and in the app land in the same place.
     static func projects(in documents: URL) -> URL {
         home(in: documents)
@@ -322,16 +327,16 @@ enum LinuxStorageLayout {
         removeIfEmpty(linux, fileManager: fm)
     }
 
-    /// Creates /root, /home and /var/www (idempotent). No README: the folder names are the Linux paths.
+    /// Creates /root, /home, /var/www and /srv (idempotent). No README: the folder names are the Linux paths.
     static func ensureFolders(documents: URL, fileManager fm: FileManager = .default) {
-        for folder in [home(in: documents), systemHome(in: documents), www(in: documents)] {
+        for folder in [home(in: documents), systemHome(in: documents), www(in: documents), srv(in: documents)] {
             try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
         }
     }
 
     /// Top-level projects of the very old layout (folders directly in Documents) move into the workspace.
     static let projectSkip: Set<String> = ["Alpine", "Linux", "VMs", "Inbox", "_RemoteVPS", "Extensions", "Skills",
-                                           "root", "home", "var", "www"]
+                                           "root", "home", "var", "www", "srv", "etc", "opt", "usr"]
 
     @discardableResult
     static func migrateProjects(from documents: URL, to workspace: URL, fileManager fm: FileManager = .default) -> Bool {

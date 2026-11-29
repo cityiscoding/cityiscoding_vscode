@@ -99,7 +99,8 @@ final class QEMUEngine {
     private var loadedBinary: String?
 
     private func load(_ binary: String) throws {
-        if let loadedBinary, loadedBinary != binary, handle != nil {
+        // Another engine was only preloaded (never started): drop it if dyld lets it go.
+        if let loadedBinary, loadedBinary != binary, handle != nil, current != nil || !unloadImage() {
             throw EngineError.load("Engine QEMU khác (JIT / không JIT) đã nạp trong phiên này. Hãy đóng hẳn Cityiscoding rồi mở lại để đổi chế độ CPU.")
         }
         if handle == nil {
@@ -243,11 +244,23 @@ final class QEMUEngine {
             requiresRelaunch = true
             return
         }
-        if let h = handle {
-            dlclose(h)
-            handle = nil
-            loadedBinary = nil
+        // QEMU can only start again from a freshly loaded image. dyld keeps some images loaded after `dlclose`
+        // (thread-local variables); starting QEMU on its old global state crashes the app, so ask for a relaunch.
+        if !unloadImage() { requiresRelaunch = true }
+    }
+
+    /// `dlclose` and check that the image really left the process. Call with `lock` held.
+    private func unloadImage() -> Bool {
+        guard let h = handle, let binary = loadedBinary else { return true }
+        dlclose(h)
+        if let still = dlopen(binary, RTLD_NOLOAD | RTLD_NOW) {
+            dlclose(still)
+            handle = dlopen(binary, RTLD_LOCAL | RTLD_NOW)
+            return false
         }
+        handle = nil
+        loadedBinary = nil
+        return true
     }
 
     fileprivate func finishFromExit() {

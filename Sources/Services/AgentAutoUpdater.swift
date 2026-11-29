@@ -1,0 +1,225 @@
+import Combine
+import Foundation
+import Network
+import UIKit
+
+/// One place that keeps the agents current: Cursor CLI, Copilot CLI (both official releases, installed in the VM),
+/// the free models of "Agent free" and the other providers' model lists. Checks at launch and on return to the
+/// app; large downloads wait for an unmetered network, a ready VM and an idle agent.
+@MainActor
+final class AgentAutoUpdater: ObservableObject {
+    static let shared = AgentAutoUpdater()
+
+    enum Kind: String, CaseIterable, Identifiable {
+        case cursor, copilot, freeModels, providerModels
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .cursor: return "Cursor CLI"
+            case .copilot: return "GitHub Copilot CLI"
+            case .freeModels: return "Agent free (model miễn phí)"
+            case .providerModels: return "Danh sách model API"
+            }
+        }
+        var icon: String {
+            switch self {
+            case .cursor: return "cursorarrow.rays"
+            case .copilot: return "person.crop.circle.badge.checkmark"
+            case .freeModels: return "gift"
+            case .providerModels: return "list.bullet.rectangle"
+            }
+        }
+        /// Seconds between two automatic checks.
+        var interval: TimeInterval { self == .freeModels ? 6 * 3600 : 24 * 3600 }
+    }
+
+    enum State: Equatable {
+        case idle, checking, updating
+        case upToDate
+        case notInstalled
+        case waiting(String)
+        case failed(String)
+    }
+
+    struct Item: Equatable {
+        var state: State = .idle
+        var detail = ""
+        var checkedAt: Date?
+    }
+
+    @Published private(set) var items: [Kind: Item] = [:]
+    @Published private(set) var running = false
+    @Published var enabled: Bool = UserDefaults.standard.object(forKey: "3012.agents.autoUpdate") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(enabled, forKey: "3012.agents.autoUpdate")
+            if enabled { Task { await run() } }
+        }
+    }
+
+    weak var agent: AIAgentService?
+    private let monitor = NWPathMonitor()
+    /// Cellular or a personal hotspot.
+    private var metered = false
+
+    private init() {
+        for kind in Kind.allCases {
+            let at = UserDefaults.standard.double(forKey: Self.checkedKey(kind))
+            items[kind] = Item(checkedAt: at > 0 ? Date(timeIntervalSince1970: at) : nil)
+        }
+        monitor.pathUpdateHandler = { [weak self] path in
+            let expensive = path.isExpensive
+            Task { @MainActor in self?.metered = expensive }
+        }
+        monitor.start(queue: DispatchQueue(label: "3012.agent.update.network"))
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            Task { @MainActor in await AgentAutoUpdater.shared.run() }
+        }
+    }
+
+    private static func checkedKey(_ kind: Kind) -> String { "3012.agents.checked." + kind.rawValue }
+
+    private func set(_ kind: Kind, _ state: State, _ detail: String? = nil) {
+        var item = items[kind] ?? Item()
+        item.state = state
+        if let detail { item.detail = detail }
+        items[kind] = item
+    }
+
+    private func finished(_ kind: Kind, _ state: State, _ detail: String) {
+        set(kind, state, detail)
+        let now = Date()
+        items[kind]?.checkedAt = now
+        UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.checkedKey(kind))
+    }
+
+    private func due(_ kind: Kind) -> Bool {
+        guard let last = items[kind]?.checkedAt else { return true }
+        return Date().timeIntervalSince(last) >= kind.interval
+    }
+
+    /// `force`: the user asked, so check everything now, on any network.
+    func run(force: Bool = false) async {
+        guard !running else { return }
+        running = true
+        defer { running = false }
+        if force || (enabled && due(.freeModels)) { await updateFreeModels() }
+        // The provider lists keep their own switch and interval (model catalogue settings).
+        if force || due(.providerModels), let agent {
+            set(.providerModels, .checking)
+            if force {
+                await ModelCatalogService.shared.updateAll(aiService: agent, announce: false)
+            } else {
+                await ModelCatalogService.shared.autoUpdateIfNeeded(aiService: agent)
+            }
+            finished(.providerModels, .upToDate, ModelCatalogService.shared.message)
+        }
+        guard force || enabled else { return }
+        if force || due(.cursor) { await updateCursor(force: force) }
+        if force || due(.copilot) { await updateCopilot(force: force) }
+    }
+
+    private func updateFreeModels() async {
+        guard let agent, let id = agent.profiles.first(where: { $0.presetID == "agent-free" })?.id else {
+            set(.freeModels, .notInstalled, "Chưa thêm Agent free")
+            return
+        }
+        set(.freeModels, .checking)
+        if await agent.refreshModels(for: id, announceChanges: false) {
+            let count = agent.profile(id: id)?.cachedModels.count ?? 0
+            finished(.freeModels, .upToDate, "\(count) model")
+        } else {
+            set(.freeModels, .failed("Không lấy được danh sách, sẽ thử lại."))
+        }
+    }
+
+    /// Why a CLI download must wait, or nil when it may start now.
+    private func blocker(force: Bool) -> String? {
+        if agent?.isThinking == true { return "Chờ agent trả lời xong" }
+        if !VirtualMachineService.shared.isPrimaryRunning { return "Chờ máy ảo khởi động" }
+        if !force && metered { return "Chờ Wi-Fi (đang dùng mạng di động)" }
+        return nil
+    }
+
+    private func updateCursor(force: Bool) async {
+        let cursor = CursorCLIService.shared
+        if !VirtualMachineService.shared.isPrimaryRunning {
+            set(.cursor, .waiting("Chờ máy ảo khởi động"))
+            return
+        }
+        if cursor.status == .unknown { await cursor.refreshStatus() }
+        guard case .installed(let current) = cursor.status else {
+            if cursor.status == .notInstalled { finished(.cursor, .notInstalled, "Chưa cài") }
+            return
+        }
+        set(.cursor, .checking, current)
+        guard let latest = await CursorCLIService.latestRelease()?.version else {
+            set(.cursor, .failed("Không đọc được bản mới nhất"), current)
+            return
+        }
+        if latest == current {
+            finished(.cursor, .upToDate, current)
+            return
+        }
+        guard force || cursor.autoUpdate else {
+            finished(.cursor, .waiting("Có bản \(latest) (tự cập nhật Cursor đang tắt)"), current)
+            return
+        }
+        if let reason = blocker(force: force) {
+            set(.cursor, .waiting(reason), "\(current) → \(latest)")
+            return
+        }
+        set(.cursor, .updating, "\(current) → \(latest)")
+        await cursor.install()
+        if case .installed(let now) = cursor.status, now == latest {
+            finished(.cursor, .upToDate, now)
+        } else {
+            finished(.cursor, .failed("Cập nhật chưa thành công (xem nhật ký Cursor)"), current)
+        }
+    }
+
+    private func updateCopilot(force: Bool) async {
+        let copilot = CopilotCLIService.shared
+        if !VirtualMachineService.shared.isPrimaryRunning {
+            set(.copilot, .waiting("Chờ máy ảo khởi động"))
+            return
+        }
+        if copilot.status == .unknown { await copilot.refreshStatus() }
+        guard case .installed(let current) = copilot.status else {
+            if copilot.status == .notInstalled { finished(.copilot, .notInstalled, "Chưa cài") }
+            return
+        }
+        set(.copilot, .checking, current)
+        guard let latest = await Self.latestCopilotVersion() else {
+            set(.copilot, .failed("Không đọc được bản mới nhất"), current)
+            return
+        }
+        if latest.compare(current, options: .numeric) != .orderedDescending {
+            finished(.copilot, .upToDate, current)
+            return
+        }
+        if let reason = blocker(force: force) {
+            set(.copilot, .waiting(reason), "\(current) → \(latest)")
+            return
+        }
+        set(.copilot, .updating, "\(current) → \(latest)")
+        await copilot.install()
+        if case .installed(let now) = copilot.status, now.compare(current, options: .numeric) == .orderedDescending {
+            finished(.copilot, .upToDate, now)
+        } else {
+            finished(.copilot, .failed("Cập nhật chưa thành công (xem nhật ký Copilot)"), current)
+        }
+    }
+
+    /// Tag of github/copilot-cli's newest release, without the "v".
+    private static func latestCopilotVersion() async -> String? {
+        guard let url = URL(string: "https://api.github.com/repos/github/copilot-cli/releases/latest") else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let tag = object["tag_name"] as? String else { return nil }
+        return tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+    }
+}
