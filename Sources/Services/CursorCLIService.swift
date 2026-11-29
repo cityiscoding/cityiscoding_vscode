@@ -430,14 +430,15 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
     /// it reads, edits and runs commands itself; its messages and tool calls stream into the chat as they happen.
     public static func streamAgent(system: String, history: [AIChatTurn], model: String,
                                    emit: @escaping (String) -> Void) async throws {
-        guard let bridge = workspaceBridge, var directory = bridge.guestDirectory(), !directory.isEmpty else {
+        guard let bridge = workspaceBridge, let projectDirectory = bridge.guestDirectory(), !projectDirectory.isEmpty else {
             // No project open: the old read-only answer.
             emit(try await answerForAgent(system: system, history: history, model: model))
             return
         }
         // A project folder that no longer exists (moved by the layout migration, deleted in Files) must not end the
         // run with "can't cd": Cursor then works in /root, where every project lives.
-        if let host = bridge.hostRoot(), !FileManager.default.fileExists(atPath: host.path) { directory = "/root" }
+        let projectMissing = bridge.hostRoot().map { !FileManager.default.fileExists(atPath: $0.path) } ?? false
+        let directory = projectMissing ? "/root" : projectDirectory
         let service = CursorCLIService.shared
         guard await service.vmReady() else {
             throw NSError(domain: "Cursor", code: 1, userInfo: [NSLocalizedDescriptionKey: "Máy ảo terminal chưa sẵn sàng."])

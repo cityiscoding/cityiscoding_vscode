@@ -49,6 +49,13 @@ public struct ClosedTabRecord: Equatable {
     }
 }
 
+/// Shared entry budget of one file-tree scan (so a huge project cannot freeze the explorer). File scope on
+/// purpose: it is used from detached tasks and must not inherit WorkspaceManager's main-actor isolation.
+final class TreeBudget: @unchecked Sendable {
+    var remaining: Int
+    init(_ limit: Int) { remaining = limit }
+}
+
 @MainActor
 public final class WorkspaceManager: ObservableObject {
     @Published public private(set) var rootURL: URL
@@ -243,12 +250,6 @@ public final class WorkspaceManager: ObservableObject {
     /// At most this many entries are listed up front; folders after that load when expanded.
     nonisolated static let eagerTreeBudget = 4000
 
-    /// Shared entry budget of one tree scan (so a huge project cannot freeze the explorer).
-    final class TreeBudget: @unchecked Sendable {
-        var remaining: Int
-        init(_ limit: Int) { remaining = limit }
-    }
-
     /// True while the open folder is the projects folder itself (~ = /root with every repo): it is only listed
     /// one level deep and gets no baseline / change scan (that read every file of every repo).
     var isShowingProjectsFolder: Bool {
@@ -401,7 +402,7 @@ public final class WorkspaceManager: ObservableObject {
         let projects = documentsDirectory
         Task.detached(priority: .userInitiated) { [weak self] in
             // ~ itself (every repo): list it, but do not read every file of every repo for change markers.
-            let wholeHome = canonicalPath(root) == canonicalPath(projects)
+            let wholeHome = Self.canonicalPath(root) == Self.canonicalPath(projects)
             let meta: (baseline: [String: String], ghosts: [String: String], partial: Bool, seeded: Bool) =
                 wholeHome ? ([:], [:], true, true) : Self.loadOrSeedMeta(root: root)
             var tree = Self.buildTree(directory: root, eagerLevels: Self.eagerLevels(root: root, projects: projects),
