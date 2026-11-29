@@ -199,6 +199,45 @@ public struct AICustomPostInspectionResult: Identifiable, Sendable {
 
 // MARK: - Generic Provider Client (model discovery + realtime streaming)
 
+/// Records why a streamed reply ended. The agent uses it to keep writing when the model was cut off by its
+/// output-token limit instead of leaving a half-written answer / file edit.
+public final class AIStreamProbe: @unchecked Sendable {
+    @TaskLocal static var current: AIStreamProbe?
+    private let lock = NSLock()
+    private var _truncated = false
+    private var _stopReason = ""
+
+    public init() {}
+
+    /// True when the provider reported a length / max-token stop.
+    public var truncated: Bool { lock.lock(); defer { lock.unlock() }; return _truncated }
+    public var stopReason: String { lock.lock(); defer { lock.unlock() }; return _stopReason }
+
+    func note(_ reason: String) {
+        let lower = reason.lowercased()
+        lock.lock(); defer { lock.unlock() }
+        _stopReason = reason
+        if lower == "length" || lower == "max_tokens" || lower == "max_output_tokens" || lower == "model_length" {
+            _truncated = true
+        }
+    }
+
+    /// Looks for a stop reason in any wire format (OpenAI chat / Responses, Anthropic, Gemini).
+    func inspect(_ event: [String: Any]) {
+        if let choices = event["choices"] as? [[String: Any]],
+           let reason = choices.first?["finish_reason"] as? String { note(reason) }
+        if let delta = event["delta"] as? [String: Any], let reason = delta["stop_reason"] as? String { note(reason) }
+        if let reason = event["stop_reason"] as? String { note(reason) }
+        if let candidates = event["candidates"] as? [[String: Any]],
+           let reason = candidates.first?["finishReason"] as? String { note(reason) }
+        let response = (event["response"] as? [String: Any]) ?? event
+        if (response["status"] as? String) == "incomplete" {
+            let detail = (response["incomplete_details"] as? [String: Any])?["reason"] as? String
+            note(detail ?? "max_output_tokens")
+        }
+    }
+}
+
 public enum AIProviderClient {
     private static let session: URLSession = {
         let cfg = URLSessionConfiguration.default
@@ -387,13 +426,15 @@ public enum AIProviderClient {
         maxOutputTokens: Int,
         customConfig: AICustomPostConfig? = nil,
         options: AIRequestOptions = AIRequestOptions(),
-        systemBuilder: ((Int) -> String)? = nil
+        systemBuilder: ((Int) -> String)? = nil,
+        probe: AIStreamProbe? = nil
     ) -> AsyncThrowingStream<String, Error> {
         let rawBase = baseURL
         let base = normalizedBase(baseURL)
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         return AsyncThrowingStream { continuation in
             let task = Task {
+                await AIStreamProbe.$current.withValue(probe) {
                 do {
                     var produced = false
                     let emit: (String) -> Void = { produced = true; continuation.yield($0) }
@@ -471,6 +512,7 @@ public enum AIProviderClient {
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
+                }
                 }
             }
             continuation.onTermination = { @Sendable _ in task.cancel() }
@@ -1422,6 +1464,7 @@ public enum AIProviderClient {
             if let err = event["error"] {
                 throw AIProviderError.http(0, messageText(from: err))
             }
+            AIStreamProbe.current?.inspect(event)
             try onEvent(event)
             return false
         }
@@ -1477,8 +1520,9 @@ public enum AIProviderClient {
         _ = try flushSSEEvent()
 
         let leftover = String(bytes: leftoverBytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if let obj = jsonObject(leftover), let err = obj["error"] {
-            throw AIProviderError.http(0, messageText(from: err))
+        if let obj = jsonObject(leftover) {
+            if let err = obj["error"] { throw AIProviderError.http(0, messageText(from: err)) }
+            AIStreamProbe.current?.inspect(obj)
         }
         return leftover
     }

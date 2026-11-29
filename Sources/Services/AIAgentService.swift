@@ -422,8 +422,15 @@ public final class AIAgentService: ObservableObject {
     /// Size of the last request (characters of system prompt + history), for `/context` and `/cost`.
     @Published public private(set) var lastRequestChars: (system: Int, history: Int) = (0, 0)
     @Published public private(set) var sessionCharsSent = 0
-    private static let maxCommandRounds = 12
+    /// Rounds the agent may run on its own for one user message (each round = one model reply + its results).
+    private static let maxCommandRounds = 40
     private var commandRounds = 0
+    /// Replies that ended with `<task_complete/>`: the loop stops after them.
+    private var completedMessageIDs: Set<UUID> = []
+    /// A reply that only talked (no tool, edit or command) mid-task gets one reminder to keep going.
+    private var nudgedThisRequest = false
+    /// The user pressed Stop: a command or tool that finishes afterwards must not start another round.
+    private var loopStopped = false
     private var lastRun: (profileID: UUID, apiKey: String, context: PromptContext, reader: (String) -> String?)?
 
     private var generationTask: Task<Void, Never>?
@@ -1137,6 +1144,7 @@ public final class AIAgentService: ObservableObject {
     }
 
     public func stopGenerating() {
+        loopStopped = true
         activeGenerationID = UUID()
         generationTask?.cancel()
         generationTask = nil
@@ -1261,6 +1269,9 @@ public final class AIAgentService: ObservableObject {
 
         let screenshotText = await Self.screenshotText(attachedImages)
         commandRounds = 0
+        nudgedThisRequest = false
+        loopStopped = false
+        completedMessageIDs.removeAll()
         let context = PromptContext(
             workspaceTree: workspaceTree,
             activeFilePath: activeFilePath,
@@ -1858,6 +1869,7 @@ public final class AIAgentService: ObservableObject {
         var lastHop = hops.first
         var draft = ""
         var hopHistory = history
+        var continuationCount = 0
 
         hopLoop: for (index, hop) in hops.enumerated() {
             guard self.activeGenerationID == generationID else { return }
@@ -1882,45 +1894,98 @@ public final class AIAgentService: ObservableObject {
                 lastRequestChars = (bounded.system.count, bounded.history.reduce(0) { $0 + $1.text.count })
                 sessionCharsSent += lastRequestChars.system + lastRequestChars.history
             }
-            let stream = AIProviderClient.streamChat(
-                format: hop.format,
-                baseURL: hop.baseURL,
-                apiKey: hop.apiKey,
-                model: hop.model,
-                systemPrompt: systemPrompt,
-                history: hopHistory,
-                temperature: hop.temperature,
-                maxOutputTokens: hop.maxOutputTokens,
-                customConfig: hop.customConfig,
-                options: requestOptions,
-                systemBuilder: builder
-            )
-            do {
-                activityStatus = "Đang nhận phản hồi từ model…"
-                for try await chunk in stream {
-                    guard self.activeGenerationID == generationID else { return }
-                    accumulated += chunk
-                    draft += chunk
+            // One hop may take several requests: a reply cut off by the output-token limit, or a connection that
+            // dropped mid-stream, is continued on the same model instead of ending half-written.
+            var requestHistory = hopHistory
+            var hopText = ""
+            var isContinuation = false
+            pieceLoop: while true {
+                let probe = AIStreamProbe()
+                let stream = AIProviderClient.streamChat(
+                    format: hop.format,
+                    baseURL: hop.baseURL,
+                    apiKey: hop.apiKey,
+                    model: hop.model,
+                    systemPrompt: systemPrompt,
+                    history: requestHistory,
+                    temperature: hop.temperature,
+                    maxOutputTokens: hop.maxOutputTokens,
+                    customConfig: hop.customConfig,
+                    options: requestOptions,
+                    systemBuilder: builder,
+                    probe: probe
+                )
+                // A continuation often repeats the last characters: hold its start back until the overlap is known.
+                var holding = isContinuation
+                var held = ""
+                func append(_ text: String) {
+                    guard !text.isEmpty else { return }
+                    accumulated += text
+                    draft += text
+                    hopText += text
                     let now = Date()
-                    if now.timeIntervalSince(lastFlush) > 0.05 {
+                    // Re-parsing a long reply on every token makes the UI (and the stream) crawl.
+                    let interval = accumulated.utf8.count > 40_000 ? 0.35 : (accumulated.utf8.count > 12_000 ? 0.18 : 0.08)
+                    if now.timeIntervalSince(lastFlush) > interval {
                         applyParsed(accumulated, partial: true, messageID: messageID, reader: existingFileReader)
                         streamRevision &+= 1
                         lastFlush = now
                     }
                 }
-                lastError = nil
-                break hopLoop
-            } catch {
-                lastError = error
-                if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
-                    finishStopped(messageID, accumulated: accumulated)
-                    return
+                func releaseHeld() {
+                    guard holding else { return }
+                    holding = false
+                    append(Self.trimContinuationOverlap(base: hopText, next: held))
+                    held = ""
                 }
-                let produced = !accumulated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                if index + 1 < hops.count, AIFailoverRouter.isRetryable(error, producedText: produced) {
-                    continue hopLoop
+                do {
+                    if !isContinuation { activityStatus = "Đang nhận phản hồi từ model…" }
+                    for try await chunk in stream {
+                        guard self.activeGenerationID == generationID else { return }
+                        if holding {
+                            held += chunk
+                            if held.count >= 160 { releaseHeld() }
+                            continue
+                        }
+                        append(chunk)
+                    }
+                    releaseHeld()
+                    guard self.activeGenerationID == generationID else { return }
+                    if probe.truncated, continuationCount < Self.maxContinuations,
+                       !hopText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        continuationCount += 1
+                        activityStatus = "Phản hồi chạm giới hạn token — đang viết tiếp (\(continuationCount))…"
+                        applyParsed(accumulated, partial: true, messageID: messageID, reader: existingFileReader)
+                        requestHistory = Self.continuationHistory(hopHistory, partial: hopText)
+                        isContinuation = true
+                        continue pieceLoop
+                    }
+                    lastError = nil
+                    break hopLoop
+                } catch {
+                    releaseHeld()
+                    lastError = error
+                    if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+                        finishStopped(messageID, accumulated: accumulated)
+                        return
+                    }
+                    guard self.activeGenerationID == generationID else { return }
+                    if Self.isTransientDrop(error), continuationCount < Self.maxContinuations,
+                       !hopText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        continuationCount += 1
+                        activityStatus = "Mất kết nối giữa chừng — đang nối lại (\(continuationCount))…"
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        guard self.activeGenerationID == generationID else { return }
+                        requestHistory = Self.continuationHistory(hopHistory, partial: hopText)
+                        isContinuation = true
+                        continue pieceLoop
+                    }
+                    let produced = !accumulated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    if index + 1 < hops.count, AIFailoverRouter.isRetryable(error, producedText: produced) {
+                        continue hopLoop
+                    }
+                    break hopLoop
                 }
-                break hopLoop
             }
         }
 
@@ -1936,6 +2001,7 @@ public final class AIAgentService: ObservableObject {
             }
         } else {
             activityStatus = "Đang phân tích yêu cầu công cụ…"
+            if accumulated.contains("<task_complete") { completedMessageIDs.insert(messageID) }
             applyParsed(accumulated, partial: false, messageID: messageID, reader: existingFileReader)
             updateMessage(messageID) {
                 if $0.text.isEmpty && $0.proposedEdits.isEmpty && $0.proposedCommands.isEmpty && $0.toolCalls.isEmpty {
@@ -2014,7 +2080,100 @@ public final class AIAgentService: ObservableObject {
         while let first = recent.first, first.role == .assistant {
             recent.removeFirst()
         }
+        // A long agent loop pushes the user's request out of the window; keep it pinned so the model does not
+        // lose the task after a few tool rounds.
+        if let request = nonStreaming.last(where: { $0.role == .user && !$0.isToolReport }) {
+            let text = request.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty, !recent.contains(where: { $0.role == .user && $0.text.contains(text) }) {
+                let pinned = "Yêu cầu của người dùng (đang thực hiện, các vòng công cụ ở dưới):\n" + String(text.prefix(6000))
+                if let first = recent.first, first.role == .user {
+                    recent[0] = AIChatTurn(role: .user, text: pinned + "\n\n" + first.text, attachments: first.attachments)
+                } else {
+                    recent.insert(AIChatTurn(role: .user, text: pinned), at: 0)
+                }
+            }
+        }
         return recent
+    }
+
+    /// A request to change something (fix, add, build…), as opposed to a question about the code.
+    static func looksLikeActionRequest(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // "hàm này làm gì?" is a question, not a job.
+        guard !trimmed.hasSuffix("?") else { return false }
+        let lower = " " + trimmed.lowercased() + " "
+        let verbs = [" sửa", " thêm", " tạo", " viết", " làm ", " xây dựng", " khắc phục", " hoàn thiện", " cập nhật",
+                     " đổi", " xoá", " xóa", " cài", " chạy", " build", " fix", " implement", " add ", " create",
+                     " refactor", " rewrite", " update", " write ", " make ", " install", " remove", " delete",
+                     " tối ưu", " nâng cấp", " triển khai", " chuyển", " dịch ", " migrate", " port "]
+        return verbs.contains { lower.contains($0) }
+    }
+
+    // MARK: - Continuing a cut-off reply
+
+    /// How many extra requests one reply may take (token-limit stops + resumed connection drops).
+    private static let maxContinuations = 6
+
+    /// A dropped stream worth resuming on the same model (the text so far is kept).
+    private static func isTransientDrop(_ error: Error) -> Bool {
+        if let url = error as? URLError {
+            switch url.code {
+            case .networkConnectionLost, .timedOut, .notConnectedToInternet, .cannotParseResponse, .badServerResponse:
+                return true
+            default:
+                return false
+            }
+        }
+        if let code = (error as? AIProviderError)?.statusCode { return code >= 500 || code == 408 }
+        return false
+    }
+
+    /// The request that asks the same model to carry on exactly where `partial` stopped.
+    private static func continuationHistory(_ history: [AIChatTurn], partial: String) -> [AIChatTurn] {
+        let tail = partial.count > 14_000 ? String(partial.suffix(14_000)) : partial
+        var note = "Your previous reply (above) was cut off. Continue it EXACTLY from the last character: do not repeat anything, do not restart, no preamble, no code fence."
+        if let open = openBlock(in: partial) {
+            note += " You stopped inside <\(open.tag) path=\"\(open.path)\">: keep writing its content from the next character and close it with </\(open.tag)>, then go on with the rest of the reply."
+        }
+        var turns = history
+        turns.append(AIChatTurn(role: .assistant, text: tail))
+        turns.append(AIChatTurn(role: .user, text: note))
+        return turns
+    }
+
+    /// The `<file_edit>` / `<file_patch>` block that is still open at the end of `text`, if any.
+    private static func openBlock(in text: String) -> (tag: String, path: String)? {
+        for tag in ["file_edit", "file_patch"] {
+            guard let open = text.range(of: "<\(tag)", options: .backwards) else { continue }
+            if text.range(of: "</\(tag)>", range: open.upperBound..<text.endIndex) != nil { continue }
+            let head = String(text[open.upperBound...].prefix(400))
+            var path = "?"
+            if let rx = try? NSRegularExpression(pattern: #"path\s*=\s*["']([^"']+)["']"#),
+               let m = rx.firstMatch(in: head, range: NSRange(location: 0, length: (head as NSString).length)) {
+                path = (head as NSString).substring(with: m.range(at: 1))
+            }
+            return (tag, path)
+        }
+        return nil
+    }
+
+    /// Drops the part of `next` that only repeats the end of `base`.
+    static func trimContinuationOverlap(base: String, next: String) -> String {
+        var next = next
+        // Models like to wrap a continuation in a fence or a short preamble line; drop the obvious ones.
+        for prefix in ["```\n", "Continuing:\n", "Tiếp tục:\n"] where next.hasPrefix(prefix) {
+            next.removeFirst(prefix.count)
+        }
+        let limit = min(600, base.count, next.count)
+        guard limit >= 12 else { return next }
+        let baseTail = Array(base.suffix(limit))
+        let head = Array(next.prefix(limit))
+        var k = limit
+        while k >= 12 {
+            if Array(baseTail.suffix(k)) == Array(head.prefix(k)) { return String(next.dropFirst(k)) }
+            k -= 1
+        }
+        return next
     }
 
     private static func compactFileEditBlocks(in text: String) -> String {
@@ -2040,6 +2199,7 @@ public final class AIAgentService: ObservableObject {
         You are the coding agent in Cityiscoding, with full access to the user's project, terminals and projects (no permission needed). Reply concisely in the user's language.
         The current project path and its VM path in the environment section are authoritative. A user @mention has already been resolved when possible: trust the `Mention resolution` block, read that file, and never invent a checkout path or claim the file is unavailable just because it is not in the visible tree. If a mention is unresolved, use <find_files name=\"...\"/> in the current project before asking the user to reopen or paste anything.
         For a new file or full rewrite output <file_edit path="relative/path">COMPLETE content</file_edit>, without fences. Never replace a file with a partial excerpt; for partial changes use <file_patch>. Excerpt line numbers are annotations, not code.
+        Work like an autonomous IDE agent (Cursor / Claude Code), not a chat bot: carry the WHOLE task to the end yourself. Every reply that uses a tool, edits a file or runs a command gets its results back automatically and you continue in the next turn, so act right away: read what you need, make the edits, then verify (build, test, lint or run it when a terminal exists) and fix what fails. Never stop to ask for permission or end with "shall I continue?"; ask only when truly blocked (missing secret, contradictory requirement). Prefer several small <file_patch> blocks over one huge reply. When everything is done and verified, give a short summary of what changed and end that reply with <task_complete/>.
         """ + (budget >= 3000 ? "\n" + AgentTools.promptGuide : "\nTools: <read_file path=\"p\" lines=\"1-80\"/>, <find_files name=\"file\"/>, <read_terminal/>.")
         guard budget >= 800 else { return AIContextBudget.clipped(rules, bytes: budget) }
         var sections = [rules, "Active file: \(ctx.activeFilePath ?? "None")"]
@@ -2157,7 +2317,10 @@ public final class AIAgentService: ObservableObject {
             previousTools: messages[idx].toolCalls,
             existingFileReader: reader
         )
-        messages[idx].text = parsed.text
+        messages[idx].text = parsed.text.contains("<task_complete")
+            ? parsed.text.replacingOccurrences(of: #"<task_complete\s*/?>(</task_complete>)?"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            : parsed.text
         messages[idx].proposedEdits = parsed.edits
         messages[idx].proposedCommands = parsed.commands
         messages[idx].toolCalls = parsed.tools
@@ -2215,7 +2378,8 @@ public final class AIAgentService: ObservableObject {
     }
 
     /// Runs one agent command inside Alpine and, once every command of the message is settled, feeds the output back.
-    public func runCommand(messageID: UUID, commandID: UUID) async {
+    public func runCommand(messageID: UUID, commandID: UUID, userInitiated: Bool = true) async {
+        if userInitiated { loopStopped = false }
         guard let m = messages.firstIndex(where: { $0.id == messageID }),
               let c = messages[m].proposedCommands.firstIndex(where: { $0.id == commandID }),
               messages[m].proposedCommands[c].state == .pending else { return }
@@ -2282,22 +2446,82 @@ public final class AIAgentService: ObservableObject {
         let runnable = messages[m].proposedCommands.filter { $0.state == .pending && !$0.isRisky }.map { $0.id }
         guard !runnable.isEmpty else { return }
         Task { [weak self] in
-            for id in runnable { await self?.runCommand(messageID: messageID, commandID: id) }
+            for id in runnable {
+                guard let self, !self.loopStopped else { return }
+                await self.runCommand(messageID: messageID, commandID: id, userInitiated: false)
+            }
         }
     }
 
+    /// The agent loop (Cursor-style): after every reply that did something — tools, commands or file edits — the
+    /// results go back to the model and it continues, until it ends a reply with `<task_complete/>`, replies with
+    /// nothing to do, waits for the user (a pending risky command), or the round limit is reached.
     private func continueAfterCommands(messageID: UUID) async {
-        guard let m = messages.firstIndex(where: { $0.id == messageID }), !isThinking,
-              commandRounds < Self.maxCommandRounds, let run = lastRun else { return }
-        let commands = messages[m].proposedCommands
-        let tools = messages[m].toolCalls
-        guard !commands.isEmpty || !tools.isEmpty,
-              !commands.contains(where: { $0.state == .pending || $0.state == .running }),
+        guard !loopStopped, let m = messages.firstIndex(where: { $0.id == messageID }), !isThinking,
+              let run = lastRun else { return }
+        let message = messages[m]
+        let commands = message.proposedCommands
+        let tools = message.toolCalls
+        let edits = message.proposedEdits
+        guard !commands.contains(where: { $0.state == .pending || $0.state == .running }),
               !tools.contains(where: { $0.state == .pending }),
-              commands.contains(where: { $0.state == .done }) || !tools.isEmpty else { return }
+              !edits.contains(where: { $0.state == .pending && !$0.isPartial && !autoApplyEdits }) else { return }
         // Only the newest assistant message may continue the loop.
         guard messages.last(where: { $0.role == .assistant })?.id == messageID else { return }
-        var report = "Kết quả công cụ / terminal:"
+        let declaredDone = completedMessageIDs.contains(messageID)
+        let ranSomething = !tools.isEmpty || commands.contains(where: { $0.state == .done })
+        let edited = edits.contains { $0.state == .applied }
+        let goal = String(run.context.requestText.prefix(600))
+
+        guard ranSomething || edited else {
+            // Only prose. Mid-task, a reply that merely describes the next step gets one push to actually do it;
+            // a final answer, a question for the user, or a plain Q&A reply ends the loop.
+            let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !declaredDone, !planMode, !nudgedThisRequest, commandRounds < Self.maxCommandRounds,
+                  commandRounds > 0 || Self.looksLikeActionRequest(run.context.requestText),
+                  !commands.contains(where: { $0.state == .rejected }),
+                  !text.hasSuffix("?"), !text.contains("(Đã dừng)") else {
+                if !isThinking { activityStatus = "" }
+                return
+            }
+            nudgedThisRequest = true
+            commandRounds += 1
+            var turn = AIChatMessage(role: .user, text: """
+            Lượt vừa rồi chưa dùng công cụ, chưa sửa file và chưa chạy lệnh nào. Nhiệm vụ: \(goal)
+            Nếu nhiệm vụ đã hoàn tất và đã kiểm tra, trả lời một tóm tắt ngắn và kết thúc bằng <task_complete/>. Nếu chưa, làm bước tiếp theo NGAY bằng công cụ / <file_patch> / <file_edit> / <run_command> — đừng chỉ mô tả kế hoạch hay hỏi xin phép.
+            """)
+            turn.isToolReport = true
+            messages.append(turn)
+            activityStatus = "Agent tiếp tục làm việc…"
+            await launchGeneration(profileID: run.profileID, apiKey: run.apiKey, context: run.context, reader: run.reader)
+            return
+        }
+        // Edits applied and the model says it is finished: nothing new for it to look at.
+        if declaredDone && !ranSomething {
+            activityStatus = ""
+            return
+        }
+        guard commandRounds < Self.maxCommandRounds else {
+            activityStatus = ""
+            postNote("Agent đã tự chạy \(Self.maxCommandRounds) vòng cho yêu cầu này và tạm dừng. Gõ “tiếp tục” để agent làm tiếp từ chỗ đang dở.")
+            return
+        }
+        var report = "Kết quả công cụ / terminal / chỉnh sửa (vòng \(commandRounds + 1)):"
+        if !edits.isEmpty {
+            report += "\n\n### Chỉnh sửa file"
+            for edit in edits {
+                switch edit.state {
+                case .applied:
+                    report += "\n✔ đã ghi \(edit.relativePath) (+\(edit.addedCount) −\(edit.removedCount))"
+                case .rejected:
+                    report += "\n✘ người dùng từ chối thay đổi \(edit.relativePath)"
+                case .pending:
+                    report += edit.isPartial
+                        ? "\n✘ \(edit.relativePath): khối bị cắt dở, CHƯA ghi — hãy gửi lại bằng <file_patch> nhỏ hơn"
+                        : "\n… \(edit.relativePath) đang chờ người dùng duyệt"
+                }
+            }
+        }
         for tool in tools {
             let body = tool.result.count > 8000 ? String(tool.result.prefix(8000)) + "\n…(cắt)" : tool.result
             report += "\n\n### \(tool.summary)\(tool.state == .failed ? " (lỗi)" : "")\n\(body)"
@@ -2313,8 +2537,13 @@ public final class AIAgentService: ObservableObject {
                 report += "(người dùng đã bỏ qua lệnh này)"
             }
         }
-        activityStatus = "Đang gửi kết quả công cụ cho model…"
-        report += "\n\nHãy tiếp tục công việc: dùng thêm công cụ nếu cần, sửa lỗi nếu có, hoặc tóm tắt kết quả."
+        activityStatus = "Đang gửi kết quả cho model (vòng \(commandRounds + 1))…"
+        report += """
+
+
+        Nhiệm vụ đang làm: \(goal)
+        Tiếp tục ngay, không hỏi xin phép: làm bước tiếp theo, sửa lỗi nếu output báo lỗi, rồi kiểm tra (build / test / chạy thử) khi có terminal. Chỉ khi mọi việc đã xong và đã kiểm tra mới trả lời tóm tắt ngắn kết thúc bằng <task_complete/>.
+        """
         commandRounds += 1
         var turn = AIChatMessage(role: .user, text: report)
         turn.isToolReport = true
@@ -2417,10 +2646,16 @@ public final class AIAgentService: ObservableObject {
         let before = AlpineTerminalManager.shared.sessions.count
         NotificationCenter.default.post(name: .cityiscodingRunInTerminal, object: nil,
                                         userInfo: ["command": command.trimmingCharacters(in: .whitespacesAndNewlines), "cwd": folder])
-        try? await Task.sleep(nanoseconds: 8_000_000_000)
+        // Wait for the tab (not a fixed 8 s), then give the command a moment to print something.
+        var waited = 0
+        while AlpineTerminalManager.shared.sessions.count <= before, waited < 16 {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            waited += 1
+        }
         guard AlpineTerminalManager.shared.sessions.count > before, let session = AlpineTerminalManager.shared.sessions.last else {
             return (false, "Không mở được tab terminal.")
         }
+        try? await Task.sleep(nanoseconds: 3_000_000_000)
         return (true, "Đã mở tab “\(session.title)”. Output sau vài giây:\n" + session.transcriptTail(maxLines: 40, maxChars: 4000)
                 + "\n(Đọc tiếp bằng <read_terminal tab=\"\(session.title)\"/>.)")
     }
