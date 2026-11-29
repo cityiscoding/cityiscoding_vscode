@@ -35,14 +35,15 @@ public struct AgentToolCall: Identifiable, Codable, Equatable {
 }
 
 public enum AgentTools {
-    public static let names = ["read_file", "list_files", "search_code", "read_terminal", "read_paste", "new_terminal",
+    public static let names = ["read_file", "list_files", "find_files", "search_code", "read_terminal", "read_paste", "new_terminal",
                                "delete_path", "create_project", "open_project", "delete_project", "list_projects"]
 
     /// What the system prompt says about the tools (kept short: some free endpoints take only a few KB).
     public static let promptGuide = """
     Tools (each tag on its own line, never in a code fence; results come back automatically, then you continue):
-    <read_file path="src/a.js" lines="1-200"/> <list_files path="src"/> <search_code query="saveConfig" path="src"/>
+    <read_file path="src/a.js" lines="1-200"/> <list_files path="src"/> <find_files name="installer-modules-py-node.js"/> <search_code query="saveConfig" path="src"/>
     <read_terminal lines="120"/> <new_terminal>npm run dev</new_terminal> (visible tab, for servers or long jobs)
+    @file mentions are resolved by filename/path across the whole current project, including lazy folders; if unsure, use <find_files name="part-of-name"/> before guessing.
     <list_projects/> <create_project name="x"/> <open_project name="x"/> <delete_project name="x"/> <delete_path path="old.txt"/> (deletes go to a recoverable trash)
     Change existing files with small exact blocks:
     <file_patch path="src/a.js">
@@ -246,6 +247,43 @@ public enum AgentTools {
         if lines.isEmpty { return "(trống hoặc không có thư mục này)" }
         if lines.count >= limit { lines.append("… (đã giới hạn \(limit) mục)") }
         return lines.joined(separator: "\n")
+    }
+
+    /// Finds files and directories by basename or relative path, without relying on the editor's lazy tree.
+    /// This is deliberately separate from `searchCode`: a mention can refer to a binary, an ignored dependency,
+    /// or a file whose contents are not UTF-8.
+    public static func findFiles(_ query: String, in root: URL, limit: Int = 80) -> String {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "@"))
+            .lowercased()
+        guard !needle.isEmpty else { return "(thiếu tên file)" }
+        let fm = FileManager.default
+        // Unlike content search, filename discovery must include lazy/build/dependency folders: an @mention can
+        // explicitly name a generated file or a package entry point. Only metadata/trash trees are excluded.
+        guard let walker = fm.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],
+                                         options: [.skipsPackageDescendants]) else { return "(không đọc được thư mục)" }
+        let rootPath = root.standardizedFileURL.path
+        let ignoredForDiscovery: Set<String> = [".git", ".trash", ".DS_Store"]
+        var exact: [String] = []
+        var partial: [String] = []
+        var scanned = 0
+        while let url = walker.nextObject() as? URL, scanned < 50_000 {
+            scanned += 1
+            let name = url.lastPathComponent
+            if ignoredForDiscovery.contains(name) { walker.skipDescendants(); continue }
+            let relative = url.standardizedFileURL.path.hasPrefix(rootPath + "/")
+                ? String(url.standardizedFileURL.path.dropFirst(rootPath.count + 1)) : name
+            let lowerName = name.lowercased()
+            let lowerPath = relative.lowercased()
+            if lowerName == needle || lowerPath == needle || lowerPath.hasSuffix("/" + needle) {
+                exact.append(relative)
+            } else if lowerName.contains(needle) || lowerPath.contains(needle) {
+                partial.append(relative)
+            }
+            if exact.count + partial.count >= limit * 2 { break }
+        }
+        let matches = Array((exact + partial).prefix(limit))
+        return matches.isEmpty ? "Không tìm thấy file/thư mục “\(query)” trong project (đã quét \(scanned) mục)." : matches.joined(separator: "\n")
     }
 
     /// Case-insensitive substring search over the project's text files.

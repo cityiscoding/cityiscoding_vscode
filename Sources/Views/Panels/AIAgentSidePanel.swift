@@ -129,8 +129,12 @@ public struct AIAgentSidePanel: View {
             guard !slug.isEmpty else { continue }
             items.append(("@chat:" + slug, preferences.tr("phiên cũ · ", "old chat · ") + session.title))
         }
-        let files = workspace.flattenFiles(in: workspace.fileTree).prefix(4000).map { (token: "@" + workspace.relativePath(for: $0), detail: "") }
-        items += files
+        // Suggestions use the already-loaded tree so typing never walks a large project on the main actor.
+        // Typed/pasted mentions that are not in this tree are resolved by AIAgentService at send time with a
+        // bounded disk lookup (including lazy folders).
+        let loaded = workspace.flattenFiles(in: workspace.fileTree).prefix(4000).map { (token: "@" + workspace.relativePath(for: $0), detail: "") }
+        var seen = Set(items.map { $0.token.lowercased() })
+        items += loaded.filter { seen.insert($0.token.lowercased()).inserted }
         guard !query.isEmpty else { return Array(items.prefix(60)) }
         let prefix = items.filter { $0.0.dropFirst().lowercased().hasPrefix(query) }
         let rest = items.filter { !$0.0.dropFirst().lowercased().hasPrefix(query) && ($0.0.lowercased().contains(query) || $0.1.lowercased().contains(query)) }
@@ -1030,9 +1034,18 @@ public struct AIAgentSidePanel: View {
             },
             filesChanged: { [weak workspace] in workspace?.reloadTree() },
             listProjects: { [weak workspace] in
-                let current = workspace?.rootURL.standardizedFileURL.path
-                let names = projects(workspace).map { $0.standardizedFileURL.path == current ? $0.lastPathComponent + " (đang mở)" : $0.lastPathComponent }
-                return names.isEmpty ? "(chưa có dự án)" : names.joined(separator: ", ")
+                guard let workspace else { return "(chưa mở dự án)" }
+                let current = workspace.rootURL.standardizedFileURL.path
+                let currentName = workspace.rootURL.lastPathComponent
+                let folders = projects(workspace)
+                var names = folders.map { folder in
+                    let marker = folder.standardizedFileURL.path == current ? " (đang mở)" : ""
+                    return folder.lastPathComponent + marker + " → " + folder.path
+                }
+                if !folders.contains(where: { $0.standardizedFileURL.path == current }) {
+                    names.insert(currentName + " (đang mở) → " + workspace.rootURL.path, at: 0)
+                }
+                return names.isEmpty ? currentName + " (đang mở) → " + workspace.rootURL.path : names.joined(separator: ", ")
             },
             createProject: { [weak workspace] name in
                 let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1042,12 +1055,17 @@ public struct AIAgentSidePanel: View {
             },
             openProject: { [weak workspace] name in
                 let wanted = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard let workspace,
-                      let folder = projects(workspace).first(where: { $0.lastPathComponent.caseInsensitiveCompare(wanted) == .orderedSame }) else {
-                    return "Không có dự án “\(wanted)”."
+                guard let workspace else { return "Chưa mở workspace." }
+                let folders = projects(workspace)
+                let normalized = wanted.lowercased().replacingOccurrences(of: "-", with: " ")
+                let folder = folders.first(where: { $0.lastPathComponent.caseInsensitiveCompare(wanted) == .orderedSame })
+                    ?? folders.first(where: { $0.lastPathComponent.lowercased().contains(wanted.lowercased()) })
+                    ?? folders.first(where: { $0.lastPathComponent.lowercased().replacingOccurrences(of: "-", with: " ").contains(normalized) })
+                guard let folder else {
+                    return "Không có dự án “\(wanted)”. Các dự án hiện có: \(workspace.rootURL.lastPathComponent), \(folders.map(\.lastPathComponent).joined(separator: ", "))"
                 }
                 workspace.switchWorkspaceFolder(to: folder)
-                return "Đã mở dự án \(folder.lastPathComponent)."
+                return "Đã mở dự án \(folder.lastPathComponent) tại \(folder.path)."
             },
             deleteProject: { [weak workspace] name in
                 let wanted = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1534,6 +1552,11 @@ public struct AIAgentSidePanel: View {
                 diagnosticsSummary: diagText,
                 gitDiffSummary: gitText,
                 existingFileReader: { relPath in
+                    if relPath.hasPrefix("@find:") {
+                        let query = String(relPath.dropFirst("@find:".count))
+                        let result = AgentTools.findFiles(query, in: workspace.rootURL, limit: 12)
+                        return result.hasPrefix("Không tìm thấy") ? nil : result
+                    }
                     guard WorkspaceManager.isSafeRelativeSyncPath(relPath) else { return nil }
                     let clean = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
                     let url = workspace.rootURL.appendingPathComponent(clean)

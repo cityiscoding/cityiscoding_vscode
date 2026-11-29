@@ -397,6 +397,9 @@ public final class AIAgentService: ObservableObject {
     public var toolHost: AgentToolHost?
     /// The latest huge paste, readable by the model in pieces with `<read_paste>`.
     private var lastLargePaste = ""
+    /// Files resolved from `@mentions` are kept for the current request so a later tool result can refer to the
+    /// exact path even when the user typed only a basename.
+    private var mentionResolutionNote = ""
     /// Set by the side panel: writes a file into the workspace (and refreshes open tabs).
     public var editApplier: ((String, String) -> Void)?
     /// Set by the side panel: guest path (inside Alpine) of the project root.
@@ -1241,7 +1244,10 @@ public final class AIAgentService: ObservableObject {
 
         // Resolve @mentions & /skills cleanly before invoking provider
         var activeSkillInstructions = resolveActiveSkills(in: userText)
-        let mentionedFilesBlock = resolveMentionedFiles(in: userText, activeFilePath: activeFilePath, existingFileReader: existingFileReader)
+        let resolvedMentions = resolveMentionedFiles(in: userText, activeFilePath: activeFilePath, existingFileReader: existingFileReader)
+        let mentionedFilesBlock = [mentionResolutionNote, resolvedMentions]
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
         let extra = await buildSharedContext(userText: userText, skillInstructions: &activeSkillInstructions)
 
         let screenshotText = await Self.screenshotText(attachedImages)
@@ -1310,26 +1316,45 @@ public final class AIAgentService: ObservableObject {
         activeFilePath: String?,
         existingFileReader: (String) -> String?
     ) -> String {
-        guard let regex = try? NSRegularExpression(pattern: #"@([A-Za-z0-9_\-./]+)"#) else { return "" }
+        mentionResolutionNote = ""
+        guard let regex = try? NSRegularExpression(pattern: #"@([^\s@]+)"#) else { return "" }
         let ns = prompt as NSString
         let matches = regex.matches(in: prompt, range: NSRange(location: 0, length: ns.length))
         var seen: Set<String> = []
         var sections: [String] = []
+        var resolutions: [String] = []
         let reserved: Set<String> = ["active", "selection", "problems", "terminal", "git", "chat"]
 
-        for m in matches where sections.count < 5 {
+        // The UI suggestions are only a convenience. Typed/pasted mentions must work even while the Explorer
+        // tree is still loading or when the target lives below a lazy dependency directory.
+        for m in matches where sections.count < 8 {
             let rawToken = ns.substring(with: m.range(at: 1))
+                .trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?)]}"))
             let token = rawToken.hasPrefix("./") ? String(rawToken.dropFirst(2)) : rawToken
             let low = token.lowercased()
-            if reserved.contains(low) || seen.contains(token) { continue }
+            if reserved.contains(low) || low.hasPrefix("chat:") || seen.contains(low) { continue }
             guard !rawToken.hasPrefix("/"), WorkspaceManager.isSafeRelativeSyncPath(token) else { continue }
-            if token == activeFilePath { continue }
-            seen.insert(token)
+            if token.caseInsensitiveCompare(activeFilePath ?? "") == .orderedSame { continue }
+            seen.insert(low)
             if let body = existingFileReader(token) {
-                let clipped = String(body.prefix(4500))
-                sections.append("=== @\(token) ===\n\(clipped)")
+                resolutions.append("@\(rawToken) → \(token)")
+                sections.append("=== @\(token) ===\n\(String(body.prefix(4500)))")
+                continue
+            }
+            // The side-panel reader also supports the private @find: protocol for basename resolution.
+            if let found = existingFileReader("@find:\(token)") {
+                let path = found.components(separatedBy: "\n").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                resolutions.append("@\(rawToken) → \(path.isEmpty ? found : path)")
+                if !path.isEmpty, let body = existingFileReader(path) {
+                    sections.append("=== @\(rawToken) (\(path)) ===\n\(String(body.prefix(4500)))")
+                } else {
+                    sections.append("=== @\(rawToken) ===\n\(found)")
+                }
+            } else {
+                resolutions.append("@\(rawToken) → không tìm thấy trong project")
             }
         }
+        mentionResolutionNote = resolutions.isEmpty ? "" : "Mention resolution (do not guess paths):\n" + resolutions.joined(separator: "\n")
         return sections.joined(separator: "\n\n")
     }
 
@@ -1999,8 +2024,9 @@ public final class AIAgentService: ObservableObject {
     private func buildSystemPrompt(_ ctx: PromptContext, budget: Int = 64_000) -> String {
         let rules = """
         You are the coding agent in Cityiscoding, with full access to the user's project, terminals and projects (no permission needed). Reply concisely in the user's language.
+        The current project path and its VM path in the environment section are authoritative. A user @mention has already been resolved when possible: trust the `Mention resolution` block, read that file, and never invent a checkout path or claim the file is unavailable just because it is not in the visible tree. If a mention is unresolved, use <find_files name=\"...\"/> in the current project before asking the user to reopen or paste anything.
         For a new file or full rewrite output <file_edit path="relative/path">COMPLETE content</file_edit>, without fences. Never replace a file with a partial excerpt; for partial changes use <file_patch>. Excerpt line numbers are annotations, not code.
-        """ + (budget >= 3000 ? "\n" + AgentTools.promptGuide : "\nTools: <read_file path=\"p\" lines=\"1-80\"/>, <read_terminal/>.")
+        """ + (budget >= 3000 ? "\n" + AgentTools.promptGuide : "\nTools: <read_file path=\"p\" lines=\"1-80\"/>, <find_files name=\"file\"/>, <read_terminal/>.")
         guard budget >= 800 else { return AIContextBudget.clipped(rules, bytes: budget) }
         var sections = [rules, "Active file: \(ctx.activeFilePath ?? "None")"]
         let references = ctx.requestText + "\n" + ctx.screenshotText + "\n" + ctx.diagnosticsSummary + "\n" + ctx.lastConsoleOutput + "\n" + ctx.terminalTail
@@ -2299,6 +2325,12 @@ public final class AIAgentService: ObservableObject {
                 return (true, AgentTools.format(buffer, name: url.lastPathComponent, lines: attributes["lines"]))
             }
             return (true, AgentTools.readFile(url, lines: attributes["lines"]))
+        case "find_files":
+            let query = attributes["name"] ?? attributes["query"] ?? call.body
+            let result = await Task.detached(priority: .userInitiated) {
+                AgentTools.findFiles(query, in: root)
+            }.value
+            return (true, result)
         case "list_files":
             guard let url = resolve(path) else { return (false, "Đường dẫn nằm ngoài dự án: \(path)") }
             return (true, AgentTools.listFiles(url))
@@ -2395,7 +2427,16 @@ public final class AIAgentService: ObservableObject {
             let tabs = AlpineTerminalManager.shared.sessions.map { $0.title }
             if !tabs.isEmpty { lines.append("- Open terminal tabs: " + tabs.joined(separator: ", ") + ".") }
         }
-        if let host = toolHost { lines.append("- Projects: " + host.listProjects()) }
+        if let host = toolHost {
+            lines.append("- Current project (authoritative local path): " + (host.projectRoot()?.path ?? "not open"))
+            if let root = host.projectRoot() {
+                let guestPath = AlpineRuntimeService.shared.guestPath(for: root)
+                lines.append("- Current project in the terminal VM: \(guestPath) (same files, not a separate checkout).")
+            }
+            lines.append("- Projects (names and paths; do not invent a checkout path): " + host.listProjects())
+        } else {
+            lines.append("- No project is currently bound to the Agent; do not claim to have inspected project files.")
+        }
         let copilot = CopilotCLIService.shared
         if case .installed(let v) = copilot.status {
             lines.append("- GitHub Copilot CLI \(v): " + (copilot.canAnswer ? "signed in" : "not signed in") + (copilot.models.isEmpty ? "" : ", \(copilot.models.count) models"))

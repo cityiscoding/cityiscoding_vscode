@@ -3079,6 +3079,11 @@ public struct MainIDEWorkspaceView: View {
     }
 
     private func agentExistingFileReader(_ relPath: String) -> String? {
+        if relPath.hasPrefix("@find:") {
+            let query = String(relPath.dropFirst("@find:".count))
+            let result = AgentTools.findFiles(query, in: workspace.rootURL, limit: 12)
+            return result.hasPrefix("Không tìm thấy") ? nil : result
+        }
         guard WorkspaceManager.isSafeRelativeSyncPath(relPath) else { return nil }
         let clean = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         let url = workspace.rootURL.appendingPathComponent(clean)
