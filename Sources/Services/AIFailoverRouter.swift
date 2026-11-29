@@ -18,9 +18,7 @@ public enum AIFailoverRouter {
 
     /// A provider refused the request on content grounds: never route the same request around that refusal.
     public static func isPolicyRefusal(_ error: Error) -> Bool {
-        let text = error.localizedDescription.lowercased()
-        return text.contains("usage guidelines") || text.contains("usage policy") || text.contains("content policy")
-            || text.contains("request blocked") || text.contains("safety reasons")
+        AgentStopInfo.isPolicyRefusal(error.localizedDescription)
     }
 
     public static func isRetryable(_ error: Error, producedText: Bool) -> Bool {
@@ -45,7 +43,8 @@ public enum AIFailoverRouter {
                 break
             }
         }
-        guard let code = (error as? AIProviderError)?.statusCode else {
+        // Status 0: an error sent inside the stream without a code. Another model may well answer.
+        guard let code = (error as? AIProviderError)?.statusCode, code != 0 else {
             return !producedText
         }
         switch code {
@@ -131,8 +130,8 @@ public enum AIFailoverRouter {
         if useNoKeyFirst { appendPollinations() }
 
         let openRouterKey = profiles.first(where: { $0.presetID == "openrouter" }).map { keyFor($0) } ?? ""
-        let attachOpenRouter = primary.presetID == "agent-free" || primary.format == .copilotCLI
-        if attachOpenRouter, !openRouterKey.isEmpty {
+        func appendOpenRouter() {
+            guard !openRouterKey.isEmpty else { return }
             for m in AIFreeModelCatalog.openRouterFreeModels {
                 let token = "openrouter|\(m.lowercased())"
                 guard seen.insert(token).inserted else { continue }
@@ -149,12 +148,14 @@ public enum AIFailoverRouter {
                 ))
             }
         }
+        if primary.presetID == "agent-free" { appendOpenRouter() }
 
         if !(primary.requiresAPIKey && primaryKey.isEmpty) {
             for m in models(for: primary) {
                 push(primary, key: primaryKey, model: m)
             }
         }
+        if primary.format == .copilotCLI { appendOpenRouter() }
         if primary.format == .copilotCLI || primary.format == .cursorCLI {
             appendPollinations()
         }

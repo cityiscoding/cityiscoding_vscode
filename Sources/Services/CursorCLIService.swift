@@ -400,9 +400,9 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
     }
 
     /// Replaces the app's tag-protocol rules (Cursor edits with its own tools here) and keeps the context sections.
-    nonisolated static func agentModePrompt(system: String, directory: String) -> String {
+    nonisolated static func agentModePrompt(system: String, directory: String, agent: String = "Cursor") -> String {
         let rules = """
-        You are Cursor's coding agent running headless with full permission (--force) inside the user's project at \(directory) — the Linux VM of the Cityiscoding iOS editor; the files are shared live with the editor on the iPhone.
+        You are \(agent)'s coding agent running headless with full permission inside the user's project at \(directory) — the Linux VM of the Cityiscoding iOS editor; the files are shared live with the editor on the iPhone.
         Do the WHOLE task yourself with your own tools: read the files you need, edit/write files directly, run shell commands to build / test / run, fix whatever fails, and keep going until the task is completely done. Never stop to ask for permission, never say you are in Ask mode, and never just print code for the user to paste — apply it.
         Shell commands run in a Debian glibc chroot of the VM (no GUI, Docker or sudo prompts). Reply in the user's language and finish with a short summary of what you changed and how you verified it.
         Ignore every mention below of <file_edit>, <file_patch>, <run_command>, <read_file> or other XML tool tags: they are not processed in this mode.

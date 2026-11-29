@@ -52,6 +52,7 @@ public struct AIAgentSidePanel: View {
     @State private var showBrowser = false
     @ObservedObject private var browser = AgentBrowser.shared
     @ObservedObject private var skillLibrary = AgentSkillLibrary.shared
+    @ObservedObject private var copilot = CopilotCLIService.shared
 
     /// Cityiscoding's agent colour (assistant header, command names).
     private static let agentTint = Color(hex: "#B07CFF")
@@ -700,56 +701,69 @@ public struct AIAgentSidePanel: View {
             }
             .padding(10)
         }
-        ForEach(claude.messages) { message in
-            claudeBubble(message, palette: palette)
-                .id(message.id)
-                .trackChatRow(message.id, space: Self.chatSpace)
+        let turns = AgentTimeline.turns(from: claude.messages, isRunning: claude.isRunning)
+        ForEach(turns) { turn in
+            claudeTurn(turn, live: claude.isRunning && turn.id == turns.last?.id, palette: palette)
+                .id(turn.id)
+                .trackChatRow(turn.id, space: Self.chatSpace)
         }
         if claude.isRunning {
-            HStack(spacing: 8) {
-                ProgressView().scaleEffect(0.8)
-                Text(claude.runNote.isEmpty ? preferences.tr("Claude đang làm việc…", "Claude is working…") : claude.runNote)
+            let service = claude
+            AgentStatusLine(status: claudeStatus,
+                            startedAt: { service.runStartedAt },
+                            received: { service.receivedCharacters },
+                            palette: palette, tint: Self.agentTint)
+        } else {
+            if !claude.runNote.isEmpty {
+                Text(claude.runNote)
                     .font(.system(size: 11))
-                    .foregroundColor(Color(hex: palette.gutterForeground))
+                    .foregroundColor(.orange)
+                    .padding(.horizontal, 10)
             }
-            .padding(.horizontal, 10)
-        } else if !claude.runNote.isEmpty {
-            Text(claude.runNote)
-                .font(.system(size: 11))
-                .foregroundColor(.orange)
+            if claude.messages.last?.role == .error {
+                Button {
+                    submitPrompt(preferences.tr("Tiếp tục nhiệm vụ đang dở từ đúng chỗ dừng.", "Continue the unfinished task from where it stopped."))
+                } label: {
+                    Label(preferences.tr("Tiếp tục", "Continue"), systemImage: "play.fill")
+                        .font(.system(size: 11, weight: .bold))
+                }
                 .padding(.horizontal, 10)
-        }
-        if !claude.changedRemoteFiles.isEmpty {
-            Text(preferences.tr("Claude đã sửa \(claude.changedRemoteFiles.count) file trên máy chủ.", "Claude changed \(claude.changedRemoteFiles.count) file(s) on the host."))
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(.green)
-                .padding(.horizontal, 10)
+            }
         }
     }
 
-    private func claudeBubble(_ message: ClaudeCodeMessage, palette: IDEColorPalette) -> some View {
-        let title: String
-        let tint: Color
-        switch message.role {
-        case .user: title = preferences.tr("Bạn", "You"); tint = Color(hex: palette.accent)
-        case .assistant: title = "Claude"; tint = .orange
-        case .tool: title = preferences.tr("Công cụ", "Tool"); tint = .cyan
-        case .system: title = preferences.tr("Hệ thống", "System"); tint = Color(hex: palette.gutterForeground)
-        case .error: title = preferences.tr("Lỗi", "Error"); tint = .red
+    /// What Claude Code is doing right now: the running step, else thinking.
+    private var claudeStatus: String {
+        if let step = claude.messages.reversed().compactMap({ $0.activity }).first(where: { $0.state == .running }) {
+            return step.verb + (step.detail.isEmpty ? "" : " · " + String(step.detail.prefix(80)))
         }
-        return VStack(alignment: .leading, spacing: 3) {
-            Text(title)
-                .font(.system(size: 9.5, weight: .bold))
-                .foregroundColor(tint)
-            Text(message.text)
-                .font(.system(size: 12.5, design: message.role == .tool ? .monospaced : .default))
-                .foregroundColor(Color(hex: palette.foreground))
-                .textSelection(.enabled)
+        return claude.runNote.isEmpty ? preferences.tr("Claude đang suy luận…", "Claude is thinking…") : claude.runNote
+    }
+
+    @ViewBuilder
+    private func claudeTurn(_ turn: AgentTurn, live: Bool, palette: IDEColorPalette) -> some View {
+        if let text = turn.userText {
+            VStack(alignment: .leading, spacing: 5) {
+                Label(preferences.tr("Bạn", "You"), systemImage: "person")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(Color(hex: palette.accent))
+                Text(userText(text))
+                    .font(.system(size: 12.5))
+                    .foregroundColor(Color(hex: palette.foreground))
+                    .textSelection(.enabled)
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(hex: palette.accent).opacity(0.14))
+            .cornerRadius(10)
+        } else {
+            VStack(alignment: .leading, spacing: 9) {
+                AgentReplyHeader(title: "Claude Code", model: claude.sessionModel, palette: palette, tint: .orange)
+                AgentTimelineView(items: turn.items, isStreaming: live, palette: palette, tint: .orange, markdown: renderedMarkdown)
+            }
+            .padding(.horizontal, 3)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(hex: palette.currentLineBackground).opacity(message.role == .user ? 0.9 : 0.5))
-        .cornerRadius(8)
     }
 
     // MARK: - Trigger list (/ commands, @ context)
@@ -962,10 +976,11 @@ public struct AIAgentSidePanel: View {
                             AgentStatusLine(status: aiService.activityStatus.isEmpty
                                                 ? preferences.tr("Agent đang làm việc…", "Agent is working…")
                                                 : aiService.activityStatus,
-                                            monitor: aiService.monitor, palette: palette, tint: Self.agentTint) {
-                                showRunDetails = true
-                            }
-                            .id("thinking-indicator")
+                                            startedAt: { [monitor = aiService.monitor] in monitor.snapshot.taskStartedAt },
+                                            received: { [monitor = aiService.monitor] in monitor.snapshot.totalCharsReceived },
+                                            palette: palette, tint: Self.agentTint,
+                                            onTap: { showRunDetails = true })
+                                .id("thinking-indicator")
                         }
                     }
                     Color.clear.frame(height: 1).id("chat-end")
@@ -1028,8 +1043,13 @@ public struct AIAgentSidePanel: View {
                 if claude.messages.last?.role == .user { followingChat = true }
                 if followingChat { withAnimation { proxy.scrollTo("chat-end", anchor: .bottom) } }
             }
-            .onChange(of: claude.messages.last?.text) { _ in
+            .onChange(of: claude.messages) { _ in
                 if claudeActive, followingChat { proxy.scrollTo("chat-end", anchor: .bottom) }
+            }
+            // Signed in to Copilot from the chat: send the message that was waiting for it.
+            .onChange(of: copilot.loginSucceededCount) { _ in
+                guard !claudeActive, aiService.messages.last?.stop?.kind == .signInCopilot else { return }
+                Task { await aiService.retryLastRequest() }
             }
         }
         .sheet(isPresented: $showRunDetails) { AgentRunDetailSheet(monitor: aiService.monitor, status: aiService.activityStatus) }
@@ -1104,7 +1124,17 @@ public struct AIAgentSidePanel: View {
         }
     }
 
+    private static var markdownCache: [String: AttributedString] = [:]
+
     private func renderedMarkdown(_ text: String) -> AttributedString {
+        if let cached = Self.markdownCache[text] { return cached }
+        let rendered = Self.parsedMarkdown(text)
+        if Self.markdownCache.count > 300 { Self.markdownCache.removeAll() }
+        Self.markdownCache[text] = rendered
+        return rendered
+    }
+
+    private static func parsedMarkdown(_ text: String) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         // A single "~" (as in ~/project) would otherwise strike text through up to the next one.
         let escaped = text.replacingOccurrences(of: "(?<!~)~(?!~)", with: "\\\\~", options: .regularExpression)
@@ -1190,21 +1220,14 @@ public struct AIAgentSidePanel: View {
     private func chatBubble(_ msg: AIChatMessage, palette: IDEColorPalette) -> some View {
         let pendingEditsCount = msg.proposedEdits.filter { $0.state == .pending }.count
 
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 4) {
-                Image(systemName: msg.role == .user ? "person" : "cpu")
-                    .font(.system(size: 9.5, weight: .semibold))
-                Text(msg.role == .user ? "Bạn" : "Cityiscoding Agent")
+        VStack(alignment: .leading, spacing: 9) {
+            if msg.role == .user {
+                Label(preferences.tr("Bạn", "You"), systemImage: "person")
                     .font(.system(size: 10, weight: .bold))
-                if let model = msg.modelLabel, msg.role == .assistant {
-                    Text(model)
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
-                        .lineLimit(1)
-                }
-                Spacer()
+                    .foregroundColor(Color(hex: palette.accent))
+            } else {
+                AgentReplyHeader(title: "Cityiscoding Agent", model: msg.modelLabel ?? "", palette: palette, tint: Self.agentTint)
             }
-            .foregroundColor(msg.role == .user ? Color(hex: palette.accent) : Self.agentTint)
 
             if !msg.attachedImages.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -1223,19 +1246,16 @@ public struct AIAgentSidePanel: View {
             }
 
             if msg.isStreaming && msg.text.isEmpty {
-                HStack(spacing: 6) {
-                    ProgressView().scaleEffect(0.7)
-                    Text("Đang kết nối model...")
-                        .font(.system(size: 11))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
-                }
+                // The status line below says what is being waited for.
+                AgentDot(color: Self.agentTint, pulsing: true)
             } else if msg.role == .user {
                 Text(userText(msg.text))
                     .font(.system(size: 12.5))
                     .foregroundColor(Color(hex: palette.foreground))
                     .textSelection(.enabled)
             } else {
-                AgentTranscriptView(text: msg.text, isStreaming: msg.isStreaming, palette: palette, markdown: renderedMarkdown)
+                AgentTimelineView(items: AgentTimeline.parse(msg.text, isStreaming: msg.isStreaming), isStreaming: msg.isStreaming,
+                                  palette: palette, tint: Self.agentTint, markdown: renderedMarkdown)
             }
 
             if pendingEditsCount > 1 {
@@ -1283,21 +1303,76 @@ public struct AIAgentSidePanel: View {
                 diffCard(messageID: msg.id, edit: edit, palette: palette)
             }
 
-            ForEach(msg.toolCalls) { call in
-                toolRow(call, palette: palette)
+            if !msg.toolCalls.isEmpty {
+                AgentStepGroup(steps: msg.toolCalls.map { Self.activity(for: $0) }, palette: palette)
+                if msg.toolCalls.contains(where: { $0.name == "browse" }) { browserButton(msg.toolCalls, palette: palette) }
             }
 
             ForEach(msg.proposedCommands) { command in
                 commandCard(messageID: msg.id, command: command, palette: palette)
             }
+
+            if let stop = msg.stop {
+                // Actions only make sense on the newest reply.
+                let isLast = msg.id == aiService.messages.last?.id && !aiService.isThinking
+                AgentStopCard(info: stop, palette: palette,
+                              onContinue: isLast ? { continueStoppedTask() } : nil,
+                              onRetry: isLast ? { retryStoppedRequest() } : nil,
+                              onChangeModel: isLast ? { changeModel() } : nil)
+            } else if msg.role == .assistant, !msg.isStreaming, let elapsed = msg.elapsed {
+                Text(replyFooter(msg, elapsed: elapsed))
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundColor(Color(hex: palette.gutterForeground))
+            }
         }
-        .padding(9)
-        .background(
-            msg.role == .user
-                ? Color(hex: palette.accent).opacity(0.14)
-                : Color(hex: palette.editorBackground)
-        )
+        .padding(.horizontal, msg.role == .user ? 9 : 3)
+        .padding(.vertical, msg.role == .user ? 9 : 2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(msg.role == .user ? Color(hex: palette.accent).opacity(0.14) : Color.clear)
         .cornerRadius(10)
+    }
+
+    private func replyFooter(_ msg: AIChatMessage, elapsed: Double) -> String {
+        var parts = ["✓ " + (elapsed < 60 ? "\(Int(elapsed.rounded()))s" : "\(Int(elapsed) / 60)m\(Int(elapsed) % 60)s")]
+        let textSteps = AgentTimeline.parse(msg.text, isStreaming: false).reduce(0) { total, item in
+            if case .steps(let steps) = item { return total + steps.count }
+            return total
+        }
+        let steps = textSteps + msg.toolCalls.count + msg.proposedCommands.filter { $0.state == .done }.count
+        if steps > 0 { parts.append(preferences.tr("\(steps) bước", "\(steps) steps")) }
+        if !msg.proposedEdits.isEmpty { parts.append(preferences.tr("\(msg.proposedEdits.count) file", "\(msg.proposedEdits.count) files")) }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func activity(for call: AgentToolCall) -> AgentActivity {
+        let detail = call.summary.hasPrefix(call.name + " ") ? String(call.summary.dropFirst(call.name.count + 1)) : ""
+        let state: AgentActivity.State = call.state == .pending ? .running : (call.state == .done ? .done : .failed)
+        return AgentActivity(id: call.id.uuidString, name: call.name, detail: detail, state: state, output: String(call.result.prefix(4000)))
+    }
+
+    private func continueStoppedTask() {
+        Task {
+            if !(await aiService.continueTask()) {
+                submitPrompt(preferences.tr("Tiếp tục nhiệm vụ đang dở từ đúng chỗ dừng.", "Continue the unfinished task from where it stopped."))
+            }
+        }
+    }
+
+    private func retryStoppedRequest() {
+        Task {
+            if !(await aiService.retryLastRequest()),
+               let last = aiService.messages.last(where: { $0.role == .user && !$0.isToolReport }) {
+                submitPrompt(last.text, images: last.attachedImages)
+            }
+        }
+    }
+
+    private func changeModel() {
+        if let active = aiService.activeProfile, active.cachedModels.count > 1 {
+            showModelPicker = true
+        } else {
+            showConfigSheet = true
+        }
     }
 
     @ViewBuilder
@@ -1592,35 +1667,27 @@ public struct AIAgentSidePanel: View {
         .cornerRadius(8)
     }
 
-    private func toolRow(_ call: AgentToolCall, palette: IDEColorPalette) -> some View {
-        let state: AgentStepRow.State = call.state == .pending ? .running : (call.state == .done ? .done : .failed)
-        let detail = call.summary.hasPrefix(call.name + " ") ? String(call.summary.dropFirst(call.name.count + 1)) : ""
-        return VStack(alignment: .leading, spacing: 5) {
-            AgentStepRow(name: call.name, detail: detail, state: state, palette: palette)
-            if call.name == "browse" {
-                Button {
-                    showBrowser = true
-                } label: {
-                    HStack(spacing: 8) {
-                        if call.state == .done, let picture = browser.thumbnail, browser.address.contains(URL(string: detail)?.host ?? detail) {
-                            Image(uiImage: picture)
-                                .resizable()
-                                .scaledToFill()
-                                .frame(width: 64, height: 44, alignment: .top)
-                                .clipShape(RoundedRectangle(cornerRadius: 5))
-                        }
-                        Label(preferences.tr("Mở trình duyệt của agent", "Open the agent's browser"), systemImage: "safari")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(Color(hex: palette.accent))
-                    }
+    @ViewBuilder
+    private func browserButton(_ calls: [AgentToolCall], palette: IDEColorPalette) -> some View {
+        let call = calls.last { $0.name == "browse" }
+        let address = call.map { Self.activity(for: $0).detail } ?? ""
+        Button {
+            showBrowser = true
+        } label: {
+            HStack(spacing: 8) {
+                if call?.state == .done, let picture = browser.thumbnail, browser.address.contains(URL(string: address)?.host ?? address) {
+                    Image(uiImage: picture)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 64, height: 44, alignment: .top)
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
                 }
-                .buttonStyle(.plain)
+                Label(preferences.tr("Mở trình duyệt của agent", "Open the agent's browser"), systemImage: "safari")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(Color(hex: palette.accent))
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(Color(hex: palette.currentLineBackground))
-        .cornerRadius(6)
+        .buttonStyle(.plain)
     }
 
     private func stopCurrent() {
@@ -1694,7 +1761,7 @@ public struct AIAgentSidePanel: View {
             let root = workspace.rootURL
             Task {
                 await ProjectMapService.shared.ensureFresh(root: root)
-                await claude.send(prompt, ssh: ssh)
+                await claude.send(prompt, display: text, ssh: ssh)
             }
             return
         }

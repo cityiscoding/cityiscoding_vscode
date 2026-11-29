@@ -206,12 +206,28 @@ public final class AIStreamProbe: @unchecked Sendable {
     private let lock = NSLock()
     private var _truncated = false
     private var _stopReason = ""
+    private var _sawDone = false
+    private var _events = 0
+    private var _reasoning = ""
 
     public init() {}
 
     /// True when the provider reported a length / max-token stop.
     public var truncated: Bool { lock.lock(); defer { lock.unlock() }; return _truncated }
     public var stopReason: String { lock.lock(); defer { lock.unlock() }; return _stopReason }
+    /// The provider's content filter ended the reply.
+    public var filtered: Bool { AgentStopInfo.isFilterStopReason(stopReason) }
+    /// Events arrived but the stream closed without `[DONE]` or any stop reason: the connection was cut.
+    public var interrupted: Bool { lock.lock(); defer { lock.unlock() }; return _events > 0 && !_sawDone && _stopReason.isEmpty }
+    /// The newest part of the model's thinking (reasoning models), for the status line only.
+    public var reasoningTail: String { lock.lock(); defer { lock.unlock() }; return _reasoning }
+
+    func markDone() { lock.lock(); _sawDone = true; lock.unlock() }
+
+    func addReasoning(_ text: String) {
+        lock.lock(); defer { lock.unlock() }
+        _reasoning = String((_reasoning + text).suffix(600))
+    }
 
     func note(_ reason: String) {
         let lower = reason.lowercased()
@@ -224,6 +240,9 @@ public final class AIStreamProbe: @unchecked Sendable {
 
     /// Looks for a stop reason in any wire format (OpenAI chat / Responses, Anthropic, Gemini).
     func inspect(_ event: [String: Any]) {
+        lock.lock(); _events += 1; lock.unlock()
+        if let type = event["type"] as? String, ["message_stop", "response.completed", "response.done"].contains(type) { markDone() }
+        if let feedback = event["promptFeedback"] as? [String: Any], feedback["blockReason"] != nil { note("safety") }
         if let choices = event["choices"] as? [[String: Any]],
            let reason = choices.first?["finish_reason"] as? String { note(reason) }
         if let delta = event["delta"] as? [String: Any], let reason = delta["stop_reason"] as? String { note(reason) }
@@ -497,8 +516,8 @@ public enum AIProviderClient {
                             let text = try await ClaudeCodeSSHService.answerForAgent(system: systemPrompt, history: history, model: model)
                             emit(text)
                         case .copilotCLI:
-                            let text = try await CopilotCLIService.answerForAgent(system: systemPrompt, history: history, model: model)
-                            emit(text)
+                            // Copilot's own agent in the project folder; its answer streams in as it is printed.
+                            try await CopilotCLIService.streamAgent(system: systemPrompt, history: history, model: model, emit: emit)
                         case .cursorCLI:
                             // Cursor's own agent loop in the project folder: it edits and runs commands itself.
                             try await CursorCLIService.streamAgent(system: systemPrompt, history: history, model: model, emit: emit)
@@ -632,9 +651,17 @@ public enum AIProviderClient {
 
         var produced = false
         let leftover = try await consumeSSE(req) { event in
-            if let choices = event["choices"] as? [[String: Any]],
-               let delta = choices.first?["delta"] as? [String: Any],
-               let content = delta["content"] as? String, !content.isEmpty {
+            guard let choices = event["choices"] as? [[String: Any]],
+                  let delta = choices.first?["delta"] as? [String: Any] else { return }
+            if let thought = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String), !thought.isEmpty {
+                AIStreamProbe.current?.addReasoning(thought)
+            }
+            if let refusal = delta["refusal"] as? String, !refusal.isEmpty {
+                AIStreamProbe.current?.note("refusal")
+                produced = true
+                emit(refusal)
+            }
+            if let content = delta["content"] as? String, !content.isEmpty {
                 produced = true
                 emit(content)
             }
@@ -816,8 +843,9 @@ public enum AIProviderClient {
         var produced = false
         let leftover = try await consumeSSE(req) { event in
             guard (event["type"] as? String) == "content_block_delta",
-                  let delta = event["delta"] as? [String: Any],
-                  (delta["type"] as? String) == "text_delta",
+                  let delta = event["delta"] as? [String: Any] else { return }
+            if let thought = delta["thinking"] as? String { AIStreamProbe.current?.addReasoning(thought) }
+            guard (delta["type"] as? String) == "text_delta",
                   let text = delta["text"] as? String else { return }
             produced = true
             emit(text)
@@ -875,7 +903,7 @@ public enum AIProviderClient {
         func emitGeminiEvent(_ event: [String: Any]) throws -> Bool {
             if let feedback = event["promptFeedback"] as? [String: Any],
                let reason = feedback["blockReason"] as? String {
-                throw AIProviderError.unavailable("Gemini đã chặn yêu cầu: \(reason)")
+                throw AIProviderError.unavailable("Gemini content filter đã chặn yêu cầu: \(reason)")
             }
             guard let candidates = event["candidates"] as? [[String: Any]],
                   let content = candidates.first?["content"] as? [String: Any],
@@ -1459,10 +1487,10 @@ public enum AIProviderClient {
             let payload = eventDataLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
             eventDataLines.removeAll(keepingCapacity: true)
             if payload.isEmpty { return false }
-            if payload == "[DONE]" { return true }
+            if payload == "[DONE]" { AIStreamProbe.current?.markDone(); return true }
             guard let event = jsonObject(payload) else { return false }
-            if let err = event["error"] {
-                throw AIProviderError.http(0, messageText(from: err))
+            if let err = event["error"], !(err is NSNull) {
+                throw AIProviderError.http(AgentStopInfo.streamErrorStatus(err), streamErrorText(err))
             }
             AIStreamProbe.current?.inspect(event)
             try onEvent(event)
@@ -1487,6 +1515,7 @@ public enum AIProviderClient {
                 if value.hasPrefix(" ") { value.removeFirst() }
                 if value.trimmingCharacters(in: .whitespaces) == "[DONE]" {
                     _ = try flushSSEEvent()
+                    AIStreamProbe.current?.markDone()
                     return true
                 }
                 if !eventDataLines.isEmpty, jsonObject(eventDataLines.joined(separator: "\n")) != nil {
@@ -1521,7 +1550,9 @@ public enum AIProviderClient {
 
         let leftover = String(bytes: leftoverBytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if let obj = jsonObject(leftover) {
-            if let err = obj["error"] { throw AIProviderError.http(0, messageText(from: err)) }
+            if let err = obj["error"], !(err is NSNull) {
+                throw AIProviderError.http(AgentStopInfo.streamErrorStatus(err), streamErrorText(err))
+            }
             AIStreamProbe.current?.inspect(obj)
         }
         return leftover
@@ -1580,6 +1611,16 @@ public enum AIProviderClient {
         }
         let tail = trimmed.count > 4 ? String(trimmed.suffix(4)) : ""
         return "••••••••\(tail)"
+    }
+
+    /// The error message plus what says it was moderation (OpenRouter puts that in `metadata`).
+    private static func streamErrorText(_ error: Any) -> String {
+        var text = messageText(from: error)
+        if let metadata = (error as? [String: Any])?["metadata"] as? [String: Any] {
+            if metadata["reasons"] != nil || metadata["flagged_input"] != nil { text += " (moderation)" }
+            if let raw = metadata["raw"] as? String, !raw.isEmpty { text += " — " + String(raw.prefix(300)) }
+        }
+        return text
     }
 
     private static func messageText(from error: Any) -> String {

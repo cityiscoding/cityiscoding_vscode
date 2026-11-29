@@ -1,13 +1,5 @@
 import Foundation
 
-/// One line of the Claude Code conversation shown in the app.
-public struct ClaudeCodeMessage: Identifiable, Equatable {
-    public enum Role: Equatable { case user, assistant, tool, system, error }
-    public let id = UUID()
-    public var role: Role
-    public var text: String
-}
-
 /// Uses the **official Claude Code CLI** on the user's own SSH host (VPS / PC) with their Claude account.
 ///
 /// 3012 only relays the terminal: `claude auth login` runs on the host, the user opens the sign-in page, and pastes
@@ -57,7 +49,22 @@ public final class ClaudeCodeSSHService: ObservableObject {
     @Published public private(set) var installLog = ""
     @Published public private(set) var isInstalling = false
     @Published public private(set) var messages: [ClaudeCodeMessage] = []
-    @Published public private(set) var isRunning = false
+    @Published public private(set) var isRunning = false {
+        didSet {
+            guard isRunning != oldValue else { return }
+            if isRunning {
+                runStartedAt = Date()
+                receivedCharacters = 0
+            } else {
+                finishOpenSteps()
+            }
+        }
+    }
+    /// For the status line while a run is followed.
+    public private(set) var runStartedAt: Date?
+    public private(set) var receivedCharacters = 0
+    /// The model of the current session, as Claude Code reports it.
+    @Published public private(set) var sessionModel = ""
     @Published public private(set) var runNote = ""
     @Published public private(set) var canResumeWatching = false
     @Published public private(set) var sessionID: String?
@@ -692,7 +699,8 @@ exit 0
         canResumeWatching = false
     }
 
-    public func send(_ prompt: String, ssh: any ClaudeShellHost) async {
+    /// `display` is what the chat shows when `prompt` also carries editor context.
+    public func send(_ prompt: String, display: String? = nil, ssh: any ClaudeShellHost) async {
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isRunning else { return }
         guard ssh.isConnected else {
@@ -710,7 +718,7 @@ exit 0
         sawResult = false
         consumedLines = 0
         changedRemoteFiles = []
-        messages.append(ClaudeCodeMessage(role: .user, text: text))
+        messages.append(ClaudeCodeMessage(role: .user, text: display ?? text))
 
         let id = "r" + String(UUID().uuidString.prefix(8)).lowercased()
         currentRunID = id
@@ -845,9 +853,52 @@ exit 0
 
     // MARK: - stream-json
 
-    private func append(_ role: ClaudeCodeMessage.Role, _ text: String) {
-        messages.append(ClaudeCodeMessage(role: role, text: text))
+    private func append(_ role: ClaudeCodeMessage.Role, _ text: String, activity: AgentActivity? = nil, isThinking: Bool = false) {
+        messages.append(ClaudeCodeMessage(role: role, text: text, activity: activity, isThinking: isThinking))
         if messages.count > 400 { messages.removeFirst(messages.count - 400) }
+    }
+
+    /// A run that ended (or was lost) leaves no step spinning.
+    private func finishOpenSteps() {
+        for index in messages.indices where messages[index].activity?.state == .running {
+            messages[index].activity?.state = .done
+        }
+    }
+
+    private func applyToolResult(_ block: [String: Any]) {
+        guard let id = block["tool_use_id"] as? String,
+              let index = messages.lastIndex(where: { $0.activity?.id == id }) else { return }
+        var output = (block["content"] as? String) ?? ""
+        if let parts = block["content"] as? [[String: Any]] {
+            output = parts.compactMap { $0["text"] as? String }.joined(separator: "\n")
+        }
+        receivedCharacters += output.count
+        messages[index].activity?.state = (block["is_error"] as? Bool) == true ? .failed : .done
+        // An edit's preview already says what changed.
+        let isEdit = !(messages[index].activity?.added.isEmpty ?? true) || !(messages[index].activity?.removed.isEmpty ?? true)
+        if !isEdit || messages[index].activity?.state == .failed {
+            messages[index].activity?.output = String(output.prefix(4000))
+        }
+    }
+
+    nonisolated static func activity(id: String, name: String, input: [String: Any]) -> AgentActivity {
+        func text(_ key: String, _ limit: Int) -> String { String(((input[key] as? String) ?? "").prefix(limit)) }
+        let detail = ["file_path", "notebook_path", "command", "pattern", "url", "query", "description", "path"]
+            .lazy.compactMap { input[$0] as? String }.first ?? ""
+        var removed = text("old_string", 3000)
+        var added = text("new_string", 3000)
+        if name == "Write" { added = text("content", 3000) }
+        if name == "NotebookEdit" { added = text("new_source", 3000) }
+        if let edits = input["edits"] as? [[String: Any]] {
+            removed = String(edits.compactMap { $0["old_string"] as? String }.joined(separator: "\n").prefix(3000))
+            added = String(edits.compactMap { $0["new_string"] as? String }.joined(separator: "\n").prefix(3000))
+        }
+        let todos = ((input["todos"] as? [[String: Any]]) ?? []).compactMap { item -> AgentActivity.Todo? in
+            guard let content = (item["content"] as? String) ?? (item["subject"] as? String) else { return nil }
+            return AgentActivity.Todo(text: content, status: (item["status"] as? String) ?? "pending")
+        }
+        return AgentActivity(id: id, name: name, detail: String(detail.replacingOccurrences(of: "\n", with: " ").prefix(200)),
+                             state: .running, removed: removed, added: added, todos: todos)
     }
 
     /// Returns false when the line is not (yet) a complete JSON object.
@@ -860,7 +911,7 @@ exit 0
             if (object["subtype"] as? String) == "init" {
                 if let id = object["session_id"] as? String { sessionID = id }
                 let model = (object["model"] as? String) ?? ""
-                append(.system, model.isEmpty ? "Phiên Claude Code bắt đầu." : "Phiên Claude Code bắt đầu (\(model)).")
+                sessionModel = model
             }
         case "assistant":
             if let message = object["message"] as? [String: Any],
@@ -869,12 +920,20 @@ exit 0
                     switch block["type"] as? String {
                     case "text":
                         if let text = block["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            receivedCharacters += text.count
                             append(.assistant, text)
+                        }
+                    case "thinking":
+                        if let text = block["thinking"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            receivedCharacters += text.count
+                            append(.system, String(text.prefix(4000)), isThinking: true)
                         }
                     case "tool_use":
                         let name = (block["name"] as? String) ?? "tool"
                         let input = (block["input"] as? [String: Any]) ?? [:]
-                        append(.tool, Self.describeTool(name: name, input: input))
+                        let toolID = (block["id"] as? String) ?? UUID().uuidString
+                        append(.tool, Self.describeTool(name: name, input: input),
+                               activity: Self.activity(id: toolID, name: name, input: input))
                         if ["Edit", "Write", "MultiEdit", "NotebookEdit"].contains(name),
                            let path = (input["file_path"] as? String) ?? (input["notebook_path"] as? String),
                            !changedRemoteFiles.contains(path) {
@@ -884,6 +943,12 @@ exit 0
                         break
                     }
                 }
+            }
+        case "user":
+            // Tool results come back as "user" messages.
+            if let message = object["message"] as? [String: Any],
+               let blocks = message["content"] as? [[String: Any]] {
+                for block in blocks where (block["type"] as? String) == "tool_result" { applyToolResult(block) }
             }
         case "result":
             sawResult = true
@@ -895,10 +960,14 @@ exit 0
             } else if !result.isEmpty, messages.last(where: { $0.role == .assistant })?.text != result {
                 append(.assistant, result)
             }
+            finishOpenSteps()
             var note: [String] = []
             if let ms = object["duration_ms"] as? Double { note.append(String(format: "%.1fs", ms / 1000)) }
+            if let turns = object["num_turns"] as? Int, turns > 1 { note.append("\(turns) lượt") }
+            if let out = (object["usage"] as? [String: Any])?["output_tokens"] as? Int, out > 0 { note.append("↓\(out) token") }
             if let cost = object["total_cost_usd"] as? Double, cost > 0 { note.append(String(format: "$%.4f", cost)) }
-            if !note.isEmpty { runNote = note.joined(separator: " · ") }
+            if !note.isEmpty { append(.system, "✓ " + note.joined(separator: " · ")) }
+            if (object["subtype"] as? String) == "error_max_turns" { append(.system, "Claude Code dừng vì đạt số lượt tối đa. Gõ “tiếp tục” để làm tiếp.") }
         default:
             break
         }

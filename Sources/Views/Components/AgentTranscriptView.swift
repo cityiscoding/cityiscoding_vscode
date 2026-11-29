@@ -1,218 +1,439 @@
 import SwiftUI
 import UIKit
 
-/// The agent's reply drawn the way Claude Code and Cursor show it: prose, code boxes with a copy button, and one
-/// compact row per tool step (verb + target + state), with long runs of steps folded.
-struct AgentTranscriptView: View {
-    struct Step: Identifiable, Equatable {
-        let id: Int
-        let name: String
-        let detail: String
-        var writes: Bool
-    }
-
-    enum Block: Equatable {
-        case text(String)
-        case code(language: String, body: String)
-        case steps([Step])
-    }
-
-    let text: String
+/// A reply drawn the way Claude Code and Cursor show their work, the same for every agent: prose, code boxes, one
+/// row per tool step with its state and result (edits with a diff preview), plans as check lists, folded thinking.
+struct AgentTimelineView: View {
+    let items: [AgentTimelineItem]
     let isStreaming: Bool
     let palette: IDEColorPalette
+    let tint: Color
     let markdown: (String) -> AttributedString
 
     var body: some View {
-        let blocks = Self.parse(text)
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
-                let last = index == blocks.count - 1
-                switch block {
-                case .text(let value):
-                    Text(markdown(Self.prettify(value) + (isStreaming && last ? " ▍" : "")))
-                        .font(.system(size: 12.5))
-                        .foregroundColor(Color(hex: palette.foreground))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                case .code(let language, let code):
-                    AgentCodeBox(language: language, code: code, palette: palette)
-                case .steps(let steps):
-                    AgentStepGroup(steps: steps, running: isStreaming && last, palette: palette)
-                }
+        VStack(alignment: .leading, spacing: 9) {
+            ForEach(Array(items.enumerated()), id: \.offset) { index, item in
+                row(item, last: index == items.count - 1)
+                    .transition(.opacity)
             }
         }
+        .animation(.easeOut(duration: 0.22), value: items.count)
     }
 
-    // MARK: - Parsing
-
-    /// Tool lines are what the CLI agents emit: 🔧 `name detail` / ✏️ `name detail`.
-    static func step(from line: String, id: Int) -> Step? {
-        let writes = line.hasPrefix("✏️")
-        guard writes || line.hasPrefix("🔧"), let open = line.firstIndex(of: "`"), let close = line.lastIndex(of: "`"), open < close else { return nil }
-        let inner = line[line.index(after: open)..<close]
-        let parts = inner.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
-        guard let name = parts.first else { return nil }
-        return Step(id: id, name: String(name), detail: parts.count > 1 ? String(parts[1]) : "", writes: writes)
-    }
-
-    static func parse(_ text: String) -> [Block] {
-        var blocks: [Block] = []
-        var prose: [Substring] = []
-        var steps: [Step] = []
-        var code: [Substring]?
-        var language = ""
-        var stepID = 0
-
-        func flushProse() {
-            let joined = prose.joined(separator: "\n").trimmingCharacters(in: .newlines)
-            if !joined.isEmpty { blocks.append(.text(joined)) }
-            prose = []
+    @ViewBuilder
+    private func row(_ item: AgentTimelineItem, last: Bool) -> some View {
+        switch item {
+        case .text(let value):
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                AgentDot(color: tint, pulsing: isStreaming && last)
+                Text(markdown(AgentTimeline.prettify(value) + (isStreaming && last ? " ▍" : "")))
+                    .font(.system(size: 12.5))
+                    .lineSpacing(2)
+                    .foregroundColor(Color(hex: palette.foreground))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        case .code(let language, let code):
+            AgentCodeBox(language: language, code: code, palette: palette)
+        case .steps(let steps):
+            AgentStepGroup(steps: steps, palette: palette)
+        case .thinking(let text):
+            AgentThinkingRow(text: text, palette: palette)
+        case .note(let text):
+            Text(text)
+                .font(.system(size: 10.5))
+                .foregroundColor(Color(hex: palette.gutterForeground))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        case .problem(let message):
+            AgentStopCard(info: AgentStopInfo.from(message: message, status: nil, urlError: nil, domain: "ClaudeCode",
+                                                   code: 0, provider: "Claude Code", model: ""),
+                          palette: palette)
         }
-        func flushSteps() {
-            if !steps.isEmpty { blocks.append(.steps(steps)) }
-            steps = []
-        }
-
-        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if code != nil {
-                if trimmed.hasPrefix("```") {
-                    blocks.append(.code(language: language, body: code!.joined(separator: "\n")))
-                    code = nil
-                } else {
-                    code!.append(line)
-                }
-                continue
-            }
-            if trimmed.hasPrefix("```") {
-                flushSteps()
-                flushProse()
-                language = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-                code = []
-                continue
-            }
-            if let parsed = step(from: trimmed, id: stepID) {
-                stepID += 1
-                flushProse()
-                steps.append(parsed)
-                continue
-            }
-            if trimmed.isEmpty && !steps.isEmpty { continue }
-            flushSteps()
-            prose.append(line)
-        }
-        flushSteps()
-        flushProse()
-        // A fence still open while streaming.
-        if let code { blocks.append(.code(language: language, body: code.joined(separator: "\n"))) }
-        return blocks
-    }
-
-    /// Headings and bullets, which the inline-only markdown renderer leaves as typed.
-    static func prettify(_ text: String) -> String {
-        text.split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
-            let indent = line.prefix { $0 == " " }
-            let rest = line.dropFirst(indent.count)
-            if rest.hasPrefix("- ") || rest.hasPrefix("* ") { return indent + "• " + rest.dropFirst(2) }
-            if rest.hasPrefix("#") {
-                let title = rest.drop { $0 == "#" }.trimmingCharacters(in: .whitespaces)
-                if !title.isEmpty { return "**" + title.replacingOccurrences(of: "**", with: "") + "**" }
-            }
-            return String(line)
-        }.joined(separator: "\n")
-    }
-
-    /// Claude Code's verbs for tool names of the different agents.
-    static func verb(_ name: String) -> (title: String, icon: String) {
-        let n = name.lowercased()
-        if n.contains("shell") || n.contains("bash") || n.contains("terminal") || n.contains("command") || n == "$" { return ("Bash", "terminal") }
-        if n.contains("browse") || n.contains("web") || n.contains("fetch") { return ("Web", "globe") }
-        if n.contains("delete") { return ("Delete", "trash") }
-        if n.contains("write") || n.contains("edit") || n.contains("patch") || n.contains("replace") { return ("Update", "pencil") }
-        if n.contains("grep") || n.contains("search") || n.contains("find") || n.contains("glob") { return ("Search", "magnifyingglass") }
-        if n.contains("list") || n == "ls" { return ("List", "folder") }
-        if n.contains("read") { return ("Read", "doc.text") }
-        return (name, "wrench.and.screwdriver")
     }
 }
 
-/// One tool step: state dot, verb, target.
-struct AgentStepRow: View {
-    enum State { case running, done, failed }
-
-    let name: String
-    let detail: String
-    let state: State
-    let palette: IDEColorPalette
-
-    @SwiftUI.State private var expanded = false
-    @SwiftUI.State private var pulse = false
+/// The state dot of a line; it breathes while the work behind it runs.
+struct AgentDot: View {
+    let color: Color
+    var pulsing = false
 
     var body: some View {
-        let verb = AgentTranscriptView.verb(name)
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Circle()
-                .fill(state == .failed ? Color.orange : (state == .running ? Color(hex: palette.accent) : Color.green))
-                .frame(width: 6, height: 6)
-                .opacity(state == .running && pulse ? 0.25 : 1)
-                .animation(state == .running ? Animation.easeInOut(duration: 0.6).repeatForever(autoreverses: true) : Animation.default, value: pulse)
-            Image(systemName: verb.icon)
-                .font(.system(size: 9.5, weight: .semibold))
-                .foregroundColor(Color(hex: palette.gutterForeground))
-                .frame(width: 13)
-            Text(verb.title)
-                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                .foregroundColor(Color(hex: palette.foreground))
-            Text(detail)
-                .font(.system(size: 10.5, design: .monospaced))
-                .foregroundColor(Color(hex: palette.gutterForeground))
-                .lineLimit(expanded ? nil : 1)
-                .truncationMode(.middle)
-            Spacer(minLength: 0)
+        Group {
+            if pulsing {
+                TimelineView(.periodic(from: .now, by: 0.1)) { timeline in
+                    Circle().fill(color)
+                        .opacity(0.3 + 0.7 * abs(sin(timeline.date.timeIntervalSinceReferenceDate * 3.2)))
+                }
+            } else {
+                Circle().fill(color)
+            }
         }
-        .padding(.vertical, 2)
-        .contentShape(Rectangle())
-        .onTapGesture { expanded.toggle() }
-        .contextMenu {
-            Button { UIPasteboard.general.string = detail } label: { Label("Sao chép", systemImage: "doc.on.doc") }
-        }
-        .onAppear { if state == .running { pulse = true } }
+        .frame(width: 7, height: 7)
+        .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 3.5 }
     }
 }
 
-private struct AgentStepGroup: View {
-    let steps: [AgentTranscriptView.Step]
-    /// The last step of the group is still in progress.
-    let running: Bool
+extension AgentActivity {
+    /// Claude Code's verbs for the tool names of the different agents.
+    var verb: String {
+        switch category {
+        case .command: return "Bash"
+        case .web: return "Web"
+        case .edit: return name.lowercased().contains("delete") ? "Delete" : "Update"
+        case .search: return name.lowercased().contains("list") || name.lowercased() == "ls" ? "List" : "Search"
+        case .read: return "Read"
+        case .other: return name
+        }
+    }
+}
+
+/// One tool step: `● Bash(npm test)` and under it `⎿ result`. Tap for the output or the whole change.
+struct AgentActivityRow: View {
+    let activity: AgentActivity
+    let palette: IDEColorPalette
+    @State private var expanded = false
+
+    private var hasDiff: Bool { !activity.added.isEmpty || !activity.removed.isEmpty }
+
+    private var dotColor: Color {
+        switch activity.state {
+        case .running: return Color(hex: palette.accent)
+        case .done: return .green
+        case .failed: return .orange
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                AgentDot(color: dotColor, pulsing: activity.state == .running)
+                (Text(activity.verb).font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                    + Text(activity.detail.isEmpty ? "" : "(\(activity.detail))")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(Color(hex: palette.gutterForeground)))
+                    .foregroundColor(Color(hex: palette.foreground))
+                    .lineLimit(expanded ? nil : 1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 0)
+            }
+            if !activity.summary.isEmpty && activity.todos.isEmpty {
+                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    Text("⎿")
+                    Text(activity.summary).lineLimit(expanded ? nil : 1)
+                }
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundColor(activity.state == .failed ? .orange : Color(hex: palette.gutterForeground))
+                .padding(.leading, 14)
+            }
+            if !activity.todos.isEmpty {
+                AgentTodoList(todos: activity.todos, palette: palette).padding(.leading, 14)
+            }
+            if hasDiff {
+                diffPreview.padding(.leading, 14)
+            } else if expanded && !activity.output.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    Text(Self.head(activity.output, lines: 60))
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(Color(hex: palette.foreground))
+                        .textSelection(.enabled)
+                        .padding(7)
+                }
+                .background(Color.black.opacity(0.28))
+                .cornerRadius(6)
+                .padding(.leading, 14)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { withAnimation(.easeOut(duration: 0.18)) { expanded.toggle() } }
+        .contextMenu {
+            Button { UIPasteboard.general.string = activity.detail } label: { Label("Sao chép lệnh / đường dẫn", systemImage: "doc.on.doc") }
+            if !activity.output.isEmpty {
+                Button { UIPasteboard.general.string = activity.output } label: { Label("Sao chép kết quả", systemImage: "text.alignleft") }
+            }
+        }
+    }
+
+    private var diffPreview: some View {
+        let limit = expanded ? 40 : 4
+        let removed = Self.lines(activity.removed)
+        let added = Self.lines(activity.added)
+        let hidden = max(0, removed.count - limit) + max(0, added.count - limit)
+        return VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(removed.prefix(limit).enumerated()), id: \.offset) { diffLine("−", $0.element, .red) }
+            ForEach(Array(added.prefix(limit).enumerated()), id: \.offset) { diffLine("+", $0.element, .green) }
+            if hidden > 0 {
+                Text("… \(hidden) dòng nữa")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundColor(Color(hex: palette.gutterForeground))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.black.opacity(0.28))
+        .cornerRadius(6)
+    }
+
+    private func diffLine(_ mark: String, _ text: String, _ color: Color) -> some View {
+        HStack(alignment: .top, spacing: 5) {
+            Text(mark).foregroundColor(color)
+            Text(text.isEmpty ? " " : text).foregroundColor(Color(hex: palette.foreground)).lineLimit(expanded ? 3 : 1)
+        }
+        .font(.system(size: 10.5, design: .monospaced))
+        .padding(.horizontal, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(color.opacity(0.13))
+    }
+
+    private static func lines(_ text: String) -> [String] {
+        text.isEmpty ? [] : text.trimmingCharacters(in: .newlines).components(separatedBy: "\n")
+    }
+
+    private static func head(_ text: String, lines count: Int) -> String {
+        let all = text.components(separatedBy: "\n")
+        return all.count <= count ? text : all.prefix(count).joined(separator: "\n") + "\n… \(all.count - count) dòng nữa"
+    }
+}
+
+/// A run of steps. Finished long runs fold into one line ("Đọc 4 file · chạy 2 lệnh"); a running one shows its tail.
+struct AgentStepGroup: View {
+    let steps: [AgentActivity]
     let palette: IDEColorPalette
     @State private var showAll = false
 
-    private static let visibleTail = 4
+    private static let foldAbove = 4
 
     var body: some View {
-        let hidden = showAll ? 0 : max(0, steps.count - Self.visibleTail - 1)
-        VStack(alignment: .leading, spacing: 1) {
-            if steps.count > Self.visibleTail + 1 {
+        let running = steps.contains { $0.state == .running }
+        let folds = steps.count > Self.foldAbove
+        // Edits and plans stay visible in a folded run: they are what the user wants to check.
+        let visible: [AgentActivity] = {
+            if showAll || !folds { return steps }
+            if running { return Array(steps.suffix(3)) }
+            return steps.filter { !$0.added.isEmpty || !$0.removed.isEmpty || !$0.todos.isEmpty || $0.state == .failed }
+        }()
+        VStack(alignment: .leading, spacing: 7) {
+            if folds {
                 Button {
-                    showAll.toggle()
+                    withAnimation(.easeOut(duration: 0.2)) { showAll.toggle() }
                 } label: {
-                    Label(showAll ? "Thu gọn các bước" : "\(hidden) bước trước", systemImage: showAll ? "chevron.up" : "chevron.right")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(Color(hex: palette.accent))
+                    HStack(spacing: 6) {
+                        Image(systemName: showAll ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .bold))
+                        Text(running ? "\(steps.count) bước" : AgentActivity.overview(steps))
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundColor(Color(hex: palette.gutterForeground))
                 }
                 .buttonStyle(.plain)
-                .padding(.vertical, 2)
             }
-            ForEach(steps.dropFirst(hidden)) { step in
-                AgentStepRow(name: step.name, detail: step.detail,
-                             state: running && step.id == steps.last?.id ? .running : .done, palette: palette)
+            ForEach(visible) { AgentActivityRow(activity: $0, palette: palette) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct AgentTodoList: View {
+    let todos: [AgentActivity.Todo]
+    let palette: IDEColorPalette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("Kế hoạch \(todos.filter { $0.status == "completed" }.count)/\(todos.count)")
+                .font(.system(size: 10, weight: .bold))
+                .foregroundColor(Color(hex: palette.gutterForeground))
+            ForEach(Array(todos.enumerated()), id: \.offset) { _, todo in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: todo.status == "completed" ? "checkmark.square.fill"
+                          : (todo.status == "in_progress" ? "arrow.right.square.fill" : "square"))
+                        .foregroundColor(todo.status == "completed" ? .green
+                                         : (todo.status == "in_progress" ? Color(hex: palette.accent) : Color(hex: palette.gutterForeground)))
+                    Text(todo.text)
+                        .strikethrough(todo.status == "completed")
+                        .fontWeight(todo.status == "in_progress" ? .semibold : .regular)
+                        .foregroundColor(todo.status == "completed" ? Color(hex: palette.gutterForeground) : Color(hex: palette.foreground))
+                }
+                .font(.system(size: 11.5))
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
+    }
+}
+
+private struct AgentThinkingRow: View {
+    let text: String
+    let palette: IDEColorPalette
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                withAnimation(.easeOut(duration: 0.18)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Text("✻")
+                    Text("Đã suy nghĩ")
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .bold))
+                }
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(Color(hex: palette.gutterForeground))
+            }
+            .buttonStyle(.plain)
+            if expanded {
+                Text(text)
+                    .font(.system(size: 11).italic())
+                    .foregroundColor(Color(hex: palette.gutterForeground))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+}
+
+/// Why the agent stopped, in plain words, with what can be done about it.
+struct AgentStopCard: View {
+    let info: AgentStopInfo
+    let palette: IDEColorPalette
+    var onContinue: (() -> Void)?
+    var onRetry: (() -> Void)?
+    var onChangeModel: (() -> Void)?
+    @State private var showRaw = false
+
+    private var look: (icon: String, color: Color) {
+        switch info.kind {
+        case .policy: return ("hand.raised.fill", .orange)
+        case .quota: return ("hourglass", .orange)
+        case .auth, .signInCopilot: return ("person.badge.key.fill", Color(hex: palette.accent))
+        case .network: return ("wifi.exclamationmark", .orange)
+        case .tooLarge: return ("doc.badge.ellipsis", .orange)
+        case .model, .empty: return ("questionmark.circle.fill", .orange)
+        case .roundLimit, .unfinished: return ("pause.circle.fill", Color(hex: palette.accent))
+        case .error: return ("xmark.octagon.fill", .red)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: look.icon).foregroundColor(look.color)
+                Text(info.title).fontWeight(.bold).foregroundColor(Color(hex: palette.foreground))
+            }
+            .font(.system(size: 12))
+            Text(info.detail)
+                .font(.system(size: 11.5))
+                .foregroundColor(Color(hex: palette.gutterForeground))
+                .fixedSize(horizontal: false, vertical: true)
+            if !info.raw.isEmpty {
+                Button(showRaw ? "Ẩn thông báo gốc" : "Thông báo gốc") { showRaw.toggle() }
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .buttonStyle(.plain)
+                    .foregroundColor(Color(hex: palette.accent))
+                if showRaw {
+                    Text(info.raw)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(Color(hex: palette.gutterForeground))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            if info.kind == .signInCopilot { AgentCopilotSignIn(palette: palette) }
+            HStack(spacing: 8) {
+                if info.kind.canContinue, let onContinue { button("Tiếp tục", "play.fill", prominent: true, onContinue) }
+                if info.kind.canRetry, let onRetry { button("Thử lại", "arrow.clockwise", prominent: !info.kind.canContinue, onRetry) }
+                if info.kind.suggestsModelChange, let onChangeModel { button("Đổi model", "arrow.left.arrow.right", prominent: false, onChangeModel) }
+            }
+        }
+        .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(hex: palette.currentLineBackground).opacity(0.55))
-        .cornerRadius(8)
+        .background(look.color.opacity(0.1))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(look.color.opacity(0.45), lineWidth: 1))
+        .cornerRadius(9)
+    }
+
+    private func button(_ title: String, _ icon: String, prominent: Bool, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.system(size: 11, weight: .bold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(prominent ? look.color.opacity(0.9) : Color(hex: palette.currentLineBackground))
+                .foregroundColor(prominent ? .black : Color(hex: palette.foreground))
+                .cornerRadius(7)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// The CLI's own device sign-in, right where the message failed.
+private struct AgentCopilotSignIn: View {
+    let palette: IDEColorPalette
+    @ObservedObject private var copilot = CopilotCLIService.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if copilot.loggingIn {
+                if !copilot.loginCode.isEmpty {
+                    HStack(spacing: 10) {
+                        Text(copilot.loginCode)
+                            .font(.system(size: 20, weight: .bold, design: .monospaced))
+                            .foregroundColor(Color(hex: palette.foreground))
+                            .textSelection(.enabled)
+                        Button("Sao chép") { UIPasteboard.general.string = copilot.loginCode }
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                }
+                if let url = copilot.loginURL {
+                    Link(destination: url) { Label("Mở trang GitHub", systemImage: "safari").font(.system(size: 11.5, weight: .semibold)) }
+                }
+                HStack(spacing: 8) {
+                    ProgressView().scaleEffect(0.8)
+                    Button("Huỷ") { copilot.cancelLogin() }.font(.system(size: 11)).foregroundColor(.red)
+                }
+            } else {
+                Button {
+                    Task { await copilot.beginLogin() }
+                } label: {
+                    Label(copilot.isInstalling ? "Đang cài Copilot CLI…" : "Đăng nhập GitHub Copilot", systemImage: "person.badge.key")
+                        .font(.system(size: 12, weight: .bold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(Color(hex: palette.accent))
+                        .foregroundColor(.black)
+                        .cornerRadius(8)
+                }
+                .buttonStyle(.plain)
+                .disabled(copilot.isInstalling)
+            }
+            if !copilot.loginMessage.isEmpty {
+                Text(copilot.loginMessage)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(Color(hex: palette.gutterForeground))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+/// Which agent answered, and with which model.
+struct AgentReplyHeader: View {
+    let title: String
+    let model: String
+    let palette: IDEColorPalette
+    let tint: Color
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Text("✻").font(.system(size: 12, weight: .bold))
+            Text(title).font(.system(size: 10.5, weight: .bold))
+            if !model.isEmpty {
+                Text(model)
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundColor(Color(hex: palette.gutterForeground))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .foregroundColor(tint)
     }
 }
 
@@ -256,38 +477,37 @@ private struct AgentCodeBox: View {
     }
 }
 
-/// The line under the chat while the agent works: animated mark, current phase, elapsed time and characters
-/// received. Tapping it opens the run details.
+/// The line under the chat while an agent works: animated mark, current phase with a light sweeping over it,
+/// elapsed time and characters received. Tapping it opens the run details, when there are any.
 struct AgentStatusLine: View {
     let status: String
-    @ObservedObject var monitor: AgentRunMonitor
+    let startedAt: () -> Date?
+    let received: () -> Int
     let palette: IDEColorPalette
     let tint: Color
-    let onTap: () -> Void
+    var onTap: (() -> Void)?
 
     private static let frames = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"]
 
     var body: some View {
-        Button(action: onTap) {
-            TimelineView(.periodic(from: .now, by: 0.12)) { timeline in
-                let tick = Int(timeline.date.timeIntervalSinceReferenceDate / 0.12)
+        Button { onTap?() } label: {
+            TimelineView(.periodic(from: .now, by: 0.1)) { timeline in
+                let time = timeline.date.timeIntervalSinceReferenceDate
                 HStack(spacing: 7) {
-                    Text(Self.frames[tick % Self.frames.count])
+                    Text(Self.frames[Int(time / 0.12) % Self.frames.count])
                         .font(.system(size: 13, weight: .bold))
                         .foregroundColor(tint)
                         .frame(width: 15)
-                    Text(status)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(Color(hex: palette.foreground))
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
+                    shimmer(phase: (time.truncatingRemainder(dividingBy: 1.8)) / 1.8)
                     Spacer(minLength: 4)
                     Text(meter(at: timeline.date))
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundColor(Color(hex: palette.gutterForeground))
-                    Image(systemName: "info.circle")
-                        .font(.system(size: 11))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
+                    if onTap != nil {
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(hex: palette.gutterForeground))
+                    }
                 }
             }
             .padding(.horizontal, 10)
@@ -296,15 +516,31 @@ struct AgentStatusLine: View {
             .cornerRadius(8)
         }
         .buttonStyle(.plain)
-        .accessibilityHint("Xem chi tiết yêu cầu")
+        .accessibilityLabel(status)
+    }
+
+    private func shimmer(phase: Double) -> some View {
+        let label = Text(status)
+            .font(.system(size: 11, weight: .medium))
+        return label
+            .foregroundColor(Color(hex: palette.foreground).opacity(0.65))
+            .lineLimit(2)
+            .multilineTextAlignment(.leading)
+            .overlay(
+                LinearGradient(colors: [.clear, Color(hex: palette.foreground), .clear],
+                               startPoint: UnitPoint(x: phase * 1.6 - 0.6, y: 0.5),
+                               endPoint: UnitPoint(x: phase * 1.6, y: 0.5))
+                    .mask(label.lineLimit(2).multilineTextAlignment(.leading))
+                    .allowsHitTesting(false)
+            )
     }
 
     private func meter(at date: Date) -> String {
-        guard let start = monitor.snapshot.taskStartedAt else { return "" }
+        guard let start = startedAt() else { return "" }
         let elapsed = Int(max(0, date.timeIntervalSince(start)))
         let time = elapsed < 60 ? "\(elapsed)s" : "\(elapsed / 60)m\(elapsed % 60)s"
-        let received = monitor.snapshot.totalCharsReceived
-        return received > 0 ? "\(time) · ↓\(received >= 1000 ? String(format: "%.1fk", Double(received) / 1000) : "\(received)")" : time
+        let count = received()
+        return count > 0 ? "\(time) · ↓\(count >= 1000 ? String(format: "%.1fk", Double(count) / 1000) : "\(count)")" : time
     }
 }
 

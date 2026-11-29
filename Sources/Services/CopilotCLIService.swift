@@ -55,10 +55,14 @@ public final class CopilotCLIService: ObservableObject {
     @Published public var useAccountToken: Bool = UserDefaults.standard.object(forKey: "3012.copilot.useAccountToken") as? Bool ?? true {
         didSet { UserDefaults.standard.set(useAccountToken, forKey: "3012.copilot.useAccountToken") }
     }
-    /// Set after the CLI's own sign-in finished (the app does not read the CLI's credentials).
-    @Published public private(set) var signedInByCLI: Bool = UserDefaults.standard.bool(forKey: "3012.copilot.cliSignedIn") {
-        didSet { UserDefaults.standard.set(signedInByCLI, forKey: "3012.copilot.cliSignedIn") }
+    /// The CLI confirmed its own sign-in (the app does not read the CLI's credentials). The key is new: older builds
+    /// stored `true` as soon as the CLI had merely created its config folder.
+    @Published public private(set) var signedInByCLI: Bool = UserDefaults.standard.bool(forKey: "3012.copilot.cliVerified") {
+        didSet { UserDefaults.standard.set(signedInByCLI, forKey: "3012.copilot.cliVerified") }
     }
+    /// Bumped when a sign-in started in the app is verified (the chat then resends the waiting message).
+    @Published public private(set) var loginSucceededCount = 0
+    private var rpcInFlight = false
 
     private var loginTask: Task<Void, Never>?
     private static let modelsKey = "3012.copilot.serverModels"
@@ -68,6 +72,8 @@ public final class CopilotCLIService: ObservableObject {
     @Published public private(set) var modelsMessage = ""
     @Published public private(set) var fetchingModels = false
     private var loginWake = false
+    /// The sign-in was checked once since the app started.
+    private var probedThisLaunch = false
 
     private init() {
         // Only models GitHub returned for this account are kept (the old seeded / --help lists are dropped).
@@ -174,7 +180,10 @@ D="$HOME/.3012-copilot"; mkdir -p "$D"; chmod 700 "$D"
             return
         }
         status = .installed(version: version.trimmingCharacters(in: .whitespaces))
-        if !signedInByCLI, await probeSignedIn() { signedInByCLI = true }
+        if !loggingIn, !probedThisLaunch || !signedInByCLI, let signedIn = await probeSignedIn() {
+            probedThisLaunch = true
+            signedInByCLI = signedIn
+        }
         if models.isEmpty, signedInByCLI || (useAccountToken && accountTokenKind != nil) {
             await fetchServerModels()
         }
@@ -190,29 +199,10 @@ D="$HOME/.3012-copilot"; mkdir -p "$D"; chmod 700 "$D"
         defer { fetchingModels = false }
         modelsMessage = "Đang lấy danh sách model từ GitHub…"
         let export = await tokenExport()
-        let request = #"{"jsonrpc":"2.0","id":1,"method":"models.list","params":{}}"#
-        let script = Self.prelude + export + """
-        OUT="$D/models.out"; : > "$OUT"
-        REQ='\(request)'
-        LEN=$(printf %s "$REQ" | wc -c | tr -d ' ')
-        ( { printf 'Content-Length: %s\\r\\n\\r\\n%s' "$LEN" "$REQ"; sleep 170; } | copilot --headless --stdio >> "$OUT" 2>"$D/models.err" ) </dev/null >/dev/null 2>&1 &
-        P=$!
-        i=0
-        while [ $i -lt 170 ]; do
-          grep -q '"id":1' "$OUT" 2>/dev/null && grep -q '"models"\\|"error"' "$OUT" 2>/dev/null && break
-          kill -0 $P 2>/dev/null || break
-          sleep 1; i=$((i+1))
-        done
-        sleep 1
-        pkill -f 'copilot --headless --stdio' 2>/dev/null; kill $P 2>/dev/null; pkill -f 'sleep 170' 2>/dev/null
-        echo "__MODELS_BEGIN__"; cat "$OUT"; echo; echo "__MODELS_END__"
-        tail -c 600 "$D/models.err" 2>/dev/null
-        """
-        let result = await VMGuestSSH.shared.run(script, timeout: 240)
-        let body = result.output.components(separatedBy: "__MODELS_BEGIN__").last?.components(separatedBy: "__MODELS_END__").first ?? ""
-        guard let list = Self.parseModelsList(body) else {
-            let err = result.output.components(separatedBy: "__MODELS_END__").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            modelsMessage = "GitHub chưa trả danh sách model" + (err.isEmpty ? "." : ": " + String(err.suffix(300)))
+        let answer = await rpc("models.list", export: export, wait: 170)
+        guard let result = answer.reply?.result, let list = CopilotOutput.models(in: result) else {
+            let detail = answer.reply?.error ?? answer.errors
+            modelsMessage = "GitHub chưa trả danh sách model" + (detail.isEmpty ? "." : ": " + String(detail.suffix(300)))
             return false
         }
         models = list.map(\.id)
@@ -224,38 +214,34 @@ D="$HOME/.3012-copilot"; mkdir -p "$D"; chmod 700 "$D"
         return true
     }
 
-    struct ServerModel { let id: String; let name: String }
-
-    /// The `models.list` result in the server's output (Content-Length framed JSON-RPC, or one JSON per line).
-    /// Models whose policy is not enabled for the account are left out. nil when no result was found.
-    nonisolated static func parseModelsList(_ output: String) -> [ServerModel]? {
-        var bodies: [String] = []
-        let parts = output.components(separatedBy: "Content-Length:")
-        if parts.count > 1 {
-            for part in parts.dropFirst() {
-                if let start = part.firstIndex(of: "{") { bodies.append(String(part[start...])) }
-            }
-        } else {
-            bodies = output.components(separatedBy: "\n").filter { $0.contains("\"jsonrpc\"") }
-        }
-        for raw in bodies {
-            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            // A body ends where its JSON ends; cut at the last brace if more text follows.
-            let candidates = [text, text.lastIndex(of: "}").map { String(text[...$0]) } ?? text]
-            for candidate in candidates {
-                guard let data = candidate.data(using: .utf8),
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      (json["id"] as? Int) == 1 else { continue }
-                guard let result = json["result"] as? [String: Any], let models = result["models"] as? [[String: Any]] else { return nil }
-                return models.compactMap { model in
-                    guard let id = model["id"] as? String, !id.isEmpty else { return nil }
-                    if let policy = model["policy"] as? [String: Any], let state = policy["state"] as? String,
-                       state.lowercased() != "enabled" { return nil }
-                    return ServerModel(id: id, name: (model["name"] as? String) ?? id)
-                }
-            }
-        }
-        return nil
+    /// One request to the CLI's headless JSON-RPC server (`copilot --headless --stdio`). The CLI talks to GitHub
+    /// with its own sign-in; the app only reads the answer.
+    private func rpc(_ method: String, export: String, wait: Int) async -> (reply: CopilotOutput.RPCReply?, errors: String) {
+        while rpcInFlight { try? await Task.sleep(nanoseconds: 500_000_000) }
+        rpcInFlight = true
+        defer { rpcInFlight = false }
+        let request = #"{"jsonrpc":"2.0","id":1,"method":""# + method + #"","params":{}}"#
+        let script = Self.prelude + export + """
+        OUT="$D/rpc.out"; : > "$OUT"
+        REQ='\(request)'
+        LEN=$(printf %s "$REQ" | wc -c | tr -d ' ')
+        ( { printf 'Content-Length: %s\\r\\n\\r\\n%s' "$LEN" "$REQ"; sleep \(wait); } | copilot --headless --stdio >> "$OUT" 2>"$D/rpc.err" ) </dev/null >/dev/null 2>&1 &
+        P=$!
+        i=0
+        while [ $i -lt \(wait) ]; do
+          grep -q '"id":1' "$OUT" 2>/dev/null && grep -q '"result"\\|"error"' "$OUT" 2>/dev/null && break
+          kill -0 $P 2>/dev/null || break
+          sleep 1; i=$((i+1))
+        done
+        sleep 1
+        pkill -f 'copilot --headless --stdio' 2>/dev/null; kill $P 2>/dev/null; pkill -f 'sleep \(wait)' 2>/dev/null
+        echo "__RPC_BEGIN__"; cat "$OUT"; echo; echo "__RPC_END__"
+        tail -c 600 "$D/rpc.err" 2>/dev/null
+        """
+        let result = await VMGuestSSH.shared.run(script, timeout: TimeInterval(wait + 70))
+        let body = result.output.components(separatedBy: "__RPC_BEGIN__").last?.components(separatedBy: "__RPC_END__").first ?? ""
+        let errors = result.output.components(separatedBy: "__RPC_END__").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (CopilotOutput.rpcReply(in: body), errors)
     }
 
     /// An older chroot wrapper (or a Debian userland without CA certificates) is fixed in place, without reinstalling.
@@ -384,15 +370,22 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
     public func beginLogin() async {
         guard !loggingIn, await vmReady() else { return }
         if case .notInstalled = status { await install() }
+        if case .installed = status {} else { await refreshStatus() }
+        guard case .installed = status else {
+            loginMessage = "Chưa cài được Copilot CLI: mở Cấu hình AI › GitHub Copilot để xem nhật ký cài đặt."
+            return
+        }
         loggingIn = true
         loginURL = nil
         loginCode = ""
-        loginMessage = ""
-        let script = Self.prelude + """
+        loginMessage = "Đang xin mã đăng nhập từ GitHub…"
+        // `script` gives the CLI a terminal; the FIFO is how the app answers its questions.
+        let script = Self.prelude + CopilotOutput.allowPlaintextStoreScript + "\n" + """
         : > "$D/login.out"; : > "$D/login.done"
+        pkill -f 'copilot login' 2>/dev/null
         rm -f /tmp/3012-copilot-login.fifo; mkfifo /tmp/3012-copilot-login.fifo
         S=""; command -v setsid >/dev/null 2>&1 && S=setsid
-        nohup $S sh -c 'sleep 900 > /tmp/3012-copilot-login.fifo & HOLD=$!; script -qfc "copilot login" /dev/null < /tmp/3012-copilot-login.fifo >> "$HOME/.3012-copilot/login.out" 2>&1; echo "exit:$?" > "$HOME/.3012-copilot/login.done"; kill $HOLD 2>/dev/null' </dev/null >/dev/null 2>&1 &
+        nohup $S sh -c 'F=/tmp/3012-copilot-login.fifo; O="$HOME/.3012-copilot/login.out"; sleep 900 > $F & HOLD=$!; script -qefc "copilot login --device-code" /dev/null < $F >> "$O" 2>&1; RC=$?; if grep -qi "unknown option" "$O"; then : > "$O"; script -qefc "copilot login" /dev/null < $F >> "$O" 2>&1; RC=$?; fi; chmod 600 "$HOME/.copilot/config.json" 2>/dev/null; echo "exit:$RC" > "$HOME/.3012-copilot/login.done"; kill $HOLD 2>/dev/null' </dev/null >/dev/null 2>&1 &
         echo started
         """
         let started = await VMGuestSSH.shared.run(script, timeout: 30)
@@ -405,18 +398,27 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         loginTask = Task { await self.pollLogin() }
     }
 
+    private func answerLoginPrompt(_ text: String) async {
+        _ = await VMGuestSSH.shared.run(Self.prelude + "if [ -p /tmp/3012-copilot-login.fifo ]; then printf '\(text)\\n' > /tmp/3012-copilot-login.fifo; fi", timeout: 15)
+    }
+
+    /// Follows `copilot login` until the CLI itself exits. It is never killed on the first success line: the token
+    /// is stored after that.
     private func pollLogin() async {
         var rounds = 0
         var sshFailures = 0
+        var consented = false
+        var pressedEnter = false
+        var acceptedAt: Date?
         while !Task.isCancelled, rounds < 400 {
             rounds += 1
             let result = await VMGuestSSH.shared.run(Self.prelude + "tail -c 6000 \"$D/login.out\"; printf '\\n__DONE__:%s' \"$(cat \"$D/login.done\" 2>/dev/null)\"", timeout: 30)
-            let text = ClaudeCodeSSHService.stripANSI(result.output)
+            let raw = ClaudeCodeSSHService.stripANSI(result.output)
             // A dropped SSH channel is not the end of `copilot login` (it keeps running detached in the VM).
-            guard text.contains("__DONE__:") else {
+            guard raw.contains("__DONE__:") else {
                 sshFailures += 1
                 if sshFailures >= 20 {
-                    loginMessage = "Mất kết nối tới máy ảo khi chờ đăng nhập: " + String(text.prefix(200))
+                    loginMessage = "Mất kết nối tới máy ảo khi chờ đăng nhập: " + String(raw.prefix(200))
                     loggingIn = false
                     return
                 }
@@ -424,48 +426,39 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
                 continue
             }
             sshFailures = 0
-            if loginURL == nil, let url = Self.findDeviceURL(in: text) {
+            let text = raw.components(separatedBy: "__DONE__:").first ?? ""
+            let done = raw.components(separatedBy: "__DONE__:").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if loginCode.isEmpty, let code = CopilotOutput.deviceCode(in: text) {
+                loginCode = code
+                UIPasteboard.general.string = code
+                loginMessage = "Mã đã được sao chép: dán vào trang GitHub, bấm Authorize rồi quay lại app."
+            }
+            if loginURL == nil, let url = CopilotOutput.deviceURL(in: text) {
                 loginURL = url
                 UIApplication.shared.open(url, options: [:], completionHandler: nil)
             }
-            if loginCode.isEmpty, let code = Self.findDeviceCode(in: text) {
-                loginCode = code
-                UIPasteboard.general.string = code
-            }
-            if loginWake {
-                loginWake = false
-                _ = await VMGuestSSH.shared.run(Self.prelude + """
-                if [ -p /tmp/3012-copilot-login.fifo ]; then printf '\n' > /tmp/3012-copilot-login.fifo; fi
-                true
-                """, timeout: 15)
-                if await probeSignedIn() {
-                    signedInByCLI = true
-                    loggingIn = false
-                    loginMessage = "Đã đăng nhập GitHub Copilot. Đang lấy danh sách model từ GitHub…"
-                    await fetchServerModels()
-                    loginMessage = "Đã đăng nhập GitHub Copilot. " + modelsMessage
-                    _ = await VMGuestSSH.shared.run("pkill -f 'copilot login' 2>/dev/null; true", timeout: 20)
-                    return
-                }
-            }
-            var done = text.components(separatedBy: "__DONE__:").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            // The CLI prints this as soon as GitHub accepted the code; do not wait for the process to wind down.
-            if done.isEmpty, Self.loginLooksSucceeded(text) {
-                done = "exit:0"
-                _ = await VMGuestSSH.shared.run("sleep 2; pkill -f 'copilot login' 2>/dev/null; true", timeout: 20)
+            if !consented, CopilotOutput.asksPlaintextStorage(text) {
+                consented = true
+                await answerLoginPrompt("y")
+            } else if !pressedEnter, CopilotOutput.asksForEnter(text) {
+                pressedEnter = true
+                await answerLoginPrompt("")
             }
             if !done.isEmpty {
-                let ok = done == "exit:0" || Self.loginLooksSucceeded(text)
-                if ok { signedInByCLI = true }
-                loginMessage = ok ? "Đã đăng nhập GitHub Copilot." : "copilot login kết thúc: " + String(text.components(separatedBy: "__DONE__:").first?.suffix(300) ?? "")
-                loggingIn = false
-                if ok {
-                    AIAgentService.current?.upsertCopilotProfile(models: suggestedModels)
-                    loginMessage = "Đã đăng nhập GitHub Copilot. Đang lấy danh sách model từ GitHub…"
-                    await fetchServerModels()
-                    loginMessage = "Đã đăng nhập GitHub Copilot. " + modelsMessage
-                }
+                await finishLogin(output: text)
                 return
+            }
+            if CopilotOutput.loginLooksSucceeded(text) {
+                if let accepted = acceptedAt {
+                    if Date().timeIntervalSince(accepted) > 60 {
+                        _ = await VMGuestSSH.shared.run("pkill -f 'copilot login' 2>/dev/null; true", timeout: 20)
+                        await finishLogin(output: text)
+                        return
+                    }
+                } else {
+                    acceptedAt = Date()
+                    loginMessage = "GitHub đã chấp nhận mã — đang lưu đăng nhập…"
+                }
             }
             if rounds == 12, loginURL == nil {
                 loginMessage = "Chưa thấy mã thiết bị từ Copilot CLI. CLI báo: " + String(text.suffix(300))
@@ -477,48 +470,46 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
                 try? await Task.sleep(nanoseconds: 300_000_000)
             }
         }
+        if !Task.isCancelled { loginMessage = "Hết thời gian chờ đăng nhập. Hãy thử lại." }
         loggingIn = false
+    }
+
+    /// Success is only what the CLI confirms afterwards, not what its login command printed.
+    private func finishLogin(output: String) async {
+        loginMessage = "Đang xác minh đăng nhập với Copilot CLI…"
+        let verified = await probeSignedIn()
+        let ok = verified ?? CopilotOutput.loginLooksSucceeded(output)
+        signedInByCLI = ok
+        loggingIn = false
+        guard ok else {
+            let tail = output.trimmingCharacters(in: .whitespacesAndNewlines).suffix(400)
+            loginMessage = "Copilot CLI chưa lưu được đăng nhập. CLI báo: " + (tail.isEmpty ? "(không có gì)" : String(tail))
+            return
+        }
+        probedThisLaunch = true
+        loginSucceededCount += 1
+        AIAgentService.current?.upsertCopilotProfile(models: suggestedModels)
+        loginMessage = "Đã đăng nhập GitHub Copilot."
+        if await fetchServerModels() { loginMessage = "Đã đăng nhập GitHub Copilot. " + modelsMessage }
     }
 
     public func cancelLogin() {
         loginTask?.cancel()
         loggingIn = false
+        loginMessage = ""
         Task { _ = await VMGuestSSH.shared.run("pkill -f 'copilot login' 2>/dev/null; true", timeout: 20) }
     }
 
-    nonisolated static func findDeviceURL(in text: String) -> URL? {
-        guard let regex = try? NSRegularExpression(pattern: #"https://github\.com/login/device[^\s"'<>]*"#) else { return nil }
-        let ns = text as NSString
-        guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
-        return URL(string: ns.substring(with: match.range))
-    }
-
-    nonisolated static func findDeviceCode(in text: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: #"\b([A-Z0-9]{4}-[A-Z0-9]{4})\b"#) else { return nil }
-        let ns = text as NSString
-        guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
-        return ns.substring(with: match.range(at: 1))
-    }
-
-    nonisolated static func loginLooksSucceeded(_ text: String) -> Bool {
-        let t = text.lowercased()
-        for needle in ["signed in successfully", "successfully authenticated", "logged in as", "already logged in", "you're all set", "you are all set", "authentication complete"] {
-            if t.contains(needle) { return true }
-        }
-        return false
-    }
-
-    /// Files the official CLI writes after device login (on the VM disk, not the 9p /root share).
-    func probeSignedIn() async -> Bool {
+    /// Asks the CLI whether its own sign-in works (`auth.getStatus`). If the server does not answer, checks that a
+    /// token is stored in its config file (yes / no only: the value never leaves the VM). nil = could not ask.
+    func probeSignedIn() async -> Bool? {
+        let answer = await rpc("auth.getStatus", export: "", wait: 60)
+        if let authenticated = answer.reply?.result?["isAuthenticated"] as? Bool { return authenticated }
         let result = await VMGuestSSH.shared.run(Self.prelude + """
-        for f in "$HOME/.copilot/config.json" "$HOME/.config/github-copilot/apps.json" "$HOME/.config/github-copilot/hosts.yml" "$HOME/.local/share/copilot"; do
-          [ -e "$f" ] && echo HAS_CREDS && break
-        done
-        T=""; command -v timeout >/dev/null 2>&1 && T="timeout 25"
-        $T copilot --help 2>/dev/null | head -n 1 >/dev/null
-        true
-        """, timeout: 40)
-        return result.output.contains("HAS_CREDS") || Self.loginLooksSucceeded(result.output)
+        if grep -qE '(gho|ghu|github_pat)_[A-Za-z0-9_]{16,}' "$HOME/.copilot/config.json" 2>/dev/null; then echo CREDS_YES; else echo CREDS_NO; fi
+        """, timeout: 30)
+        if result.output.contains("CREDS_YES") { return true }
+        return result.output.contains("CREDS_NO") ? false : nil
     }
 
     // MARK: - Agent
@@ -534,73 +525,158 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         return "[ -s \"$D/token\" ] && export COPILOT_GITHUB_TOKEN=\"$(cat \"$D/token\")\" GH_TOKEN=\"$(cat \"$D/token\")\"\n"
     }
 
-    /// One answer from `copilot -p` (no tool permissions: the reply comes back as text, file edits as the app's
-    /// `<file_edit>` blocks, reviewed in the chat like every other model).
-    public static func answerForAgent(system: String, history: [AIChatTurn], model: String) async throws -> String {
+    /// The error of a run that failed because the CLI has no sign-in (the chat offers to sign in right there).
+    nonisolated public static let signInErrorCode = 401
+
+    private static func error(_ code: Int, _ message: String) -> NSError {
+        NSError(domain: "Copilot", code: code, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    /// `copilot -p` in the open project folder: the CLI reads, edits and runs with its own tools, its answer streams
+    /// into the chat and every file it changed becomes a diff card. `/plan` runs it without tool permissions.
+    public static func streamAgent(system: String, history: [AIChatTurn], model: String,
+                                   emit: @escaping (String) -> Void) async throws {
         let service = CopilotCLIService.shared
-        guard await service.vmReady() else {
-            throw NSError(domain: "Copilot", code: 1, userInfo: [NSLocalizedDescriptionKey: "Máy ảo terminal chưa sẵn sàng."])
-        }
+        guard await service.vmReady() else { throw error(1, "Máy ảo terminal chưa sẵn sàng.") }
         if case .installed = service.status { await service.upgradeWrapperIfNeeded() } else { await service.refreshStatus() }
-        // A model the server never listed (old seeded IDs) falls back to the account default.
-        var model = model
-        if model != "default", !service.models.isEmpty, !service.models.contains(model) { model = "default" }
-        if case .installed = service.status {} else { await service.refreshStatus() }
         guard case .installed = service.status else {
-            throw NSError(domain: "Copilot", code: 2, userInfo: [NSLocalizedDescriptionKey: "Chưa cài GitHub Copilot CLI. Mở Cấu hình AI › GitHub Copilot để cài và đăng nhập."])
+            throw error(2, "Chưa cài GitHub Copilot CLI. Mở Cấu hình AI › GitHub Copilot để cài và đăng nhập.")
         }
-        // The app's GitHub login is a valid OAuth/PAT credential. Refresh the real CLI probe before asking the
-        // user to run `/login`; the persisted UI flag alone can be stale after a VM reinstall.
-        if !service.signedInByCLI, service.useAccountToken, service.accountTokenKind != nil {
-            service.signedInByCLI = true
+        let usesToken = service.useAccountToken && service.accountTokenKind != nil
+        if !service.signedInByCLI, !usesToken {
+            // The user may have signed in from the terminal since the last check.
+            if await service.probeSignedIn() == true {
+                service.signedInByCLI = true
+            } else {
+                throw error(signInErrorCode, "GitHub Copilot chưa đăng nhập.")
+            }
         }
-        // Pass the same supported token to the chroot wrapper and its shared HOME on every invocation. The CLI's
-        // device-login files live on the VM disk, while a GitHub login in the app lives in Keychain; both paths are
-        // intentionally supported and never expose the token in chat output.
+        // A model the server never listed (old seeded IDs) falls back to the account default.
+        var chosen = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !service.models.isEmpty, !service.models.contains(chosen) { chosen = "default" }
+        let modelArg = chosen.isEmpty || chosen == "default" ? "" : " --model " + SSHWorkspaceService.shellQuote(chosen)
+
+        let bridge = CursorCLIService.workspaceBridge
+        let project = bridge?.guestDirectory().flatMap { $0.isEmpty ? nil : $0 }
+        let planMode = AIAgentService.current?.planMode ?? false
+        let hostRoot = project == nil ? nil : bridge?.hostRoot()
+        var instructions = system
+        if let project, !planMode {
+            instructions = CursorCLIService.agentModePrompt(system: system, directory: project, agent: "GitHub Copilot")
+        }
         var transcript: [String] = []
-        if !system.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { transcript.append(system) }
-        for turn in history {
-            transcript.append((turn.role == .user ? "User: " : "Assistant: ") + turn.text)
-        }
-        let prompt = String(transcript.joined(separator: "\n\n").suffix(180_000))
-        let b64 = Data(prompt.utf8).base64EncodedString()
-        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let modelArg = trimmed.isEmpty || trimmed == "default" ? "" : " --model " + SSHWorkspaceService.shellQuote(trimmed)
+        if !instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { transcript.append(instructions) }
+        for turn in history { transcript.append((turn.role == .user ? "User: " : "Assistant: ") + turn.text) }
+        let b64 = Data(String(transcript.joined(separator: "\n\n").suffix(180_000)).utf8).base64EncodedString()
         let export = await service.tokenExport()
         let id = "q" + String(UUID().uuidString.prefix(8)).lowercased()
-        // This is an explicit non-interactive agent request: allow tools, paths and URLs so the CLI never waits
-        // for an approval prompt that the detached VM channel cannot answer.
-        let allowAll = " --allow-all"
+        let directory = project.map { SSHWorkspaceService.shellQuote($0) } ?? "\"$HOME\""
+        // Non-interactive: allow tools, paths and URLs, since nobody can answer an approval prompt here.
+        let allow = planMode ? "" : " --allow-all"
         let script = prelude + export + """
         printf %s '\(b64)' | base64 -d > "$D/\(id).prompt"
-        cd "$HOME"
-        copilot -p "$(cat "$D/\(id).prompt")"\(modelArg)\(allowAll) --no-color 2>&1
+        cd \(directory) 2>/dev/null || cd "$HOME"
+        run() { NO_COLOR=1 copilot -p "$(cat "$D/\(id).prompt")"\(modelArg)\(allow) "$@"; }
+        if copilot --help 2>/dev/null | grep -q -- '--silent'; then run -s; else run; fi
         RC=$?; rm -f "$D/\(id).prompt"; exit $RC
         """
-        let result = await VMGuestSSH.shared.run(script, timeout: 30 * 60)
-        let text = cleanOutput(ClaudeCodeSSHService.stripANSI(result.output))
-        guard result.code == 0 else {
-            let lower = text.lowercased()
-            var hint = ""
-            if lower.contains("unknown option") && lower.contains("no-color") {
-                // Older CLI without --no-color: retry plain.
-                let retry = await VMGuestSSH.shared.run(prelude + export + """
-                printf %s '\(b64)' | base64 -d > "$D/\(id).prompt"
-                cd "$HOME"
-                copilot -p "$(cat "$D/\(id).prompt")"\(modelArg) --allow-all 2>&1
-                RC=$?; rm -f "$D/\(id).prompt"; exit $RC
-                """, timeout: 30 * 60)
-                if retry.code == 0 { return cleanOutput(ClaudeCodeSSHService.stripANSI(retry.output)) }
+
+        bridge?.saveEditors()
+        let before: (files: [String: String], truncated: Bool) = await snapshot(hostRoot)
+
+        final class RunState {
+            var buffer: [UInt8] = []
+            var all = ""
+            var held = ""
+            var emitted = false
+            var process: AlpineProcess?
+        }
+        let state = RunState()
+        func handle(_ line: String) {
+            let clean = ClaudeCodeSSHService.stripANSI(line)
+            state.all += clean + "\n"
+            // An error is not part of the answer: hold it back and report it as one when the CLI exits.
+            if !state.emitted, state.held.isEmpty, clean.trimmingCharacters(in: .whitespaces).isEmpty { return }
+            if !state.emitted, !state.held.isEmpty || clean.hasPrefix("Error:") {
+                state.held += clean + "\n"
+                return
             }
-            if lower.contains("login") || lower.contains("authenticat") || lower.contains("unauthorized") {
-                hint = "\n\nCopilot CLI chưa đăng nhập: mở Cấu hình AI › GitHub Copilot › Đăng nhập (hoặc dùng fine-grained PAT có quyền Copilot Requests)."
-            } else if lower.contains("model") && (lower.contains("not available") || lower.contains("not supported") || lower.contains("invalid")) {
-                hint = "\n\nTài khoản Copilot của bạn không dùng được model `\(trimmed)`. Đã làm mới danh sách model từ GitHub: chọn model khác (hoặc “default”)."
+            emit((state.emitted ? "\n" : "") + clean)
+            state.emitted = true
+        }
+
+        let code: Int32 = await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Int32, Never>) in
+                let process = VMGuestSSH.shared.startProcess(program: "/bin/sh", arguments: ["-c", script],
+                                                             environment: ["TERM": "dumb", "NO_COLOR": "1"], cwd: project ?? "/root")
+                state.process = process
+                var resumed = false
+                let watchdog = DispatchWorkItem { [weak process] in process?.signal(15) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 45 * 60, execute: watchdog)
+                process.onOutput = { bytes in
+                    state.buffer.append(contentsOf: bytes)
+                    while let nl = state.buffer.firstIndex(of: 0x0A) {
+                        let line = String(decoding: state.buffer[..<nl], as: UTF8.self)
+                        state.buffer.removeSubrange(...nl)
+                        handle(line)
+                    }
+                }
+                process.onExit = { status in
+                    watchdog.cancel()
+                    guard !resumed else { return }
+                    resumed = true
+                    if !state.buffer.isEmpty { handle(String(decoding: state.buffer, as: UTF8.self)); state.buffer.removeAll() }
+                    cont.resume(returning: status > 255 ? status >> 8 : status)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in state.process?.signal(15) }
+        }
+        // Whatever happened (finished, failed, stopped), changes already on disk are shown.
+        if let hostRoot {
+            bridge?.reloadFromDisk()
+            let after = await snapshot(hostRoot)
+            reportChanges(before: before, after: after, root: hostRoot)
+        }
+        try Task.checkCancellation()
+
+        let output = cleanOutput(state.all)
+        if code != 0, CopilotOutput.isAuthFailure(output) {
+            service.signedInByCLI = false
+            throw error(signInErrorCode, "GitHub Copilot chưa đăng nhập.\n\n" + String(output.suffix(600)))
+        }
+        guard code == 0 else {
+            let lower = output.lowercased()
+            var hint = ""
+            if lower.contains("model") && (lower.contains("not available") || lower.contains("not supported") || lower.contains("invalid")) {
+                hint = "\n\nTài khoản Copilot của bạn không dùng được model `\(chosen)`. Đã làm mới danh sách model từ GitHub: chọn model khác (hoặc “default”)."
                 Task { @MainActor in await CopilotCLIService.shared.fetchServerModels() }
             }
-            throw NSError(domain: "Copilot", code: Int(result.code), userInfo: [NSLocalizedDescriptionKey: String(text.suffix(900)) + hint])
+            throw error(Int(code), (output.isEmpty ? "Copilot CLI thoát với mã \(code)." : String(output.suffix(900))) + hint)
         }
-        return text
+        if !state.held.isEmpty { emit(cleanOutput(state.held)) }
+    }
+
+    private static func snapshot(_ root: URL?) async -> (files: [String: String], truncated: Bool) {
+        guard let root else { return ([:], true) }
+        return await Task.detached(priority: .userInitiated) {
+            WorkspaceManager.diskTextSnapshot(root: root, limitFiles: 3000, limitBytes: 24 * 1024 * 1024)
+        }.value
+    }
+
+    private static func reportChanges(before: (files: [String: String], truncated: Bool),
+                                      after: (files: [String: String], truncated: Bool), root: URL) {
+        var touched = Set(before.files.keys)
+        if !before.truncated && !after.truncated { touched.formUnion(after.files.keys) }
+        for rel in touched.sorted() {
+            let url = root.appendingPathComponent(rel)
+            let old = before.files[rel]
+            let now = after.files[rel] ?? (try? String(contentsOf: url, encoding: .utf8))
+            if now == nil, old == nil { continue }
+            // Still there but unreadable (binary, or past the scan limit): not a deletion.
+            if now == nil, after.truncated || FileManager.default.fileExists(atPath: url.path) { continue }
+            if now != old { CursorCLIService.editSink?(rel, old, now ?? "") }
+        }
     }
 
     /// Drops the usage summary the CLI prints after the answer.

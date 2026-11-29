@@ -301,6 +301,10 @@ public struct AIChatMessage: Identifiable, Codable, Equatable {
     public var toolCalls: [AgentToolCall] = []
     /// A turn carrying tool / command results back to the model (shown folded).
     public var isToolReport = false
+    /// Why this reply ended before the task did.
+    public var stop: AgentStopInfo?
+    /// Seconds the reply took, for the footer under it.
+    public var elapsed: Double?
 
     public init(
         id: UUID = UUID(),
@@ -326,7 +330,7 @@ public struct AIChatMessage: Identifiable, Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case id, role, text, attachedImages, proposedEdits, proposedCommands, isStreaming, modelLabel, timestamp
-        case toolCalls, isToolReport
+        case toolCalls, isToolReport, stop, elapsed
     }
 
     public init(from decoder: Decoder) throws {
@@ -342,6 +346,8 @@ public struct AIChatMessage: Identifiable, Codable, Equatable {
         timestamp = try c.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
         toolCalls = try c.decodeIfPresent([AgentToolCall].self, forKey: .toolCalls) ?? []
         isToolReport = try c.decodeIfPresent(Bool.self, forKey: .isToolReport) ?? false
+        stop = try? c.decodeIfPresent(AgentStopInfo.self, forKey: .stop)
+        elapsed = try c.decodeIfPresent(Double.self, forKey: .elapsed)
     }
 }
 
@@ -1907,6 +1913,8 @@ public final class AIAgentService: ObservableObject {
         var draft = ""
         var hopHistory = history
         var continuationCount = 0
+        var stopInfo: AgentStopInfo?
+        let startedAt = Date()
 
         hopLoop: for (index, hop) in hops.enumerated() {
             guard self.activeGenerationID == generationID else { return }
@@ -1936,6 +1944,7 @@ public final class AIAgentService: ObservableObject {
             var requestHistory = hopHistory
             var hopText = ""
             var isContinuation = false
+            var emptyRetries = 0
             pieceLoop: while true {
                 let probe = AIStreamProbe()
                 monitor.beginRequest(provider: hop.profileName, model: hop.model, format: hop.format.displayName,
@@ -1990,7 +1999,11 @@ public final class AIAgentService: ObservableObject {
                         try? await Task.sleep(nanoseconds: 1_000_000_000)
                         seconds += 1
                         guard !waiting.done, let self, self.activeGenerationID == generationID else { return }
-                        self.activityStatus = "Đang chờ \(label) trả lời… \(seconds)s" + (seconds >= 15 ? slowHint : "")
+                        // A reasoning model is not silent while it thinks: show what it is thinking about.
+                        let thought = probe.reasoningTail.split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
+                        self.activityStatus = thought.isEmpty
+                            ? "Đang chờ \(label) trả lời… \(seconds)s" + (seconds >= 15 ? slowHint : "")
+                            : "Đang suy nghĩ: " + String(thought.suffix(120))
                     }
                 }
                 defer { waiting.done = true; ticker.cancel() }
@@ -2012,11 +2025,49 @@ public final class AIAgentService: ObservableObject {
                     }
                     releaseHeld()
                     guard self.activeGenerationID == generationID else { return }
-                    if probe.truncated, continuationCount < Self.maxContinuations,
-                       !hopText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let hopIsEmpty = hopText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    if probe.filtered {
+                        // The provider's filter ended it: say so. No continuation and no other model.
+                        stopInfo = AgentStopInfo.from(message: "content_filter (\(probe.stopReason))", status: nil, urlError: nil,
+                                                      domain: "", code: 0, provider: hop.profileName, model: hop.model)
+                        lastError = nil
+                        monitor.requestFinished(error: "Bộ lọc nội dung: \(probe.stopReason)")
+                        break hopLoop
+                    }
+                    if probe.stopReason.lowercased() == "error" {
+                        throw AIProviderError.http(502, "Nhà cung cấp báo lỗi giữa chừng (finish_reason: error).")
+                    }
+                    // Free endpoints sometimes answer with nothing at all: ask once more, then try the next model.
+                    if hopIsEmpty, !isContinuation, !hop.format.isAgentHosted {
+                        if emptyRetries == 0 {
+                            emptyRetries = 1
+                            activityStatus = "Model trả về rỗng — đang hỏi lại…"
+                            monitor.warning("Model trả về rỗng")
+                            try? await Task.sleep(nanoseconds: 1_000_000_000)
+                            guard self.activeGenerationID == generationID else { return }
+                            continue pieceLoop
+                        }
+                        let empty = NSError(domain: "Agent", code: 204, userInfo: [NSLocalizedDescriptionKey: "Model không trả về nội dung."])
+                        monitor.requestFinished(error: empty.localizedDescription)
+                        if index + 1 < hops.count {
+                            lastError = empty
+                            continue hopLoop
+                        }
+                        lastError = nil
+                        stopInfo = AgentStopInfo(kind: .empty, title: "Model không trả về nội dung",
+                                                 detail: "\(hop.profileName) · \(hop.model) trả lời rỗng nhiều lần. Thử lại hoặc chọn model khác.")
+                        break hopLoop
+                    }
+                    let cutOff = probe.truncated || (probe.interrupted && AgentStopInfo.looksIncomplete(hopText))
+                    if cutOff, continuationCount >= Self.maxContinuations {
+                        stopInfo = AgentStopInfo(kind: .unfinished, title: "Phản hồi vẫn còn dở",
+                                                 detail: "Model đã bị cắt \(continuationCount) lần liên tiếp. Bấm Tiếp tục để viết nốt.")
+                    }
+                    if cutOff, continuationCount < Self.maxContinuations, !hopIsEmpty {
                         continuationCount += 1
-                        activityStatus = "Phản hồi chạm giới hạn token — đang viết tiếp (\(continuationCount))…"
-                        monitor.warning("Phản hồi chạm giới hạn token")
+                        let reason = probe.truncated ? "Phản hồi chạm giới hạn token" : "Luồng bị đứt giữa chừng"
+                        activityStatus = "\(reason) — đang viết tiếp (\(continuationCount))…"
+                        monitor.warning(reason)
                         applyParsed(accumulated, partial: true, messageID: messageID, reader: existingFileReader)
                         requestHistory = Self.continuationHistory(hopHistory, partial: hopText)
                         isContinuation = true
@@ -2034,7 +2085,7 @@ public final class AIAgentService: ObservableObject {
                         return
                     }
                     guard self.activeGenerationID == generationID else { return }
-                    if Self.isTransientDrop(error), continuationCount < Self.maxContinuations,
+                    if Self.isTransientDrop(error), !AIFailoverRouter.isPolicyRefusal(error), continuationCount < Self.maxContinuations,
                        !hopText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         continuationCount += 1
                         activityStatus = "Mất kết nối giữa chừng — đang nối lại (\(continuationCount))…"
@@ -2057,24 +2108,32 @@ public final class AIAgentService: ObservableObject {
         if Task.isCancelled {
             finishStopped(messageID, accumulated: accumulated)
         } else if let error = lastError {
-            let errorText = friendlyErrorText(error, profileName: lastHop?.profileName ?? profile.name,
-                baseURL: lastHop?.baseURL ?? profile.baseURL, model: lastHopName)
+            let info = Self.stopInfo(for: error, provider: lastHop?.profileName ?? profile.name, model: lastHopName)
+            // Keep what was written (and apply its complete edits); the reason goes on its own card.
+            applyParsed(accumulated, partial: false, messageID: messageID, reader: existingFileReader)
             updateMessage(messageID) {
-                $0.text = accumulated.isEmpty ? errorText : accumulated + "\n\n" + errorText
+                $0.stop = info
                 $0.isStreaming = false
+                $0.elapsed = Date().timeIntervalSince(startedAt)
             }
         } else {
             activityStatus = "Đang phân tích yêu cầu công cụ…"
             if accumulated.contains("<task_complete") { completedMessageIDs.insert(messageID) }
             applyParsed(accumulated, partial: false, messageID: messageID, reader: existingFileReader)
             updateMessage(messageID) {
-                if $0.text.isEmpty && $0.proposedEdits.isEmpty && $0.proposedCommands.isEmpty && $0.toolCalls.isEmpty {
-                    $0.text = "(Model không trả về nội dung.)"
+                if $0.text.isEmpty && $0.proposedEdits.isEmpty && $0.proposedCommands.isEmpty && $0.toolCalls.isEmpty && stopInfo == nil {
+                    stopInfo = AgentStopInfo(kind: .empty, title: "Model không trả về nội dung",
+                                             detail: "Thử lại hoặc chọn model khác.")
                 }
+                $0.stop = stopInfo
                 $0.isStreaming = false
+                $0.elapsed = Date().timeIntervalSince(startedAt)
                 $0.modelLabel = lastHopName
             }
-            Task { [weak self] in await self?.runTools(messageID: messageID, generation: generationID) }
+            // A reply the filter cut off is not acted on.
+            if stopInfo?.kind != .policy {
+                Task { [weak self] in await self?.runTools(messageID: messageID, generation: generationID) }
+            }
         }
         if self.activeGenerationID == generationID {
             streamRevision &+= 1
@@ -2094,33 +2153,55 @@ public final class AIAgentService: ObservableObject {
         mutate(&messages[idx])
     }
 
-    private func friendlyErrorText(_ error: Error, profileName: String, baseURL: String, model: String) -> String {
-        let raw = error.localizedDescription
-        if AIFailoverRouter.isPolicyRefusal(error) {
-            return "\(profileName) · `\(model)` từ chối yêu cầu này theo chính sách sử dụng của nhà cung cấp, nên agent dừng ở đây (không tự chuyển sang model khác).\n\n\(raw)"
-        }
-        switch (error as? AIProviderError)?.statusCode {
-        case 401, 403:
-            return "Lỗi xác thực với \(profileName): API Key không hợp lệ hoặc không có quyền dùng model `\(model)`.\n\n\(raw)"
-        case 404:
-            return "\(profileName): Model `\(model)` không tồn tại hoặc không hỗ trợ endpoint này. Hãy làm mới danh sách model hoặc chọn model khác.\n\n\(raw)"
-        case 413:
-            return "Input quá lớn tại \(profileName) · `\(model)` (\(baseURL)). Context được giới hạn theo endpoint; yêu cầu mới nhất không bị cắt.\n\n\(raw)"
-        case 429:
-            return "\(profileName) · `\(model)` vượt hạn mức.\n\n\(raw)"
-        default:
-            if let urlError = error as? URLError {
-                switch urlError.code {
-                case .notConnectedToInternet, .networkConnectionLost:
-                    return "Không có kết nối mạng. Bạn có thể chuyển sang Apple On-Device hoặc Ollama/LM Studio trong mạng LAN để dùng offline."
-                case .cannotConnectToHost, .cannotFindHost, .timedOut:
-                    return "Không kết nối được tới \(profileName) · `\(model)` (\(baseURL)).\n\n\(raw)"
-                default:
-                    break
-                }
-            }
-            return "Lỗi khi gọi \(profileName): \(raw)"
-        }
+    private static func stopInfo(for error: Error, provider: String, model: String) -> AgentStopInfo {
+        let ns = error as NSError
+        return AgentStopInfo.from(message: error.localizedDescription, status: (error as? AIProviderError)?.statusCode,
+                                  urlError: (error as? URLError)?.code.rawValue, domain: ns.domain, code: ns.code,
+                                  provider: provider, model: model)
+    }
+
+    /// Marks the newest reply as stopped (round limit, model gave up mid-task).
+    private func setStop(_ info: AgentStopInfo, messageID: UUID) {
+        activityStatus = ""
+        updateMessage(messageID) { $0.stop = info }
+        streamRevision &+= 1
+        persistSessions()
+    }
+
+    /// Sends the request that failed again (same context), on the model that is selected now. false when the app was
+    /// restarted since and the request has to be typed again.
+    @discardableResult
+    public func retryLastRequest() async -> Bool {
+        guard !isThinking, let run = lastRun, let profile = activeProfile ?? self.profile(id: run.profileID),
+              let last = messages.last, last.role == .assistant, last.stop != nil else { return false }
+        // With work already in the reply, sending the history as it is would end on the assistant's turn.
+        guard last.text.isEmpty && last.proposedEdits.isEmpty && last.toolCalls.isEmpty else { return await continueTask() }
+        messages.removeLast()
+        loopStopped = false
+        monitor.beginTask()
+        await launchGeneration(profileID: profile.id, apiKey: apiKey(for: profile), context: run.context, reader: run.reader)
+        return true
+    }
+
+    /// Carries on with the task from where it stopped, with a fresh round budget.
+    @discardableResult
+    public func continueTask() async -> Bool {
+        guard !isThinking, let run = lastRun, let profile = activeProfile ?? self.profile(id: run.profileID),
+              let last = messages.last, last.role == .assistant else { return false }
+        updateMessage(last.id) { $0.stop = nil }
+        commandRounds = 0
+        nudgedThisRequest = false
+        loopStopped = false
+        completedMessageIDs.removeAll()
+        monitor.beginTask()
+        var turn = AIChatMessage(role: .user, text: """
+        Người dùng bấm “Tiếp tục”. Nhiệm vụ: \(String(run.context.requestText.prefix(600)))
+        Làm tiếp từ đúng chỗ đang dở, không lặp lại việc đã xong. Khi xong và đã kiểm tra, tóm tắt ngắn và kết thúc bằng <task_complete/>.
+        """)
+        turn.isToolReport = true
+        messages.append(turn)
+        await launchGeneration(profileID: profile.id, apiKey: apiKey(for: profile), context: run.context, reader: run.reader)
+        return true
     }
 
     private func buildHistory() -> [AIChatTurn] {
@@ -2131,6 +2212,7 @@ public final class AIAgentService: ObservableObject {
             if idx < nonStreaming.count - 1 {
                 text = Self.compactFileEditBlocks(in: text)
             }
+            if let stop = msg.stop { text += (text.isEmpty ? "" : "\n\n") + "(Lượt này dừng giữa chừng: \(stop.title))" }
             guard !text.isEmpty || !msg.attachedImages.isEmpty else { continue }
             let role: AIChatTurn.Role = msg.role == .user ? .user : .assistant
             if let last = turns.last, last.role == role {
@@ -2569,7 +2651,10 @@ public final class AIAgentService: ObservableObject {
         // Only the newest assistant message may continue the loop.
         guard messages.last(where: { $0.role == .assistant })?.id == messageID else { return }
         // Cursor CLI already ran its own agent loop to the end (its edits are on disk): do not start it again.
-        if profile(id: run.profileID)?.format == .cursorCLI {
+        let hostedFormat = profile(id: run.profileID)?.format
+        let ownEditsOnly = commands.isEmpty && tools.isEmpty
+            && edits.allSatisfy { externalEdits[messageID]?.contains($0.id) == true }
+        if hostedFormat == .cursorCLI || (hostedFormat == .copilotCLI && ownEditsOnly) {
             if !isThinking { activityStatus = "" }
             persistSessions()
             return
@@ -2585,6 +2670,12 @@ public final class AIAgentService: ObservableObject {
             let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
             // Cursor / Claude Code / Copilot CLIs run their own loop: a prose-only reply there is their final answer.
             let hostedLoop = profile(id: run.profileID)?.format.isAgentHosted ?? false
+            if !hostedLoop, !declaredDone, !planMode, nudgedThisRequest, commandRounds > 1,
+               !text.hasSuffix("?"), !text.contains("(Đã dừng)"), message.stop == nil {
+                setStop(AgentStopInfo(kind: .unfinished, title: "Model dừng mà chưa báo đã xong",
+                                      detail: "Nếu nhiệm vụ còn dở, bấm Tiếp tục."), messageID: messageID)
+                return
+            }
             guard !hostedLoop, !declaredDone, !planMode, !nudgedThisRequest, commandRounds < Self.maxCommandRounds,
                   commandRounds > 0 || Self.looksLikeActionRequest(run.context.requestText),
                   !commands.contains(where: { $0.state == .rejected }),
@@ -2610,8 +2701,8 @@ public final class AIAgentService: ObservableObject {
             return
         }
         guard commandRounds < Self.maxCommandRounds else {
-            activityStatus = ""
-            postNote("Agent đã tự chạy \(Self.maxCommandRounds) vòng cho yêu cầu này và tạm dừng. Gõ “tiếp tục” để agent làm tiếp từ chỗ đang dở.")
+            setStop(AgentStopInfo(kind: .roundLimit, title: "Đã chạy \(Self.maxCommandRounds) vòng, tạm dừng",
+                                  detail: "Bấm Tiếp tục để agent làm tiếp từ chỗ đang dở."), messageID: messageID)
             return
         }
         var report = "Kết quả công cụ / terminal / chỉnh sửa (vòng \(commandRounds + 1)):"
