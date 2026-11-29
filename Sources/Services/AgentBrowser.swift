@@ -74,7 +74,8 @@ final class AgentBrowser: NSObject, ObservableObject, WKNavigationDelegate {
         let problem: String? = await withCheckedContinuation { continuation in
             waiter = continuation
             webView.load(URLRequest(url: url, timeoutInterval: 30))
-            DispatchQueue.main.asyncAfter(deadline: .now() + 35) { [weak self] in
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 35_000_000_000)
                 guard let self, self.loadID == current else { return }
                 self.finish("Trang tải quá 35 giây.")
             }

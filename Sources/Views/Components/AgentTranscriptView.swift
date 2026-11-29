@@ -155,7 +155,7 @@ struct AgentStepRow: View {
                 .fill(state == .failed ? Color.orange : (state == .running ? Color(hex: palette.accent) : Color.green))
                 .frame(width: 6, height: 6)
                 .opacity(state == .running && pulse ? 0.25 : 1)
-                .animation(state == .running ? .easeInOut(duration: 0.6).repeatForever(autoreverses: true) : .default, value: pulse)
+                .animation(state == .running ? Animation.easeInOut(duration: 0.6).repeatForever(autoreverses: true) : Animation.default, value: pulse)
             Image(systemName: verb.icon)
                 .font(.system(size: 9.5, weight: .semibold))
                 .foregroundColor(Color(hex: palette.gutterForeground))

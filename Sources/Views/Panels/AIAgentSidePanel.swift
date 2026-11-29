@@ -943,8 +943,8 @@ public struct AIAgentSidePanel: View {
         attachmentNotice = nil
     }
 
-    // MARK: - Message Bubbles & Diff Cards
-    @ViewBuilder
+    // MARK: - Chat stream
+
     @ViewBuilder
     private func chatStream(palette: IDEColorPalette) -> some View {
         ScrollViewReader { proxy in
@@ -1066,6 +1066,9 @@ public struct AIAgentSidePanel: View {
         }
     }
 
+    // MARK: - Message Bubbles & Diff Cards
+
+    @ViewBuilder
     private func messageBubble(_ msg: AIChatMessage, palette: IDEColorPalette) -> some View {
         if msg.isToolReport {
             DisclosureGroup {
