@@ -223,9 +223,10 @@ D="$HOME/.3012-copilot"; mkdir -p "$D"; chmod 700 "$D"
         let request = #"{"jsonrpc":"2.0","id":1,"method":""# + method + #"","params":{}}"#
         let script = Self.prelude + export + """
         OUT="$D/rpc.out"; : > "$OUT"
+        M=--stdio; W=\(wait)
         REQ='\(request)'
         LEN=$(printf %s "$REQ" | wc -c | tr -d ' ')
-        ( { printf 'Content-Length: %s\\r\\n\\r\\n%s' "$LEN" "$REQ"; sleep \(wait); } | copilot --headless --stdio >> "$OUT" 2>"$D/rpc.err" ) </dev/null >/dev/null 2>&1 &
+        ( { printf 'Content-Length: %s\\r\\n\\r\\n%s' "$LEN" "$REQ"; sleep $W; } | copilot --headless $M >> "$OUT" 2>"$D/rpc.err" ) </dev/null >/dev/null 2>&1 &
         P=$!
         i=0
         while [ $i -lt \(wait) ]; do
@@ -234,7 +235,8 @@ D="$HOME/.3012-copilot"; mkdir -p "$D"; chmod 700 "$D"
           sleep 1; i=$((i+1))
         done
         sleep 1
-        pkill -f 'copilot --headless --stdio' 2>/dev/null; kill $P 2>/dev/null; pkill -f 'sleep \(wait)' 2>/dev/null
+        # Never write these patterns literally: pkill -f would match (and kill) this very script.
+        pkill -f "copilot --headless $M" 2>/dev/null; kill $P 2>/dev/null; pkill -f "sleep $W" 2>/dev/null
         echo "__RPC_BEGIN__"; cat "$OUT"; echo; echo "__RPC_END__"
         tail -c 600 "$D/rpc.err" 2>/dev/null
         """
@@ -368,21 +370,31 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
     // MARK: - Sign-in (the CLI's own device flow)
 
     public func beginLogin() async {
-        guard !loggingIn, await vmReady() else { return }
-        if case .notInstalled = status { await install() }
-        if case .installed = status {} else { await refreshStatus() }
-        guard case .installed = status else {
-            loginMessage = "Chưa cài được Copilot CLI: mở Cấu hình AI › GitHub Copilot để xem nhật ký cài đặt."
-            return
-        }
+        guard !loggingIn else { return }
+        // Set first: preparing the VM and the CLI takes a while, and the button must react at once.
         loggingIn = true
         loginURL = nil
         loginCode = ""
+        loginMessage = "Đang chuẩn bị Copilot CLI trong máy ảo…"
+        guard await vmReady() else {
+            loginMessage = "Máy ảo terminal chưa sẵn sàng: mở tab Terminal, đợi máy ảo khởi động rồi thử lại."
+            loggingIn = false
+            return
+        }
+        if case .notInstalled = status { await install() }
+        if case .installed = status {} else { await refreshStatus() }
+        guard loggingIn else { return } // cancelled meanwhile
+        guard case .installed = status else {
+            loginMessage = "Chưa cài được Copilot CLI: mở Cấu hình AI › GitHub Copilot để xem nhật ký cài đặt."
+            loggingIn = false
+            return
+        }
         loginMessage = "Đang xin mã đăng nhập từ GitHub…"
+        // A leftover sign-in is stopped by its own script: inside the launch script the pattern would match itself.
+        await stopLoginProcess()
         // `script` gives the CLI a terminal; the FIFO is how the app answers its questions.
         let script = Self.prelude + CopilotOutput.allowPlaintextStoreScript + "\n" + """
         : > "$D/login.out"; : > "$D/login.done"
-        pkill -f 'copilot login' 2>/dev/null
         rm -f /tmp/3012-copilot-login.fifo; mkfifo /tmp/3012-copilot-login.fifo
         S=""; command -v setsid >/dev/null 2>&1 && S=setsid
         nohup $S sh -c 'F=/tmp/3012-copilot-login.fifo; O="$HOME/.3012-copilot/login.out"; sleep 900 > $F & HOLD=$!; script -qefc "copilot login --device-code" /dev/null < $F >> "$O" 2>&1; RC=$?; if grep -qi "unknown option" "$O"; then : > "$O"; script -qefc "copilot login" /dev/null < $F >> "$O" 2>&1; RC=$?; fi; chmod 600 "$HOME/.copilot/config.json" 2>/dev/null; echo "exit:$RC" > "$HOME/.3012-copilot/login.done"; kill $HOLD 2>/dev/null' </dev/null >/dev/null 2>&1 &
@@ -451,7 +463,7 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
             if CopilotOutput.loginLooksSucceeded(text) {
                 if let accepted = acceptedAt {
                     if Date().timeIntervalSince(accepted) > 60 {
-                        _ = await VMGuestSSH.shared.run("pkill -f 'copilot login' 2>/dev/null; true", timeout: 20)
+                        await stopLoginProcess()
                         await finishLogin(output: text)
                         return
                     }
@@ -497,7 +509,11 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         loginTask?.cancel()
         loggingIn = false
         loginMessage = ""
-        Task { _ = await VMGuestSSH.shared.run("pkill -f 'copilot login' 2>/dev/null; true", timeout: 20) }
+        Task { await stopLoginProcess() }
+    }
+
+    private func stopLoginProcess() async {
+        _ = await VMGuestSSH.shared.run("pkill -f '[c]opilot login' 2>/dev/null; true", timeout: 20)
     }
 
     /// Asks the CLI whether its own sign-in works (`auth.getStatus`). If the server does not answer, checks that a
