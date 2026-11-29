@@ -74,6 +74,8 @@ public final class CopilotCLIService: ObservableObject {
     private var loginWake = false
     /// The sign-in was checked once since the app started.
     private var probedThisLaunch = false
+    /// What the last `refreshStatus` learned about the sign-in (nil: the CLI did not say).
+    private var lastProbe: Bool?
 
     private init() {
         // Only models GitHub returned for this account are kept (the old seeded / --help lists are dropped).
@@ -139,6 +141,13 @@ D="$HOME/.3012-copilot"; mkdir -p "$D"; chmod 700 "$D"
     }
 
     public func refreshStatus() async {
+        await refreshStatus(loadModels: true)
+    }
+
+    /// The model list takes minutes on the emulated CPU: it is fetched in the background, and not at all while a
+    /// message is waiting to be sent.
+    private func refreshStatus(loadModels: Bool) async {
+        lastProbe = nil
         guard await vmReady() else { return }
         status = .checking
         await upgradeWrapperIfNeeded()
@@ -180,13 +189,19 @@ D="$HOME/.3012-copilot"; mkdir -p "$D"; chmod 700 "$D"
             return
         }
         status = .installed(version: version.trimmingCharacters(in: .whitespaces))
-        if !loggingIn, !probedThisLaunch || !signedInByCLI, let signedIn = await probeSignedIn() {
-            probedThisLaunch = true
-            signedInByCLI = signedIn
+        if !loggingIn, !probedThisLaunch || !signedInByCLI {
+            lastProbe = await probeSignedIn()
+            if let signedIn = lastProbe {
+                probedThisLaunch = true
+                signedInByCLI = signedIn
+            }
         }
-        if models.isEmpty, signedInByCLI || (useAccountToken && accountTokenKind != nil) {
-            await fetchServerModels()
-        }
+        if loadModels { loadModelsInBackground() }
+    }
+
+    private func loadModelsInBackground() {
+        guard models.isEmpty, signedInByCLI || (useAccountToken && accountTokenKind != nil) else { return }
+        Task { await fetchServerModels() }
     }
 
     /// Asks GitHub (through the official CLI's headless JSON-RPC server, `models.list` = "Lists Copilot models
@@ -382,7 +397,7 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
             return
         }
         if case .notInstalled = status { await install() }
-        if case .installed = status {} else { await refreshStatus() }
+        if case .installed = status {} else { await refreshStatus(loadModels: false) }
         guard loggingIn else { return } // cancelled meanwhile
         guard case .installed = status else {
             loginMessage = "Chưa cài được Copilot CLI: mở Cấu hình AI › GitHub Copilot để xem nhật ký cài đặt."
@@ -457,14 +472,14 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
                 await answerLoginPrompt("")
             }
             if !done.isEmpty {
-                await finishLogin(output: text)
+                await finishLogin(output: text, exit: done)
                 return
             }
             if CopilotOutput.loginLooksSucceeded(text) {
                 if let accepted = acceptedAt {
                     if Date().timeIntervalSince(accepted) > 60 {
                         await stopLoginProcess()
-                        await finishLogin(output: text)
+                        await finishLogin(output: text, exit: "")
                         return
                     }
                 } else {
@@ -487,10 +502,10 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
     }
 
     /// Success is only what the CLI confirms afterwards, not what its login command printed.
-    private func finishLogin(output: String) async {
+    private func finishLogin(output: String, exit: String) async {
         loginMessage = "Đang xác minh đăng nhập với Copilot CLI…"
         let verified = await probeSignedIn()
-        let ok = verified ?? CopilotOutput.loginLooksSucceeded(output)
+        let ok = verified ?? (exit == "exit:0" || CopilotOutput.loginLooksSucceeded(output))
         signedInByCLI = ok
         loggingIn = false
         guard ok else {
@@ -516,16 +531,19 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         _ = await VMGuestSSH.shared.run("pkill -f '[c]opilot login' 2>/dev/null; true", timeout: 20)
     }
 
-    /// Asks the CLI whether its own sign-in works (`auth.getStatus`). If the server does not answer, checks that a
-    /// token is stored in its config file (yes / no only: the value never leaves the VM). nil = could not ask.
+    /// Asks the CLI whether its own sign-in works (`auth.getStatus`). Only that answer can say no. If the server does
+    /// not answer, a token found in its config file means yes (presence only: the value never leaves the VM);
+    /// otherwise nil = unknown, and the CLI's own run decides.
     func probeSignedIn() async -> Bool? {
-        let answer = await rpc("auth.getStatus", export: "", wait: 60)
+        // Do not queue behind a model list that takes minutes.
+        if rpcInFlight { return nil }
+        let answer = await rpc("auth.getStatus", export: "", wait: 25)
         if let authenticated = answer.reply?.result?["isAuthenticated"] as? Bool { return authenticated }
         let result = await VMGuestSSH.shared.run(Self.prelude + """
-        if grep -qE '(gho|ghu|github_pat)_[A-Za-z0-9_]{16,}' "$HOME/.copilot/config.json" 2>/dev/null; then echo CREDS_YES; else echo CREDS_NO; fi
+        grep -qE '(gho|ghu|github_pat)_[A-Za-z0-9_]{16,}' "$HOME/.copilot/config.json" 2>/dev/null && echo CREDS_YES
+        true
         """, timeout: 30)
-        if result.output.contains("CREDS_YES") { return true }
-        return result.output.contains("CREDS_NO") ? false : nil
+        return result.output.contains("CREDS_YES") ? true : nil
     }
 
     // MARK: - Agent
@@ -554,18 +572,24 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
                                    emit: @escaping (String) -> Void) async throws {
         let service = CopilotCLIService.shared
         guard await service.vmReady() else { throw error(1, "Máy ảo terminal chưa sẵn sàng.") }
-        if case .installed = service.status { await service.upgradeWrapperIfNeeded() } else { await service.refreshStatus() }
+        var checked = false
+        if case .installed = service.status {
+            await service.upgradeWrapperIfNeeded()
+        } else {
+            await service.refreshStatus(loadModels: false)
+            checked = true
+        }
         guard case .installed = service.status else {
             throw error(2, "Chưa cài GitHub Copilot CLI. Mở Cấu hình AI › GitHub Copilot để cài và đăng nhập.")
         }
         let usesToken = service.useAccountToken && service.accountTokenKind != nil
         if !service.signedInByCLI, !usesToken {
-            // The user may have signed in from the terminal since the last check.
-            if await service.probeSignedIn() == true {
-                service.signedInByCLI = true
-            } else {
-                throw error(signInErrorCode, "GitHub Copilot chưa đăng nhập.")
-            }
+            // The user may have signed in from the terminal since the last check. Only an explicit "no" stops the
+            // message here; when the CLI cannot be asked, running it tells (its authentication error is caught below).
+            var verdict = service.lastProbe
+            if !checked { verdict = await service.probeSignedIn() }
+            if verdict == false { throw error(signInErrorCode, "GitHub Copilot chưa đăng nhập.") }
+            if verdict == true { service.signedInByCLI = true }
         }
         // A model the server never listed (old seeded IDs) falls back to the account default.
         var chosen = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -592,9 +616,13 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         let script = prelude + export + """
         printf %s '\(b64)' | base64 -d > "$D/\(id).prompt"
         cd \(directory) 2>/dev/null || cd "$HOME"
-        run() { NO_COLOR=1 copilot -p "$(cat "$D/\(id).prompt")"\(modelArg)\(allow) "$@"; }
-        if copilot --help 2>/dev/null | grep -q -- '--silent'; then run -s; else run; fi
-        RC=$?; rm -f "$D/\(id).prompt"; exit $RC
+        run() { NO_COLOR=1 copilot -p "$(cat "$D/\(id).prompt")"\(modelArg)\(allow) "$@" 2>"$D/\(id).err"; }
+        run -s; RC=$?
+        # A CLI without -s says so at once: run it again plain.
+        if [ $RC != 0 ] && grep -qi 'unknown option' "$D/\(id).err"; then run; RC=$?; fi
+        # Errors only matter when the run failed; warnings of a good run stay out of the answer.
+        [ $RC != 0 ] && cat "$D/\(id).err"
+        rm -f "$D/\(id).prompt" "$D/\(id).err"; exit $RC
         """
 
         bridge?.saveEditors()
@@ -613,7 +641,7 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
             state.all += clean + "\n"
             // An error is not part of the answer: hold it back and report it as one when the CLI exits.
             if !state.emitted, state.held.isEmpty, clean.trimmingCharacters(in: .whitespaces).isEmpty { return }
-            if !state.emitted, !state.held.isEmpty || clean.hasPrefix("Error:") {
+            if !state.emitted, !state.held.isEmpty || clean.lowercased().hasPrefix("error:") {
                 state.held += clean + "\n"
                 return
             }
@@ -670,6 +698,9 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
             }
             throw error(Int(code), (output.isEmpty ? "Copilot CLI thoát với mã \(code)." : String(output.suffix(900))) + hint)
         }
+        // A run that worked is the best proof of the sign-in.
+        if !usesToken { service.signedInByCLI = true }
+        service.loadModelsInBackground()
         if !state.held.isEmpty { emit(cleanOutput(state.held)) }
     }
 

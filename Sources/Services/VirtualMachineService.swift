@@ -1487,11 +1487,13 @@ public final class VirtualMachineService: ObservableObject {
         command -v socat >/dev/null 2>&1 || apk --wait 60 add --no-cache socat >/dev/null 2>&1
         IP=$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1)
         [ -n "$IP" ] || IP=10.0.2.15
-        pkill -f "socat TCP-LISTEN:\(port),bind=" 2>/dev/null
+        # The pattern comes from a variable: written literally, pkill -f would match (and kill) this very script.
+        L=TCP-LISTEN
+        pkill -f "socat $L:\(port),bind=" 2>/dev/null
         # Node servers listening on "localhost" may only be on ::1.
         TARGET=TCP:127.0.0.1:\(port)
         socat -u /dev/null TCP:127.0.0.1:\(port) 2>/dev/null || { socat -u /dev/null 'TCP6:[::1]:\(port)' 2>/dev/null && TARGET='TCP6:[::1]:\(port)'; }
-        nohup timeout 21600 socat TCP-LISTEN:\(port),bind=$IP,reuseaddr,fork "$TARGET" >/dev/null 2>&1 &
+        nohup timeout 21600 socat $L:\(port),bind=$IP,reuseaddr,fork "$TARGET" >/dev/null 2>&1 &
         echo relay-ok
         """
         let result = await VMGuestSSH.shared.run(relay, timeout: 90)

@@ -86,7 +86,7 @@ public struct AgentStopInfo: Codable, Equatable {
         }
         if isPolicyRefusal(message) {
             return make(.policy, "Nhà cung cấp từ chối theo chính sách nội dung",
-                        "\(who) chặn yêu cầu này theo chính sách sử dụng của họ. Đây không phải lỗi của app, và app không tự chuyển model để né. Bộ lọc đọc cả ngữ cảnh gửi kèm (tên dự án, file đang mở, output terminal). Những gì đã làm trước đó vẫn được giữ.")
+                        "\(who) chặn yêu cầu này theo chính sách sử dụng của họ. Đây không phải lỗi của app, và app không tự chuyển model để né. Nhà cung cấp xét yêu cầu cùng ngữ cảnh gửi kèm. Những gì đã làm trước đó vẫn được giữ.")
         }
         if status == 429 || lower.contains("rate limit") || lower.contains("quota") || lower.contains("usage limit") {
             return make(.quota, "Hết lượt / quá giới hạn tốc độ",
