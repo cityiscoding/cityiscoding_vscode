@@ -371,8 +371,11 @@ struct VMSetupView: View {
                 }
                 .disabled(vms.runState.isActive || vms.relocating)
             }
-            Toggle(preferences.tr("Thư mục nhà Linux (~) nằm trong Tệp: Linux/home", "Keep Linux's home (~) in Files: Linux/home"), isOn: $vms.linuxHomesShared)
-                .disabled(vms.runState.isActive)
+            Label(preferences.tr("/root (~) = Tệp › Linux › home. Mỗi repo / dự án là một thư mục trong đó.",
+                                 "/root (~) = Files › Linux › home. Every repo / project is a folder in it."),
+                  systemImage: "folder.badge.person.crop")
+                .font(.system(size: 12))
+                .foregroundColor(.secondary)
             if vms.relocating { ProgressView() }
             if !vms.storageNote.isEmpty {
                 Text(vms.storageNote).font(.system(size: 12)).foregroundColor(.secondary)
@@ -381,8 +384,8 @@ struct VMSetupView: View {
             Text(preferences.tr("Thư mục lưu ổ đĩa ảo", "Virtual disk folder"))
         } footer: {
             Text(preferences.tr(
-                "Tệp › Trên iPhone › \(AppBrand.name) › Linux chỉ gồm 2 thư mục: home (thư mục nhà ~ của Linux, dự án nằm trong home/workspace, sửa hai chiều) và VMs (ổ đĩa ảo, ISO). /usr, /etc, /var nằm trong ổ đĩa ảo vì cần quyền sở hữu của Linux.",
-                "Files › On My iPhone › \(AppBrand.name) › Linux holds two folders: home (Linux's home ~, with your projects in home/workspace, shared both ways) and VMs (virtual disks, ISOs). /usr, /etc and /var stay inside the virtual disk because they need Linux ownership."
+                "Tệp › Trên iPhone › \(AppBrand.name) › Linux chỉ gồm 2 thư mục: home (= /root của Linux, mỗi dự án / repo là một thư mục trong đó, sửa hai chiều) và VMs (ổ đĩa ảo, ISO). /usr, /etc, /var nằm trong ổ đĩa ảo vì cần quyền sở hữu của Linux.",
+                "Files › On My iPhone › \(AppBrand.name) › Linux holds two folders: home (= Linux's /root, every project / repo is a folder in it, shared both ways) and VMs (virtual disks, ISOs). /usr, /etc and /var stay inside the virtual disk because they need Linux ownership."
             ))
         }
     }

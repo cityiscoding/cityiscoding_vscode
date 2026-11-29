@@ -1,12 +1,13 @@
 import Foundation
 
-/// The one place that decides where Linux things live in Files. By default there are only two folders:
+/// The one place that decides where Linux things live in Files. There are only two folders:
 ///
-///     Documents/Linux/home/            Linux's home folder (`~`, /root in the VM), shared live both ways
-///     Documents/Linux/home/workspace/  every project (also mounted at /workspace)
-///     Documents/Linux/VMs/             virtual disks and installer images
+///     Documents/Linux/home/   Linux's home folder (`~` = /root in the VM), shared live both ways. Every project /
+///                             cloned repository is a folder directly in it (/root/<repo>); there is no workspace folder.
+///     Documents/Linux/VMs/    virtual disks and installer images
 ///
-/// Older layouts (Documents/Alpine, Documents/VMs, Linux/Alpine, Linux/Files/<vm>) are folded into it at launch.
+/// Older layouts (Documents/Alpine, Documents/VMs, Linux/Alpine, Linux/Files/<vm>, Linux/home/workspace,
+/// _ExternalFolders) are folded into it at launch.
 /// Nothing is overwritten: a name that already exists gets a "(2)" suffix. Only files this app generated itself
 /// (two README files and a path note) are removed.
 enum LinuxStorageLayout {
@@ -24,8 +25,96 @@ enum LinuxStorageLayout {
         root(in: documents).appendingPathComponent("home", isDirectory: true)
     }
 
+    /// Projects live directly in the Linux home (/root): `git clone` there and in the app land in the same place.
     static func projects(in documents: URL) -> URL {
-        home(in: documents).appendingPathComponent("workspace", isDirectory: true)
+        home(in: documents)
+    }
+
+    /// Folders in the home that are not projects (tool folders, app internals). Hidden (dot) folders never are.
+    static let nonProjectNames: Set<String> = [
+        "Alpine", "_ExternalFolders", "Inbox", "_RemoteVPS", "go", "snap", "perl5", "tu-may-ao-cu", "lost+found",
+    ]
+
+    /// Where things this app moved out of the way are kept (hidden, recoverable from Files).
+    static func setAside(in documents: URL) -> URL {
+        home(in: documents).appendingPathComponent(".cityiscoding-trash", isDirectory: true)
+    }
+
+    // MARK: - Flat projects (no workspace folder, no _ExternalFolders)
+
+    /// Set at launch: carries the app's per-project metadata (git remote, branch, baseline) along with a move.
+    static var projectMoved: ((URL, URL) -> Void)?
+    /// Set at launch: true for a folder the app cloned (its metadata has git.json).
+    static var isAppClone: ((URL) -> Bool)?
+
+    @discardableResult
+    private static func moveProject(_ source: URL, to destination: URL, fileManager fm: FileManager) -> URL? {
+        guard let moved = moveKeepingBoth(source, to: destination, fileManager: fm) else { return nil }
+        projectMoved?(source, moved)
+        return moved
+    }
+
+    /// The old `home/workspace/` folder: its projects move up into the home (= /root). The empty default
+    /// "Workspace" project of older builds goes away; a non-empty one is kept as a normal project.
+    static func foldWorkspaceFolder(documents: URL, fileManager fm: FileManager = .default) {
+        let home = home(in: documents)
+        let workspace = home.appendingPathComponent("workspace", isDirectory: true)
+        guard isDirectory(workspace, fileManager: fm) else { return }
+        for file in [".cityiscoding-sync-check", ".DS_Store"] {
+            let url = workspace.appendingPathComponent(file)
+            if exists(url, fileManager: fm) { try? fm.removeItem(at: url) }
+        }
+        removeIfEmpty(workspace.appendingPathComponent("Workspace"), fileManager: fm)
+        for item in children(of: workspace, fileManager: fm) {
+            moveProject(item, to: home.appendingPathComponent(item.lastPathComponent), fileManager: fm)
+        }
+        removeIfEmpty(workspace, fileManager: fm)
+    }
+
+    /// `_ExternalFolders/<name>-<hash>` were copies the app made when a repo outside the projects folder was opened
+    /// (e.g. a clone in Documents). Each becomes a normal project `<name>`; when that project already exists, the
+    /// copy is set aside in the hidden `.cityiscoding-trash` instead of creating "name (2)".
+    static func foldExternalMirrors(in container: URL, documents: URL, fileManager fm: FileManager = .default) {
+        guard isDirectory(container, fileManager: fm) else { return }
+        let home = home(in: documents)
+        for item in children(of: container, fileManager: fm) where isDirectory(item, fileManager: fm) {
+            var name = item.lastPathComponent
+            if let dash = name.range(of: "-", options: .backwards),
+               name[dash.upperBound...].count >= 6,
+               name[dash.upperBound...].allSatisfy({ $0.isHexDigit }) {
+                name = String(name[..<dash.lowerBound])
+            }
+            if name.isEmpty { name = item.lastPathComponent }
+            let target = home.appendingPathComponent(name, isDirectory: true)
+            if exists(target, fileManager: fm) {
+                moveKeepingBoth(item, to: setAside(in: documents).appendingPathComponent("_ExternalFolders")
+                    .appendingPathComponent(item.lastPathComponent), fileManager: fm)
+            } else {
+                moveProject(item, to: target, fileManager: fm)
+            }
+        }
+        let ds = container.appendingPathComponent(".DS_Store")
+        if exists(ds, fileManager: fm) { try? fm.removeItem(at: ds) }
+        removeIfEmpty(container, fileManager: fm)
+    }
+
+    /// Repositories that older builds cloned straight into Documents (a `.git` folder, or the app's own clone
+    /// metadata) move into the home with every other project.
+    static func foldClonesInDocuments(documents: URL, fileManager fm: FileManager = .default) {
+        let home = home(in: documents)
+        for item in children(of: documents, fileManager: fm) where isDirectory(item, fileManager: fm) {
+            let name = item.lastPathComponent
+            guard !name.hasPrefix("."), !projectSkip.contains(name), name != "_ExternalFolders" else { continue }
+            let isRepo = exists(item.appendingPathComponent(".git"), fileManager: fm) || (isAppClone?(item) ?? false)
+            guard isRepo else { continue }
+            let target = home.appendingPathComponent(name, isDirectory: true)
+            if exists(target, fileManager: fm) {
+                moveKeepingBoth(item, to: setAside(in: documents).appendingPathComponent("Documents")
+                    .appendingPathComponent(name), fileManager: fm)
+            } else {
+                moveProject(item, to: target, fileManager: fm)
+            }
+        }
     }
 
     static func vmBundles(in documents: URL) -> URL {
@@ -186,22 +275,27 @@ enum LinuxStorageLayout {
         foldVMFolders(in: linux, documents: documents, preferred: preferredVMName, fileManager: fm)
         foldEmulatorFolder(documents.appendingPathComponent("Alpine", isDirectory: true), documents: documents, fileManager: fm)
         foldEmulatorFolder(linux.appendingPathComponent("Alpine", isDirectory: true), documents: documents, fileManager: fm)
+        // Projects are flat in /root: no workspace folder, no _ExternalFolders copies, no clones in Documents.
+        foldWorkspaceFolder(documents: documents, fileManager: fm)
+        let home = home(in: documents)
+        foldExternalMirrors(in: home.appendingPathComponent("_ExternalFolders", isDirectory: true), documents: documents, fileManager: fm)
+        foldExternalMirrors(in: documents.appendingPathComponent("_ExternalFolders", isDirectory: true), documents: documents, fileManager: fm)
+        foldClonesInDocuments(documents: documents, fileManager: fm)
     }
 
     /// Creates the two folders and the note that explains them (idempotent).
     static func ensureFolders(documents: URL, fileManager fm: FileManager = .default) {
-        try? fm.createDirectory(at: projects(in: documents), withIntermediateDirectories: true)
+        try? fm.createDirectory(at: home(in: documents), withIntermediateDirectories: true)
         let readme = root(in: documents).appendingPathComponent("README.txt")
         let text = """
         Cityiscoding — Linux
 
-        home/            Thư mục nhà (~ , /root) của máy ảo Linux. Sửa ở đây = sửa trong Linux và ngược lại.
-        home/workspace/  Dự án của bạn (trong Linux cũng là /workspace).
-        VMs/             Ổ đĩa ảo và file ISO. /usr, /etc, /var nằm trong ổ đĩa ảo này vì cần quyền của Linux.
+        home/   Thư mục /root (~) của máy ảo Linux, đồng bộ hai chiều. Mỗi dự án / repo clone về là một thư mục
+                ngay trong đây (/root/<repo>), cả khi clone trong app lẫn `git clone` trong terminal.
+        VMs/    Ổ đĩa ảo và file ISO. /usr, /etc, /var nằm trong ổ đĩa ảo vì cần quyền sở hữu của Linux.
 
-        home/            The Linux VM's home folder (~, /root), shared both ways.
-        home/workspace/  Your projects (also /workspace inside Linux).
-        VMs/             Virtual disks and installer images. /usr, /etc and /var live inside the disks.
+        home/   The Linux VM's /root (~), synced both ways. Every project / cloned repo is a folder in it.
+        VMs/    Virtual disks and installer images. /usr, /etc and /var live inside the disks.
         """
         if (try? String(contentsOf: readme, encoding: .utf8)) != text {
             try? text.write(to: readme, atomically: true, encoding: .utf8)

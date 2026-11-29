@@ -393,7 +393,10 @@ public final class AlpineRuntimeService: ObservableObject {
     func existingGuestDirectory(_ guest: String) -> String? {
         guard guest.hasPrefix("/"), !guest.contains("..") else { return nil }
         let host: String
-        if guest == "/workspace" || guest.hasPrefix("/workspace/") {
+        if usesVM, guest == "/workspace" || guest.hasPrefix("/workspace/") {
+            // Terminal VM: /workspace is only a link to /root now.
+            host = VirtualMachineService.shared.linuxHomeDirectory.path + String(guest.dropFirst("/workspace".count))
+        } else if guest == "/workspace" || guest.hasPrefix("/workspace/") {
             host = workspaceHostDirectory.path + String(guest.dropFirst("/workspace".count))
         } else if guest == "/documents" || guest.hasPrefix("/documents/") {
             host = documentsDirectory.path + String(guest.dropFirst("/documents".count))
@@ -414,45 +417,45 @@ public final class AlpineRuntimeService: ObservableObject {
         return exists && isDirectory.boolValue ? guest : nil
     }
 
-    /// Folder GitHub Clone writes into: Linux's home on the iPhone (Files › Linux › home), else /workspace.
+    /// Folder GitHub Clone writes into: the projects folder = Linux's /root (Files › Linux › home), the same
+    /// folder the project list reads, so a clone is opened in place (never copied to _ExternalFolders).
     public var gitCloneParentDirectory: URL {
-        let fm = FileManager.default
-        if usesVM, VirtualMachineService.shared.primary != nil, VirtualMachineService.shared.linuxHomesShared {
-            let home = VirtualMachineService.shared.linuxHomeDirectory
-            try? fm.createDirectory(at: home, withIntermediateDirectories: true)
-            return home
-        }
-        let ws = workspaceHostDirectory
-        try? fm.createDirectory(at: ws, withIntermediateDirectories: true)
-        return ws
+        let folder = AlpineStorage.shared.projectsDirectory
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
     }
 
-    /// The iOS folder that Alpine sees as /workspace.
+    /// The iOS folder that holds the projects (iSH: mounted at /workspace).
+    /// In the terminal VM this is the projects folder = Linux's /root (Files › Linux › home).
     public var workspaceHostDirectory: URL {
-        AlpineStorage.shared.usesSharedLayout
+        usesVM || AlpineStorage.shared.usesSharedLayout
             ? AlpineStorage.shared.projectsDirectory
             : documentsDirectory.appendingPathComponent("Workspace", isDirectory: true)
     }
 
     /// Maps a host URL inside Documents to the path it has inside Alpine.
+    /// Projects are folders of Linux's /root (Files › Linux › home): `/root/<repo>` in the terminal VM. The iSH
+    /// emulator (builds without QEMU) still mounts the projects folder at /workspace.
     public func guestPath(for host: URL?) -> String {
-        guard let host else { return "/workspace" }
+        let fallback = usesVM ? "/root" : "/workspace"
+        guard let host else { return fallback }
         let h = host.standardizedFileURL.path
-        let storage = AlpineStorage.shared
-        let ws = (storage.usesSharedLayout
-                  ? storage.projectsDirectory
-                  : documentsDirectory.appendingPathComponent("Workspace")).standardizedFileURL.path
         let docs = documentsDirectory.standardizedFileURL.path
-        if h == ws { return "/workspace" }
-        if h.hasPrefix(ws + "/") { return "/workspace" + String(h.dropFirst(ws.count)) }
-        if usesVM, VirtualMachineService.shared.linuxHomesShared {
+        if usesVM {
             let home = VirtualMachineService.shared.linuxHomeDirectory.standardizedFileURL.path
             if h == home { return "/root" }
             if h.hasPrefix(home + "/") { return "/root" + String(h.dropFirst(home.count)) }
+        } else {
+            let storage = AlpineStorage.shared
+            let ws = (storage.usesSharedLayout
+                      ? storage.projectsDirectory
+                      : documentsDirectory.appendingPathComponent("Workspace")).standardizedFileURL.path
+            if h == ws { return "/workspace" }
+            if h.hasPrefix(ws + "/") { return "/workspace" + String(h.dropFirst(ws.count)) }
         }
         if h == docs { return "/documents" }
         if h.hasPrefix(docs + "/") { return "/documents" + String(h.dropFirst(docs.count)) }
-        return "/workspace"
+        return fallback
     }
 
     // MARK: - Processes

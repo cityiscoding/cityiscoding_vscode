@@ -31,6 +31,10 @@ enum AlpineStorageBootstrap {
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let hidden = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("3012/alpine", isDirectory: true)
+        LinuxStorageLayout.projectMoved = { WorkspaceManager.moveMetadata(from: $0, to: $1) }
+        LinuxStorageLayout.isAppClone = { folder in
+            fm.fileExists(atPath: WorkspaceManager.metaDirectoryLocation(for: folder).appendingPathComponent("git.json").path)
+        }
         LinuxStorageLayout.migrate(documents: docs, preferredVMName: defaults.string(forKey: primaryNameKey) ?? "Alpine", fileManager: fm)
         LinuxStorageLayout.ensureFolders(documents: docs, fileManager: fm)
         let selected = defaults.string(forKey: AlpineStorageKeys.location)
@@ -89,11 +93,14 @@ public final class AlpineStorage: ObservableObject {
         }
     }
 
-    /// Folder that holds all projects. In the shared layout this is Alpine's own `/workspace`
-    /// (`<alpine folder>/workspace`), so projects live inside the "OS" and show up in Files with it.
+    /// Folder that holds all projects: Linux's /root (Files › Linux › home); each repo is a folder in it.
     /// With the default in-app storage the legacy layout stays: every project is a folder in Documents.
     public var projectsDirectory: URL {
-        Self.projects(location: location, root: rootDirectory)
+        // The terminal VM only sees the Linux home (/root): projects always live there in VM builds.
+        if AlpineRuntimeService.shared.usesVM {
+            return LinuxStorageLayout.home(in: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
+        }
+        return Self.projects(location: location, root: rootDirectory)
     }
 
     public var usesSharedLayout: Bool { location != .appSupport }

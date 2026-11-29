@@ -2427,7 +2427,7 @@ public final class AIAgentService: ObservableObject {
         messages[m].proposedCommands[c].output = ""
         let command = messages[m].proposedCommands[c].command
         activityStatus = "Đang chạy lệnh trong terminal…"
-        let cwd = commandWorkingDirectory?() ?? "/workspace"
+        let cwd = commandWorkingDirectory?() ?? "/root"
         let result = await AlpineRuntimeService.shared.exec(command, cwd: cwd, timeout: 180, maxBytes: 64 * 1024) { [weak self] bytes in
             let text = String(decoding: bytes, as: UTF8.self)
             Task { @MainActor in self?.appendCommandOutput(messageID: messageID, commandID: commandID, text: text) }
@@ -2690,7 +2690,7 @@ public final class AIAgentService: ObservableObject {
     /// Opens a visible tab running `command` and returns what it printed in the first seconds.
     private func openTerminal(command: String, cwd: String?) async -> (ok: Bool, result: String) {
         guard AlpineRuntimeService.shared.isAvailable else { return (false, "Chưa có máy ảo terminal.") }
-        let folder = cwd ?? commandWorkingDirectory?() ?? "/workspace"
+        let folder = cwd ?? commandWorkingDirectory?() ?? "/root"
         let before = AlpineTerminalManager.shared.sessions.count
         NotificationCenter.default.post(name: .cityiscodingRunInTerminal, object: nil,
                                         userInfo: ["command": command.trimmingCharacters(in: .whitespacesAndNewlines), "cwd": folder])
@@ -2730,7 +2730,7 @@ public final class AIAgentService: ObservableObject {
             default: vm += ", boots on first command"
             }
             if alpine.usesVM { vm += VirtualMachineService.shared.runningWithoutJIT ? ", no JIT (slow)" : ", JIT" }
-            lines.append("- Terminal: " + vm + "; project at \(commandWorkingDirectory?() ?? "/workspace"); ~ = /root is the iPhone folder Linux/home.")
+            lines.append("- Terminal: " + vm + "; project at \(commandWorkingDirectory?() ?? "/root"); ~ = /root is the iPhone folder Linux/home.")
             let tabs = AlpineTerminalManager.shared.sessions.map { $0.title }
             if !tabs.isEmpty { lines.append("- Open terminal tabs: " + tabs.joined(separator: ", ") + ".") }
         }
@@ -2805,7 +2805,7 @@ public final class AIAgentService: ObservableObject {
             let install = distro.family == .alpine ? "`apk add <pkg>` (`apt install` is translated to apk)" : "`apt-get install -y <pkg>` (`apk add` also works)"
             machine = """
             Terminal: a real \(distro.name) virtual machine (\(status)): aarch64 under QEMU (emulated on an iPhone/iPad), root shell, install with \(install). Several times slower than a PC: prefer short, non-interactive commands.
-            The project is /workspace/<name> (iPhone files, shared live); ~ = /root = Linux/home on the iPhone. Native npm modules: run `cityiscoding-node-deps` first; puppeteer needs `cityiscoding-node-deps chromium`.
+            Projects are /root/<name> (~ = /root = Files › Linux › home on the iPhone, shared live; there is no /workspace folder, `git clone` in /root). Native npm modules: run `cityiscoding-node-deps` first; puppeteer needs `cityiscoding-node-deps chromium`.
             Cannot work here: GUI apps, Docker, KVM, sudo password prompts (you are already root), iOS/Xcode tooling, USB/Bluetooth.
             """
         } else {

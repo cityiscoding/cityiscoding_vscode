@@ -209,7 +209,7 @@ public final class ClaudeCodeSSHService: ObservableObject {
         hasIntent = defaults.bool(forKey: Keys.intent)
         autoInstall = (defaults.object(forKey: Keys.autoInstall) as? Bool) ?? true
         agentChoiceMade = defaults.bool(forKey: Keys.agentChoiceMade)
-        if isVM { workingDirectory = "/workspace" }
+        if isVM { workingDirectory = "/root" }
         model = defaults.string(forKey: Keys.model) ?? ""
         permissionMode = PermissionMode(rawValue: defaults.string(forKey: Keys.mode) ?? "") ?? .acceptEdits
         allowShell = defaults.bool(forKey: Keys.shell)
@@ -245,13 +245,13 @@ done
 export PATH="$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH"
 if [ ! -d "$WD" ]; then
   # Terminal VM: the shared folders may not be mounted yet (mounted on demand, same options as 3012's hooks).
-  for pair in workspace:/workspace documents:/documents ext3012:/opt/3012-ext; do
+  for pair in home3012:/root documents:/documents ext3012:/opt/3012-ext; do
     tag=${pair%%:*}; dir=${pair#*:}
     mountpoint -q "$dir" 2>/dev/null || mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=mmap "$tag" "$dir" 2>/dev/null
   done
 fi
 if ! cd "$WD" 2>/dev/null; then
-  for alt in "$(dirname "$WD")" /workspace "$HOME"; do
+  for alt in "$(dirname "$WD")" /root "$HOME"; do
     if [ -d "$alt" ] && cd "$alt" 2>/dev/null; then
       echo "3012: thư mục $WD không có trên máy này, Claude chạy trong $alt" >> "$D/$ID.note"
       break

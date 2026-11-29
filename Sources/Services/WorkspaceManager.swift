@@ -107,7 +107,7 @@ public final class WorkspaceManager: ObservableObject {
     public var onWorkspaceMutation: ((WorkspaceMutationEvent) -> Void)?
     public var suppressOutboundSyncEvents: Bool = false
 
-    /// Folder that contains every project. Documents by default; Alpine's `/workspace` when Alpine uses shared storage.
+    /// Folder that contains every project: Linux's /root (Files › Linux › home). Each repo is a folder in it.
     public var documentsDirectory: URL {
         AlpineStorage.shared.projectsDirectory
     }
@@ -121,25 +121,35 @@ public final class WorkspaceManager: ObservableObject {
         fileStatuses.values.filter { $0 != .unchanged }.count
     }
 
+    /// Name of the project (folder in the projects folder = /root) opened last; reopened at launch.
+    private static let lastProjectKey = "3012.workspace.lastProject"
+
     public init() {
         AlpineStorage.shared.ensureLayout()
         let docs = AlpineStorage.shared.projectsDirectory
         try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
-        let defaultWorkspace = docs.appendingPathComponent("Workspace", isDirectory: true)
-        self.rootURL = defaultWorkspace
-        self.workspaceDisplayName = defaultWorkspace.lastPathComponent
-        bootstrapDefaultWorkspaceIfNeeded(at: defaultWorkspace)
+        // No default "Workspace" project any more: reopen the last repo, else show the whole projects folder
+        // (= Linux /root) so every repo in it is visible.
+        var start = docs
+        if let name = UserDefaults.standard.string(forKey: Self.lastProjectKey), !name.isEmpty, !name.contains("/") {
+            let candidate = docs.appendingPathComponent(name, isDirectory: true)
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir), isDir.boolValue { start = candidate }
+        }
+        self.rootURL = start
+        self.workspaceDisplayName = start == docs ? "~" : start.lastPathComponent
         refreshAvailableWorkspaces()
-        loadCurrentWorkspaceAsync(openEntryFile: true)
+        loadCurrentWorkspaceAsync(openEntryFile: start != docs)
+    }
+
+    /// False for a folder of the projects folder that is not a project (tool folders, app internals, dot folders).
+    nonisolated static func isProjectFolderName(_ name: String) -> Bool {
+        !name.hasPrefix(".") && !LinuxStorageLayout.nonProjectNames.contains(name)
     }
 
     public func refreshAvailableWorkspaces() {
         let fm = FileManager.default
         let docs = documentsDirectory
-        let defaultWorkspace = docs.appendingPathComponent("Workspace", isDirectory: true)
-        if !fm.fileExists(atPath: defaultWorkspace.path) {
-            try? fm.createDirectory(at: defaultWorkspace, withIntermediateDirectories: true)
-        }
         let items = (try? fm.contentsOfDirectory(
             at: docs,
             includingPropertiesForKeys: [.isDirectoryKey],
@@ -149,16 +159,14 @@ public final class WorkspaceManager: ObservableObject {
         var folders: [URL] = []
         for url in items {
             let name = url.lastPathComponent
-            if name == "_ExternalFolders" || name == "Inbox" || name == "_RemoteVPS" { continue }
+            if !Self.isProjectFolderName(name) { continue }
             let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
             if isDir {
                 folders.append(url)
             }
         }
         folders.sort { a, b in
-            if a.lastPathComponent == "Workspace" { return true }
-            if b.lastPathComponent == "Workspace" { return false }
-            return a.lastPathComponent.localizedCaseInsensitiveCompare(b.lastPathComponent) == .orderedAscending
+            a.lastPathComponent.localizedCaseInsensitiveCompare(b.lastPathComponent) == .orderedAscending
         }
         availableWorkspaces = folders
     }
@@ -168,8 +176,9 @@ public final class WorkspaceManager: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: "\\", with: "-")
-        let forbidden: Set<String> = ["", ".", "..", "_ExternalFolders", "Inbox", "_RemoteVPS"]
-        let folderName = forbidden.contains(clean) ? "Project_\(Int(Date().timeIntervalSince1970) % 10000)" : clean
+        let forbidden: Set<String> = ["", ".", ".."]
+        let folderName = forbidden.contains(clean) || !Self.isProjectFolderName(clean)
+            ? "Project_\(Int(Date().timeIntervalSince1970) % 10000)" : clean
         let target = documentsDirectory.appendingPathComponent(folderName, isDirectory: true)
         try? FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
         switchWorkspaceFolder(to: target)
@@ -218,19 +227,13 @@ public final class WorkspaceManager: ObservableObject {
         }
     }
 
-    /// Only makes sure the default workspace folder exists. No sample files are generated any more:
-    /// writing and then scanning them on every cold start made large/shared workspaces stutter.
-    private func bootstrapDefaultWorkspaceIfNeeded(at root: URL) {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: root.path) {
-            try? fm.createDirectory(at: root, withIntermediateDirectories: true)
-        }
-    }
-
     /// Directories that are listed but not scanned until the user expands them (huge and rarely edited).
     nonisolated static let lazyDirectoryNames: Set<String> = [
         "node_modules", "Pods", ".build", "build", "DerivedData", "__pycache__", ".venv", "venv", ".tox",
-        ".gradle", "target", "dist", ".next", ".nuxt", ".cache", ".idea", "site-packages"
+        ".gradle", "target", "dist", ".next", ".nuxt", ".cache", ".idea", "site-packages",
+        // Tool folders of the Linux home (/root is also the projects folder).
+        ".npm", ".local", ".cargo", ".rustup", ".nvm", ".bun", ".deno", ".vscode-server", ".3012-claude",
+        ".cityiscoding-trash", ".cityiscoding-recovered", "Alpine", "go"
     ]
     nonisolated static let ignoredNames: Set<String> = [
         ".git", ".DS_Store", "__MACOSX", ".3012meta", ".ExternalMirror", ".3012baseline.json", ".3012deleted.json"
@@ -1146,8 +1149,13 @@ public final class WorkspaceManager: ObservableObject {
         let targetCanonical = canonicalPath(externalURL)
         let rawFolderName = externalURL.lastPathComponent
         let safeFolderName = rawFolderName.isEmpty ? "ExternalProject" : rawFolderName
+        // Anything inside the app's own container (Documents, the Linux home, a fresh clone) is opened in place.
+        // Only folders from other apps / iCloud are copied, and that copy is hidden in Application Support
+        // instead of a "_ExternalFolders" folder among the projects.
+        let appDocuments = canonicalPath(fm.urls(for: .documentDirectory, in: .userDomainMask)[0])
+        let insideApp = targetCanonical == appDocuments || targetCanonical.hasPrefix(appDocuments + "/")
 
-        if targetCanonical == docsCanonical || targetCanonical.hasPrefix(docsCanonical + "/") {
+        if insideApp || targetCanonical == docsCanonical || targetCanonical.hasPrefix(docsCanonical + "/") {
             // Already inside Documents/ container -> full direct R/W
             if hasSecurityScope {
                 externalURL.stopAccessingSecurityScopedResource()
@@ -1168,7 +1176,8 @@ public final class WorkspaceManager: ObservableObject {
                 UserDefaults.standard.set(bookmark, forKey: "3012.lastExternalFolderBookmark")
             }
 
-            let mirrorContainer = documentsDirectory.appendingPathComponent("_ExternalFolders", isDirectory: true)
+            let mirrorContainer = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("3012/external-mirrors", isDirectory: true)
             try? fm.createDirectory(at: mirrorContainer, withIntermediateDirectories: true)
             let localMirror = mirrorContainer.appendingPathComponent("\(safeFolderName)-\(stableShortHash(targetCanonical))", isDirectory: true)
             let mirrorResult = mirrorExternalDirectory(from: externalURL, to: localMirror)
@@ -1211,6 +1220,7 @@ public final class WorkspaceManager: ObservableObject {
         self.openTabs.removeAll()
         self.recentlyClosedTabs.removeAll()
         self.activeTabID = nil
+        rememberLastProject()
         refreshAvailableWorkspaces()
         loadCurrentWorkspaceAsync(openEntryFile: true)
         lastFolderOpenError = nil
@@ -1219,11 +1229,23 @@ public final class WorkspaceManager: ObservableObject {
         onFileSavedOrChanged?()
     }
 
+    /// A project directly in the projects folder (/root/<name>) is reopened at the next launch.
+    private func rememberLastProject() {
+        let root = canonicalPath(rootURL)
+        let projects = canonicalPath(documentsDirectory)
+        if root.hasPrefix(projects + "/") {
+            let rel = String(root.dropFirst(projects.count + 1))
+            UserDefaults.standard.set(rel.components(separatedBy: "/").first ?? rel, forKey: Self.lastProjectKey)
+        } else if root == projects {
+            UserDefaults.standard.removeObject(forKey: Self.lastProjectKey)
+        }
+    }
+
     /// Alpine storage moved (projects folder changed): reopen the same project at its new place.
     public func relocateAfterStorageChange(oldProjects: URL) {
         let newProjects = documentsDirectory
         try? FileManager.default.createDirectory(at: newProjects, withIntermediateDirectories: true)
-        var target = newProjects.appendingPathComponent("Workspace", isDirectory: true)
+        var target = newProjects
         let current = canonicalPath(rootURL)
         let old = canonicalPath(oldProjects)
         if current.hasPrefix(old + "/") {
@@ -1323,6 +1345,7 @@ public final class WorkspaceManager: ObservableObject {
         self.openTabs.removeAll()
         self.recentlyClosedTabs.removeAll()
         self.activeTabID = nil
+        rememberLastProject()
         refreshAvailableWorkspaces()
         loadCurrentWorkspaceAsync(openEntryFile: true)
         lastFolderOpenError = nil
@@ -1558,14 +1581,36 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     // MARK: - VS Code Working-Tree Diff Baseline & Status Decoration Engine
-    nonisolated public static func metaDirectory(for root: URL) -> URL {
+    /// The app's private metadata folder of a project (git.json, baseline…), without creating anything.
+    nonisolated public static func metaDirectoryLocation(for root: URL) -> URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let canonical = canonicalPath(root)
         let digest = SHA256.hash(data: Data(canonical.utf8))
         let safeKey = digest.map { String(format: "%02x", $0) }.joined()
-        let dir = appSupport
+        return appSupport
             .appendingPathComponent("3012WorkspaceMeta", isDirectory: true)
             .appendingPathComponent(safeKey, isDirectory: true)
+    }
+
+    /// A project folder moved (layout migration): its metadata follows it, so git remote / branch stay linked.
+    nonisolated public static func moveMetadata(from old: URL, to new: URL) {
+        let fm = FileManager.default
+        let source = metaDirectoryLocation(for: old)
+        let target = metaDirectoryLocation(for: new)
+        guard source.path != target.path, fm.fileExists(atPath: source.path) else { return }
+        try? fm.createDirectory(at: target, withIntermediateDirectories: true)
+        for name in (try? fm.contentsOfDirectory(atPath: source.path)) ?? [] {
+            let destination = target.appendingPathComponent(name)
+            if !fm.fileExists(atPath: destination.path) {
+                try? fm.moveItem(at: source.appendingPathComponent(name), to: destination)
+            }
+        }
+        try? fm.removeItem(at: source)
+    }
+
+    nonisolated public static func metaDirectory(for root: URL) -> URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let dir = metaDirectoryLocation(for: root)
         if !FileManager.default.fileExists(atPath: dir.path) {
             // Migrate legacy suffix(64) base64 folder if present
             let rawLegacy = root.standardizedFileURL.path.data(using: .utf8)?

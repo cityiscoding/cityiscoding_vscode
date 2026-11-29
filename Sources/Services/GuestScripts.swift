@@ -36,9 +36,10 @@ public enum GuestScripts {
       else rc-service sshd reload; fi >/dev/null 2>&1
     }
     for m in 9pnet_virtio 9p; do modprobe "$m" 2>/dev/null; done
-    # Older builds shared /etc, /opt, /var, /root and /home; their fstab lines must go.
-    if grep -qE '^(lroot|lhome|letc|lopt|lvar)[[:space:]]' /etc/fstab 2>/dev/null; then
-      sed -i -E '/^(lroot|lhome|letc|lopt|lvar)[[:space:]]/d' /etc/fstab
+    # Older builds shared /etc, /opt, /var, /root, /home and /workspace; their fstab lines must go
+    # (projects now live directly in /root, which the hooks below mount).
+    if grep -qE '^(lroot|lhome|letc|lopt|lvar|workspace)[[:space:]]' /etc/fstab 2>/dev/null; then
+      sed -i -E '/^(lroot|lhome|letc|lopt|lvar|workspace)[[:space:]]/d' /etc/fstab
     fi
     # cache=mmap lets tools map files on the shares (SQLite WAL, bundlers); changes still show on the iPhone at once.
     sed -i -E '/[[:space:]]9p[[:space:]]/ s/cache=none/cache=mmap/' /etc/fstab 2>/dev/null
@@ -51,7 +52,6 @@ public enum GuestScripts {
       mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=mmap "$1" "$2" 2>/dev/null ||
         mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=none "$1" "$2"
     }
-    share workspace /workspace
     share documents /documents
     share ext3012 /opt/3012-ext
     if [ -d /opt/3012-ext/.host/app ]; then
@@ -63,7 +63,7 @@ public enum GuestScripts {
     # mount now: copy them into the shared folder once ("tu-may-ao"). The disk copy is kept.
     mkdir -p /mnt/3012-rootfs
     if mount -o bind / /mnt/3012-rootfs 2>/dev/null; then
-      for d in workspace documents; do
+      for d in documents; do
         mountpoint -q "/$d" || continue
         [ -e "/var/lib/3012/recovered-$d" ] && continue
         src=/mnt/3012-rootfs/$d
@@ -90,21 +90,36 @@ public enum GuestScripts {
           reload_sshd
         fi
         if [ ! -e /var/lib/3012/home-seeded ]; then
-          # First time on this VM: copy its own dotfiles into the shared home without replacing anything there.
+          # First time on this VM: copy its own files into the shared home without replacing anything there.
+          # Best effort: one file that cannot be copied (socket, odd name) used to keep /root off the iPhone for good.
           mkdir -p /mnt/3012-home
           if mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=mmap home3012 /mnt/3012-home 2>/dev/null; then
-            copied=yes
             for f in /root/* /root/.[!.]* /root/..?*; do
               [ -e "$f" ] || [ -L "$f" ] || continue
               n=${f##*/}
               case "$n" in .npm|.cache|.3012-claude|.vscode-server|workspace) continue ;; esac
-              [ -e "/mnt/3012-home/$n" ] || [ -L "/mnt/3012-home/$n" ] || cp -R -P "$f" /mnt/3012-home/ 2>/dev/null || copied=no
+              [ -e "/mnt/3012-home/$n" ] || [ -L "/mnt/3012-home/$n" ] || cp -R -P "$f" /mnt/3012-home/ 2>/dev/null
             done
-            umount /mnt/3012-home && [ "$copied" = yes ] && touch /var/lib/3012/home-seeded
+            umount /mnt/3012-home
+            touch /var/lib/3012/home-seeded
           fi
         fi
-        [ -e /var/lib/3012/home-seeded ] && share home3012 /root
+        share home3012 /root
       fi
+    fi
+    # There is no workspace folder any more: projects are /root/<repo>. /workspace stays only as a link to /root so
+    # old scripts and extensions keep working. Files an old VM kept on its own disk under /workspace are copied
+    # into /root/tu-may-ao once (the disk copy is kept until that succeeded).
+    if mountpoint -q /root && [ ! -L /workspace ]; then
+      mountpoint -q /workspace && umount -l /workspace 2>/dev/null
+      if [ -d /workspace ] && ! mountpoint -q /workspace; then
+        if [ -n "$(ls -A /workspace 2>/dev/null)" ]; then
+          mkdir -p /root/tu-may-ao && cp -R /workspace/. /root/tu-may-ao/ 2>/dev/null && rm -rf /workspace
+        else
+          rmdir /workspace 2>/dev/null
+        fi
+      fi
+      [ -e /workspace ] || ln -s /root /workspace
     fi
     # System folders an older build had moved to the iPhone: give back what is missing (never overwrite).
     rec="/root/.cityiscoding-recovered/$A3012_VM_NAME"
@@ -162,7 +177,7 @@ public enum GuestScripts {
     PS1='\[\033]7;file://localhost${PWD}\007\]\[\033[1;32m\]cityiscoding\[\033[0m\]:\[\033[1;34m\]\w\[\033[0m\]\$ '
     # bash dotfiles often replace PS1; keep reporting the folder to the app anyway.
     [ -n "${BASH_VERSION:-}" ] && PROMPT_COMMAND='printf "\033]7;file://localhost%s\007" "$PWD"'
-    if [ -n "${A3012_CWD:-}" ] && [ -d "$A3012_CWD" ]; then cd "$A3012_CWD"; elif [ -d /workspace ]; then cd /workspace; fi
+    if [ -n "${A3012_CWD:-}" ] && [ -d "$A3012_CWD" ]; then cd "$A3012_CWD"; else cd /root 2>/dev/null; fi
     export USE_BUILTIN_RIPGREP=0
     # Caches stay on the VM disk (fast) even when /root is a folder on the iPhone.
     export npm_config_cache=/var/cache/npm PIP_CACHE_DIR=/var/cache/pip XDG_CACHE_HOME=/var/cache/xdg
@@ -515,10 +530,10 @@ public enum GuestScripts {
     echo 'man-db man-db/auto-update boolean false' | debconf-set-selections 2>/dev/null
     rm -f /var/lib/man-db/auto-update
     say "[3/4] thư mục chia sẻ / shared folders…"
-    mkdir -p /workspace /documents /opt/3012-ext /etc/modules-load.d
+    mkdir -p /documents /opt/3012-ext /etc/modules-load.d
     printf '9p\n9pnet_virtio\n' > /etc/modules-load.d/3012.conf
     modprobe 9pnet_virtio 2>/dev/null; modprobe 9p 2>/dev/null
-    for pair in workspace:/workspace documents:/documents ext3012:/opt/3012-ext; do
+    for pair in documents:/documents ext3012:/opt/3012-ext; do
       tag=${pair%%:*}; dir=${pair#*:}
       grep -q "^$tag " /etc/fstab || echo "$tag $dir 9p trans=virtio,version=9p2000.L,msize=262144,cache=mmap,nofail,x-systemd.requires=systemd-modules-load.service 0 0" >> /etc/fstab
     done

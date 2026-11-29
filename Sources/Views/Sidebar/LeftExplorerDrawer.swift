@@ -1440,8 +1440,9 @@ public struct LeftExplorerDrawer: View {
                     Button {
                         let repoStr = cloneRepoInput
                         Task {
-                            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                            if let clonedURL = await gitService.cloneGitHubRepository(repoInput: repoStr, into: docs) {
+                            // Repos are cloned into the projects folder = Linux /root (Files › Linux › home).
+                            let parent = AlpineRuntimeService.shared.gitCloneParentDirectory
+                            if let clonedURL = await gitService.cloneGitHubRepository(repoInput: repoStr, into: parent) {
                                 workspace.switchWorkspaceFolder(to: clonedURL)
                                 liveServer.updateRootDirectory(clonedURL)
                                 cloneRepoInput = ""

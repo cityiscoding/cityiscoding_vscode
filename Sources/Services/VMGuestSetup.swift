@@ -329,10 +329,9 @@ public final class VMGuestSetup: ObservableObject {
         grep -q '^ttyAMA0' /tmp/r/etc/inittab || echo 'ttyAMA0::respawn:/sbin/getty -L 0 ttyAMA0 vt100' >> /tmp/r/etc/inittab
         grep -q '^ttyAMA0$' /tmp/r/etc/securetty 2>/dev/null || echo ttyAMA0 >> /tmp/r/etc/securetty
         printf 'UseDNS no\\nAcceptEnv LANG LC_* A3012_*\\n' >> /tmp/r/etc/ssh/sshd_config
-        mkdir -p /tmp/r/workspace /tmp/r/documents /tmp/r/opt/3012-ext
+        mkdir -p /tmp/r/documents /tmp/r/opt/3012-ext
         for m in 9pnet_virtio 9p; do grep -qx "$m" /tmp/r/etc/modules || echo "$m" >> /tmp/r/etc/modules; done
-        grep -q ' /workspace 9p ' /tmp/r/etc/fstab || cat >> /tmp/r/etc/fstab <<'EOF'
-        workspace /workspace 9p trans=virtio,version=9p2000.L,msize=262144,cache=mmap,nofail 0 0
+        grep -q ' /documents 9p ' /tmp/r/etc/fstab || cat >> /tmp/r/etc/fstab <<'EOF'
         documents /documents 9p trans=virtio,version=9p2000.L,msize=262144,cache=mmap,nofail 0 0
         ext3012 /opt/3012-ext 9p trans=virtio,version=9p2000.L,msize=262144,cache=mmap,nofail 0 0
         EOF

@@ -18,8 +18,10 @@ enum ExtensionWebview {
 struct ExtensionGuestPathMap {
     let extensionRoot: URL
     let workspaceRoot: URL
+    /// The terminal VM's /root (= the projects folder), nil for the iSH emulator.
+    var homeRoot: URL? = nil
 
-    /// Only the extension folder (/opt/3012-ext) and the workspace (/workspace) are reachable from a webview.
+    /// Only the extension folder (/opt/3012-ext) and the projects (/root in the VM, /workspace) are reachable.
     func hostURL(forGuestPath path: String) -> URL? {
         var parts: [String] = []
         for part in path.split(separator: "/", omittingEmptySubsequences: true) {
@@ -38,7 +40,10 @@ struct ExtensionGuestPathMap {
             return join(extensionRoot, parts.dropFirst(2))
         }
         if parts.first == "workspace" {
-            return join(workspaceRoot, parts.dropFirst(1))
+            return join(homeRoot ?? workspaceRoot, parts.dropFirst(1))
+        }
+        if parts.first == "root", let homeRoot {
+            return join(homeRoot, parts.dropFirst(1))
         }
         return nil
     }

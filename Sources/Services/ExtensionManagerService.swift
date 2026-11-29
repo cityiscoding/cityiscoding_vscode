@@ -571,7 +571,8 @@ public final class ExtensionManagerService: ObservableObject {
     }
 
     private func pathMap() -> ExtensionGuestPathMap {
-        ExtensionGuestPathMap(extensionRoot: ExtensionPaths.root, workspaceRoot: AlpineRuntimeService.shared.workspaceHostDirectory)
+        ExtensionGuestPathMap(extensionRoot: ExtensionPaths.root, workspaceRoot: AlpineRuntimeService.shared.workspaceHostDirectory,
+                              homeRoot: AlpineRuntimeService.shared.usesVM ? VirtualMachineService.shared.linuxHomeDirectory : nil)
     }
 
     private func panel(in session: ExtensionHostSession, event: [String: Any]) -> ExtensionWebviewPanel? {

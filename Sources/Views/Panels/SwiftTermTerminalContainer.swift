@@ -1567,7 +1567,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                     emit("usage: git clone [-b <branch>] <owner/repo | https://github.com/owner/repo>\n")
                     return
                 }
-                emit("Cloning \(repo) into Documents workspace...\n")
+                emit("Cloning \(repo) into /root...\n")
                 if let dest = await parent.gitService.cloneGitHubRepository(
                     repoInput: repo,
                     into: parent.workspace.documentsDirectory,
@@ -1702,7 +1702,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                         emit("usage: gh repo clone <owner/repo> [-b <branch>]\n")
                         return
                     }
-                    emit("Cloning \(repo) into Documents workspace...\n")
+                    emit("Cloning \(repo) into /root...\n")
                     if let dest = await parent.gitService.cloneGitHubRepository(
                         repoInput: repo,
                         into: parent.workspace.documentsDirectory,

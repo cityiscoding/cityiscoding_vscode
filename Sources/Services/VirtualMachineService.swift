@@ -179,7 +179,7 @@ public final class VirtualMachineService: ObservableObject {
 
     /// Guest folder of each share tag.
     static let shareGuestPaths: [String: String] = [
-        "workspace": "/workspace", "documents": "/documents", "ext3012": "/opt/3012-ext", "home3012": "/root",
+        "documents": "/documents", "ext3012": "/opt/3012-ext", "home3012": "/root",
     ]
 
     /// Proves the sharing works end to end: the guest writes a token into every shared folder and the app reads it
@@ -366,7 +366,6 @@ public final class VirtualMachineService: ObservableObject {
     /// A folder inside the app's own Documents is remembered by its relative path (no bookmark needed; bookmark
     /// creation is what fails on many re-signed installs).
     private static let storageRelativeKey = "3012.vm.storageRelativePath"
-    private static let linuxHomesKey = "3012.vm.linuxHomesShared"
     /// A folder picked in Files (security-scoped, kept open while the app runs); nil = the app's own folder.
     private var scopedStorage: URL?
     @Published public private(set) var storageNote = ""
@@ -387,11 +386,9 @@ public final class VirtualMachineService: ObservableObject {
 
     public var rootDirectory: URL { storageFolder.appendingPathComponent("VMs", isDirectory: true) }
 
-    /// The guest's home folder (~, /root) is a folder on the iPhone (Files › … › Linux › home) instead of living
-    /// only inside disk.img. On by default. Every terminal VM shares it, so switching distro keeps your files.
-    @Published public var linuxHomesShared: Bool = UserDefaults.standard.object(forKey: "3012.vm.linuxHomesShared") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(linuxHomesShared, forKey: Self.linuxHomesKey) }
-    }
+    /// The guest's home folder (~, /root) is always a folder on the iPhone (Files › … › Linux › home) instead of
+    /// living only inside disk.img: every project lives there, and switching distro keeps your files.
+    public var linuxHomesShared: Bool { true }
 
     /// Documents/Linux/home. Stays in the app's folder even when the disks are stored elsewhere.
     public var linuxHomeDirectory: URL { LinuxStorageLayout.home(in: Self.appDocuments) }
@@ -1064,16 +1061,13 @@ public final class VirtualMachineService: ObservableObject {
 
     private static func escape(_ value: String) -> String { value.replacingOccurrences(of: ",", with: ",,") }
 
-    /// Host folders shared with the guest over virtio-9p (mount tag → host folder). Same guest paths as before:
-    /// /workspace (projects), /documents, /opt/3012-ext (extensions + their Node host).
+    /// Host folders shared with the guest over virtio-9p (mount tag → host folder): /documents and
+    /// /opt/3012-ext (extensions + their Node host). Projects have no share of their own any more: they are
+    /// folders of the Linux home (/root), see `sharedFolders(for:)`.
     public var sharedFolders: [(tag: String, url: URL)] {
-        let alpine = AlpineRuntimeService.shared
         let fm = FileManager.default
-        let workspace = alpine.workspaceHostDirectory
-        try? fm.createDirectory(at: workspace, withIntermediateDirectories: true)
         try? fm.createDirectory(at: ExtensionPaths.root, withIntermediateDirectories: true)
-        return [("workspace", workspace),
-                ("documents", fm.urls(for: .documentDirectory, in: .userDomainMask)[0]),
+        return [("documents", fm.urls(for: .documentDirectory, in: .userDomainMask)[0]),
                 ("ext3012", ExtensionPaths.root)]
     }
 
@@ -1082,11 +1076,9 @@ public final class VirtualMachineService: ObservableObject {
     /// to start) and a share on /opt hid /opt/3012-ext, which could not be mounted a second time.
     public func sharedFolders(for vm: VirtualMachineConfig) -> [(tag: String, url: URL)] {
         var list = sharedFolders
-        if linuxHomesShared {
-            let home = linuxHomeDirectory
-            try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-            list.append(("home3012", home))
-        }
+        let home = linuxHomeDirectory
+        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        list.append(("home3012", home))
         return list
     }
 

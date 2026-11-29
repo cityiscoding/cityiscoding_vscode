@@ -215,7 +215,7 @@ struct CopilotCLISection: View {
         } header: {
             Text("GitHub Copilot (model theo tài khoản GitHub)")
         } footer: {
-            Text("Chạy bản Copilot CLI chính thức (github/copilot-cli) trong máy ảo terminal. Trên Alpine, bản musl chính thức bị lỗi module native (Node-API), nên Cityiscoding cài bản glibc chính thức trong một Debian tối giản (chroot, ~28 MB) dùng chung /root, /workspace với máy ảo. Đăng nhập bằng mã thiết bị của chính CLI; gói Copilot Free có model miễn phí giới hạn lượt. Chưa kiểm chứng trên máy.")
+            Text("Chạy bản Copilot CLI chính thức (github/copilot-cli) trong máy ảo terminal. Trên Alpine, bản musl chính thức bị lỗi module native (Node-API), nên Cityiscoding cài bản glibc chính thức trong một Debian tối giản (chroot, ~28 MB) dùng chung /root (các dự án) với máy ảo. Đăng nhập bằng mã thiết bị của chính CLI; gói Copilot Free có model miễn phí giới hạn lượt. Chưa kiểm chứng trên máy.")
         }
         .task {
             if vmSSH.connected, copilot.status == .unknown { await copilot.refreshStatus() }

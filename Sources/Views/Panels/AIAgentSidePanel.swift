@@ -727,8 +727,8 @@ public struct AIAgentSidePanel: View {
                     .font(.system(size: 12, weight: .bold))
                     .foregroundColor(Color(hex: palette.accent))
                 Text(claude.isVM ? preferences.tr(
-                    "Prompt chạy bằng Claude Code chính thức trong máy ảo terminal, thư mục \(claude.workingDirectory) (= dự án trên iPhone qua /workspace). Claude sửa trực tiếp file của dự án.",
-                    "Prompts run with the official Claude Code in the terminal VM, folder \(claude.workingDirectory) (= the iPhone project via /workspace). Claude edits the project files directly."
+                    "Prompt chạy bằng Claude Code chính thức trong máy ảo terminal, thư mục \(claude.workingDirectory) (= dự án trên iPhone, Tệp › Linux › home). Claude sửa trực tiếp file của dự án.",
+                    "Prompts run with the official Claude Code in the terminal VM, folder \(claude.workingDirectory) (= the iPhone project, Files › Linux › home). Claude edits the project files directly."
                 ) : preferences.tr(
                     "Prompt chạy bằng Claude Code chính thức trên máy chủ SSH của bạn, trong thư mục \(claude.workingDirectory). Claude tự đọc/sửa file ở đó; mở Claude Code (menu model) để đổi thư mục, quyền và đồng bộ về máy.",
                     "Prompts run with the official Claude Code on your SSH host, in the folder \(claude.workingDirectory). Claude reads/edits files there; open Claude Code (model menu) to change the folder, permissions and sync back."
@@ -1087,7 +1087,7 @@ public struct AIAgentSidePanel: View {
                     return "Không có dự án “\(wanted)”."
                 }
                 if folder.standardizedFileURL.path == workspace.rootURL.standardizedFileURL.path {
-                    workspace.switchWorkspaceFolder(to: workspace.documentsDirectory.appendingPathComponent("Workspace", isDirectory: true))
+                    workspace.switchWorkspaceFolder(to: workspace.documentsDirectory)
                 }
                 do {
                     _ = try AgentTools.moveToTrash(folder, trash: workspace.documentsDirectory.appendingPathComponent(".trash", isDirectory: true))
@@ -1543,7 +1543,7 @@ public struct AIAgentSidePanel: View {
         if claudeVMActive, claude.messages.isEmpty {
             let alpine = AlpineRuntimeService.shared
             let distro = VirtualMachineService.shared.terminalDistro
-            var env = "Môi trường (Cityiscoding tự phát hiện): \(distro.name) aarch64 trong máy ảo QEMU trên iPhone/iPad (CPU giả lập, chậm hơn PC nhiều lần), root, \(distro.packageManager)/npm/pip/git dùng được. /workspace là thư mục dự án, ~ là Tệp Linux/home (chia sẻ trực tiếp với app). Không có GUI/X11, Docker, KVM, công cụ iOS/Xcode: đừng thử các lệnh đó."
+            var env = "Môi trường (Cityiscoding tự phát hiện): \(distro.name) aarch64 trong máy ảo QEMU trên iPhone/iPad (CPU giả lập, chậm hơn PC nhiều lần), root, \(distro.packageManager)/npm/pip/git dùng được. Dự án là /root/<tên> (~ = Tệp Linux/home, chia sẻ trực tiếp với app). Không có GUI/X11, Docker, KVM, công cụ iOS/Xcode: đừng thử các lệnh đó."
             let tools = alpine.environmentSummary.split(separator: "\n").filter { $0.contains(" kernel ") || $0.hasPrefix("tools:") || $0.hasPrefix("versions:") || $0.hasPrefix("network:") }
             if !tools.isEmpty { env += "\n" + tools.joined(separator: "\n") }
             parts.append(env)

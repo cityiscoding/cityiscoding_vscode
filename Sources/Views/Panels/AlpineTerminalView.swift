@@ -19,7 +19,7 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
     private var linkHarvester = TerminalLinkHarvester()
     private var started = false
     /// Last folder the shell reported (OSC 7 from the prompt); saved so the tab re-opens in the same place.
-    public private(set) var lastKnownCwd: String = "/workspace"
+    public private(set) var lastKnownCwd: String = "/root"
     /// Output of the previous run, replayed (dimmed) when the tab is restored after the app was closed.
     var restoredTranscript: String?
     var restoredAt: Date?
@@ -644,6 +644,14 @@ struct TerminalTabsHost<SSHView: View>: View {
                     }
                     Menu {
                         Section(preferences.tr("Terminal Alpine mới", "New Alpine terminal")) {
+                            if alpine.usesVM {
+                                Button {
+                                    manager.newSession(cwd: "/root")
+                                } label: {
+                                    Label(preferences.tr("~ /root (tất cả repo)", "~ /root (all repos)"), systemImage: "house")
+                                }
+                                .disabled(!alpine.isAvailable)
+                            }
                             Button {
                                 manager.newSession(cwd: alpine.guestPath(for: workspaceRoot))
                             } label: {
@@ -796,7 +804,8 @@ struct TerminalTabsHost<SSHView: View>: View {
         guard !sshConnected || manager.sessions.isEmpty else { return }
         if manager.sessions.isEmpty {
             if alpine.isAvailable {
-                let cwd = alpine.guestPath(for: workspaceRoot)
+                // The first tab opens in /root, where every repo lives (`ls` shows them, `git clone` lands there).
+                let cwd = alpine.usesVM ? "/root" : alpine.guestPath(for: workspaceRoot)
                 if !manager.restoreSavedSessions(fallbackCwd: cwd) { manager.newSession(cwd: cwd) }
             }
         } else if manager.selectedID == nil || !manager.sessions.contains(where: { $0.id == manager.selectedID }) {

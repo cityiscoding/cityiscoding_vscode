@@ -18,8 +18,8 @@ struct VirtualMachinesSheet: View {
                     engineBanner
                 } footer: {
                     Text(preferences.tr(
-                        "Máy đánh dấu “terminal” chạy các tab terminal, extension và lệnh của agent. Mọi máy terminal dùng chung Linux/home (có dự án trong home/workspace), nên đổi bản Linux vẫn giữ file.",
-                        "The VM marked “terminal” runs the terminal tabs, extensions and agent commands. All terminal VMs share Linux/home (projects in home/workspace), so switching Linux keeps your files."
+                        "Máy đánh dấu “terminal” chạy các tab terminal, extension và lệnh của agent. Mọi máy terminal dùng chung Linux/home = /root (chứa các dự án), nên đổi bản Linux vẫn giữ file.",
+                        "The VM marked “terminal” runs the terminal tabs, extensions and agent commands. All terminal VMs share Linux/home = /root (your projects), so switching Linux keeps your files."
                     ))
                 }
 
