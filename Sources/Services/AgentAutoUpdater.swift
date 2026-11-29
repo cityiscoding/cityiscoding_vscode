@@ -68,7 +68,7 @@ final class AgentAutoUpdater: ObservableObject {
         }
         monitor.pathUpdateHandler = { [weak self] path in
             let expensive = path.isExpensive
-            Task { @MainActor in self?.metered = expensive }
+            Task { @MainActor [weak self] in self?.metered = expensive }
         }
         monitor.start(queue: DispatchQueue(label: "3012.agent.update.network"))
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in

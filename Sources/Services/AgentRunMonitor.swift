@@ -135,7 +135,7 @@ public final class AgentRunMonitor: ObservableObject {
         publish()
     }
 
-    public static func seconds(_ value: TimeInterval) -> String {
+    public nonisolated static func seconds(_ value: TimeInterval) -> String {
         value < 60 ? String(format: "%.1fs", max(0, value)) : "\(Int(value) / 60)m\(Int(value) % 60)s"
     }
 }
