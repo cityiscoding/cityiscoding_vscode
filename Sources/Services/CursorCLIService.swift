@@ -364,6 +364,175 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
 
     // MARK: - Agent
 
+    /// Set by the agent panel: the open project as the VM sees it, plus save/reload of the editor around a run.
+    public struct WorkspaceBridge {
+        public var guestDirectory: () -> String?
+        public var saveEditors: () -> Void
+        public var reloadFromDisk: () -> Void
+        public init(guestDirectory: @escaping () -> String?, saveEditors: @escaping () -> Void, reloadFromDisk: @escaping () -> Void) {
+            self.guestDirectory = guestDirectory
+            self.saveEditors = saveEditors
+            self.reloadFromDisk = reloadFromDisk
+        }
+    }
+    public static var workspaceBridge: WorkspaceBridge?
+
+    /// Replaces the app's tag-protocol rules (Cursor edits with its own tools here) and keeps the context sections.
+    nonisolated static func agentModePrompt(system: String, directory: String) -> String {
+        let rules = """
+        You are Cursor's coding agent running headless with full permission (--force) inside the user's project at \(directory) — the Linux VM of the Cityiscoding iOS editor; the files are shared live with the editor on the iPhone.
+        Do the WHOLE task yourself with your own tools: read the files you need, edit/write files directly, run shell commands to build / test / run, fix whatever fails, and keep going until the task is completely done. Never stop to ask for permission, never say you are in Ask mode, and never just print code for the user to paste — apply it.
+        Shell commands run in a Debian glibc chroot of the VM (no GUI, Docker or sudo prompts). Reply in the user's language and finish with a short summary of what you changed and how you verified it.
+        Ignore every mention below of <file_edit>, <file_patch>, <run_command>, <read_file> or other XML tool tags: they are not processed in this mode.
+        """
+        guard let range = system.range(of: "\n\nActive file:") else { return rules + "\n\n" + system }
+        return rules + String(system[range.lowerBound...])
+    }
+
+    /// A short line for a Cursor `tool_call` event (`{"readToolCall": {"args": {...}}}` or `{"function": {...}}`).
+    nonisolated static func toolSummary(_ call: [String: Any]) -> (name: String, detail: String, writes: Bool)? {
+        guard let (key, raw) = call.first(where: { $0.value is [String: Any] }), let body = raw as? [String: Any] else { return nil }
+        var name = key.hasSuffix("ToolCall") ? String(key.dropLast("ToolCall".count)) : key
+        var args = body["args"] as? [String: Any] ?? [:]
+        if key == "function" {
+            name = body["name"] as? String ?? "tool"
+            if let text = body["arguments"] as? String, let data = text.data(using: .utf8),
+               let parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] { args = parsed }
+        }
+        let detail = ["path", "filePath", "file_path", "command", "pattern", "globPattern", "query", "url", "directory"]
+            .lazy.compactMap { args[$0] as? String }.first ?? ""
+        let lower = name.lowercased()
+        let writes = lower.contains("write") || lower.contains("edit") || lower.contains("delete") || lower.contains("replace")
+        return (name, String(detail.replacingOccurrences(of: "\n", with: " ").prefix(160)), writes)
+    }
+
+    /// Cursor's own agent loop (`cursor-agent -p --force --output-format stream-json`) run in the project folder:
+    /// it reads, edits and runs commands itself; its messages and tool calls stream into the chat as they happen.
+    public static func streamAgent(system: String, history: [AIChatTurn], model: String,
+                                   emit: @escaping (String) -> Void) async throws {
+        guard let bridge = workspaceBridge, let directory = bridge.guestDirectory(), !directory.isEmpty else {
+            // No project open: the old read-only answer.
+            emit(try await answerForAgent(system: system, history: history, model: model))
+            return
+        }
+        let service = CursorCLIService.shared
+        guard await service.vmReady() else {
+            throw NSError(domain: "Cursor", code: 1, userInfo: [NSLocalizedDescriptionKey: "Máy ảo terminal chưa sẵn sàng."])
+        }
+        if !service.isInstalled { await service.refreshStatus() }
+        guard service.isInstalled else {
+            throw NSError(domain: "Cursor", code: 2, userInfo: [NSLocalizedDescriptionKey: "Chưa cài Cursor CLI. Mở Cấu hình AI › Cursor để cài và đăng nhập."])
+        }
+        var transcript = [agentModePrompt(system: system, directory: directory)]
+        for turn in history { transcript.append((turn.role == .user ? "User: " : "Assistant: ") + turn.text) }
+        let prompt = String(transcript.joined(separator: "\n\n").suffix(180_000))
+        let b64 = Data(prompt.utf8).base64EncodedString()
+        var chosen = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        if chosen == "default" || (!service.models.isEmpty && !service.suggestedModels.contains(chosen)) { chosen = "auto" }
+        let modelArg = chosen.isEmpty ? "" : " --model " + SSHWorkspaceService.shellQuote(chosen)
+        let id = "a" + String(UUID().uuidString.prefix(8)).lowercased()
+        let script = prelude + """
+        printf %s '\(b64)' | base64 -d > "$D/\(id).prompt"
+        cd \(SSHWorkspaceService.shellQuote(directory)) || exit 3
+        NO_COLOR=1 cursor-agent -p --output-format stream-json --force --trust\(modelArg) "$(cat "$D/\(id).prompt")"
+        RC=$?; rm -f "$D/\(id).prompt"; exit $RC
+        """
+        bridge.saveEditors()
+        defer { bridge.reloadFromDisk() }
+
+        final class RunState {
+            var buffer: [UInt8] = []
+            var plain: [String] = []
+            var emittedText = false
+            var resultText = ""
+            var isError = false
+            var changed: [String] = []
+            var process: AlpineProcess?
+        }
+        let state = RunState()
+        func handle(_ line: String) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            guard trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8),
+                  let event = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                state.plain.append(ClaudeCodeSSHService.stripANSI(trimmed))
+                if state.plain.count > 60 { state.plain.removeFirst() }
+                return
+            }
+            switch event["type"] as? String ?? "" {
+            case "assistant":
+                let content = (event["message"] as? [String: Any])?["content"] as? [[String: Any]] ?? []
+                let text = content.compactMap { ($0["type"] as? String) == "text" ? $0["text"] as? String : nil }.joined()
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    emit((state.emittedText ? "\n\n" : "") + text)
+                    state.emittedText = true
+                }
+            case "tool_call":
+                guard let call = event["tool_call"] as? [String: Any], let tool = toolSummary(call) else { return }
+                let subtype = event["subtype"] as? String ?? ""
+                if subtype == "started" {
+                    emit("\n\n" + (tool.writes ? "✏️" : "🔧") + " `\(tool.name)\(tool.detail.isEmpty ? "" : " " + tool.detail)`")
+                    state.emittedText = true
+                } else if subtype == "completed", tool.writes, !tool.detail.isEmpty, !state.changed.contains(tool.detail) {
+                    state.changed.append(tool.detail)
+                    bridge.reloadFromDisk()
+                }
+            case "result":
+                state.resultText = event["result"] as? String ?? ""
+                state.isError = (event["is_error"] as? Bool) ?? ((event["subtype"] as? String) == "error")
+            default:
+                break
+            }
+        }
+
+        let code: Int32 = await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Int32, Never>) in
+                let process = VMGuestSSH.shared.startProcess(program: "/bin/sh", arguments: ["-c", script],
+                                                             environment: ["TERM": "dumb", "NO_COLOR": "1"], cwd: directory)
+                state.process = process
+                var resumed = false
+                let watchdog = DispatchWorkItem { [weak process] in process?.signal(15) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 45 * 60, execute: watchdog)
+                process.onOutput = { bytes in
+                    state.buffer.append(contentsOf: bytes)
+                    while let nl = state.buffer.firstIndex(of: 0x0A) {
+                        let line = String(decoding: state.buffer[..<nl], as: UTF8.self)
+                        state.buffer.removeSubrange(...nl)
+                        handle(line)
+                    }
+                }
+                process.onExit = { status in
+                    watchdog.cancel()
+                    guard !resumed else { return }
+                    resumed = true
+                    if !state.buffer.isEmpty { handle(String(decoding: state.buffer, as: UTF8.self)); state.buffer.removeAll() }
+                    cont.resume(returning: status > 255 ? status >> 8 : status)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in state.process?.signal(15) }
+        }
+        try Task.checkCancellation()
+
+        if !state.emittedText, !state.resultText.isEmpty { emit(state.resultText) }
+        if !state.changed.isEmpty {
+            emit("\n\n_Cursor đã sửa: " + state.changed.map { "`\($0)`" }.joined(separator: ", ") + "_")
+        }
+        guard code == 0, !state.isError else {
+            let text = ([state.resultText] + state.plain).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            var hint = ""
+            if text.contains("Authentication required") {
+                service.signedIn = false
+                hint = "\n\nCursor CLI chưa đăng nhập: mở Cấu hình AI › Cursor › Đăng nhập."
+            } else if text.lowercased().contains("unknown option") || text.lowercased().contains("unknown argument") {
+                hint = "\n\nBản Cursor CLI trong máy ảo quá cũ: mở Cấu hình AI › Cursor để cập nhật."
+            }
+            if state.emittedText && text.isEmpty { return }
+            throw NSError(domain: "Cursor", code: Int(code), userInfo: [NSLocalizedDescriptionKey:
+                (text.isEmpty ? "Cursor CLI thoát với mã \(code)." : String(text.suffix(900))) + hint])
+        }
+    }
+
     /// One answer from `cursor-agent -p --mode ask` (read-only: edits come back as the app's reviewed blocks).
     public static func answerForAgent(system: String, history: [AIChatTurn], model: String) async throws -> String {
         let service = CursorCLIService.shared

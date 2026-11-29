@@ -500,8 +500,8 @@ public enum AIProviderClient {
                             let text = try await CopilotCLIService.answerForAgent(system: systemPrompt, history: history, model: model)
                             emit(text)
                         case .cursorCLI:
-                            let text = try await CursorCLIService.answerForAgent(system: systemPrompt, history: history, model: model)
-                            emit(text)
+                            // Cursor's own agent loop in the project folder: it edits and runs commands itself.
+                            try await CursorCLIService.streamAgent(system: systemPrompt, history: history, model: model, emit: emit)
                         }
                         break
                         } catch let error as AIProviderError where error.statusCode == 413 && !reduced && !produced && !Task.isCancelled {

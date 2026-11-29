@@ -678,6 +678,15 @@ public struct AIAgentSidePanel: View {
             }
             aiService.projectRootProvider = { [weak workspace] in workspace?.rootURL }
             aiService.toolHost = Self.toolHost(for: workspace)
+            CursorCLIService.workspaceBridge = CursorCLIService.WorkspaceBridge(
+                guestDirectory: { [weak workspace] in
+                    workspace.map { AlpineRuntimeService.shared.guestPath(for: $0.rootURL) }
+                },
+                saveEditors: { [weak workspace] in workspace?.saveAllTabs() },
+                reloadFromDisk: { [weak workspace] in
+                    workspace?.reloadOpenTabsFromDisk()
+                    workspace?.reloadTree()
+                })
             lastPromptInput = promptInput
             let root = workspace.rootURL
             Task {

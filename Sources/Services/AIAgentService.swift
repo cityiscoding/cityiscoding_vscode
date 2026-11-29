@@ -2477,7 +2477,9 @@ public final class AIAgentService: ObservableObject {
             // Only prose. Mid-task, a reply that merely describes the next step gets one push to actually do it;
             // a final answer, a question for the user, or a plain Q&A reply ends the loop.
             let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !declaredDone, !planMode, !nudgedThisRequest, commandRounds < Self.maxCommandRounds,
+            // Cursor / Claude Code / Copilot CLIs run their own loop: a prose-only reply there is their final answer.
+            let hostedLoop = profile(id: run.profileID)?.format.isAgentHosted ?? false
+            guard !hostedLoop, !declaredDone, !planMode, !nudgedThisRequest, commandRounds < Self.maxCommandRounds,
                   commandRounds > 0 || Self.looksLikeActionRequest(run.context.requestText),
                   !commands.contains(where: { $0.state == .rejected }),
                   !text.hasSuffix("?"), !text.contains("(Đã dừng)") else {
