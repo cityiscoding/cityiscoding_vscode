@@ -5,12 +5,10 @@ name: QEMU engine probe (UTM frameworks)
 # Informational only: it never publishes anything and does not affect the 3012 build.
 
 on:
+  # Manual only: this informational probe used to auto-run on every Engine/qemu change and spent two macOS
+  # runner jobs (10x minute multiplier) per push for output that never affects the IPA. Run it by hand from
+  # the Actions tab when you actually need to re-probe the UTM frameworks.
   workflow_dispatch:
-  push:
-    branches: [ main, master, 'feature/**' ]
-    paths:
-      - 'Engine/qemu/**'
-      - '.github/workflows/qemu-engine.yml'
 
 permissions:
   contents: read
