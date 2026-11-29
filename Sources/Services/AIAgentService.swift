@@ -383,6 +383,8 @@ public final class AIAgentService: ObservableObject {
         didSet { syncMessagesToActiveSession() }
     }
     @Published public private(set) var isThinking: Bool = false
+    /// Human-readable phase shown while the agent is streaming or executing its tool loop.
+    @Published public private(set) var activityStatus: String = ""
     @Published public private(set) var refreshingProfileIDs: Set<UUID> = []
     @Published public var lastRefreshMessage: [UUID: String] = [:]
     /// Bumped while streaming so the chat view can keep scrolled to the bottom.
@@ -393,6 +395,9 @@ public final class AIAgentService: ObservableObject {
     /// shell commands such as `rm -rf` still wait for a tap. `/plan` turns changes off.
     public var autoApplyEdits: Bool { !planMode }
     public var autoRunCommands: Bool { !planMode }
+    /// All project/file/terminal capabilities are granted by the app. Destructive shell commands still require
+    /// an explicit user tap so "all permissions" cannot silently erase a project or the VM.
+    public var allAgentPermissionsGranted: Bool { true }
     /// Set by the side panel: file access, projects and terminals for the agent's tools.
     public var toolHost: AgentToolHost?
     /// The latest huge paste, readable by the model in pieces with `<read_paste>`.
@@ -559,6 +564,8 @@ public final class AIAgentService: ObservableObject {
             profile.lastModelRefresh = Date()
             profiles[index] = profile
             persistProfiles()
+            // A successful GitHub/Copilot sign-in should be the active agent, not merely a hidden provider.
+            activeProfileID = profile.id
             return profile.id
         }
         let preset = AIProviderPreset(id: "github-copilot-cli", name: "GitHub Copilot", format: .copilotCLI, baseURL: base,
@@ -572,6 +579,7 @@ public final class AIAgentService: ObservableObject {
         profile.lastModelRefresh = Date()
         profiles.append(profile)
         persistProfiles()
+        activeProfileID = profile.id
         return profile.id
     }
 
@@ -1133,6 +1141,7 @@ public final class AIAgentService: ObservableObject {
         generationTask?.cancel()
         generationTask = nil
         isThinking = false
+        activityStatus = ""
         for idx in messages.indices where messages[idx].isStreaming {
             let existing = messages[idx].text
             messages[idx].text = (existing.isEmpty ? "" : existing + "\n\n") + "_(Đã dừng)_"
@@ -1278,6 +1287,7 @@ public final class AIAgentService: ObservableObject {
     ) async {
         lastRun = (profileID, apiKey, context, reader)
         isThinking = true
+        activityStatus = "Đang suy luận…"
         let generationID = UUID()
         activeGenerationID = generationID
         let task = Task { [weak self] () -> Void in
@@ -1295,6 +1305,7 @@ public final class AIAgentService: ObservableObject {
         if activeGenerationID == generationID {
             generationTask = nil
             isThinking = false
+            if activityStatus == "Đang suy luận…" { activityStatus = "" }
         }
     }
 
@@ -1885,6 +1896,7 @@ public final class AIAgentService: ObservableObject {
                 systemBuilder: builder
             )
             do {
+                activityStatus = "Đang nhận phản hồi từ model…"
                 for try await chunk in stream {
                     guard self.activeGenerationID == generationID else { return }
                     accumulated += chunk
@@ -1923,6 +1935,7 @@ public final class AIAgentService: ObservableObject {
                 $0.isStreaming = false
             }
         } else {
+            activityStatus = "Đang phân tích yêu cầu công cụ…"
             applyParsed(accumulated, partial: false, messageID: messageID, reader: existingFileReader)
             updateMessage(messageID) {
                 if $0.text.isEmpty && $0.proposedEdits.isEmpty && $0.proposedCommands.isEmpty && $0.toolCalls.isEmpty {
@@ -1939,6 +1952,7 @@ public final class AIAgentService: ObservableObject {
     }
 
     private func finishStopped(_ id: UUID, accumulated: String) {
+        activityStatus = ""
         updateMessage(id) {
             $0.text = (accumulated.isEmpty ? "" : accumulated + "\n\n") + "_(Đã dừng)_"
             $0.isStreaming = false
@@ -2208,6 +2222,7 @@ public final class AIAgentService: ObservableObject {
         messages[m].proposedCommands[c].state = .running
         messages[m].proposedCommands[c].output = ""
         let command = messages[m].proposedCommands[c].command
+        activityStatus = "Đang chạy lệnh trong terminal…"
         let cwd = commandWorkingDirectory?() ?? "/workspace"
         let result = await AlpineRuntimeService.shared.exec(command, cwd: cwd, timeout: 180, maxBytes: 64 * 1024) { [weak self] bytes in
             let text = String(decoding: bytes, as: UTF8.self)
@@ -2235,6 +2250,7 @@ public final class AIAgentService: ObservableObject {
         for _ in 0..<50 where isThinking { try? await Task.sleep(nanoseconds: 100_000_000) }
         guard activeGenerationID == generation, let m = messages.firstIndex(where: { $0.id == messageID }) else { return }
         for call in messages[m].toolCalls where call.state == .pending {
+            activityStatus = "Đang thực hiện công cụ: \(call.summary)…"
             let outcome = await execute(call)
             guard let m2 = messages.firstIndex(where: { $0.id == messageID }),
                   let t = messages[m2].toolCalls.firstIndex(where: { $0.id == call.id }) else { return }
@@ -2247,8 +2263,13 @@ public final class AIAgentService: ObservableObject {
         let hasCommands = messages.first { $0.id == messageID }.map { !$0.proposedCommands.isEmpty } ?? false
         if hasCommands {
             scheduleAutoRun(messageID: messageID)
+            let hasPending = messages.first { $0.id == messageID }?.proposedCommands.contains { $0.state == .pending } ?? false
+            if hasPending {
+                activityStatus = "Đang chờ bạn duyệt lệnh…"
+            }
         } else {
             await continueAfterCommands(messageID: messageID)
+            if !isThinking { activityStatus = "" }
         }
     }
 
@@ -2256,6 +2277,8 @@ public final class AIAgentService: ObservableObject {
     private func scheduleAutoRun(messageID: UUID) {
         guard autoRunCommands, AlpineRuntimeService.shared.isAvailable,
               let m = messages.firstIndex(where: { $0.id == messageID }) else { return }
+        // Project/file/terminal access is automatic; irreversible shell commands still stay behind a visible
+        // Run button so a model cannot erase the project or VM without the user seeing the exact command.
         let runnable = messages[m].proposedCommands.filter { $0.state == .pending && !$0.isRisky }.map { $0.id }
         guard !runnable.isEmpty else { return }
         Task { [weak self] in
@@ -2290,6 +2313,7 @@ public final class AIAgentService: ObservableObject {
                 report += "(người dùng đã bỏ qua lệnh này)"
             }
         }
+        activityStatus = "Đang gửi kết quả công cụ cho model…"
         report += "\n\nHãy tiếp tục công việc: dùng thêm công cụ nếu cần, sửa lỗi nếu có, hoặc tóm tắt kết quả."
         commandRounds += 1
         var turn = AIChatMessage(role: .user, text: report)

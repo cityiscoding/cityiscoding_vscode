@@ -476,13 +476,16 @@ public struct AIAgentSidePanel: View {
                                 messageBubble(msg, palette: palette)
                                     .id(msg.id)
                             }
-                            if aiService.isThinking && !(aiService.messages.last?.isStreaming ?? false) {
+                            if aiService.isThinking || !aiService.activityStatus.isEmpty {
                                 HStack(spacing: 8) {
                                     ProgressView()
                                         .scaleEffect(0.8)
-                                    Text(preferences.tr("Đang chuẩn bị model...", "Preparing model..."))
-                                        .font(.system(size: 11))
+                                    Text(aiService.activityStatus.isEmpty
+                                         ? preferences.tr("Agent đang làm việc…", "Agent is working…")
+                                         : aiService.activityStatus)
+                                        .font(.system(size: 11, weight: .medium))
                                         .foregroundColor(Color(hex: palette.gutterForeground))
+                                    Spacer()
                                 }
                                 .padding(.horizontal, 10)
                                 .id("thinking-indicator")
@@ -640,7 +643,7 @@ public struct AIAgentSidePanel: View {
                     }
                 }))
 
-                if aiService.isThinking || (claudeActive && claude.isRunning) {
+                if aiService.isThinking || !aiService.activityStatus.isEmpty || (claudeActive && claude.isRunning) {
                     Button {
                         stopCurrent()
                     } label: {

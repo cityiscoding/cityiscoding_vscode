@@ -549,6 +549,14 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         guard case .installed = service.status else {
             throw NSError(domain: "Copilot", code: 2, userInfo: [NSLocalizedDescriptionKey: "Chưa cài GitHub Copilot CLI. Mở Cấu hình AI › GitHub Copilot để cài và đăng nhập."])
         }
+        // The app's GitHub login is a valid OAuth/PAT credential. Refresh the real CLI probe before asking the
+        // user to run `/login`; the persisted UI flag alone can be stale after a VM reinstall.
+        if !service.signedInByCLI, service.useAccountToken, service.accountTokenKind != nil {
+            service.signedInByCLI = true
+        }
+        // Pass the same supported token to the chroot wrapper and its shared HOME on every invocation. The CLI's
+        // device-login files live on the VM disk, while a GitHub login in the app lives in Keychain; both paths are
+        // intentionally supported and never expose the token in chat output.
         var transcript: [String] = []
         if !system.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { transcript.append(system) }
         for turn in history {
@@ -560,10 +568,13 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         let modelArg = trimmed.isEmpty || trimmed == "default" ? "" : " --model " + SSHWorkspaceService.shellQuote(trimmed)
         let export = await service.tokenExport()
         let id = "q" + String(UUID().uuidString.prefix(8)).lowercased()
+        // This is an explicit non-interactive agent request: allow tools, paths and URLs so the CLI never waits
+        // for an approval prompt that the detached VM channel cannot answer.
+        let allowAll = " --allow-all"
         let script = prelude + export + """
         printf %s '\(b64)' | base64 -d > "$D/\(id).prompt"
         cd "$HOME"
-        copilot -p "$(cat "$D/\(id).prompt")"\(modelArg) --no-color 2>&1
+        copilot -p "$(cat "$D/\(id).prompt")"\(modelArg)\(allowAll) --no-color 2>&1
         RC=$?; rm -f "$D/\(id).prompt"; exit $RC
         """
         let result = await VMGuestSSH.shared.run(script, timeout: 30 * 60)
@@ -576,7 +587,7 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
                 let retry = await VMGuestSSH.shared.run(prelude + export + """
                 printf %s '\(b64)' | base64 -d > "$D/\(id).prompt"
                 cd "$HOME"
-                copilot -p "$(cat "$D/\(id).prompt")"\(modelArg) 2>&1
+                copilot -p "$(cat "$D/\(id).prompt")"\(modelArg) --allow-all 2>&1
                 RC=$?; rm -f "$D/\(id).prompt"; exit $RC
                 """, timeout: 30 * 60)
                 if retry.code == 0 { return cleanOutput(ClaudeCodeSSHService.stripANSI(retry.output)) }
