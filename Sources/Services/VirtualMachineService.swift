@@ -10,7 +10,7 @@ import CryptoKit
 ///  - `efi-vars.fd`   — the UEFI variable store (boot entries survive reboots);
 ///  - `installer.iso` — the boot ISO (removable once the system is installed on the disk).
 ///
-/// The *primary* VM is the one 3012 uses as its terminal: the first-run setup installs a command-line Linux (Alpine)
+/// The *primary* VM is the one Cityiscoding uses as its terminal: the first-run setup installs a command-line Linux (Alpine)
 /// from an ISO onto `disk.img` and from then on every terminal tab, the extension host, the agent's commands and the
 /// Claude Code CLI run inside it over SSH (`VMGuestSSH`). Nothing runs from RAM: the system lives on the disk image.
 public struct VirtualMachineConfig: Codable, Identifiable, Equatable {
@@ -132,7 +132,7 @@ public final class VirtualMachineService: ObservableObject {
     private var pendingResize: Int64?
     private var lastEmergencyEnter = Date.distantPast
     @Published public private(set) var startInFlight = false
-    /// What QEMU printed on stderr before it last stopped with an error, plus 3012's reading of it (shown by the
+    /// What QEMU printed on stderr before it last stopped with an error, plus Cityiscoding's reading of it (shown by the
     /// setup screen; the full text is also in `Documents/VMs/qemu-last.log`).
     @Published public private(set) var lastExitDetail: String = ""
     /// Smaller translation cache after QEMU failed to allocate it (kept across launches).
@@ -552,7 +552,7 @@ public final class VirtualMachineService: ObservableObject {
 
     // MARK: - Engine
 
-    /// UTM ships each system emulator as `qemu-<arch>-softmmu.framework`; 3012 embeds the aarch64 one.
+    /// UTM ships each system emulator as `qemu-<arch>-softmmu.framework`; Cityiscoding embeds the aarch64 one.
     public var engineStatus: EngineStatus { Self.detectedEngine }
 
     private static let detectedEngine: EngineStatus = {
@@ -921,7 +921,7 @@ public final class VirtualMachineService: ObservableObject {
 
     // MARK: - Alpine ISO download
 
-    /// Verified Alpine ISOs are kept here (Files → 3012 → VMs → ISO) and reused instead of downloading again.
+    /// Verified Alpine ISOs are kept here (Files → Cityiscoding → VMs → ISO) and reused instead of downloading again.
     public var isoCacheDirectory: URL { rootDirectory.appendingPathComponent("ISO", isDirectory: true) }
 
     /// The newest verified Alpine virt ISO already downloaded, if any.
@@ -1191,7 +1191,7 @@ public final class VirtualMachineService: ObservableObject {
     public func qemuArguments(_ vm: VirtualMachineConfig, bootInstaller: Bool, jitFromDebugger: Bool, shares: Bool, interpreter: Bool = false) -> [String] {
         let disk = Self.escape(diskURL(for: vm).path)
         let desktop = vm.mode == .desktop
-        var args: [String] = ["qemu-system-\(vm.architecture.rawValue)", "-name", "3012"]
+        var args: [String] = ["qemu-system-\(vm.architecture.rawValue)", "-name", "Cityiscoding"]
         if let data = QEMUEngine.dataDirectory { args += ["-L", data.path] }
         // TXM: StikDebug prepares the whole RX alias of the code buffer page by page; keep it moderate.
         var tbSize = JITStatusService.shared.usesScript && jitFromDebugger ? min(128, Self.translationCacheMB) : Self.translationCacheMB

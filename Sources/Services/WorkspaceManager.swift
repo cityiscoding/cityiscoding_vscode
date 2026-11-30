@@ -2120,14 +2120,14 @@ public final class WorkspaceManager: ObservableObject {
                 <head>
                   <meta charset="UTF-8" />
                   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-                  <title>\(folderName) - 3012 Live Web</title>
+                  <title>\(folderName) - Cityiscoding Live Web</title>
                   <link rel="stylesheet" href="styles.css" />
                 </head>
                 <body>
                   <main class="card">
                     <span class="tag">LIVE :5500</span>
                     <h1>\(folderName)</h1>
-                    <p>Chỉnh sửa HTML/CSS/JS trong 3012 Mobile IDE và chia sẻ link ngay lập tức.</p>
+                    <p>Chỉnh sửa HTML/CSS/JS trong Cityiscoding Mobile IDE và chia sẻ link ngay lập tức.</p>
                     <button id="actionBtn">Bấm thử tương tác</button>
                     <p id="statusText" class="muted"></p>
                   </main>
@@ -2213,8 +2213,8 @@ public final class WorkspaceManager: ObservableObject {
                 ```mermaid
                 sequenceDiagram
                     participant PC as VS Code / PC Folder
-                    participant Relay as 3012-pc-sync (Wi-Fi / 4G)
-                    participant App as 3012 iOS IDE
+                    participant Relay as cityiscoding-pc-sync (Wi-Fi / 4G)
+                    participant App as Cityiscoding iOS IDE
                     PC->>Relay: Save file (fs.watch)
                     Relay->>App: WebSocket JSON upsert
                     App-->>PC: Auto-Save Patch (2-Way)

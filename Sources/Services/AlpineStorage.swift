@@ -4,7 +4,7 @@ public enum AlpineStorageLocation: String, CaseIterable, Identifiable {
     /// Application Support inside the app container: hidden from Files and lost when the app is re-signed with another bundle id.
     /// Only kept for installs made by older builds until they are migrated automatically.
     case appSupport
-    /// Documents/Linux/Alpine — the default. Visible in Files › On My iPhone › 3012 when File Sharing is enabled while signing.
+    /// Documents/Linux/Alpine — the default. Visible in Files › On My iPhone › Cityiscoding when File Sharing is enabled while signing.
     case documents
     /// A folder chosen in Files; survives re-signing (ESign, AltStore, Sideloadly...) and can be shared by several signed copies.
     case custom

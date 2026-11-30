@@ -670,7 +670,7 @@ public enum CodeLanguage: String, CaseIterable, Identifiable, Codable {
             print("Swift running smoothly from Cityiscoding Mobile IDE!")
             """
         case .json, .json5:
-            return "{\n  \"name\": \"3012-project\",\n  \"version\": \"1.0.0\"\n}\n"
+            return "{\n  \"name\": \"cityiscoding-project\",\n  \"version\": \"1.0.0\"\n}\n"
         case .markdown:
             return "# Project Notes\n\nCreated in **Cityiscoding Mobile IDE**.\n"
         case .shell, .fish:

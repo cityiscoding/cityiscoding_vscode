@@ -128,7 +128,7 @@ public final class FileTimelineAndArchiveService: ObservableObject {
             .replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: ":", with: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let projectName = (sanitized.isEmpty || sanitized.hasPrefix(".")) ? "3012Project" : sanitized
+        let projectName = (sanitized.isEmpty || sanitized.hasPrefix(".")) ? "CityiscodingProject" : sanitized
         let destZip = fm.temporaryDirectory.appendingPathComponent("\(projectName).zip")
         if fm.fileExists(atPath: destZip.path) {
             try? fm.removeItem(at: destZip)

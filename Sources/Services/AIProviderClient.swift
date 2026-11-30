@@ -290,7 +290,7 @@ public enum AIProviderClient {
     public static func defaultUserAgentString() -> String {
         let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.3.0"
         let os = ProcessInfo.processInfo.operatingSystemVersion
-        return "3012/\(appVersion) (iOS \(os.majorVersion).\(os.minorVersion))"
+        return "Cityiscoding/\(appVersion) (iOS \(os.majorVersion).\(os.minorVersion))"
     }
 
     /// Anthropic-compatible gateways configured for Claude Code with `ANTHROPIC_AUTH_TOKEN` read the key from

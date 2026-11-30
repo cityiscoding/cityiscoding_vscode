@@ -44,12 +44,12 @@ public struct PCSyncCompanionSheet: View {
 
     private var windowsPowerShellCLICommand: String {
         let info = effectiveSyncBaseAndKey
-        return "curl.exe -fsSL \(info.base)/sync.mjs -o \"$env:TEMP\\3012-sync.mjs\"; node \"$env:TEMP\\3012-sync.mjs\" --key \(info.key)"
+        return "curl.exe -fsSL \(info.base)/sync.mjs -o \"$env:TEMP\\cityiscoding-sync.mjs\"; node \"$env:TEMP\\cityiscoding-sync.mjs\" --key \(info.key)"
     }
 
     private var unixBashCLICommand: String {
         let info = effectiveSyncBaseAndKey
-        return "curl -fsSL \(info.base)/sync.mjs -o /tmp/3012-sync.mjs && node /tmp/3012-sync.mjs --key \(info.key)"
+        return "curl -fsSL \(info.base)/sync.mjs -o /tmp/cityiscoding-sync.mjs && node /tmp/cityiscoding-sync.mjs --key \(info.key)"
     }
 
     private var activeCLICommand: String {
@@ -295,8 +295,8 @@ public struct PCSyncCompanionSheet: View {
                 Label(preferences.tr("Cách 1: Extension VS Code (.vsix)", "Option 1: VS Code Extension (.vsix)"), systemImage: "laptopcomputer")
                     .font(.subheadline.bold())
                 Text(preferences.tr(
-                    "Cài file 3012-vscode-sync.vsix (có sẵn trong GitHub Releases) vào VS Code trên PC, dán Permanent Sync Key hoặc bấm \"Show PIN 6 số\" ở thanh trạng thái.",
-                    "Install 3012-vscode-sync.vsix (included in GitHub Releases) in PC VS Code, paste your Permanent Sync Key or click \"Show 6-digit PIN\" in the status bar."
+                    "Cài file cityiscoding-vscode-sync.vsix (có sẵn trong GitHub Releases) vào VS Code trên PC, dán Permanent Sync Key hoặc bấm \"Show PIN 6 số\" ở thanh trạng thái.",
+                    "Install cityiscoding-vscode-sync.vsix (included in GitHub Releases) in PC VS Code, paste your Permanent Sync Key or click \"Show 6-digit PIN\" in the status bar."
                 ))
                 .font(.caption)
                 .foregroundColor(.secondary)

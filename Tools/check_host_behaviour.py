@@ -1,4 +1,4 @@
-"""Behaviour checks for the 3012 extension host (v30).
+"""Behaviour checks for the Cityiscoding extension host (v30).
 
 Runs the extracted host script under Node with a fake `vscode`-less extension so that:
   1. a language-model provider that returns an empty list at first (the "model chưa có" case)

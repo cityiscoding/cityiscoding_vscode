@@ -116,7 +116,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
         private var activeCommandTask: Task<Void, Never>? = nil
         private var sessionEnv: [String: String] = [
             "OS": "iOS_NonJB_Sandbox",
-            "SHELL": "3012-Workstation-Shell",
+            "SHELL": "Cityiscoding-Workstation-Shell",
             "TERM": "xterm-256color",
             "HOME": "Documents/Workspace",
             "PATH": "/usr/local/bin:/usr/bin:/bin"
@@ -183,12 +183,12 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
         private func feedWelcomeBanner(remote: Bool) {
             guard let tv = terminalView else { return }
             if remote {
-                tv.feed(text: "\u{001B}[1;36m3012 Xterm-256Color Terminal — Remote SSH PTY Active\u{001B}[0m\r\n")
+                tv.feed(text: "\u{001B}[1;36mCityiscoding Xterm-256Color Terminal — Remote SSH PTY Active\u{001B}[0m\r\n")
             } else {
                 let keepTag = parent.daemonService.isKeepAliveActive
                     ? "\u{001B}[1;32m24/7 Keep-Alive ON\u{001B}[0m"
                     : "\u{001B}[33mKeep-Alive OFF\u{001B}[0m"
-                tv.feed(text: "\u{001B}[1;36m3012 Workstation Terminal v3.7\u{001B}[0m (\(keepTag) • Full Sandbox R/W)\r\n")
+                tv.feed(text: "\u{001B}[1;36mCityiscoding Workstation Terminal v3.7\u{001B}[0m (\(keepTag) • Full Sandbox R/W)\r\n")
                 tv.feed(text: "Supports Windows + Linux CLI, \u{001B}[1;35mclaude\u{001B}[0m / \u{001B}[1;35mopencode\u{001B}[0m, \u{001B}[36mcode <file>\u{001B}[0m, \u{001B}[36mgit\u{001B}[0m, \u{001B}[36mg++/py/node\u{001B}[0m, \u{001B}[36mzip\u{001B}[0m. Type \u{001B}[1;33mhelp\u{001B}[0m.\r\n")
             }
         }
@@ -202,7 +202,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             if let repl = activeREPL {
                 terminalView?.feed(text: "\u{001B}[1;35m\(repl)\u{001B}[0m:\u{001B}[1;34m\(dirName)\u{001B}[0m> ")
             } else {
-                terminalView?.feed(text: "\u{001B}[1;32m3012\u{001B}[0m:\u{001B}[1;34m\(dirName)\u{001B}[0m$ ")
+                terminalView?.feed(text: "\u{001B}[1;32mCityiscoding\u{001B}[0m:\u{001B}[1;34m\(dirName)\u{001B}[0m$ ")
             }
         }
 
@@ -612,7 +612,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
             switch cmd {
             case "help", "/?", "man":
                 emit("""
-                \u{001B}[1;36m3012 Workstation Terminal — Windows + Linux + AI Coding CLI (Full Sandbox R/W)\u{001B}[0m
+                \u{001B}[1;36mCityiscoding Workstation Terminal — Windows + Linux + AI Coding CLI (Full Sandbox R/W)\u{001B}[0m
 
                 \u{001B}[1;35mAI Coding CLI (Full Read/Write Workspace Access):\u{001B}[0m
                   claude "<prompt>"       Run Claude Code CLI directly on project files
@@ -620,8 +620,8 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                   claude / opencode       Enter interactive AI CLI mode (REPL)
                   claude auth <API_KEY>   Save key to iOS Keychain (or use 'models', 'model <id>')
 
-                \u{001B}[1;32mOpen & Edit Files in 3012 IDE:\u{001B}[0m
-                  code <file>             Open (or create & open) file in 3012 Code Editor
+                \u{001B}[1;32mOpen & Edit Files in Cityiscoding IDE:\u{001B}[0m
+                  code <file>             Open (or create & open) file in Cityiscoding Code Editor
                   open / notepad <file>   Aliases for 'code <file>' (code . refreshes tree)
                   files / realpath        Show iOS Files.app path ("On My iPhone > Cityiscoding > Workspace")
 
@@ -707,7 +707,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 )) ?? []
                 let fmt = DateFormatter()
                 fmt.dateFormat = "yyyy-MM-dd  HH:mm"
-                emit(" Directory of On My iPhone\\3012\\\(workspaceRelativeLabel(targetDir))\n\n")
+                emit(" Directory of On My iPhone\\Cityiscoding\\\(workspaceRelativeLabel(targetDir))\n\n")
                 var fileCount = 0
                 var dirCount = 0
                 var totalBytes = 0
@@ -1218,7 +1218,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 let net = parent.daemonService.networkOnline ? "Connected" : "Offline"
                 let ssh = parent.sshService.isConnected ? (parent.sshService.connectedProfile?.host ?? "Connected") : "Disconnected"
                 emit("""
-                3012 Network Adapter Status:
+                Cityiscoding Network Adapter Status:
                   Internet / Wi-Fi / 5G : \(net)
                   Local Live Server     : http://127.0.0.1:5500 (loopback)
                   Remote SSH PTY        : \(ssh)
@@ -1231,8 +1231,8 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 let model = UIDevice.current.model
                 emit("""
                 Host OS      : iOS \(sysVer) (\(model) • Non-Jailbreak Secure Container)
-                Shell Engine : 3012 Full Workstation Terminal v3.7 (Windows + Linux + AI CLI)
-                Workspace    : On My iPhone > 3012 > Workspace
+                Shell Engine : Cityiscoding Full Workstation Terminal v3.7 (Windows + Linux + AI CLI)
+                Workspace    : On My iPhone > Cityiscoding > Workspace
                 Sandbox Path : \(parent.workspace.rootURL.path)
                 Battery      : \(parent.daemonService.batteryPercentage)% (\(parent.daemonService.isCharging ? "Charging" : "Battery"))
                 Active Jobs  : \(parent.daemonService.runningJobsCount) running
@@ -1240,7 +1240,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
                 """)
 
             case "whoami", "hostname":
-                emit(cmd == "whoami" ? "3012-mobile-dev (Full Workspace Rights)\n" : "iphone-3012.local\n")
+                emit(cmd == "whoami" ? "cityiscoding-dev (Full Workspace Rights)\n" : "iphone-cityiscoding.local\n")
 
             case "date", "time":
                 emit("\(Date())\n")
@@ -1315,7 +1315,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
 
             switch sub {
             case "new", "init", "create":
-                let name = tail.first(where: { !$0.hasPrefix("-") }) ?? "App3012"
+                let name = tail.first(where: { !$0.hasPrefix("-") }) ?? "MyApp"
                 let flags = tail.filter { $0.hasPrefix("-") }
                 let bundleArg = tail.dropFirst().first(where: { !$0.hasPrefix("-") }) ?? "com.dev.\(name.lowercased())"
                 let kind: XtoolTemplateKind = flags.contains("--widget")
@@ -1378,7 +1378,7 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
 
             default:
                 emit("""
-                3012 xtool Integration CLI:
+                Cityiscoding xtool Integration CLI:
                   xtool new <Name> [bundleID] [--widget | --modmenu]   Create SwiftUI / Widget / Host project
                   xtool sync                                           Sync Package.swift <-> xtool.yml
                   xtool inject <App.ipa> <Mod.dylib>                   Patch 64-bit Mach-O & export IPA

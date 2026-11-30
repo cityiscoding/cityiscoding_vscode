@@ -1,8 +1,8 @@
 name: QEMU engine probe (UTM frameworks)
 
 # Step 1 of docs/qemu-plan.md: inspect the QEMU frameworks of a pinned UTM release (entry points, dependency
-# closure, firmware, size) and keep them as an artifact for step 2 (embedding the engine in the 3012 IPA).
-# Informational only: it never publishes anything and does not affect the 3012 build.
+# closure, firmware, size) and keep them as an artifact for step 2 (embedding the engine in the Cityiscoding IPA).
+# Informational only: it never publishes anything and does not affect the Cityiscoding build.
 
 on:
   # Manual only: this informational probe used to auto-run on every Engine/qemu change and spent two macOS
@@ -78,7 +78,7 @@ jobs:
           OUT="$RUNNER_TEMP/report"
           python3 -I Engine/qemu/closure.py "$UTM_APP" qemu-x86_64-softmmu qemu-aarch64-softmmu | tee "$OUT/closure.txt"
           {
-            echo "### UTM ${{ matrix.variant }} → QEMU engine for 3012"
+            echo "### UTM ${{ matrix.variant }} → QEMU engine for Cityiscoding"
             echo '```'
             grep -E '^(TOTAL|MISSING)' "$OUT/closure.txt" || true
             grep -A12 '## qemu-x86_64-softmmu' "$OUT/frameworks.txt" | grep -E '^_|^ *_|qemu' | head -n 20 || true

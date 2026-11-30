@@ -235,7 +235,7 @@ public enum GuestScripts {
     fi
     A3012_PROFILE
     cat > /etc/tmux.conf <<'A3012_TMUXCONF'
-    # 3012: tmux only keeps terminal tabs alive; the app's own terminal does scrollback, selection and keys.
+    # Cityiscoding: tmux only keeps terminal tabs alive; the app's own terminal does scrollback, selection and keys.
     set -g status off
     set -g mouse off
     set -g history-limit 20000
@@ -523,7 +523,7 @@ public enum GuestScripts {
     DIR=/opt/cityiscoding-lightpanda
     BIN="$DIR/lightpanda-$VER"
     export LIGHTPANDA_DISABLE_TELEMETRY=true
-    note() { echo "3012: $*" >&2; }
+    note() { echo "Cityiscoding: $*" >&2; }
     [ "$(uname -m)" = aarch64 ] || { note "Lightpanda: chỉ có bản arm64 cho máy ảo này"; exit 4; }
     command -v curl >/dev/null 2>&1 || apk --wait 300 add --no-cache curl >&2 || apt-get install -y curl >&2
     if [ ! -x "$BIN" ]; then
@@ -618,7 +618,7 @@ public enum GuestScripts {
       mkdir -p /etc/systemd/system.conf.d /var/lib
       printf '[Manager]\nDefaultDeviceTimeoutSec=900s\nDefaultTimeoutStartSec=900s\n' > /etc/systemd/system.conf.d/10-cityiscoding.conf
       sed -i -E '/[[:space:]]\/boot\/efi[[:space:]]/ s/(vfat[[:space:]]+)([^[:space:]]+)/\1\2,nofail,x-systemd.device-timeout=900s/' /etc/fstab
-      echo '3012: [0/4] máy ảo chậm: chờ thiết bị lâu hơn / slow VM: longer device timeouts' > /dev/ttyAMA0 2>/dev/null
+      echo 'Cityiscoding: [0/4] máy ảo chậm: chờ thiết bị lâu hơn / slow VM: longer device timeouts' > /dev/ttyAMA0 2>/dev/null
       systemctl daemon-reload
       if ! mountpoint -q /boot/efi || systemctl --quiet is-active emergency.target; then
         systemctl reset-failed
@@ -637,7 +637,7 @@ public enum GuestScripts {
     private static let cloudFirstBootHead = #"""
     #!/bin/sh
     # cityiscoding first boot
-    say() { echo "3012: $*" > /dev/ttyAMA0 2>/dev/null; echo "3012: $*"; }
+    say() { echo "Cityiscoding: $*" > /dev/ttyAMA0 2>/dev/null; echo "Cityiscoding: $*"; }
     export DEBIAN_FRONTEND=noninteractive
     say "[1/4] SSH…"
     mkdir -p /etc/ssh/sshd_config.d /etc/ssh/authorized_keys
@@ -685,7 +685,7 @@ public enum GuestScripts {
     public static let cloudFirstBootAlpine = #"""
     #!/bin/sh
     # cityiscoding first boot (Alpine)
-    say() { echo "3012: $*" > /dev/ttyAMA0 2>/dev/null; echo "3012: $*"; }
+    say() { echo "Cityiscoding: $*" > /dev/ttyAMA0 2>/dev/null; echo "Cityiscoding: $*"; }
     say "[1/4] SSH…"
     command -v sshd >/dev/null 2>&1 || apk add openssh
     # A locked root account ("!") is refused by sshd even with a key.

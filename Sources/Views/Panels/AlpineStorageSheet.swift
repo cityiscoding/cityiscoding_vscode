@@ -81,7 +81,7 @@ struct AlpineStorageSheet: View {
                            detail: preferences.tr("Files › Trên iPhone này › Cityiscoding › root. Đây là /root (~) của Linux; mỗi dự án / repo là một thư mục ngay trong đó. Giữ nguyên khi cập nhật app cùng bundle ID.", "Files › On My iPhone › Cityiscoding › root. This is Linux's /root (~); every project / repo is a folder in it. Kept across updates with the same bundle ID."))
                     if !storage.fileSharingEnabled {
                         Label(preferences.tr(
-                            "Bản đã ký này chưa bật “Chia sẻ tệp” nên Files chưa thấy thư mục 3012. Hãy bật Chia sẻ tệp khi ký (ESign) hoặc dùng thư mục tự chọn bên dưới.",
+                            "Bản đã ký này chưa bật “Chia sẻ tệp” nên Files chưa thấy thư mục Cityiscoding. Hãy bật Chia sẻ tệp khi ký (ESign) hoặc dùng thư mục tự chọn bên dưới.",
                             "This signed copy has no “File Sharing”, so Files cannot see the Cityiscoding folder. Enable File Sharing when signing (ESign) or use a custom folder below."
                         ), systemImage: "exclamationmark.triangle")
                         .font(.system(size: 12))

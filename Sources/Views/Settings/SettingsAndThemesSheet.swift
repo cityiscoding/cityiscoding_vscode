@@ -42,7 +42,7 @@ public struct SettingsAndThemesSheet: View {
                         IDECodeMarkVector(size: 52)
                         VStack(alignment: .leading, spacing: 5) {
                             HStack(alignment: .center, spacing: 10) {
-                                Brand3012WordmarkView(height: 19, inkColor: .primary)
+                                BrandWordmarkView(height: 19, inkColor: .primary)
                                 Text("v" + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "4.0.1"))
                                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                     .padding(.horizontal, 6)

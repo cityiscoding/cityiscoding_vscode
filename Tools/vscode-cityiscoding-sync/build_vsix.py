@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package Tools/vscode-3012-sync into a zero-dependency .vsix archive."""
+"""Package Tools/vscode-cityiscoding-sync into a zero-dependency .vsix archive."""
 
 import json
 import os
@@ -29,7 +29,7 @@ def build_manifest(pkg: dict) -> str:
     <Identity Language="en-US" Id="{name}" Version="{version}" Publisher="{publisher}"/>
     <DisplayName>{display}</DisplayName>
     <Description xml:space="preserve">{desc}</Description>
-    <Tags>sync,ios,mobile,3012,e2ee</Tags>
+    <Tags>sync,ios,mobile,cityiscoding,e2ee</Tags>
     <Categories>Other</Categories>
     <GalleryFlags>Public</GalleryFlags>
     <Properties>
@@ -50,7 +50,7 @@ def build_manifest(pkg: dict) -> str:
 
 def main() -> int:
     here = os.path.dirname(os.path.abspath(__file__))
-    out_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(here, "3012-vscode-sync.vsix")
+    out_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(here, "cityiscoding-vscode-sync.vsix")
 
     with open(os.path.join(here, "package.json"), "r", encoding="utf-8") as f:
         pkg = json.load(f)

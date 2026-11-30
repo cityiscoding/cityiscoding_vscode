@@ -4,7 +4,7 @@ import Foundation
 public struct LinuxDistro: Identifiable, Equatable {
     public enum Family: String, Codable { case alpine, debian, ubuntu }
     public enum Kind: Equatable {
-        /// Boots the installer ISO; 3012 drives `setup-alpine` over the serial console.
+        /// Boots the installer ISO; Cityiscoding drives `setup-alpine` over the serial console.
         case alpineInstaller
         /// A ready-made disk image configured on first boot by cloud-init (no installer to click through).
         case cloudImage

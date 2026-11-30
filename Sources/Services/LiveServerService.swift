@@ -40,7 +40,7 @@ public final class LiveServerService: ObservableObject {
     @Published public var isCreatingTunnel: Bool = false
 
     private var listener: NWListener?
-    private let serverQueue = DispatchQueue(label: "com.dev.app3012.liveserver", qos: .userInitiated)
+    private let serverQueue = DispatchQueue(label: "com.cityiscoding.liveserver", qos: .userInitiated)
     private var rootDirectory: URL?
     private var silentAudioPlayer: AVAudioPlayer?
     private var recentRemoteViewers: [String: Date] = [:]
@@ -376,8 +376,8 @@ public final class LiveServerService: ObservableObject {
             if !shareBox.enabled {
                 let deniedHTML = """
                 <html><body style="font-family:-apple-system,sans-serif;background:#0f172a;color:#f8fafc;padding:2rem;">
-                <h2>3012 Live Preview — Sharing Is Turned Off</h2>
-                <p>Chủ dự án đã tắt liên kết chia sẻ Live Server trên ứng dụng 3012 iOS.</p>
+                <h2>Cityiscoding Live Preview — Sharing Is Turned Off</h2>
+                <p>Chủ dự án đã tắt liên kết chia sẻ Live Server trên ứng dụng Cityiscoding iOS.</p>
                 </body></html>
                 """
                 let resp = Self.buildHTTPResponse(status: "403 Forbidden", contentType: "text/html; charset=utf-8", body: Data(deniedHTML.utf8), allowCORS: isLocalOwner)
@@ -585,7 +585,7 @@ public final class LiveServerService: ObservableObject {
                 let escapedRel = Self.escapeHTML(relative)
                 let notFoundHTML = """
                 <html><body style="font-family:sans-serif;background:#0f172a;color:#e2e8f0;padding:2rem;">
-                <h2>3012 Live Server — 404 Not Found</h2>
+                <h2>Cityiscoding Live Server — 404 Not Found</h2>
                 <p>File <code>/\(escapedRel)</code> does not exist in the current workspace.</p>
                 </body></html>
                 """
@@ -726,7 +726,7 @@ public final class LiveServerService: ObservableObject {
         <head>
           <meta charset="UTF-8" />
           <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-          <title>3012 Live Preview — Nhập mã PIN</title>
+          <title>Cityiscoding Live Preview — Nhập mã PIN</title>
           <style>
             body { margin:0; min-height:100vh; display:grid; place-items:center; background:#0f172a; color:#f8fafc; font-family:-apple-system,sans-serif; padding:20px; }
             form { max-width:340px; width:100%; background:#1e293b; border:1px solid #334155; border-radius:16px; padding:24px; text-align:center; }
@@ -737,7 +737,7 @@ public final class LiveServerService: ObservableObject {
         </head>
         <body>
           <form method="GET" action="/__3012_auth">
-            <h3>3012 Live Preview</h3>
+            <h3>Cityiscoding Live Preview</h3>
             <p style="font-size:13px;color:#94a3b8;">Nhập mã PIN 4 số từ chủ dự án để xem.</p>
             \(wrongAttempt ? "<div class='err'>Sai mã PIN, vui lòng thử lại.</div>" : "")
             <input name="pin" type="password" inputmode="numeric" maxlength="4" placeholder="••••" autofocus required />
@@ -846,7 +846,7 @@ public final class LiveServerService: ObservableObject {
         <head>
           <meta charset="UTF-8" />
           <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-          <title>3012 Live Server — \(titlePath)</title>
+          <title>Cityiscoding Live Server — \(titlePath)</title>
           <style>
             body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0f172a; color: #e2e8f0; padding: 1.5rem; line-height: 1.6; }
             h2 { color: #10b981; margin-bottom: 0.5rem; }
@@ -856,7 +856,7 @@ public final class LiveServerService: ObservableObject {
           </style>
         </head>
         <body>
-          <h2>3012 Live Server — \(titlePath)</h2>
+          <h2>Cityiscoding Live Server — \(titlePath)</h2>
           <p>Không có tệp <code>index.html</code>. Chọn tệp trong thư mục:</p>
           <ul>\(listItems.isEmpty ? "<li><em>(Thư mục trống)</em></li>" : listItems)</ul>
         </body>

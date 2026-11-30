@@ -1280,7 +1280,7 @@ public final class PCSyncService: NSObject, ObservableObject {
         let relayJS = jsStringLiteral(relayDefault)
         return """
         #!/usr/bin/env node
-        // 3012 Zero-Dependency PC <-> Mobile 2-Way E2EE Companion (Node.js 18+)
+        // Cityiscoding Zero-Dependency PC <-> Mobile 2-Way E2EE Companion (Node.js 18+)
         // Auto-generated offline fallback — official latest script: \(relayDefault)/sync.mjs
         import fs from "node:fs";
         import path from "node:path";

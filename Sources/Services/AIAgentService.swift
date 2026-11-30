@@ -487,7 +487,7 @@ public final class AIAgentService: ObservableObject {
         AgentSkill.builtInSkills + customSkills
     }
 
-    /// The app-wide instance (owned by `App3012Main`), for services that feed providers in (extensions, Alpine).
+    /// The app-wide instance (owned by `CityiscodingApp`), for services that feed providers in (extensions, Alpine).
     public private(set) static weak var current: AIAgentService?
 
     public init() {
@@ -1461,7 +1461,7 @@ public final class AIAgentService: ObservableObject {
 
         if firstCmd == "help" || firstCmd == "--help" || firstCmd == "-h" {
             onPrint("""
-            \(cliName) — 3012 On-Device AI Coding CLI (Full Workspace Sandbox Access)
+            \(cliName) — Cityiscoding On-Device AI Coding CLI (Full Workspace Sandbox Access)
             Usage:
               \(cliName) "<prompt>"        Run AI task reading/writing files directly in current folder
               \(cliName)                   Enter interactive \(cliName) REPL mode

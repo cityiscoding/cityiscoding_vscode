@@ -201,7 +201,7 @@ function attachWsDecoder(socket, onMessage, onClose) {
 class SyncController {
   constructor(context) {
     this.context = context;
-    this.output = vscode.window.createOutputChannel("3012 Mobile Sync");
+    this.output = vscode.window.createOutputChannel("Cityiscoding Mobile Sync");
     this.statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 120);
     this.statusBar.command = "3012sync.menu";
     this.statusBar.show();
@@ -326,21 +326,21 @@ class SyncController {
 
   updateStatusBar() {
     if (!this.active) {
-      this.statusBar.text = "$(plug) 3012 Sync";
-      this.statusBar.tooltip = "Bấm để kết nối & đồng bộ 2 chiều với 3012 trên iPhone/iPad";
+      this.statusBar.text = "$(plug) Cityiscoding Sync";
+      this.statusBar.tooltip = "Bấm để kết nối & đồng bộ 2 chiều với Cityiscoding trên iPhone/iPad";
       return;
     }
     if (this.peerOnline || this.lanClients.size > 0) {
-      this.statusBar.text = "$(check) 3012 Sync Live";
-      this.statusBar.tooltip = `Đã kết nối với 3012 iOS • Relay: ${this.relayUrl()}`;
+      this.statusBar.text = "$(check) Cityiscoding Sync Live";
+      this.statusBar.tooltip = `Đã kết nối với Cityiscoding iOS • Relay: ${this.relayUrl()}`;
     } else if (this.quickPin) {
-      this.statusBar.text = `$(key) 3012 PIN: ${this.quickPin}`;
-      this.statusBar.tooltip = `Nhập PIN ${this.quickPin} trong app 3012 (tự nhớ khóa vĩnh viễn)`;
+      this.statusBar.text = `$(key) Cityiscoding PIN: ${this.quickPin}`;
+      this.statusBar.tooltip = `Nhập PIN ${this.quickPin} trong app Cityiscoding (tự nhớ khóa vĩnh viễn)`;
     } else if (this.relayReady) {
-      this.statusBar.text = "$(radio-tower) 3012 Sẵn sàng";
-      this.statusBar.tooltip = `Đang chờ 3012 trên iPhone mở • Relay: ${this.relayUrl()}`;
+      this.statusBar.text = "$(radio-tower) Cityiscoding Sẵn sàng";
+      this.statusBar.tooltip = `Đang chờ Cityiscoding trên iPhone mở • Relay: ${this.relayUrl()}`;
     } else {
-      this.statusBar.text = "$(sync~spin) 3012 Đang nối...";
+      this.statusBar.text = "$(sync~spin) Cityiscoding Đang nối...";
       this.statusBar.tooltip = `Đang kết nối ${this.relayUrl()}`;
     }
   }
@@ -475,7 +475,7 @@ class SyncController {
     const desiredPort = Number(this.cfg().get("lanPort", 30120) || 30120);
     const server = http.createServer((_req, res) => {
       res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-      res.end("3012 VS Code Sync LAN Endpoint\n");
+      res.end("Cityiscoding VS Code Sync LAN Endpoint\n");
     });
     server.on("upgrade", (req, socket) => {
       const key = req.headers["sec-websocket-key"];
@@ -611,7 +611,7 @@ class SyncController {
           "Connection: Upgrade",
           `Sec-WebSocket-Key: ${wsKey}`,
           "Sec-WebSocket-Version: 13",
-          "User-Agent: 3012-VSCode-Extension/5.1",
+          "User-Agent: Cityiscoding-VSCode-Extension/5.1",
           "\r\n"
         ].join("\r\n");
         sock.write(req);
@@ -653,7 +653,7 @@ class SyncController {
             if (!msg) return;
             await this.handleProtocolMessage(msg, worker.sendApp, null, isPinRoom);
             if (isPinRoom && msg.type === "hello") {
-              this.output.appendLine("[3012 Sync] Đã trao Khóa Vĩnh Viễn cho iPhone qua mã PIN.");
+              this.output.appendLine("[Cityiscoding Sync] Đã trao Khóa Vĩnh Viễn cho iPhone qua mã PIN.");
               setTimeout(() => {
                 worker.closed = true;
                 worker.ready = false;
@@ -825,7 +825,7 @@ class SyncController {
   async showQuickPin() {
     await this.start({ withPin: true });
     const choice = await vscode.window.showInformationMessage(
-      `3012 Sync PIN 6 số: ${this.quickPin} (Relay: ${this.relayUrl()})`,
+      `Cityiscoding Sync PIN 6 số: ${this.quickPin} (Relay: ${this.relayUrl()})`,
       "Sao chép PIN",
       "Sao chép Khóa Vĩnh Viễn"
     );
@@ -839,8 +839,8 @@ class SyncController {
   async setPermanentKeyFlow() {
     const existing = (await this.context.secrets.get(SECRET_STORAGE_KEY)) || this.permanentKey || "";
     const entered = await vscode.window.showInputBox({
-      title: "3012 Sync — Khóa Đồng Bộ Vĩnh Viễn",
-      prompt: "Dán Khóa Vĩnh Viễn chung với 3012 iOS (để trống để tự tạo khóa mới)",
+      title: "Cityiscoding Sync — Khóa Đồng Bộ Vĩnh Viễn",
+      prompt: "Dán Khóa Vĩnh Viễn chung với Cityiscoding iOS (để trống để tự tạo khóa mới)",
       value: existing,
       ignoreFocusOut: true
     });
@@ -850,7 +850,7 @@ class SyncController {
     await this.context.secrets.store(SECRET_STORAGE_KEY, clean);
     await this.start({ withPin: false });
     await vscode.env.clipboard.writeText(clean);
-    vscode.window.showInformationMessage(`3012 Sync đã lưu & sao chép Khóa Vĩnh Viễn (${clean}).`);
+    vscode.window.showInformationMessage(`Cityiscoding Sync đã lưu & sao chép Khóa Vĩnh Viễn (${clean}).`);
   }
 
   async showMenu() {
@@ -877,12 +877,12 @@ class SyncController {
         action: "push"
       },
       {
-        label: this.active ? "$(debug-disconnect) Ngắt kết nối 3012 Sync" : "$(plug) Kết nối lại 3012 Sync",
+        label: this.active ? "$(debug-disconnect) Ngắt kết nối Cityiscoding Sync" : "$(plug) Kết nối lại Cityiscoding Sync",
         description: this.relayUrl(),
         action: this.active ? "stop" : "start"
       }
     ];
-    const picked = await vscode.window.showQuickPick(items, { placeHolder: "3012 Mobile IDE Sync — Chọn thao tác" });
+    const picked = await vscode.window.showQuickPick(items, { placeHolder: "Cityiscoding Mobile IDE Sync — Chọn thao tác" });
     if (!picked) return;
     if (picked.action === "pin") {
       await this.showQuickPin();
@@ -897,7 +897,7 @@ class SyncController {
       if (!this.active) await this.start({ withPin: false });
       const snap = this.collectSnapshot();
       this.broadcast({ type: "snapshot", files: snap });
-      vscode.window.showInformationMessage(`Đã đẩy ${Object.keys(snap).length} file sang 3012.`);
+      vscode.window.showInformationMessage(`Đã đẩy ${Object.keys(snap).length} file sang Cityiscoding.`);
     } else if (picked.action === "stop") {
       this.stop();
     } else if (picked.action === "start") {

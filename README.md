@@ -1,6 +1,6 @@
 <div align="center">
   <p>
-    <img src="Resources/Brand/3012-banner.svg" width="680" alt="Cityiscoding — Native Code Editor &amp; Remote Workstation for iOS" />
+    <img src="Resources/Brand/cityiscoding-banner.svg" width="680" alt="Cityiscoding — Native Code Editor &amp; Remote Workstation for iOS" />
   </p>
   <p><strong>Native Code Editor, Remote Development Workstation &amp; Agentic IDE for iOS and iPadOS</strong></p>
   <p>Author: <a href="https://web.facebook.com/cityiscoding1"><strong>Github Cityiscoding</strong></a></p>
@@ -37,9 +37,9 @@
 
 ## Overview
 
-**3012** (`com.cityiscoding.vscode`) is a 100% native Integrated Development Environment (IDE) for **iOS 15.0+** and **iPadOS 15.0+**, built with `SwiftUI` and `UIKit` to deliver a desktop-class **VS Code** and **Cursor** workflow on mobile hardware without Electron or WebView overhead.
+**Cityiscoding** (`com.cityiscoding.vscode`) is a 100% native Integrated Development Environment (IDE) for **iOS 15.0+** and **iPadOS 15.0+**, built with `SwiftUI` and `UIKit` to deliver a desktop-class **VS Code** and **Cursor** workflow on mobile hardware without Electron or WebView overhead.
 
-Its editor core runs directly on `Runestone` backed by **48 statically compiled C/C++ `Tree-sitter` AST parsers** for 120Hz ProMotion scrolling. Out of the box, 3012 ships with a local `localhost:5500` Live Server, an **on-device 24/7 background daemon & Telegram bot runner**, a **Theos Tweak** (`.deb`/`.dylib`) builder, **xtool Studio** (SwiftPM `.ipa` packaging & Mach-O `.dylib` injection), a full `SwiftTerm` (`xterm-256color`) terminal, **SSH/SFTP** remote development via `Citadel`, and an autonomous **Coding Agent** with inline Diff Review.
+Its editor core runs directly on `Runestone` backed by **48 statically compiled C/C++ `Tree-sitter` AST parsers** for 120Hz ProMotion scrolling. Out of the box, Cityiscoding ships with a local `localhost:5500` Live Server, an **on-device 24/7 background daemon & Telegram bot runner**, a **Theos Tweak** (`.deb`/`.dylib`) builder, **xtool Studio** (SwiftPM `.ipa` packaging & Mach-O `.dylib` injection), a full `SwiftTerm` (`xterm-256color`) terminal, **SSH/SFTP** remote development via `Citadel`, and an autonomous **Coding Agent** with inline Diff Review.
 
 ---
 
@@ -153,7 +153,7 @@ flowchart TB
 
 ## Privacy
 
-- **Zero Telemetry:** 3012 contains no analytics, tracking SDKs, or ads, and operates no intermediary proxy servers.
+- **Zero Telemetry:** Cityiscoding contains no analytics, tracking SDKs, or ads, and operates no intermediary proxy servers.
 - **Credential Storage:** API keys, VPS passwords, SSH private keys, and GitHub tokens remain on-device in **iOS Keychain** (or scoped sandbox storage when sideloaded without Keychain entitlements).
 - **External Requests:** When using online AI providers or the optional community Theos Build Server, requests go directly to your configured provider/server (with explicit consent before the first community build).
 
@@ -190,18 +190,18 @@ Targets, frameworks, and SPM packages are declared in [`project.yml`](project.ym
 ```bash
 # 1. Clone the repository
 git clone https://github.com/cityiscoding/cityiscoding_vscode.git
-cd 3012
+cd cityiscoding_vscode
 
 # 2. Generate Xcode project from project.yml
 xcodegen generate
 
 # 3. Resolve Swift Package Manager dependencies
-xcodebuild -resolvePackageDependencies -project App3012.xcodeproj -scheme App3012
+xcodebuild -resolvePackageDependencies -project Cityiscoding.xcodeproj -scheme Cityiscoding
 
 # 4. Build Release for iOS 15.0+ (arm64)
 xcodebuild build \
-  -project App3012.xcodeproj \
-  -scheme App3012 \
+  -project Cityiscoding.xcodeproj \
+  -scheme Cityiscoding \
   -configuration Release \
   -sdk iphoneos \
   -derivedDataPath build \
@@ -223,7 +223,7 @@ zip -qry Cityiscoding-Unsigned.ipa Payload
 ## Project Structure
 
 ```text
-3012/
+cityiscoding_vscode/
 ├── .github/workflows/
 │   ├── build-ipa.yml                   # Automated CI/CD pipeline building Cityiscoding-Unsigned.ipa for Releases
 │   └── build-server.yml                # CI verification for the isolated Docker Theos Build Server
@@ -232,12 +232,12 @@ zip -qry Cityiscoding-Unsigned.ipa Payload
 │   └── AppIcon.svg                     # Source vector icon
 ├── Resources/
 │   └── Brand/
-│       ├── 3012-banner.svg             # Horizontal vector banner
-│       ├── 3012-icon.svg               # Master vector brand icon
-│       └── 3012-icon.png               # High-resolution squircle icon
+│       ├── cityiscoding-banner.svg             # Horizontal vector banner
+│       ├── cityiscoding-icon.svg               # Master vector brand icon
+│       └── cityiscoding-icon.png               # High-resolution squircle icon
 ├── Sources/
 │   ├── App/
-│   │   └── App3012Main.swift           # App entry point, Tab Strip, resizable split bars & IDE coordinator
+│   │   └── CityiscodingApp.swift           # App entry point, Tab Strip, resizable split bars & IDE coordinator
 │   ├── Models/
 │   │   ├── AIProviderModels.swift      # AI provider profiles, presets & model ranking
 │   │   ├── AppLocalization.swift       # 7-language localization & iOS 15+ compatibility wrappers

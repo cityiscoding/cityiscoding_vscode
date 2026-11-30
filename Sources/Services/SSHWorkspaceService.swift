@@ -157,7 +157,7 @@ public final class SSHWorkspaceService: ObservableObject {
     private var ptyRecentTail: String = ""
     private var tunnelListeners: [UInt16: NWListener] = [:]
     private let tunnelConnectionStore = TunnelConnectionStore()
-    private let tunnelQueue = DispatchQueue(label: "com.dev.app3012.sshtunnel", qos: .userInitiated)
+    private let tunnelQueue = DispatchQueue(label: "com.cityiscoding.sshtunnel", qos: .userInitiated)
 
     // Mapping from local cached/mounted paths -> remote SFTP path so Editor tabs sync automatically on Save!
     private var remoteFileBindings: [URL: String] = [:]

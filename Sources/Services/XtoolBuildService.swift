@@ -305,7 +305,7 @@ public final class XtoolBuildService: ObservableObject {
         bundleID rawBundleID: String,
         in workspace: WorkspaceManager
     ) -> URL? {
-        let cleanName = Self.sanitizeSwiftIdentifier(rawName, fallback: "App3012")
+        let cleanName = Self.sanitizeSwiftIdentifier(rawName, fallback: "MyApp")
         let cleanBundleID = rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "com.dev.\(cleanName.lowercased())"
             : rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -668,7 +668,7 @@ public final class XtoolBuildService: ObservableObject {
 
         let libraryProducts = Self.extractSwiftPackageLibraryNames(from: pkgContent)
         let packageName = Self.extractSwiftPackageName(from: pkgContent) ?? rootURL.lastPathComponent
-        let primaryProduct = libraryProducts.first ?? Self.sanitizeSwiftIdentifier(packageName, fallback: "App3012")
+        let primaryProduct = libraryProducts.first ?? Self.sanitizeSwiftIdentifier(packageName, fallback: "MyApp")
         let cleanBundleID = "com.dev.\(primaryProduct.lowercased())"
 
         if !fm.fileExists(atPath: xtoolURL.path) {

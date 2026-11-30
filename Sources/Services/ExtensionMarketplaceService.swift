@@ -28,7 +28,7 @@ public struct MarketplaceDetail: Equatable {
 }
 
 /// Search, details, install and update checks against the Open VSX registry, VS Code style: installs the build for
-/// the platform 3012's extension host runs on (Alpine aarch64 in the terminal VM), falls back to linux-arm64 and
+/// the platform Cityiscoding's extension host runs on (Alpine aarch64 in the terminal VM), falls back to linux-arm64 and
 /// then to the universal package. The .vsix is installed by `ExtensionManagerService.installVSIX`, so marketplace
 /// installs and file imports behave the same (code, commands, webviews, models, settings).
 @MainActor

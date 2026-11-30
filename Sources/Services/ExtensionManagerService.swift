@@ -165,7 +165,7 @@ public final class ExtensionManagerService: ObservableObject {
     @Published public private(set) var authAccounts: [ExtensionAuthAccount] = []
     /// Extension whose settings an extension asked to open (`workbench.action.openSettings`).
     @Published public var settingsRequestID: String?
-    /// The app-wide instance (owned by `App3012Main`), used by the agent's provider client.
+    /// The app-wide instance (owned by `CityiscodingApp`), used by the agent's provider client.
     public private(set) static weak var current: ExtensionManagerService?
 
     private static let indexKey = "3012.extensions.index.v1"
@@ -1491,7 +1491,7 @@ public struct ExtensionViewContributions {
     public var welcome: [String: String] = [:]
 }
 
-/// Minimal VS Code `when` clause evaluation: `||`, `&&`, `!`, `==`, `!=`, `=~ /re/`, `in`-free. Keys 3012 cannot know
+/// Minimal VS Code `when` clause evaluation: `||`, `&&`, `!`, `==`, `!=`, `=~ /re/`, `in`-free. Keys Cityiscoding cannot know
 /// count as true so a menu is shown rather than hidden.
 enum ExtensionWhen {
     static func matches(_ expression: String, context: [String: String]) -> Bool {

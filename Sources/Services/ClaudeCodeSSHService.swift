@@ -2,7 +2,7 @@ import Foundation
 
 /// Uses the **official Claude Code CLI** on the user's own SSH host (VPS / PC) with their Claude account.
 ///
-/// 3012 only relays the terminal: `claude auth login` runs on the host, the user opens the sign-in page, and pastes
+/// Cityiscoding only relays the terminal: `claude auth login` runs on the host, the user opens the sign-in page, and pastes
 /// the code Claude shows into the app, which types it into the CLI. The app never sees or stores Claude credentials —
 /// they stay in the CLI's own config on the host. Prompts run with `claude -p --output-format stream-json`.
 /// (Claude Code is a native binary that cannot run inside the iSH/Alpine emulator, so this needs an SSH host.)
@@ -260,7 +260,7 @@ done
 [ -n "$A3012_APP_CCD" ] && export CLAUDE_CONFIG_DIR="$A3012_APP_CCD"
 export PATH="$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH"
 if [ ! -d "$WD" ]; then
-  # Terminal VM: the shared folders may not be mounted yet (mounted on demand, same options as 3012's hooks).
+  # Terminal VM: the shared folders may not be mounted yet (mounted on demand, same options as Cityiscoding's hooks).
   for pair in home3012:/root documents:/documents ext3012:/opt/3012-ext; do
     tag=${pair%%:*}; dir=${pair#*:}
     mountpoint -q "$dir" 2>/dev/null || mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=mmap "$tag" "$dir" 2>/dev/null
@@ -269,7 +269,7 @@ fi
 if ! cd "$WD" 2>/dev/null; then
   for alt in "$(dirname "$WD")" /root "$HOME"; do
     if [ -d "$alt" ] && cd "$alt" 2>/dev/null; then
-      echo "3012: thư mục $WD không có trên máy này, Claude chạy trong $alt" >> "$D/$ID.note"
+      echo "Cityiscoding: thư mục $WD không có trên máy này, Claude chạy trong $alt" >> "$D/$ID.note"
       break
     fi
   done
@@ -287,12 +287,12 @@ export COLUMNS=1000 LINES=50 TERM=xterm-256color
 cd "$HOME" || exit 1
 : > "$D/login.done"
 : > "$D/login.out"
-echo "3012: chuẩn bị claude auth login…" >> "$D/login.out"
+echo "Cityiscoding: chuẩn bị claude auth login…" >> "$D/login.out"
 if ! command -v script >/dev/null 2>&1 && [ -f /etc/alpine-release ]; then
-  echo "3012: cài 'script' (util-linux-misc)…" >> "$D/login.out"
+  echo "Cityiscoding: cài 'script' (util-linux-misc)…" >> "$D/login.out"
   apk --wait 1200 add --no-cache util-linux-misc >> "$D/login.out" 2>&1
 fi
-command -v claude >/dev/null 2>&1 || { echo "3012: không tìm thấy lệnh claude" >> "$D/login.out"; echo "exit:127" > "$D/login.done"; exit 0; }
+command -v claude >/dev/null 2>&1 || { echo "Cityiscoding: không tìm thấy lệnh claude" >> "$D/login.out"; echo "exit:127" > "$D/login.done"; exit 0; }
 if [ "$(command -v claude)" = /usr/local/sbin/claude ] && [ -x /usr/local/sbin/cityiscoding-claude-install ] && ! claude --cityiscoding-installed; then
   echo "Cityiscoding: chưa có Claude Code trên máy ảo, đang cài (gói chính thức)…" >> "$D/login.out"
   /usr/local/sbin/cityiscoding-claude-install >> "$D/login.out" 2>&1 || { echo "exit:1" > "$D/login.done"; exit 0; }
@@ -300,9 +300,9 @@ fi
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout 240"
 S0=$(date +%s)
 V=$($T claude --version 2>&1 | head -n 1)
-echo "3012: claude --version → ${V:-không phản hồi} ($(( $(date +%s) - S0 )) s)${CLAUDE_CONFIG_DIR:+, cấu hình: $CLAUDE_CONFIG_DIR}" >> "$D/login.out"
+echo "Cityiscoding: claude --version → ${V:-không phản hồi} ($(( $(date +%s) - S0 )) s)${CLAUDE_CONFIG_DIR:+, cấu hình: $CLAUDE_CONFIG_DIR}" >> "$D/login.out"
 [ -n "$V" ] || { echo "exit:124" > "$D/login.done"; exit 0; }
-echo "3012: đang khởi động Claude Code (máy ảo giả lập CPU, lần đầu có thể mất 30–90 giây)…" >> "$D/login.out"
+echo "Cityiscoding: đang khởi động Claude Code (máy ảo giả lập CPU, lần đầu có thể mất 30–90 giây)…" >> "$D/login.out"
 # Only addresses printed after this line can be the sign-in page.
 echo "__CC_CLI_START__" >> "$D/login.out"
 [ -p "$D/login.fifo" ] || mkfifo "$D/login.fifo" || exit 1
@@ -488,7 +488,7 @@ exit 0
 
     // MARK: - Login (paste the code from the Claude sign-in page)
 
-    /// How the user signs in. The official CLI does the sign-in itself in every case; 3012 only starts it.
+    /// How the user signs in. The official CLI does the sign-in itself in every case; Cityiscoding only starts it.
     public enum LoginKind: String, CaseIterable, Identifiable {
         /// Claude account with a Pro / Max / Team / Enterprise subscription (`claude auth login`).
         case subscription
@@ -561,7 +561,7 @@ exit 0
     }
 
     /// Writes the gateway into ~/.claude/settings.json (`env`), which is where Claude Code reads it. The token goes
-    /// straight to the CLI's own settings on the host/VM; 3012 does not keep it.
+    /// straight to the CLI's own settings on the host/VM; Cityiscoding does not keep it.
     public func configureGateway(baseURL: String, token: String, model: String, ssh: any ClaudeShellHost) async -> String {
         guard ssh.isConnected else { return "Chưa kết nối." }
         let payload: [String: String] = ["ANTHROPIC_BASE_URL": baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -645,7 +645,7 @@ exit 0
                 loginPhase = .waitingForCode
                 loginMessage = ""
             } else if loginPhase == .starting {
-                // Live progress instead of a silent spinner: the last line the CLI (or 3012's script) printed.
+                // Live progress instead of a silent spinner: the last line the CLI (or Cityiscoding's script) printed.
                 let lastLine = visible.components(separatedBy: .newlines)
                     .map { $0.trimmingCharacters(in: .whitespaces) }
                     .last { !$0.isEmpty && !$0.hasPrefix("__CC_") } ?? ""
@@ -897,7 +897,7 @@ exit 0
         }
         let note = await ssh.executeCommandOnVPS(shellPrelude + "head -c 400 \"$D/\(id).note\" 2>/dev/null; rm -f \"$D/\(id).prompt\" \"$D/\(id).jsonl\" \"$D/\(id).err\" \"$D/\(id).exit\" \"$D/\(id).pid\" \"$D/\(id).note\"")
         let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmedNote.hasPrefix("3012:") { append(.system, trimmedNote) }
+        if trimmedNote.hasPrefix("Cityiscoding:") { append(.system, trimmedNote) }
         isRunning = false
         currentRunID = nil
         if !changedRemoteFiles.isEmpty {

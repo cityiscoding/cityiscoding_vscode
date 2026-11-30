@@ -1,6 +1,6 @@
 import Foundation
 
-/// First-run installation of the terminal VM and the small hooks 3012 keeps inside the guest.
+/// First-run installation of the terminal VM and the small hooks Cityiscoding keeps inside the guest.
 ///
 /// The installer boots the ISO, logs in on the serial console and runs Alpine's own `setup-alpine` with an answer
 /// file: the system is installed on `disk.img` (`setup-disk -m sys`, no swap), never left running from RAM. It then
@@ -222,10 +222,10 @@ public final class VMGuestSetup: ObservableObject {
             return
         }
         if Task.isCancelled { return }
-        let stages = [("3012: [1/4]", "Đang cấu hình SSH…"),
-                      ("3012: [2/4]", "Đang tắt dịch vụ nền nặng…"),
-                      ("3012: [3/4]", "Đang tạo thư mục chia sẻ…"),
-                      ("3012: [4/4]", "Đang cài sudo, git, tmux… (tải từ mạng)")]
+        let stages = [("Cityiscoding: [1/4]", "Đang cấu hình SSH…"),
+                      ("Cityiscoding: [2/4]", "Đang tắt dịch vụ nền nặng…"),
+                      ("Cityiscoding: [3/4]", "Đang tạo thư mục chia sẻ…"),
+                      ("Cityiscoding: [4/4]", "Đang cài sudo, git, tmux… (tải từ mạng)")]
         var seen = 0
         let mark = position
         let deadline = Date().addingTimeInterval(90 * 60)
@@ -237,7 +237,7 @@ public final class VMGuestSetup: ObservableObject {
             if output.contains(CloudSeed.readyMarker) { break }
             // Emergency mode can also cancel cloud-init before it configured anything: one reset then retries.
             if output.contains("emergency mode") && emergencySince == nil { emergencySince = Date() }
-            if !didReset, seen == 0, !output.contains("3012: [0/4]"), let since = emergencySince,
+            if !didReset, seen == 0, !output.contains("Cityiscoding: [0/4]"), let since = emergencySince,
                Date().timeIntervalSince(since) > 15 * 60 {
                 didReset = true
                 step = "\(name): khởi động lại một lần để cấu hình…"
@@ -294,11 +294,11 @@ public final class VMGuestSetup: ObservableObject {
 
     // MARK: - Guest scripts
 
-    /// Runs on the live ISO as root. Uses Alpine's own installer; only the answers come from 3012.
+    /// Runs on the live ISO as root. Uses Alpine's own installer; only the answers come from Cityiscoding.
     nonisolated static func installScript(publicKey: String) -> String {
         """
         #!/bin/sh
-        # 3012 first-run install: Alpine from the ISO onto /dev/vda (sys mode, data on disk, no swap).
+        # Cityiscoding first-run install: Alpine from the ISO onto /dev/vda (sys mode, data on disk, no swap).
         set -u
         cat > /tmp/3012-answers <<'EOF'
         KEYMAPOPTS="us us"
@@ -352,7 +352,7 @@ public final class VMGuestSetup: ObservableObject {
           }
         fi
         sync
-        echo "3012: cài đặt xong"
+        echo "Cityiscoding: cài đặt xong"
         exit 0
         """
     }

@@ -845,27 +845,27 @@ private struct LiveServerWebView: UIViewRepresentable {
         let contentController = WKUserContentController()
         let consoleBridgeJS = """
         (function() {
-          function sendTo3012(level, args) {
+          function sendToApp(level, args) {
             try {
               var msg = Array.prototype.slice.call(args).map(function(x) {
                 if (typeof x === 'object') { try { return JSON.stringify(x); } catch(e) { return String(x); } }
                 return String(x);
               }).join(' ');
-              window.webkit.messageHandlers.ide3012Console.postMessage({ level: level, message: msg });
+              window.webkit.messageHandlers.ideConsole.postMessage({ level: level, message: msg });
             } catch (_) {}
           }
           var origLog = console.log, origWarn = console.warn, origErr = console.error;
-          console.log = function() { sendTo3012('log', arguments); if (origLog) origLog.apply(console, arguments); };
-          console.warn = function() { sendTo3012('warn', arguments); if (origWarn) origWarn.apply(console, arguments); };
-          console.error = function() { sendTo3012('error', arguments); if (origErr) origErr.apply(console, arguments); };
+          console.log = function() { sendToApp('log', arguments); if (origLog) origLog.apply(console, arguments); };
+          console.warn = function() { sendToApp('warn', arguments); if (origWarn) origWarn.apply(console, arguments); };
+          console.error = function() { sendToApp('error', arguments); if (origErr) origErr.apply(console, arguments); };
           window.addEventListener('error', function(ev) {
-            sendTo3012('error', [ev.message + ' (' + (ev.filename || 'inline') + ':' + ev.lineno + ')']);
+            sendToApp('error', [ev.message + ' (' + (ev.filename || 'inline') + ':' + ev.lineno + ')']);
           });
         })();
         """
         let userScript = WKUserScript(source: consoleBridgeJS, injectionTime: .atDocumentStart, forMainFrameOnly: false)
         contentController.addUserScript(userScript)
-        contentController.add(WeakScriptMessageProxy(target: context.coordinator), name: "ide3012Console")
+        contentController.add(WeakScriptMessageProxy(target: context.coordinator), name: "ideConsole")
         config.userContentController = contentController
 
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -901,7 +901,7 @@ private struct LiveServerWebView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
-        uiView.configuration.userContentController.removeScriptMessageHandler(forName: "ide3012Console")
+        uiView.configuration.userContentController.removeScriptMessageHandler(forName: "ideConsole")
     }
 
     final class Coordinator: NSObject, WKScriptMessageHandler {
@@ -915,7 +915,7 @@ private struct LiveServerWebView: UIViewRepresentable {
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard message.name == "ide3012Console",
+            guard message.name == "ideConsole",
                   let body = message.body as? [String: Any] else { return }
             let level = (body["level"] as? String) ?? "log"
             let text = (body["message"] as? String) ?? ""

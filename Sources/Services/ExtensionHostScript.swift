@@ -1,7 +1,7 @@
 import Foundation
 
 /// Node.js host that runs a VS Code extension inside the Alpine terminal.
-/// iOS cannot spawn a Node extension host, so 3012 runs the extension's `main` module under Alpine's `node`
+/// iOS cannot spawn a Node extension host, so Cityiscoding runs the extension's `main` module under Alpine's `node`
 /// with an implementation of the `vscode` API. The script talks to the app through `@@3012 {json}` lines on stdout
 /// and receives messages from the app (webview messages, prompt answers, model requests, stop) as JSON files in an
 /// inbox directory.
@@ -162,7 +162,7 @@ enum ExtensionHostScript {
 
     static let source = #"""
 'use strict';
-// 3012 extension host (shim of the VS Code API). Version: 48
+// Cityiscoding extension host (shim of the VS Code API). Version: 48
 const fs = require('fs');
 const path = require('path');
 const Module = require('module');
@@ -531,7 +531,7 @@ class FileSystemError extends Error { constructor(m) { super(typeof m === 'strin
 ['FileNotFound', 'FileExists', 'FileNotADirectory', 'FileIsADirectory', 'NoPermissions', 'Unavailable'].forEach(n => { FileSystemError[n] = m => { const e = new FileSystemError(m || n); e.code = n; return e; }; });
 class CancellationError extends Error { constructor() { super('Canceled'); this.name = 'Canceled'; } }
 
-// ---- Language model API (vscode.lm) — bridged into the 3012 agent ----
+// ---- Language model API (vscode.lm) — bridged into the Cityiscoding agent ----
 class LanguageModelTextPart { constructor(value) { this.value = String(value === undefined ? '' : value); } }
 class LanguageModelToolCallPart { constructor(callId, name, input) { this.callId = callId; this.name = name; this.input = input; } }
 class LanguageModelToolResultPart { constructor(callId, content) { this.callId = callId; this.content = content || []; } }
@@ -1830,7 +1830,7 @@ const vscode = {
       const focus = /^(.+)\.focus$/.exec(id);
       if (focus && viewProviders.has(focus[1])) return openWebviewView(focus[1]);
       if (/^workbench\.view\./.test(id)) return Promise.resolve(undefined);
-      emit('warn', { message: 'Command not available in 3012 host: ' + id });
+      emit('warn', { message: 'Command not available in Cityiscoding host: ' + id });
       return Promise.resolve(undefined);
     },
     getCommands() { return Promise.resolve(Array.from(commands.keys()).concat(Object.keys(builtinCommands))); }
@@ -1989,7 +1989,7 @@ const vscode = {
       return Promise.resolve(out);
     },
     registerTool() { return new Disposable(); },
-    invokeTool() { return Promise.reject(new Error('Tools are not available in the 3012 host')); },
+    invokeTool() { return Promise.reject(new Error('Tools are not available in the Cityiscoding host')); },
     tools: [],
     onDidChangeChatModels: lmChanged.event
   },
@@ -2019,7 +2019,7 @@ const vscode = {
     onDidChange: noopEvent
   },
   debug: { registerDebugConfigurationProvider: never, registerDebugAdapterDescriptorFactory: never, onDidStartDebugSession: noopEvent, onDidTerminateDebugSession: noopEvent, onDidChangeActiveDebugSession: noopEvent, breakpoints: [], startDebugging() { return Promise.resolve(false); } },
-  tasks: { registerTaskProvider: never, fetchTasks() { return Promise.resolve([]); }, executeTask() { return Promise.reject(new Error('Tasks are not available in the 3012 host')); }, onDidStartTask: noopEvent, onDidEndTask: noopEvent, onDidEndTaskProcess: noopEvent },
+  tasks: { registerTaskProvider: never, fetchTasks() { return Promise.resolve([]); }, executeTask() { return Promise.reject(new Error('Tasks are not available in the Cityiscoding host')); }, onDidStartTask: noopEvent, onDidEndTask: noopEvent, onDidEndTaskProcess: noopEvent },
   scm: { inputBox: { value: '' }, createSourceControl() { return { inputBox: { value: '' }, dispose() {}, createResourceGroup() { return { resourceStates: [], dispose() {} }; } }; } },
   authentication: makeAuthentication(),
   l10n: { t(m, ...rest) { let s = typeof m === 'string' ? m : m.message; const a = rest.length === 1 && typeof rest[0] === 'object' ? rest[0] : rest; return String(s).replace(/\{(\w+)\}/g, (x, k) => (a[k] !== undefined ? String(a[k]) : x)); }, bundle: undefined, uri: undefined }

@@ -536,7 +536,7 @@ public final class CodeRunnerService: ObservableObject {
             shellHistory.append("""
             Available commands:
               claude / opencode  Run AI Coding CLI directly on project files
-              code <file>        Open or create & open file in 3012 Editor
+              code <file>        Open or create & open file in Cityiscoding Editor
               dir / ls | cd | pwd | tree | type / cat | copy / cp | move / mv | del / rm
               gcc / g++ / python / node / swift / npm / git / zip / unzip / wget / curl / ping
               bot new [tok]      Create & launch 24/7 local Telegram bot

@@ -1,4 +1,4 @@
-name: App3012
+name: Cityiscoding
 options:
   bundleIdPrefix: com.cityiscoding
   deploymentTarget:
@@ -34,7 +34,7 @@ packages:
     from: 0.9.20
 
 targets:
-  App3012:
+  Cityiscoding:
     type: application
     platform: iOS
     deploymentTarget: "15.0"
@@ -46,12 +46,12 @@ targets:
     settings:
       base:
         PRODUCT_NAME: "Cityiscoding"
-        PRODUCT_MODULE_NAME: App3012
+        PRODUCT_MODULE_NAME: Cityiscoding
         PRODUCT_BUNDLE_IDENTIFIER: com.cityiscoding.vscode
         MARKETING_VERSION: "5.5.0"
         CURRENT_PROJECT_VERSION: "28"
         SWIFT_VERSION: "5.10"
-        SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridge/App3012-Bridging-Header.h
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridge/Cityiscoding-Bridging-Header.h
         LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)/Runtime/dist/ios"
         OTHER_LDFLAGS: "$(inherited) -lish -lish_emu -lfakefs -la3012bridge -lsqlite3 -lresolv"
         TARGETED_DEVICE_FAMILY: "1,2"

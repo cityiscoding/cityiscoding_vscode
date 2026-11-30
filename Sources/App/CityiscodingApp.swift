@@ -11,7 +11,7 @@ public enum MarkdownDisplayMode: String, CaseIterable, Identifiable {
 }
 
 @main
-struct App3012Main: App {
+struct CityiscodingApp: App {
     init() {
         AlpineStorageBootstrap.migrateIfNeeded()
         FilePickerFix.install()
@@ -2543,7 +2543,7 @@ public struct MainIDEWorkspaceView: View {
                         .shadow(color: Color.black.opacity(0.28), radius: 12, x: 0, y: 6)
 
                     VStack(spacing: 8) {
-                        Brand3012WordmarkView(
+                        BrandWordmarkView(
                             height: 28,
                             inkColor: Color(hex: palette.foreground)
                         )

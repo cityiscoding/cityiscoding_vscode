@@ -1,4 +1,4 @@
-name: Build 3012 Unsigned IPA
+name: Build Cityiscoding Unsigned IPA
 
 # Note: a run cancelled with "job was not acquired by Runner" (macOS capacity) has no code error; push again to retry.
 on:
@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   build-ipa:
-    name: Build Unsigned iOS IPA (3012)
+    name: Build Unsigned iOS IPA (Cityiscoding)
     runs-on: macos-15
 
     steps:
@@ -168,7 +168,7 @@ jobs:
           save-always: true
 
       - name: Resolve Swift Package Dependencies
-        run: xcodebuild -resolvePackageDependencies -project App3012.xcodeproj -scheme App3012 -clonedSourcePackagesDirPath build/SourcePackages
+        run: xcodebuild -resolvePackageDependencies -project Cityiscoding.xcodeproj -scheme Cityiscoding -clonedSourcePackagesDirPath build/SourcePackages
 
       - name: Restore DerivedData (compiled packages + app objects)
         id: dd-cache
@@ -189,8 +189,8 @@ jobs:
           mkdir -p build
           set +e
           xcodebuild build \
-            -project App3012.xcodeproj \
-            -scheme App3012 \
+            -project Cityiscoding.xcodeproj \
+            -scheme Cityiscoding \
             -configuration Release \
             -sdk iphoneos \
             -derivedDataPath build \
@@ -274,14 +274,14 @@ jobs:
           cp -R "$APP_PATH" Payload/
           # QEMU engine (docs/qemu-plan.md step 2): UTM's aarch64 system emulator + dependencies + EFI firmware.
           Engine/qemu/embed.sh Payload/Cityiscoding.app "$RUNNER_TEMP/qemu-engine-cache"
-          codesign --force --deep --sign - --entitlements Tools/entitlements/3012-jit.entitlements --timestamp=none Payload/Cityiscoding.app
+          codesign --force --deep --sign - --entitlements Tools/entitlements/cityiscoding-jit.entitlements --timestamp=none Payload/Cityiscoding.app
           zip -qry Cityiscoding-Unsigned.ipa Payload
           ls -lh Cityiscoding-Unsigned.ipa
 
-      - name: Build 3012 VS Code Sync Extension (.vsix)
+      - name: Build Cityiscoding VS Code Sync Extension (.vsix)
         run: |
-          python3 Tools/vscode-3012-sync/build_vsix.py 3012-vscode-sync.vsix
-          ls -lh 3012-vscode-sync.vsix
+          python3 Tools/vscode-cityiscoding-sync/build_vsix.py cityiscoding-vscode-sync.vsix
+          ls -lh cityiscoding-vscode-sync.vsix
 
       - name: Upload Cityiscoding-Unsigned.ipa Artifact
         uses: actions/upload-artifact@v4
@@ -291,11 +291,11 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload 3012-VSCode-Sync-VSIX Artifact
+      - name: Upload Cityiscoding-VSCode-Sync-VSIX Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: 3012-VSCode-Sync-VSIX
-          path: 3012-vscode-sync.vsix
+          name: Cityiscoding-VSCode-Sync-VSIX
+          path: cityiscoding-vscode-sync.vsix
           if-no-files-found: error
           retention-days: 30
 
@@ -309,7 +309,7 @@ jobs:
           SHORT_SHA=$(git rev-parse --short HEAD)
           COMMIT_MSG=$(git log -1 --pretty=%s)
           IPA_SIZE=$(du -h Cityiscoding-Unsigned.ipa | cut -f1 | tr -d ' ')
-          shasum -a 256 Cityiscoding-Unsigned.ipa 3012-vscode-sync.vsix > SHA256SUMS.txt
+          shasum -a 256 Cityiscoding-Unsigned.ipa cityiscoding-vscode-sync.vsix > SHA256SUMS.txt
           SHA256_VAL=$(grep 'Cityiscoding-Unsigned.ipa' SHA256SUMS.txt | cut -d ' ' -f1)
 
           cat <<EOF > RELEASE_NOTES.md
@@ -328,13 +328,13 @@ jobs:
 
           ### Direct Download
           - **[Download Cityiscoding-Unsigned.ipa](https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}/Cityiscoding-Unsigned.ipa)**
-          - **[Download 3012-vscode-sync.vsix](https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}/3012-vscode-sync.vsix)** *(VS Code 2-Way E2EE Sync Extension)*
+          - **[Download cityiscoding-vscode-sync.vsix](https://github.com/${{ github.repository }}/releases/download/${TAG_NAME}/cityiscoding-vscode-sync.vsix)** *(VS Code 2-Way E2EE Sync Extension)*
           EOF
 
           if gh release view "${TAG_NAME}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "${TAG_NAME}" Cityiscoding-Unsigned.ipa 3012-vscode-sync.vsix SHA256SUMS.txt --clobber --repo "${{ github.repository }}"
+            gh release upload "${TAG_NAME}" Cityiscoding-Unsigned.ipa cityiscoding-vscode-sync.vsix SHA256SUMS.txt --clobber --repo "${{ github.repository }}"
           else
-            gh release create "${TAG_NAME}" Cityiscoding-Unsigned.ipa 3012-vscode-sync.vsix SHA256SUMS.txt \
+            gh release create "${TAG_NAME}" Cityiscoding-Unsigned.ipa cityiscoding-vscode-sync.vsix SHA256SUMS.txt \
               --repo "${{ github.repository }}" \
               --title "Cityiscoding v${APP_VERSION} (Build #${{ github.run_number }})" \
               --notes-file RELEASE_NOTES.md \

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 3012 Theos Build & Sync Relay Server — one-command installer / fast updater for Ubuntu 22.04 / 24.04 (x86_64).
+# Cityiscoding Theos Build & Sync Relay Server — one-command installer / fast updater for Ubuntu 22.04 / 24.04 (x86_64).
 #
 #   curl -fsSL https://raw.githubusercontent.com/cityiscoding/cityiscoding_vscode/main/BuildServer/install.sh | sudo bash
 #
@@ -25,9 +25,9 @@ SERVICE=3012-build
 SVC_USER=b3012
 IMAGE=3012-theos-builder:latest
 
-say()  { printf '\033[1;32m[3012]\033[0m %s\n' "$*"; }
-warn() { printf '\033[1;33m[3012]\033[0m %s\n' "$*"; }
-die()  { printf '\033[1;31m[3012] %s\033[0m\n' "$*" >&2; exit 1; }
+say()  { printf '\033[1;32m[Cityiscoding]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[Cityiscoding]\033[0m %s\n' "$*"; }
+die()  { printf '\033[1;31m[Cityiscoding] %s\033[0m\n' "$*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "Hãy chạy bằng quyền root (sudo)."
 [ "$(uname -m)" = "x86_64" ] || die "Hiện chỉ hỗ trợ VPS x86_64."
@@ -128,7 +128,7 @@ if systemctl is-active --quiet cloudflared 2>/dev/null; then
 else
     TOKEN="${CF_TUNNEL_TOKEN:-}"
     if [ -z "$TOKEN" ] && [ -r /dev/tty ]; then
-        printf '\033[1;36m[3012]\033[0m Dán Cloudflare Tunnel Token hoặc cả câu lệnh install (ký tự sẽ được ẩn, Enter để bỏ qua): ' > /dev/tty
+        printf '\033[1;36m[Cityiscoding]\033[0m Dán Cloudflare Tunnel Token hoặc cả câu lệnh install (ký tự sẽ được ẩn, Enter để bỏ qua): ' > /dev/tty
         read -rs TOKEN < /dev/tty || true
         printf '\n' > /dev/tty
     fi
@@ -148,7 +148,7 @@ fi
 cat <<EOF
 
 ────────────────────────────────────────────────────────────
- 3012 Build & Sync Relay Server đã sẵn sàng!
+ Cityiscoding Build & Sync Relay Server đã sẵn sàng!
 
  Cloudflare Public Hostname -> Service: HTTP localhost:${BUILD_PORT}
 

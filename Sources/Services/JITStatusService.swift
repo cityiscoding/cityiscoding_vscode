@@ -4,7 +4,7 @@ import UIKit
 
 /// Detects whether this process may generate executable code (JIT). iOS only allows it when a debugger is
 /// attached (CS_DEBUGGED: StikDebug, SideStore, AltStore, Xcode) or when the IPA was installed with JIT
-/// entitlements (TrollStore / the "3012-JIT.ipa" build). JIT is what the terminal VM (QEMU TCG) needs; the old iSH
+/// entitlements (TrollStore / the "Cityiscoding-JIT.ipa" build). JIT is what the terminal VM (QEMU TCG) needs; the old iSH
 /// emulator had no JIT backend and, worse, turned every guest signal/timer into a host SIGUSR1 that an attached
 /// StikDebug had to handle one by one (the lag seen with JIT on). JIT is therefore only requested for the VM.
 @MainActor
@@ -98,17 +98,17 @@ public final class JITStatusService: ObservableObject {
         didSet { UserDefaults.standard.set(forceScript, forKey: "3012.jit.forceScript") }
     }
 
-    /// 3012 sends its own JIT script with the StikDebug request.
+    /// Cityiscoding sends its own JIT script with the StikDebug request.
     public var usesScript: Bool { forceScript || Self.txmLikely }
 
-    /// The debugger currently attached was asked for by 3012 with its script (this process).
+    /// The debugger currently attached was asked for by Cityiscoding with its script (this process).
     private var scriptRequestedAt: Date?
     private var lastRequestAt: Date?
     private var scriptAttachSeen = false
-    /// universal.js (attached by StikDebug on its own) accepted 3012's handler during this attach.
+    /// universal.js (attached by StikDebug on its own) accepted Cityiscoding's handler during this attach.
     private var adoptedScript = false
 
-    /// JIT enablers 3012 can ask (both open source, both run 3012's script on TXM devices).
+    /// JIT enablers Cityiscoding can ask (both open source, both run Cityiscoding's script on TXM devices).
     public enum Enabler: String, CaseIterable, Identifiable {
         case automatic, stikDebug, stosDebug
         public var id: String { rawValue }
@@ -147,7 +147,7 @@ public final class JITStatusService: ObservableObject {
 
     /// StosDebug (stossy11/StosDebug, URLScheme.swift `EnableJIT`):
     /// stosdebug://enableJIT?bundleId=<id>&appName=<name>&pid=<pid>&relaunchApp=false[&script=<base64>].
-    /// `relaunchApp=false` keeps this process (StosDebug would otherwise relaunch 3012); StosDebug runs the script
+    /// `relaunchApp=false` keeps this process (StosDebug would otherwise relaunch Cityiscoding); StosDebug runs the script
     /// only where it detects TXM, like StikDebug.
     private var stosDebugURL: URL? {
         var query = [("bundleId", bundleID), ("appName", AppBrand.name), ("pid", String(getpid())), ("relaunchApp", "false")]
@@ -205,7 +205,7 @@ public final class JITStatusService: ObservableObject {
     /// Makes JIT usable for one QEMU start. Returns nil when QEMU may start, or what is wrong.
     ///
     /// - TXM (script mode): QEMU executes `brk #0x69` only while a debugger is attached, and the script detaches after
-    ///   that one region, so every start needs a fresh attach by StikDebug running 3012's script.
+    ///   that one region, so every start needs a fresh attach by StikDebug running Cityiscoding's script.
     /// - Otherwise: JIT must be on (CS_DEBUGGED or the entitlement) and no debugger may still be attached: QEMU's
     ///   `brk` would stop the whole app under a debugger that has no script (Xcode, a plain attach).
     public func prepareForQEMU(status: @escaping (String) -> Void) async -> String? {
@@ -213,13 +213,13 @@ public final class JITStatusService: ObservableObject {
         if state == .entitled { return nil }
         if usesScript {
             if debuggerAttached {
-                // Attached after 3012's own request (its script stays until QEMU's code buffer is prepared).
+                // Attached after Cityiscoding's own request (its script stays until QEMU's code buffer is prepared).
                 if scriptRequestedAt != nil || scriptAttachSeen {
                     scriptAttachSeen = true
                     scriptRequestedAt = nil
                     return nil
                 }
-                // StikDebug launched 3012 itself (usually with universal.js): hand it 3012's brk #0x69 handler.
+                // StikDebug launched Cityiscoding itself (usually with universal.js): hand it Cityiscoding's brk #0x69 handler.
                 status("Debugger (StikDebug / StosDebug) đang gắn sẵn: đang trao cho script của nó cách chuẩn bị vùng JIT của QEMU…")
                 var adopted = adoptedScript
                 if !adopted {
@@ -271,7 +271,7 @@ public final class JITStatusService: ObservableObject {
         if debuggerAttached {
             status("Chờ debugger tách khỏi Cityiscoding…")
             guard await waitUntil(seconds: 20, { !self.debuggerAttached }) else {
-                return "Một debugger vẫn đang gắn vào 3012. QEMU sẽ dừng cả app ở lệnh chuẩn bị JIT; hãy tách debugger (hoặc bật “Luôn gửi script JIT”) rồi thử lại."
+                return "Một debugger vẫn đang gắn vào Cityiscoding. QEMU sẽ dừng cả app ở lệnh chuẩn bị JIT; hãy tách debugger (hoặc bật “Luôn gửi script JIT”) rồi thử lại."
             }
         }
         return nil
@@ -308,7 +308,7 @@ public final class JITStatusService: ObservableObject {
         }
     }
 
-    /// A debugger is attached right now (P_TRACED). With 3012's script, StikDebug stays attached only until QEMU's
+    /// A debugger is attached right now (P_TRACED). With Cityiscoding's script, StikDebug stays attached only until QEMU's
     /// code buffer is prepared.
     public var debuggerAttached: Bool {
         var info = kinfo_proc()
@@ -330,7 +330,7 @@ public final class JITStatusService: ObservableObject {
         if usesScript { scriptRequestedAt = Date() }
         lastRequestAt = Date()
         UIApplication.shared.open(url)
-        // StikDebug attaches while 3012 is in the background; re-check shortly after returning.
+        // StikDebug attaches while Cityiscoding is in the background; re-check shortly after returning.
         for delay in [2.0, 5.0, 10.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.refresh() }
         }

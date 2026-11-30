@@ -4,7 +4,7 @@ import Foundation
 ///
 /// Alpine 3.19 / 3.20 ship Node 20.15+, which dies with "Illegal instruction" (SIGILL, exit code 132) under the iSH
 /// x86 emulator (iSH wiki, "iSH Alpine Release Issues"). Node 20.8.1 from Alpine 3.18 together with ICU 73 runs there,
-/// so when the smoke test fails 3012 replaces the crashing build with exactly that pinned set and tests again.
+/// so when the smoke test fails Cityiscoding replaces the crashing build with exactly that pinned set and tests again.
 /// Everything that needs Node (extension host, npm, yarn) goes through `ensureNode()` first.
 @MainActor
 public final class AlpineNodeCompat: ObservableObject {

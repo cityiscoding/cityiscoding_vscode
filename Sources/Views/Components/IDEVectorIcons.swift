@@ -225,7 +225,7 @@ public struct IDECodeMarkVector: View {
 }
 
 /// "Cityiscoding_" wordmark: "is" in the brand gradient colour and a mint terminal cursor.
-public struct Brand3012WordmarkView: View {
+public struct BrandWordmarkView: View {
     public var height: CGFloat = 28
     public var inkColor: Color = .primary
     public var accentColor: Color = Color(red: 0x6B / 255, green: 0x8C / 255, blue: 0xFF / 255)

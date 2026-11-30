@@ -15,7 +15,7 @@ public enum AIAPIFormat: String, Codable, CaseIterable, Identifiable {
     /// `baseURL` is `vscode-ext://<extension id>/<vendor>`.
     case vscodeExtension
     /// The official Claude Code CLI in the terminal VM, signed in by the CLI itself (subscription, Console or
-    /// gateway). `baseURL` is `claude-code://vm/<login kind>`. 3012 never sees the credentials.
+    /// gateway). `baseURL` is `claude-code://vm/<login kind>`. Cityiscoding never sees the credentials.
     case claudeCode
     /// GitHub's models (Grok, GPT, Claude… per the user's Copilot plan) through the official GitHub Copilot CLI in
     /// the terminal VM. `baseURL` is `copilot-cli://vm`. The CLI signs in by itself.
@@ -450,7 +450,7 @@ public enum AICurlAndRawRequestParser {
     }
 
     /// Replaces literal top-level JSON fields (`model`, `messages`, `input`, `contents`, `prompt`, `stream`)
-    /// with 3012 placeholders so imported requests immediately work dynamically in AI Agent chats.
+    /// with Cityiscoding placeholders so imported requests immediately work dynamically in AI Agent chats.
     public static func injectTemplatePlaceholders(in body: String, detectedModel: inout String) -> String {
         var result = body
         if let extracted = extractJSONStringFieldValue(named: "model", in: result) {

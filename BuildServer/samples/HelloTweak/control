@@ -1,9 +1,9 @@
-Package: com.dev.app3012.hellotweak
+Package: com.cityiscoding.hellotweak
 Name: HelloTweak
 Version: 1.0.0
 Architecture: iphoneos-arm
-Description: Sample tweak built by the 3012 Theos Build Server.
-Maintainer: 3012
-Author: 3012
+Description: Sample tweak built by the Cityiscoding Theos Build Server.
+Maintainer: Cityiscoding
+Author: Cityiscoding
 Section: Tweaks
 Depends: mobilesubstrate

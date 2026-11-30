@@ -1,4 +1,4 @@
-# 3012 Theos Builder image — runs ONE untrusted build per container.
+# Cityiscoding Theos Builder image — runs ONE untrusted build per container.
 # Toolchain: Theos (master) + L1ghtmann iOS toolchain for Linux + ldid + latest iOS SDKs.
 FROM ubuntu:22.04
 

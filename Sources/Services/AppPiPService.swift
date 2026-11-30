@@ -34,7 +34,7 @@ public final class AppPiPService: NSObject, ObservableObject {
             armIfNeeded()
         }
     }
-    /// Without `.mixWithOthers` iOS treats 3012 as a real media app (more likely to allow PiP) but pauses other audio.
+    /// Without `.mixWithOthers` iOS treats Cityiscoding as a real media app (more likely to allow PiP) but pauses other audio.
     @Published public var preferPiP: Bool {
         didSet {
             UserDefaults.standard.set(preferPiP, forKey: Keys.preferPiP)

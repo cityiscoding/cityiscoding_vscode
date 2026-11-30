@@ -519,7 +519,7 @@ public final class LocalDaemonService: ObservableObject {
 
         let botURL = root.appendingPathComponent("telegram_bot.js")
         let botTemplate = #"""
-        // 3012 On-Device 24/7 Telegram Bot (Runs locally on your iPhone/iPad — No VPS required)
+        // Cityiscoding On-Device 24/7 Telegram Bot (Runs locally on your iPhone/iPad — No VPS required)
         // Enable "Keep Terminal & Bot Alive 24/7" so it keeps running even when the screen is off.
 
         const token = process.env.TELEGRAM_BOT_TOKEN || '';
@@ -529,7 +529,7 @@ public final class LocalDaemonService: ObservableObject {
           const name = (msg.from && msg.from.first_name) ? msg.from.first_name : 'Developer';
           await bot.sendMessage(
             msg.chat.id,
-            `Xin chao ${name}! Bot nay dang chay 24/7 truc tiep tren iPhone/iPad bang 3012 IDE.`
+            `Xin chao ${name}! Bot nay dang chay 24/7 truc tiep tren iPhone/iPad bang Cityiscoding IDE.`
           );
         });
 
@@ -545,7 +545,7 @@ public final class LocalDaemonService: ObservableObject {
           const st = process.deviceStatus();
           await bot.sendMessage(
             msg.chat.id,
-            `[3012 On-Device Daemon]\n- Platform: ${st.platform}\n- Pin: ${st.battery}% (${st.charging ? 'Dang sac' : 'Pin'})\n- Keep-Alive: ${st.keepAliveActive ? 'ON' : 'OFF'}\n- Uptime: ${st.uptimeSeconds}s`
+            `[Cityiscoding On-Device Daemon]\n- Platform: ${st.platform}\n- Pin: ${st.battery}% (${st.charging ? 'Dang sac' : 'Pin'})\n- Keep-Alive: ${st.keepAliveActive ? 'ON' : 'OFF'}\n- Uptime: ${st.uptimeSeconds}s`
           );
         });
 
@@ -1162,7 +1162,7 @@ private final class DeviceStatusSnapshotBox: @unchecked Sendable {
             "networkOnline": n,
             "uptimeSeconds": uptime,
             "keepAliveActive": k,
-            "platform": "iOS-Local-3012"
+            "platform": "iOS-Local-Cityiscoding"
         ]
     }
 }

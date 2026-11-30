@@ -362,7 +362,7 @@ public final class TheosBuildService: ObservableObject {
         bundleFilter rawFilter: String,
         in workspace: WorkspaceManager
     ) -> URL? {
-        let cleanName = Self.sanitizeSymbolName(rawName, fallback: kind == .modMenuDylib ? "ModMenu3012" : "MyTweak3012")
+        let cleanName = Self.sanitizeSymbolName(rawName, fallback: kind == .modMenuDylib ? "ModMenuCityiscoding" : "MyTweakCityiscoding")
         let rawPkg = rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let validPkgScalars = rawPkg.unicodeScalars.filter {
             ($0.value >= 97 && $0.value <= 122) || ($0.value >= 48 && $0.value <= 57) || $0 == "." || $0 == "-"
@@ -399,9 +399,9 @@ public final class TheosBuildService: ObservableObject {
         Name: \(cleanName)
         Version: 1.0.0
         Architecture: iphoneos-arm
-        Description: Built with 3012 Mobile IDE
-        Maintainer: 3012 Developer
-        Author: 3012 Developer
+        Description: Built with Cityiscoding Mobile IDE
+        Maintainer: Cityiscoding Developer
+        Author: Cityiscoding Developer
         Section: Tweaks
         Depends: mobilesubstrate (>= 0.9.5000)
         """
@@ -512,7 +512,7 @@ public final class TheosBuildService: ObservableObject {
                 self.floatingToggleButton = [UIButton buttonWithType:UIButtonTypeSystem];
                 self.floatingToggleButton.frame = CGRectMake(0, 0, 46, 46);
                 self.floatingToggleButton.backgroundColor = [UIColor colorWithRed:0.08 green:0.10 blue:0.14 alpha:0.94];
-                [self.floatingToggleButton setTitle:@"3012" forState:UIControlStateNormal];
+                [self.floatingToggleButton setTitle:@"CIC" forState:UIControlStateNormal];
                 [self.floatingToggleButton setTitleColor:[UIColor colorWithRed:0.06 green:0.72 blue:0.51 alpha:1.0] forState:UIControlStateNormal];
                 self.floatingToggleButton.titleLabel.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightBold];
                 self.floatingToggleButton.layer.cornerRadius = 12.0;
@@ -1459,7 +1459,7 @@ public final class TheosBuildService: ObservableObject {
         let slug = Self.sanitizeRemoteSlug(workspaceRoot.lastPathComponent)
         let homeOut = await sshService.executeCommandOnVPS("printf '%s' \"$HOME\"").trimmingCharacters(in: .whitespacesAndNewlines)
         let homeBase = (homeOut.isEmpty || homeOut.contains("[SSH Error]") || !homeOut.hasPrefix("/")) ? "/tmp" : homeOut
-        let remoteProjDir = "\(homeBase)/3012-Workspaces/\(slug)"
+        let remoteProjDir = "\(homeBase)/Cityiscoding-Workspaces/\(slug)"
         let quotedProjDir = SSHWorkspaceService.shellQuote(remoteProjDir)
 
         let mkdirOut = await sshService.executeCommandOnVPS("mkdir -p \(quotedProjDir)")
@@ -1726,7 +1726,7 @@ public final class TheosBuildService: ObservableObject {
             }
         }
 
-        let targetName = detectedName ?? existingFilesPrefix ?? "Tweak3012"
+        let targetName = detectedName ?? existingFilesPrefix ?? "TweakCityiscoding"
         let filesKey = "\(targetName)_FILES"
         let cflagsKey = "\(targetName)_CFLAGS"
         let replacementFilesLine = "\(filesKey) = \(sortedSources.joined(separator: " "))"
@@ -1841,7 +1841,7 @@ public final class TheosBuildService: ObservableObject {
         cfg.timeoutIntervalForResource = resourceTimeout
         let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.4.0"
         cfg.httpAdditionalHeaders = [
-            "User-Agent": "3012/\(appVer) (iOS)",
+            "User-Agent": "Cityiscoding/\(appVer) (iOS)",
             "Accept": "application/json, application/octet-stream;q=0.9, */*;q=0.8"
         ]
         return URLSession(configuration: cfg)

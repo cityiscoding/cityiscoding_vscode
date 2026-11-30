@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-3012 Theos Build & Zero-Knowledge Sync Relay Server
+Cityiscoding Theos Build & Zero-Knowledge Sync Relay Server
 ---------------------------------------------------
-1. Accepts a zipped Theos project from the 3012 iOS app, queues it, and builds
+1. Accepts a zipped Theos project from the Cityiscoding iOS app, queues it, and builds
    it inside a throw-away, network-less, unprivileged Docker container.
 2. Hosts a zero-knowledge end-to-end encrypted WebSocket Relay (`/v1/sync`) for
-   2-way real-time file sync between VS Code (PC) and 3012 (iOS) over 4G/5G & Wi-Fi.
+   2-way real-time file sync between VS Code (PC) and Cityiscoding (iOS) over 4G/5G & Wi-Fi.
    All payloads are encrypted client-side with AES-256-GCM; the server only sees
    opaque base64 blobs and SHA-256 room hashes.
 3. Serves `/sync.mjs` for 1-line PC companion sync without Docker or dependencies.
@@ -1079,7 +1079,7 @@ def run_job(job: Job) -> None:
         and host_available_ram_mb() < CFG["min_free_ram_mb"]
     ):
         if waited == 0:
-            job.append_log(b"[3012] May chu dang ban - cho RAM trong de chong qua tai...\n")
+            job.append_log(b"[Cityiscoding] May chu dang ban - cho RAM trong de chong qua tai...\n")
         time.sleep(2)
         waited += 1
 
@@ -1101,7 +1101,7 @@ def run_job(job: Job) -> None:
             ws_lock.acquire()
             ws_root, stg_root, uid, gid, passwd_file, updated_cnt, total_cnt = prepare_incremental_workspace(job)
             job.append_log(
-                f"[3012] Bắt đầu CAS delta build ({job.project_slug} • {job.scheme} • cập nhật {updated_cnt}/{total_cnt} file, giới hạn {CFG['timeout']}s).\n".encode()
+                f"[Cityiscoding] Bắt đầu CAS delta build ({job.project_slug} • {job.scheme} • cập nhật {updated_cnt}/{total_cnt} file, giới hạn {CFG['timeout']}s).\n".encode()
             )
             dcmd = docker_command(
                 job,
@@ -1113,7 +1113,7 @@ def run_job(job: Job) -> None:
             )
         else:
             job.append_log(
-                f"[3012] Bắt đầu build (scheme: {job.scheme}, giới hạn {CFG['timeout']}s, RAM {CFG['memory']}).\n".encode()
+                f"[Cityiscoding] Bắt đầu build (scheme: {job.scheme}, giới hạn {CFG['timeout']}s, RAM {CFG['memory']}).\n".encode()
             )
             dcmd = docker_command(job, make_jobs=make_jobs)
 
@@ -1189,20 +1189,20 @@ def run_job(job: Job) -> None:
 
         if job.cancel_requested:
             job.state = "cancelled"
-            job.append_log("\n[3012] Build đã bị huỷ.\n".encode())
+            job.append_log("\n[Cityiscoding] Build đã bị huỷ.\n".encode())
         elif timed_out:
             job.state = "failed"
             job.error = "timeout"
-            job.append_log(f"\n[3012] Quá thời gian {CFG['timeout']} giây — build đã bị dừng.\n".encode())
+            job.append_log(f"\n[Cityiscoding] Quá thời gian {CFG['timeout']} giây — build đã bị dừng.\n".encode())
         elif proc.returncode == 0 and files:
             job.state = "succeeded"
-            job.append_log(("\n[3012] Build thành công: " + ", ".join(f["name"] for f in files) + "\n").encode())
+            job.append_log(("\n[Cityiscoding] Build thành công: " + ", ".join(f["name"] for f in files) + "\n").encode())
         else:
             job.state = "failed"
             job.error = "build_failed" if proc.returncode not in (125, 126, 127) else "runner_error"
             if proc.returncode == 137:
-                job.append_log(f"\n[3012] Build bị dừng do vượt giới hạn RAM ({CFG['memory']}).\n".encode())
-            job.append_log(f"\n[3012] Build thất bại (exit code {proc.returncode}).\n".encode())
+                job.append_log(f"\n[Cityiscoding] Build bị dừng do vượt giới hạn RAM ({CFG['memory']}).\n".encode())
+            job.append_log(f"\n[Cityiscoding] Build thất bại (exit code {proc.returncode}).\n".encode())
     finally:
         if ws_lock is not None:
             ws_lock.release()
@@ -1230,7 +1230,7 @@ def worker_loop() -> None:
             job.error = "internal_error"
             job.finished = time.time()
             remove_queue_file(job.id)
-            job.append_log(f"\n[3012] Lỗi nội bộ máy chủ: {type(exc).__name__}\n".encode())
+            job.append_log(f"\n[Cityiscoding] Lỗi nội bộ máy chủ: {type(exc).__name__}\n".encode())
             log(f"job={job.id[:8]} internal error: {exc!r}")
         finally:
             QUEUE.done(job)
@@ -1249,7 +1249,7 @@ def janitor_loop() -> None:
 # --------------------------------------------------------------------------- Companion /sync.mjs Script Template
 
 SYNC_MJS_TEMPLATE = r"""#!/usr/bin/env node
-// 3012 PC Sync Companion v5.1 (Zero npm dependencies! Requires Node.js 18+)
+// Cityiscoding PC Sync Companion v5.1 (Zero npm dependencies! Requires Node.js 18+)
 // Chay trong thu muc code tren PC: node sync.mjs [--key=<KEY>] [--pin=<6SO>] [--dir=<PATH>]
 import http from "node:http";
 import net from "node:net";
@@ -1576,7 +1576,7 @@ function broadcastEverywhere(obj, exceptLan = null) {
 // Local Wi-Fi LAN Server (30120)
 const lanServer = http.createServer((_req, res) => {
   res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-  res.end(`3012 PC Sync Companion running in ${ROOT}\n`);
+  res.end(`Cityiscoding PC Sync Companion running in ${ROOT}\n`);
 });
 
 lanServer.on("upgrade", (req, socket) => {
@@ -1665,7 +1665,7 @@ function connectRelayRoom(secret, isPinRoom = false) {
         "Connection: Upgrade",
         `Sec-WebSocket-Key: ${wsKey}`,
         "Sec-WebSocket-Version: 13",
-        "User-Agent: 3012-Sync-Companion/5.1",
+        "User-Agent: Cityiscoding-Sync-Companion/5.1",
         "\r\n"
       ].join("\r\n");
       sock.write(req);
@@ -1703,13 +1703,13 @@ function connectRelayRoom(secret, isPinRoom = false) {
               lanToken: PERMANENT_KEY,
               issuedPermanentKey: issuedKeyOnPair ? PERMANENT_KEY : undefined
             });
-            console.log("[3012 Relay] Dien thoai da ghep noi E2EE thanh cong!");
+            console.log("[Cityiscoding Relay] Dien thoai da ghep noi E2EE thanh cong!");
             if (isPinRoom) setTimeout(() => rc.close(), 1500);
             return;
           }
           handleProtocolMessage(msg, rc.sendApp, (o) => broadcastEverywhere(o));
         } else if (env.type === "relay_peer_joined") {
-          console.log(`[3012 Relay] Thiet bi '${env.role || "mobile"}' da vao phong dong bo.`);
+          console.log(`[Cityiscoding Relay] Thiet bi '${env.role || "mobile"}' da vao phong dong bo.`);
         }
       }, () => {
         clearInterval(pingInterval);
@@ -1754,13 +1754,13 @@ try {
     }, 90);
   });
 } catch (err) {
-  console.warn("[3012] Recursive fs.watch khong kha dung:", err.message);
+  console.warn("[Cityiscoding] Recursive fs.watch khong kha dung:", err.message);
 }
 
 lanServer.listen(PORT, "0.0.0.0", () => {
   const lanUrl = `ws://${getLanIP()}:${PORT}`;
   console.log("\n====================================================");
-  console.log("  3012 PC SYNC v5.1 (E2EE AES-256-GCM + 4G/Wi-Fi)  ");
+  console.log("  Cityiscoding PC SYNC v5.1 (E2EE AES-256-GCM + 4G/Wi-Fi)  ");
   console.log("====================================================");
   console.log("Project      :", ROOT);
   console.log("Relay Server :", RELAY_URL);
@@ -1978,7 +1978,7 @@ class Handler(BaseHTTPRequestHandler):
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>3012 Theos Build &amp; Sync Relay Server</title>
+<title>Cityiscoding Theos Build &amp; Sync Relay Server</title>
 <style>
   body{{margin:0;background:#0A0D12;color:#F1F5F9;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;display:grid;place-items:center;min-height:100vh;padding:24px}}
   .card{{max-width:560px;width:100%;background:#141A22;border:1px solid #263040;border-radius:12px;padding:24px;box-sizing:border-box}}
@@ -1994,9 +1994,9 @@ class Handler(BaseHTTPRequestHandler):
 </head>
 <body>
   <div class="card">
-    <span class="badge">3012 BUILD &amp; SYNC SERVER v{VERSION} — ONLINE</span>
+    <span class="badge">Cityiscoding BUILD &amp; SYNC SERVER v{VERSION} — ONLINE</span>
     <h1>Theos Sandbox + Zero-Knowledge E2EE Sync</h1>
-    <p>Máy chủ biên dịch <code>.deb</code> / <code>.dylib</code> cách ly bằng Docker và trạm tiếp vận WebSocket mã hóa đầu cuối <code>AES-256-GCM</code> cho <strong>3012</strong>.</p>
+    <p>Máy chủ biên dịch <code>.deb</code> / <code>.dylib</code> cách ly bằng Docker và trạm tiếp vận WebSocket mã hóa đầu cuối <code>AES-256-GCM</code> cho <strong>Cityiscoding</strong>.</p>
     <div class="grid">
       <div class="stat"><span>Đang build</span><b>{build_stats["running"]}/{build_stats["capacity"]}</b></div>
       <div class="stat"><span>Hàng đợi</span><b>{build_stats["queued"]}</b></div>
@@ -2483,7 +2483,7 @@ def main() -> None:
     server = ThreadingHTTPServer((CFG["bind"], CFG["port"]), Handler)
     server.daemon_threads = True
     log(
-        f"3012 build & sync relay server {VERSION} listening on {CFG['bind']}:{CFG['port']} "
+        f"Cityiscoding build & sync relay server {VERSION} listening on {CFG['bind']}:{CFG['port']} "
         f"(concurrency={CFG['concurrency']}, image={CFG['image']})"
     )
     server.serve_forever()

@@ -1,4 +1,4 @@
-# QEMU virtual machines in 3012 (UTM-style)
+# QEMU virtual machines in Cityiscoding (UTM-style)
 
 Goal: boot a real ISO (Alpine, Debian, …) in a virtual machine whose hard disk is a file on the iPhone, like UTM.
 Since step 2 this VM **is** the terminal: iSH (which emulates Linux system calls and has no kernel, so it can never
@@ -7,7 +7,7 @@ boot an ISO) is no longer booted when the build embeds QEMU.
 ## Constraints
 
 - **JIT**: QEMU translates guest code with TCG and needs writable+executable memory for speed. Without JIT only the
-  TCI interpreter works (UTM SE), which is several times slower. 3012 already detects JIT
+  TCI interpreter works (UTM SE), which is several times slower. Cityiscoding already detects JIT
   (`JITStatusService`, StikDebug / TrollStore). On iOS 26 devices with TXM, JIT is more limited.
 - **No fork/exec on iOS**: QEMU has to run in-process as a library. UTM builds its QEMU fork (`utmapp/qemu`) as
   `qemu-<arch>-softmmu.framework` and calls its entry points from a thread. When QEMU exits, the hosting
@@ -19,7 +19,7 @@ boot an ISO) is no longer booted when the build embeds QEMU.
 
 ## Probe results (run 45305313540, UTM v5.0.9-2)
 
-- Every `qemu-<arch>-softmmu.framework` is arm64 with minimum iOS 15.0 (matches 3012's deployment target).
+- Every `qemu-<arch>-softmmu.framework` is arm64 with minimum iOS 15.0 (matches Cityiscoding's deployment target).
   Each exports `qemu_init`, `qemu_main_loop` and `qemu_cleanup`.
 - Shipping x86_64 + aarch64 with every dependency:
   - JIT build: **80.4 MB** (x86_64 24.8 MB, aarch64 30.3 MB, plus glib, pixman, slirp, spice-server and
@@ -41,8 +41,8 @@ boot an ISO) is no longer booted when the build embeds QEMU.
      because the engine is not embedded yet, and the screen says so.
 2. **Embed the engine — done in this build (not yet verified on a device).**
    - `Engine/qemu/embed.sh` (called by `build-ipa.yml` before signing) copies `qemu-aarch64-softmmu` and its whole
-     dependency closure from the pinned UTM JIT IPA into `3012.app/Frameworks`, plus `edk2-aarch64-code.fd` /
-     `edk2-arm-vars.fd` into `3012.app/qemu`. The download is cached per `utm.lock`.
+     dependency closure from the pinned UTM JIT IPA into `Cityiscoding.app/Frameworks`, plus `edk2-aarch64-code.fd` /
+     `edk2-arm-vars.fd` into `Cityiscoding.app/qemu`. The download is cached per `utm.lock`.
    - `QEMUEngine` dlopens the framework and runs `qemu_init` / `qemu_main_loop` / `qemu_cleanup` on a 64 MB-stack
      thread. An `atexit` handler turns QEMU's `exit()` into `pthread_exit` of that thread (UTMProcess.m does the
      same); after such an exit a new start needs an app restart, after a clean stop the framework is unloaded.
