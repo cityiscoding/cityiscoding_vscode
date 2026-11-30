@@ -973,6 +973,24 @@ public final class WorkspaceManager: ObservableObject {
         }
     }
 
+    /// Copies a file or folder into `directory`, under a free name.
+    public func copyItem(at url: URL, into directory: URL) {
+        let rootPath = canonicalPath(rootURL)
+        let target = canonicalPath(directory)
+        guard target == rootPath || target.hasPrefix(rootPath + "/"), !(target + "/").hasPrefix(canonicalPath(url) + "/") else { return }
+        let name = ExplorerState.copyName(url.lastPathComponent) {
+            FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path)
+        }
+        let dest = directory.appendingPathComponent(name)
+        guard (try? FileManager.default.copyItem(at: url, to: dest)) != nil else { return }
+        reloadTree()
+        onFileSavedOrChanged?()
+        if !suppressOutboundSyncEvents, let rel = relativePathIfInsideRoot(dest),
+           let content = try? String(contentsOf: dest, encoding: .utf8) {
+            onWorkspaceMutation?(.upsertFile(relativePath: rel, content: content))
+        }
+    }
+
     public func restoreDeletedFile(at url: URL) {
         let rel = relativePath(for: url)
         let restoredBody = deletedGhostContents[rel] ?? baselineSnapshots[rel] ?? ""
@@ -1009,9 +1027,24 @@ public final class WorkspaceManager: ObservableObject {
               !trimmed.contains("\\") else { return }
         let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
         let dest = url.deletingLastPathComponent().appendingPathComponent(trimmed)
-        let isCaseOnlyRename = url.lastPathComponent.lowercased() == trimmed.lowercased()
+        let before = relativePath(for: url)
+        if relocateItem(at: url, to: dest) {
+            ExplorerStateStore.shared.moved(from: before, to: relativePath(for: dest))
+        }
+    }
+
+    /// Renames or moves a file or folder inside the project, keeping open tabs and change marks attached to it.
+    @discardableResult
+    public func relocateItem(at url: URL, to dest: URL) -> Bool {
+        let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+        let trimmed = dest.lastPathComponent
+        let rootPath = canonicalPath(rootURL)
+        guard canonicalPath(url).hasPrefix(rootPath + "/"), canonicalPath(dest).hasPrefix(rootPath + "/"),
+              url.standardizedFileURL != dest.standardizedFileURL || url.lastPathComponent != dest.lastPathComponent else { return false }
+        let isCaseOnlyRename = url.deletingLastPathComponent().standardizedFileURL == dest.deletingLastPathComponent().standardizedFileURL
+            && url.lastPathComponent.lowercased() == trimmed.lowercased()
         if !isCaseOnlyRename && FileManager.default.fileExists(atPath: dest.path) {
-            return
+            return false
         }
         let oldStd = url.standardizedFileURL.path
         let oldPrefix = oldStd + "/"
@@ -1146,7 +1179,10 @@ public final class WorkspaceManager: ObservableObject {
                let insideNew = relativePathIfInsideRoot(dest) ?? (newRel.isEmpty ? nil : newRel) {
                 onWorkspaceMutation?(.renameItem(oldRelativePath: insideOld, newRelativePath: insideNew, isDirectory: isDir))
             }
-        } catch {}
+        } catch {
+            return false
+        }
+        return true
     }
 
     private func stableShortHash(_ input: String) -> String {

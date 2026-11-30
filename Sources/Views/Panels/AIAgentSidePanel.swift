@@ -787,7 +787,8 @@ public struct AIAgentSidePanel: View {
             .cornerRadius(10)
         } else {
             VStack(alignment: .leading, spacing: 9) {
-                AgentReplyHeader(title: "Claude Code", model: claude.sessionModel, palette: palette, tint: .orange)
+                AgentReplyHeader(title: "Claude Code" + (claude.accountLabel.isEmpty ? "" : " · " + claude.accountLabel),
+                                 model: claude.sessionModel, palette: palette, tint: .orange)
                 AgentTimelineView(items: turn.items, isStreaming: live, palette: palette, tint: .orange, markdown: renderedMarkdown)
             }
             .padding(.horizontal, 3)
@@ -1255,7 +1256,7 @@ public struct AIAgentSidePanel: View {
                     .font(.system(size: 10, weight: .bold))
                     .foregroundColor(Color(hex: palette.accent))
             } else {
-                AgentReplyHeader(title: "Cityiscoding Agent", model: msg.modelLabel ?? "", palette: palette, tint: Self.agentTint)
+                AgentReplyHeader(title: msg.providerLabel ?? "Cityiscoding Agent", model: msg.modelLabel ?? "", palette: palette, tint: Self.agentTint)
                 if let applied = msg.appliedRules {
                     Button {
                         showRules = true
@@ -1283,6 +1284,11 @@ public struct AIAgentSidePanel: View {
                         }
                     }
                 }
+            }
+
+            if let thought = msg.reasoning, !thought.isEmpty {
+                AgentTimelineView(items: [.thinking(thought)], isStreaming: false, palette: palette, tint: Self.agentTint,
+                                  markdown: renderedMarkdown)
             }
 
             if msg.isStreaming && msg.text.isEmpty {

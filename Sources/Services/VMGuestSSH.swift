@@ -212,6 +212,34 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
         return process
     }
 
+    /// Ends a long run whose exit never arrived (the SSH channel was lost while iOS had the app suspended), so the
+    /// agent does not wait forever. Cancel the task when the process exits normally.
+    public func watchLiveness(_ process: AlpineProcess) -> Task<Void, Never> {
+        Task { [weak self, weak process] in
+            var gone = 0
+            var unreachable = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                guard !Task.isCancelled, let self, let backend = process?.backend as? VMProcessBackend else { return }
+                let file = Self.quote(backend.pidFile)
+                let result = await self.run("[ -s \(file) ] && kill -0 $(cat \(file)) 2>/dev/null && echo ALIVE || echo GONE", timeout: 15)
+                if result.output.contains("ALIVE") {
+                    gone = 0
+                    unreachable = 0
+                } else if result.output.contains("GONE") {
+                    gone += 1
+                } else {
+                    unreachable += 1
+                }
+                // Twice gone, or no way to ask for several minutes.
+                if gone >= 2 || unreachable >= 12 {
+                    backend.fail("\n[Mất kết nối với tiến trình trong máy ảo.]\n")
+                    return
+                }
+            }
+        }
+    }
+
     /// Runs `kill -<sig> -- -<pgid>` for a process started by `startProcess`.
     func kill(pidFile: String, signal sig: Int32) {
         let script = "P=$(cat \(pidFile) 2>/dev/null); [ -n \"$P\" ] && { kill -\(sig) -- -$P 2>/dev/null || kill -\(sig) $P 2>/dev/null; }; true"
@@ -224,7 +252,8 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
     public func run(_ script: String, timeout: TimeInterval, maxBytes: Int = 4 * 1024 * 1024) async -> (code: Int32, output: String) {
         guard let client = await connect(timeout: 30) else { return (-1, status) }
         let marker = "__3012_EXIT:"
-        let wrapped = "(\n\(script)\n) 2>&1; printf '\\n\(marker)%d__' $?"
+        // Nothing can type into this channel: a command that asks a question must get end-of-file, not wait forever.
+        let wrapped = "(\n\(script)\n) </dev/null 2>&1; printf '\\n\(marker)%d__' $?"
         let work = Task { () -> (Int32, String) in
             do {
                 let buffer = try await client.executeCommand(wrapped, maxResponseSize: maxBytes, mergeStreams: true, inShell: false)
@@ -262,7 +291,8 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
     func exec(_ command: String, cwd: String, timeout: TimeInterval, maxBytes: Int,
               onOutput: (([UInt8]) -> Void)?) async -> AlpineExecResult {
         await withCheckedContinuation { (cont: CheckedContinuation<AlpineExecResult, Never>) in
-            let p = startProcess(program: "/bin/sh", arguments: ["-c", command],
+            // Same here: a menu or "[y/N]" would otherwise hang until the timeout.
+            let p = startProcess(program: "/bin/sh", arguments: ["-c", "exec </dev/null\n" + command],
                                  environment: ["TERM": "dumb", "NO_COLOR": "1", "CI": "1"], cwd: cwd)
             var collected: [UInt8] = []
             var truncated = false

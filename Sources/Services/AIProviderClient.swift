@@ -209,8 +209,18 @@ public final class AIStreamProbe: @unchecked Sendable {
     private var _sawDone = false
     private var _events = 0
     private var _reasoning = ""
+    private var _model = ""
 
     public init() {}
+
+    /// The model that actually answers, as the provider names it ("auto" and routers pick one).
+    public var servedModel: String { lock.lock(); defer { lock.unlock() }; return _model }
+
+    func noteModel(_ name: String) {
+        let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean.lowercased() != "auto", clean.lowercased() != "default" else { return }
+        lock.lock(); _model = String(clean.prefix(80)); lock.unlock()
+    }
 
     /// True when the provider reported a length / max-token stop.
     public var truncated: Bool { lock.lock(); defer { lock.unlock() }; return _truncated }
@@ -226,7 +236,7 @@ public final class AIStreamProbe: @unchecked Sendable {
 
     func addReasoning(_ text: String) {
         lock.lock(); defer { lock.unlock() }
-        _reasoning = String((_reasoning + text).suffix(600))
+        _reasoning = String((_reasoning + text).suffix(6000))
     }
 
     func note(_ reason: String) {
@@ -241,6 +251,9 @@ public final class AIStreamProbe: @unchecked Sendable {
     /// Looks for a stop reason in any wire format (OpenAI chat / Responses, Anthropic, Gemini).
     func inspect(_ event: [String: Any]) {
         lock.lock(); _events += 1; lock.unlock()
+        if let model = (event["model"] as? String) ?? (event["modelVersion"] as? String)
+            ?? ((event["message"] as? [String: Any])?["model"] as? String)
+            ?? ((event["response"] as? [String: Any])?["model"] as? String) { noteModel(model) }
         if let type = event["type"] as? String, ["message_stop", "response.completed", "response.done"].contains(type) { markDone() }
         if let feedback = event["promptFeedback"] as? [String: Any], feedback["blockReason"] != nil { note("safety") }
         if let choices = event["choices"] as? [[String: Any]],

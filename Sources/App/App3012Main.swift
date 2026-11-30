@@ -16,6 +16,7 @@ struct App3012Main: App {
         AlpineStorageBootstrap.migrateIfNeeded()
         FilePickerFix.install()
         Task { @MainActor in
+            TerminalTrackpad.install()
             JITStatusService.shared.start()
             AppPiPService.shared.start()
             let vms = VirtualMachineService.shared
@@ -1965,6 +1966,7 @@ public struct MainIDEWorkspaceView: View {
             // Brand Emblem + Activity Drawer Button
             Button {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    if !showLeftExplorer { explorerActivity = .explorer }
                     showLeftExplorer.toggle()
                 }
             } label: {

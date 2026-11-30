@@ -106,4 +106,77 @@ else
   awk 'x!=1 && sub(/\{/, "{\n  \"storeTokenPlaintext\": true,") {x=1} {print}' "$S" > "$S.tmp" && mv "$S.tmp" "$S"
 fi
 """#
+
+    // MARK: - JSONL events (`--output-format json`)
+
+    public enum Event: Equatable {
+        case text(String)
+        case reasoning(String)
+        case model(String)
+        case toolStart(id: String, name: String, detail: String, writes: Bool)
+        case toolEnd(id: String, failed: Bool, output: String)
+        case error(String)
+    }
+
+    /// Reads the CLI's event lines. The names follow the Copilot SDK's session events; anything unknown is skipped,
+    /// and a line that is not an event returns nil so the caller can treat it as plain text.
+    public struct EventReader {
+        private var streamed: Set<String> = []
+        public private(set) var sawEvent = false
+        public private(set) var sawText = false
+
+        public init() {}
+
+        public mutating func read(_ line: String) -> [Event]? {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8),
+                  let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let type = object["type"] as? String, type.contains(".") else { return nil }
+            sawEvent = true
+            let body = object["data"] as? [String: Any] ?? object
+            // Sub-agents' words are not part of the answer.
+            let nested = object["agentId"] is String
+            func string(_ key: String) -> String { body[key] as? String ?? "" }
+            var events: [Event] = []
+            switch type {
+            case "assistant.message_delta" where !nested:
+                streamed.insert(string("messageId"))
+                if !string("deltaContent").isEmpty {
+                    sawText = true
+                    events.append(.text(string("deltaContent")))
+                }
+            case "assistant.message" where !nested:
+                if !string("reasoningText").isEmpty { events.append(.reasoning(string("reasoningText"))) }
+                if !streamed.contains(string("messageId")), !string("content").isEmpty {
+                    events.append(.text((sawText ? "\n\n" : "") + string("content")))
+                    sawText = true
+                }
+            case "assistant.reasoning_delta":
+                events.append(.reasoning(string("deltaContent")))
+            case "assistant.usage", "assistant.turn_start", "session.model_change":
+                let model = string("model").isEmpty ? string("newModel") : string("model")
+                if !model.isEmpty { events.append(.model(model)) }
+            case "tool.execution_start":
+                let name = string("toolName")
+                let arguments = body["arguments"] as? [String: Any] ?? [:]
+                let detail = ["path", "file_path", "filePath", "command", "pattern", "query", "url", "description", "intent"]
+                    .lazy.compactMap { arguments[$0] as? String }.first ?? ""
+                let lower = name.lowercased()
+                events.append(.toolStart(id: string("toolCallId"), name: name.replacingOccurrences(of: " ", with: "_"),
+                                         detail: String(detail.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "`", with: "'").prefix(160)),
+                                         writes: ["write", "edit", "create", "patch", "replace", "delete"].contains { lower.contains($0) }))
+            case "tool.execution_complete":
+                let result = body["result"] as? [String: Any]
+                let failure = body["error"] as? [String: Any]
+                let output = (result?["detailedContent"] as? String) ?? (result?["content"] as? String)
+                    ?? (failure?["message"] as? String) ?? ""
+                events.append(.toolEnd(id: string("toolCallId"), failed: (body["success"] as? Bool) == false, output: output))
+            case "session.error":
+                events.append(.error(string("message")))
+            default:
+                break
+            }
+            return events
+        }
+    }
 }

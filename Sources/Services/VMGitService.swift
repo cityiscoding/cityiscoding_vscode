@@ -1,0 +1,172 @@
+import Foundation
+
+/// Real git for a project that has a `.git` folder, run in the terminal VM: what is committed here is what the
+/// terminal sees and what Push sends to GitHub.
+@MainActor
+public final class VMGitService: ObservableObject {
+    public static let shared = VMGitService()
+
+    public struct Outcome: Equatable {
+        public var title: String
+        public var ok: Bool
+        public var hint: String
+        public var output: String
+    }
+
+    @Published public private(set) var snapshot = GitRepoSnapshot()
+    @Published public private(set) var busy = ""
+    @Published public private(set) var outcome: Outcome?
+    @Published public private(set) var problem = ""
+    private var loadedRoot: URL?
+
+    private init() {}
+
+    nonisolated public static func isRepository(_ root: URL) -> Bool {
+        FileManager.default.fileExists(atPath: root.appendingPathComponent(".git").path)
+    }
+
+    private func guestScript(_ root: URL, _ body: String) -> String {
+        let directory = SSHWorkspaceService.shellQuote(AlpineRuntimeService.shared.guestPath(for: root))
+        return """
+        exec </dev/null
+        command -v git >/dev/null 2>&1 || apk --wait 120 add --no-cache git >/dev/null 2>&1
+        cd \(directory) || exit 3
+        git config --global --get-all safe.directory 2>/dev/null | grep -qx '\\*' || git config --global --add safe.directory '*'
+        export GIT_TERMINAL_PROMPT=0
+
+        """ + body
+    }
+
+    private func run(_ root: URL, _ body: String, timeout: TimeInterval = 120) async -> (code: Int32, output: String) {
+        guard VMGuestSSH.shared.isConnected else { return (-1, "Máy ảo terminal chưa sẵn sàng.") }
+        let result = await VMGuestSSH.shared.run(guestScript(root, body), timeout: timeout)
+        return (result.code, GitParsing.scrubbed(result.output))
+    }
+
+    public func refresh(_ root: URL) async {
+        if loadedRoot != root {
+            loadedRoot = root
+            snapshot = GitRepoSnapshot()
+            outcome = nil
+        }
+        guard VMGuestSSH.shared.isConnected else {
+            problem = "Dự án có git thật. Mở tab Terminal và đợi máy ảo chạy để commit / push đúng."
+            return
+        }
+        let result = await run(root, """
+        echo __REMOTE__; git remote get-url origin 2>/dev/null
+        echo __STATUS__; git -c core.quotepath=off status --porcelain=v1 -b 2>&1
+        echo __LOG__; git log -30 --pretty=format:'%h%x1f%an%x1f%ar%x1f%s' 2>/dev/null; echo
+        echo __UNPUSHED__; git log --branches --not --remotes -100 --pretty=format:'%h' 2>/dev/null; echo
+        echo __BRANCHES__; git branch --format='%(refname:short)' 2>/dev/null
+        """)
+        guard loadedRoot == root else { return }
+        if result.code == 0, let parsed = GitParsing.snapshot(from: result.output) {
+            snapshot = parsed
+            problem = ""
+        } else {
+            problem = "Không đọc được git: " + String(result.output.suffix(300))
+        }
+    }
+
+    private func perform(_ title: String, root: URL, _ body: String, timeout: TimeInterval = 300) async -> Bool {
+        guard busy.isEmpty else { return false }
+        busy = title
+        defer { busy = "" }
+        let result = await run(root, body, timeout: timeout)
+        let ok = result.code == 0
+        outcome = Outcome(title: title, ok: ok, hint: ok ? "" : (GitParsing.explain(result.output) ?? ""),
+                          output: result.output.trimmingCharacters(in: .whitespacesAndNewlines))
+        await refresh(root)
+        return ok
+    }
+
+    /// Lets git use the GitHub account for this one command, only for a github.com remote. The token is read from a
+    /// private file by a helper; it is never written into the repository's configuration or remote address.
+    private func authentication() async -> String {
+        let token = GitHubAccountService.shared.activeToken
+        guard !token.isEmpty, snapshot.githubSlug != nil, snapshot.remote.hasPrefix("https://") else { return "" }
+        let secret = Data(token.utf8).base64EncodedString()
+        _ = await VMGuestSSH.shared.run("""
+        umask 077; mkdir -p /root/.3012-git 2>/dev/null; D=/var/lib/cityiscoding-git; mkdir -p "$D"
+        printf %s '\(secret)' | base64 -d > "$D/token"
+        printf '#!/bin/sh\\ncase "$1" in Username*) echo x-access-token ;; *) cat /var/lib/cityiscoding-git/token ;; esac\\n' > "$D/askpass"
+        chmod 700 "$D/askpass"; rmdir /root/.3012-git 2>/dev/null; true
+        """, timeout: 30)
+        return "export GIT_ASKPASS=/var/lib/cityiscoding-git/askpass\nG='-c credential.helper='\n"
+    }
+
+    private func forgetToken() async {
+        _ = await VMGuestSSH.shared.run("rm -f /var/lib/cityiscoding-git/token", timeout: 20)
+    }
+
+    private func commitLines(_ message: String) -> String {
+        let login = GitHubAccountService.shared.activeAccount?.login ?? "cityiscoding"
+        let quoted = SSHWorkspaceService.shellQuote(message)
+        return """
+        git add -A || exit 1
+        N=""; git config user.name >/dev/null 2>&1 || N="-c user.name=\(login)"
+        E=""; git config user.email >/dev/null 2>&1 || E="-c user.email=\(login)@users.noreply.github.com"
+        git $N $E commit -m \(quoted) || exit 1
+
+        """
+    }
+
+    /// Pushes the current branch, creating its upstream the first time.
+    private let pushLines = """
+    B=$(git symbolic-ref --short HEAD) || { echo "Đang ở detached HEAD, chưa có nhánh để push."; exit 1; }
+    if git rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then git $G push --porcelain 2>&1; else git $G push --porcelain -u origin "$B" 2>&1; fi
+    RC=$?; [ $RC = 0 ] && echo "Đã đẩy nhánh $B lên $(git remote get-url origin | sed 's#//[^/@]*@#//#')"
+    exit $RC
+    """
+
+    public func commit(_ message: String, root: URL) async -> Bool {
+        await perform("Commit", root: root, commitLines(message) + "git log -1 --stat")
+    }
+
+    public func commitAndPush(_ message: String, root: URL) async -> Bool {
+        let auth = await authentication()
+        let ok = await perform("Commit & Push", root: root, auth + commitLines(message) + pushLines)
+        await forgetToken()
+        return ok
+    }
+
+    public func push(root: URL) async -> Bool {
+        let auth = await authentication()
+        let ok = await perform("Push", root: root, auth + pushLines)
+        await forgetToken()
+        return ok
+    }
+
+    public func pull(root: URL) async -> Bool {
+        let auth = await authentication()
+        let ok = await perform("Pull", root: root, auth + "git $G pull --ff-only 2>&1")
+        await forgetToken()
+        return ok
+    }
+
+    public func checkout(_ branch: String, create: Bool, root: URL) async -> Bool {
+        let name = SSHWorkspaceService.shellQuote(branch)
+        return await perform(create ? "Tạo nhánh \(branch)" : "Chuyển nhánh \(branch)", root: root,
+                             (create ? "git checkout -b " : "git checkout ") + name + " 2>&1")
+    }
+
+    public func setRemote(_ url: String, root: URL) async -> Bool {
+        let quoted = SSHWorkspaceService.shellQuote(url)
+        return await perform("Đặt remote", root: root, "git remote set-url origin \(quoted) 2>/dev/null || git remote add origin \(quoted)")
+    }
+
+    public func discard(_ path: String, untracked: Bool, root: URL) async -> Bool {
+        let quoted = SSHWorkspaceService.shellQuote(path)
+        return await perform("Bỏ thay đổi \(path)", root: root,
+                             untracked ? "rm -f -- \(quoted)" : "git checkout HEAD -- \(quoted) 2>&1")
+    }
+
+    /// The diff of one changed file (its content when git does not track it yet).
+    public func diff(_ change: GitRepoSnapshot.Change, root: URL) async -> String {
+        let quoted = SSHWorkspaceService.shellQuote(change.path)
+        let body = change.badge == "U" ? "head -c 20000 -- \(quoted)" : "git diff HEAD --no-color -- \(quoted) | head -c 20000"
+        let result = await run(root, body, timeout: 60)
+        return result.output.isEmpty ? "(không có khác biệt dạng văn bản)" : result.output
+    }
+}

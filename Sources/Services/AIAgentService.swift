@@ -309,6 +309,10 @@ public struct AIChatMessage: Identifiable, Codable, Equatable {
     public var appliedRules: [String]?
     /// Results of the tool lines in the text (CLI agents that run their own tools).
     public var toolResults: [String: AgentToolResult]?
+    /// What the model thought before answering, when the provider sends it.
+    public var reasoning: String?
+    /// The provider that answered (the model that did is `modelLabel`).
+    public var providerLabel: String?
 
     public init(
         id: UUID = UUID(),
@@ -334,7 +338,7 @@ public struct AIChatMessage: Identifiable, Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case id, role, text, attachedImages, proposedEdits, proposedCommands, isStreaming, modelLabel, timestamp
-        case toolCalls, isToolReport, stop, elapsed, appliedRules, toolResults
+        case toolCalls, isToolReport, stop, elapsed, appliedRules, toolResults, reasoning, providerLabel
     }
 
     public init(from decoder: Decoder) throws {
@@ -354,6 +358,8 @@ public struct AIChatMessage: Identifiable, Codable, Equatable {
         elapsed = try c.decodeIfPresent(Double.self, forKey: .elapsed)
         appliedRules = try c.decodeIfPresent([String].self, forKey: .appliedRules)
         toolResults = try? c.decodeIfPresent([String: AgentToolResult].self, forKey: .toolResults)
+        reasoning = try c.decodeIfPresent(String.self, forKey: .reasoning)
+        providerLabel = try c.decodeIfPresent(String.self, forKey: .providerLabel)
     }
 }
 
@@ -434,6 +440,8 @@ public final class AIAgentService: ObservableObject {
     public var allAgentPermissionsGranted: Bool { true }
     /// Set by the side panel: file access, projects and terminals for the agent's tools.
     public var toolHost: AgentToolHost?
+    /// When a CLI agent last started or finished a tool.
+    private var lastToolEvent = Date.distantPast
     /// The latest huge paste, readable by the model in pieces with `<read_paste>`.
     private var lastLargePaste = ""
     /// Files resolved from `@mentions` are kept for the current request so a later tool result can refer to the
@@ -1916,6 +1924,7 @@ public final class AIAgentService: ObservableObject {
 
         let displayModel = model.isEmpty ? "custom-post" : model
         var placeholder = AIChatMessage(role: .assistant, text: "", isStreaming: true, modelLabel: displayModel)
+        placeholder.providerLabel = profile.name
         placeholder.appliedRules = context.rules.labels.isEmpty ? nil : context.rules.labels
         messages.append(placeholder)
         let messageID = placeholder.id
@@ -1934,6 +1943,7 @@ public final class AIAgentService: ObservableObject {
             self?.streamRevision &+= 1
         }
         CursorCLIService.activitySink = { [weak self] tool, finished in
+            self?.lastToolEvent = Date()
             if finished { self?.monitor.toolFinished(ok: true) } else { self?.monitor.toolStarted(tool) }
         }
 
@@ -1963,6 +1973,7 @@ public final class AIAgentService: ObservableObject {
                 hopHistory = AIFailoverRouter.continueHistory(history, draft: draft)
                 updateMessage(messageID) {
                     $0.modelLabel = hop.model
+                    $0.providerLabel = hop.profileName
                     $0.text = accumulated
                     $0.isStreaming = true
                 }
@@ -2006,6 +2017,20 @@ public final class AIAgentService: ObservableObject {
                 // A continuation often repeats the last characters: hold its start back until the overlap is known.
                 var holding = isContinuation
                 var held = ""
+                var shownModel = ""
+                var shownThought = 0
+                /// Puts the real model and the thinking on the reply as soon as the provider says them.
+                func publishDetails() {
+                    let served = probe.servedModel
+                    let thought = probe.reasoningTail
+                    guard served != shownModel || thought.count - shownThought > 200 else { return }
+                    shownModel = served
+                    shownThought = thought.count
+                    updateMessage(messageID) {
+                        if !served.isEmpty { $0.modelLabel = served == hop.model || hop.model.isEmpty ? served : "\(served) (chọn: \(hop.model))" }
+                        if !thought.isEmpty { $0.reasoning = thought }
+                    }
+                }
                 func append(_ text: String) {
                     guard !text.isEmpty else { return }
                     accumulated += text
@@ -2029,7 +2054,7 @@ public final class AIAgentService: ObservableObject {
                 // Until the first text arrives, show who is being waited on and for how long: a CLI agent in the VM
                 // can take a minute to start, and a silent spinner looks like a frozen app.
                 let waiting = WaitFlag()
-                let label = hop.format.isAgentHosted || hop.model.isEmpty ? hop.profileName : hop.model
+                let label = hop.model.isEmpty ? hop.profileName : "\(hop.profileName) · \(hop.model)"
                 let slowHint = hop.format.isAgentHosted ? " · agent CLI chạy trong máy ảo nên khởi động chậm" : ""
                 if !isContinuation { activityStatus = "Đang gửi yêu cầu tới \(label)…" }
                 let ticker = Task { @MainActor [weak self] in
@@ -2046,10 +2071,34 @@ public final class AIAgentService: ObservableObject {
                     }
                 }
                 defer { waiting.done = true; ticker.cancel() }
+                // A stream that goes silent must never leave the chat looking frozen: say so, and give up at last.
+                let silence = SilenceClock()
+                let silenceLimit: TimeInterval = hop.format.isAgentHosted ? 600 : 240
+                let silenceWatch = Task { @MainActor [weak self] in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: 5_000_000_000)
+                        guard !Task.isCancelled, let self, self.activeGenerationID == generationID else { return }
+                        let quiet = Date().timeIntervalSince(max(silence.last, self.lastToolEvent))
+                        // A tool the agent is running may rightly be quiet for a while.
+                        if quiet > silenceLimit {
+                            silence.gaveUp = true
+                            self.generationTask?.cancel()
+                            return
+                        }
+                        if quiet > 45, waiting.done {
+                            let tool = self.monitor.snapshot.currentTool
+                            self.activityStatus = (tool.isEmpty ? "Không có dữ liệu mới" : "Đang chạy \(tool.prefix(60))")
+                                + " · \(Int(quiet))s (tự dừng sau \(Int(silenceLimit / 60)) phút im lặng, ■ để dừng ngay)"
+                        }
+                    }
+                }
+                defer { silenceWatch.cancel() }
                 do {
                     for try await chunk in stream {
                         guard self.activeGenerationID == generationID else { return }
                         monitor.received(chunk)
+                        silence.last = Date()
+                        publishDetails()
                         if !waiting.done {
                             waiting.done = true
                             ticker.cancel()
@@ -2064,6 +2113,14 @@ public final class AIAgentService: ObservableObject {
                     }
                     releaseHeld()
                     guard self.activeGenerationID == generationID else { return }
+                    publishDetails()
+                    // Cancelling the stream ends the loop quietly: it was the silence, not an answer.
+                    if silence.gaveUp {
+                        stopInfo = Self.silenceStop(provider: hop.profileName, model: hop.model, minutes: Int(silenceLimit / 60))
+                        lastError = nil
+                        monitor.requestFinished(error: "Im lặng quá lâu")
+                        break hopLoop
+                    }
                     let hopIsEmpty = hopText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     if probe.filtered {
                         // The provider's filter ended it: say so. No continuation and no other model.
@@ -2119,6 +2176,11 @@ public final class AIAgentService: ObservableObject {
                     releaseHeld()
                     lastError = error
                     monitor.requestFinished(error: error.localizedDescription)
+                    if silence.gaveUp {
+                        stopInfo = Self.silenceStop(provider: hop.profileName, model: hop.model, minutes: Int(silenceLimit / 60))
+                        lastError = nil
+                        break hopLoop
+                    }
                     if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
                         finishStopped(messageID, accumulated: accumulated)
                         return
@@ -2144,7 +2206,7 @@ public final class AIAgentService: ObservableObject {
         }
 
         guard self.activeGenerationID == generationID else { return }
-        if Task.isCancelled {
+        if Task.isCancelled && stopInfo?.kind != .unfinished {
             finishStopped(messageID, accumulated: accumulated)
         } else if let error = lastError {
             let info = Self.stopInfo(for: error, provider: lastHop?.profileName ?? profile.name, model: lastHopName)
@@ -2167,10 +2229,10 @@ public final class AIAgentService: ObservableObject {
                 $0.stop = stopInfo
                 $0.isStreaming = false
                 $0.elapsed = Date().timeIntervalSince(startedAt)
-                $0.modelLabel = lastHopName
+                if ($0.modelLabel ?? "").isEmpty { $0.modelLabel = lastHopName }
             }
-            // A reply the filter cut off is not acted on.
-            if stopInfo?.kind != .policy {
+            // A reply the filter cut off is not acted on; neither is one given up on.
+            if stopInfo?.kind != .policy && !Task.isCancelled {
                 Task { [weak self] in await self?.runTools(messageID: messageID, generation: generationID) }
             }
         }
@@ -2309,6 +2371,16 @@ public final class AIAgentService: ObservableObject {
 
     /// Set once the first text of a request arrived (stops the "waiting… Ns" ticker).
     private final class WaitFlag: @unchecked Sendable { var done = false }
+
+    private final class SilenceClock: @unchecked Sendable {
+        var last = Date()
+        var gaveUp = false
+    }
+
+    private static func silenceStop(provider: String, model: String, minutes: Int) -> AgentStopInfo {
+        AgentStopInfo(kind: .unfinished, title: "Đã dừng vì im lặng quá \(minutes) phút",
+                      detail: "\(provider)\(model.isEmpty ? "" : " · " + model) không gửi thêm gì. Phần đã làm được giữ lại: bấm Tiếp tục.")
+    }
 
     // MARK: - Continuing a cut-off reply
 

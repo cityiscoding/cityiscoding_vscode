@@ -613,13 +613,16 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         let directory = project.map { SSHWorkspaceService.shellQuote($0) } ?? "\"$HOME\""
         // Non-interactive: allow tools, paths and URLs, since nobody can answer an approval prompt here.
         let allow = planMode ? "" : " --allow-all"
+        let probe = AIStreamProbe.current
+        // No stdin: a command Copilot tries that waits for input must end instead of freezing the run.
         let script = prelude + export + """
+        exec </dev/null
         printf %s '\(b64)' | base64 -d > "$D/\(id).prompt"
         cd \(directory) 2>/dev/null || cd "$HOME"
         run() { NO_COLOR=1 copilot -p "$(cat "$D/\(id).prompt")"\(modelArg)\(allow) "$@" 2>"$D/\(id).err"; }
-        run -s; RC=$?
-        # A CLI without -s says so at once: run it again plain.
-        if [ $RC != 0 ] && grep -qi 'unknown option' "$D/\(id).err"; then run; RC=$?; fi
+        run --output-format json; RC=$?
+        # An older CLI says at once that it does not know the flag: fall back to the plain answer.
+        if [ $RC != 0 ] && grep -qi 'unknown option\\|invalid.*output-format' "$D/\(id).err"; then run -s; RC=$?; fi
         # Errors only matter when the run failed; warnings of a good run stay out of the answer.
         [ $RC != 0 ] && cat "$D/\(id).err"
         rm -f "$D/\(id).prompt" "$D/\(id).err"; exit $RC
@@ -634,10 +637,43 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
             var held = ""
             var emitted = false
             var process: AlpineProcess?
+            var reader = CopilotOutput.EventReader()
+            var errors = ""
+            var toolLines: [String: String] = [:]
+            var toolCount = 0
         }
         let state = RunState()
         func handle(_ line: String) {
             let clean = ClaudeCodeSSHService.stripANSI(line)
+            if let events = state.reader.read(clean) {
+                for event in events {
+                    switch event {
+                    case .text(let text):
+                        emit(text)
+                        state.emitted = true
+                    case .reasoning(let text):
+                        probe?.addReasoning(text)
+                    case .model(let name):
+                        probe?.noteModel(name)
+                    case .toolStart(let callID, let name, let detail, let writes):
+                        state.toolCount += 1
+                        let lineID = "\(id)-\(state.toolCount)"
+                        state.toolLines[callID] = lineID
+                        CursorCLIService.activitySink?("\(name) \(detail)", false)
+                        emit("\n\n" + (writes ? "✏️" : "🔧") + " `\(name)\(detail.isEmpty ? "" : " " + detail)`"
+                            + AgentTimeline.toolTag(lineID) + "\n\n")
+                        state.emitted = true
+                    case .toolEnd(let callID, let failed, let output):
+                        CursorCLIService.activitySink?("", true)
+                        if let lineID = state.toolLines[callID] {
+                            CursorCLIService.resultSink?(lineID, AgentToolResult(failed: failed, output: output))
+                        }
+                    case .error(let message):
+                        state.errors += message + "\n"
+                    }
+                }
+                return
+            }
             state.all += clean + "\n"
             // An error is not part of the answer: hold it back and report it as one when the CLI exits.
             if !state.emitted, state.held.isEmpty, clean.trimmingCharacters(in: .whitespaces).isEmpty { return }
@@ -655,6 +691,7 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
                                                              environment: ["TERM": "dumb", "NO_COLOR": "1"], cwd: project ?? "/root")
                 state.process = process
                 var resumed = false
+                let liveness = VMGuestSSH.shared.watchLiveness(process)
                 let watchdog = DispatchWorkItem { [weak process] in process?.signal(15) }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 45 * 60, execute: watchdog)
                 process.onOutput = { bytes in
@@ -666,6 +703,7 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
                     }
                 }
                 process.onExit = { status in
+                    liveness.cancel()
                     watchdog.cancel()
                     guard !resumed else { return }
                     resumed = true
@@ -680,11 +718,18 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         if let hostRoot {
             bridge?.reloadFromDisk()
             let after = await snapshot(hostRoot)
-            reportChanges(before: before, after: after, root: hostRoot)
+            let changes = await Task.detached(priority: .userInitiated) {
+                changedTexts(before: before, after: after, root: hostRoot)
+            }.value
+            for change in changes { CursorCLIService.editSink?(change.0, change.1, change.2) }
         }
         try Task.checkCancellation()
 
-        let output = cleanOutput(state.all)
+        var output = cleanOutput(state.all + state.errors)
+        // Events were read but none held the answer: show what arrived rather than nothing.
+        if code == 0, state.reader.sawEvent, !state.reader.sawText, state.toolCount == 0, output.isEmpty {
+            output = "(Copilot CLI không trả về nội dung đọc được. Cập nhật Copilot CLI trong Cấu hình AI rồi thử lại.)"
+        }
         if code != 0, CopilotOutput.isAuthFailure(output) {
             service.signedInByCLI = false
             throw error(signInErrorCode, "GitHub Copilot chưa đăng nhập.\n\n" + String(output.suffix(600)))
@@ -701,7 +746,11 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         // A run that worked is the best proof of the sign-in.
         if !usesToken { service.signedInByCLI = true }
         service.loadModelsInBackground()
-        if !state.held.isEmpty { emit(cleanOutput(state.held)) }
+        if state.reader.sawEvent {
+            if !state.reader.sawText, !output.isEmpty { emit("\n\n" + output) }
+        } else if !state.held.isEmpty {
+            emit(cleanOutput(state.held))
+        }
     }
 
     private static func snapshot(_ root: URL?) async -> (files: [String: String], truncated: Bool) {
@@ -711,18 +760,19 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         }.value
     }
 
-    private static func reportChanges(before: (files: [String: String], truncated: Bool),
-                                      after: (files: [String: String], truncated: Bool), root: URL) {
+    nonisolated private static func changedTexts(before: (files: [String: String], truncated: Bool),
+                                                 after: (files: [String: String], truncated: Bool),
+                                                 root: URL) -> [(String, String?, String)] {
         var touched = Set(before.files.keys)
         if !before.truncated && !after.truncated { touched.formUnion(after.files.keys) }
-        for rel in touched.sorted() {
+        return touched.sorted().compactMap { rel in
             let url = root.appendingPathComponent(rel)
             let old = before.files[rel]
             let now = after.files[rel] ?? (try? String(contentsOf: url, encoding: .utf8))
-            if now == nil, old == nil { continue }
+            if now == nil, old == nil { return nil }
             // Still there but unreadable (binary, or past the scan limit): not a deletion.
-            if now == nil, after.truncated || FileManager.default.fileExists(atPath: url.path) { continue }
-            if now != old { CursorCLIService.editSink?(rel, old, now ?? "") }
+            if now == nil, after.truncated || FileManager.default.fileExists(atPath: url.path) { return nil }
+            return now != old ? (rel, old, now ?? "") : nil
         }
     }
 

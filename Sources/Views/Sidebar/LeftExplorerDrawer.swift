@@ -547,6 +547,31 @@ public struct LeftExplorerDrawer: View {
         }
     }
 
+    private func headerIcon(_ icon: String, _ label: String, _ palette: IDEColorPalette, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(Color(hex: palette.foreground))
+                .frame(width: 30, height: 30)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+    }
+
+    private func statusPill(_ icon: String, _ text: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(text, systemImage: icon)
+                .font(.system(size: 10, weight: .bold))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.green.opacity(0.18))
+                .foregroundColor(.green)
+                .cornerRadius(6)
+        }
+        .buttonStyle(.plain)
+    }
+
     // MARK: - 1. Explorer Section
     @ViewBuilder
     private func explorerSection(palette: IDEColorPalette) -> some View {
@@ -612,172 +637,75 @@ public struct LeftExplorerDrawer: View {
                     .cornerRadius(5)
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
 
-                if workspace.totalDecoratedFilesCount > 0 {
-                    Button {
-                        workspace.resetDiffBaselineToCurrentDisk()
-                    } label: {
-                        Image(systemName: "checkmark.seal")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(Color(hex: palette.gutterForeground))
-                    }
-                    .help("Đặt trạng thái hiện tại làm mốc chuẩn (Xóa dấu U/A/M/D)")
-                }
-                Button {
+                headerIcon("doc.badge.plus", preferences.tr("File mới", "New file"), palette) {
                     targetParentDir = workspace.rootURL
                     newItemName = ""
                     showNewFileAlert = true
-                } label: {
-                    Image(systemName: "doc.badge.plus").font(.system(size: 12.5)).foregroundColor(Color(hex: palette.foreground))
                 }
-                Button {
+                headerIcon("folder.badge.plus", preferences.tr("Thư mục mới", "New folder"), palette) {
                     targetParentDir = workspace.rootURL
                     newItemName = ""
                     showNewFolderAlert = true
-                } label: {
-                    Image(systemName: "folder.badge.plus").font(.system(size: 12.5)).foregroundColor(Color(hex: palette.foreground))
                 }
-                Button {
-                    onOpenTheosBuilder()
-                } label: {
-                    Image(systemName: "hammer").font(.system(size: 12)).foregroundColor(Color(hex: palette.accent))
-                }
-                Button {
-                    onOpenXtoolBuilder()
-                } label: {
-                    Image(systemName: "cube.transparent").font(.system(size: 12)).foregroundColor(.blue)
-                }
-                Button {
+                headerIcon("arrow.clockwise", preferences.tr("Tải lại", "Reload"), palette) {
                     workspace.reloadTree()
                     workspace.refreshAvailableWorkspaces()
-                } label: {
-                    Image(systemName: "arrow.clockwise").font(.system(size: 11.5)).foregroundColor(Color(hex: palette.gutterForeground))
                 }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-
-            // Prominent 1-Tap Open File / Open Folder / Import Zip Strip
-            HStack(spacing: 5) {
-                Button {
-                    triggerOpenSingleFile()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "arrow.up.doc")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(preferences.tr("Mở File", "Open File"))
-                            .font(.system(size: 10, weight: .semibold))
-                            .lineLimit(1)
+                headerIcon("arrow.down.right.and.arrow.up.left", preferences.tr("Thu gọn tất cả", "Collapse all"), palette) {
+                    ExplorerStateStore.shared.collapseAll()
+                }
+                Menu {
+                    Section {
+                        Button { triggerOpenSingleFile() } label: { Label(preferences.tr("Mở file…", "Open file…"), systemImage: "arrow.up.doc") }
+                        Button { triggerOpenFolder() } label: { Label(preferences.tr("Mở thư mục…", "Open folder…"), systemImage: "folder") }
+                        Button { triggerImportZip() } label: { Label(preferences.tr("Nhập .zip…", "Import .zip…"), systemImage: "doc.zipper") }
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 5)
-                    .background(Color(hex: palette.accent).opacity(0.16))
-                    .foregroundColor(Color(hex: palette.accent))
-                    .cornerRadius(6)
-                }
-
-                Button {
-                    triggerOpenFolder()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "folder")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(preferences.tr("Folder", "Folder"))
-                            .font(.system(size: 10, weight: .semibold))
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 5)
-                    .background(Color(hex: palette.currentLineBackground))
-                    .foregroundColor(Color(hex: palette.foreground))
-                    .cornerRadius(6)
-                }
-
-                Button {
-                    triggerImportZip()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "doc.zipper")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text(preferences.tr(".zip", ".zip"))
-                            .font(.system(size: 10, weight: .semibold))
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 5)
-                    .background(Color(hex: palette.currentLineBackground))
-                    .foregroundColor(Color(hex: palette.foreground))
-                    .cornerRadius(6)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.bottom, 5)
-
-            // Quick Strip: PC Sync (Wi-Fi/4G) + Share :5500 + Developer Power Tools
-            HStack(spacing: 5) {
-                Button {
-                    onCloseDrawer()
-                    onOpenPCSyncSheet()
-                } label: {
-                    HStack(spacing: 4) {
-                        if pcSync?.isConnected == true {
-                            Circle().fill(Color.green).frame(width: 5.5, height: 5.5)
-                        } else {
-                            Image(systemName: "desktopcomputer")
-                                .font(.system(size: 9.5, weight: .semibold))
+                    Section {
+                        Button { onCloseDrawer(); onOpenPCSyncSheet() } label: { Label("PC Sync", systemImage: "desktopcomputer") }
+                        Button { onCloseDrawer(); onOpenLiveShareSheet() } label: {
+                            Label(preferences.tr("Chia sẻ Live :\(liveServer.port)", "Share Live :\(liveServer.port)"), systemImage: "dot.radiowaves.left.and.right")
                         }
-                        Text(pcSync?.isConnected == true
-                             ? (pcSync?.transportMode == .wifiLAN ? "Wi-Fi" : "4G/5G")
-                             : "PC Sync")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .lineLimit(1)
+                        Button { onCloseDrawer(); onOpenPowerToolsSheet() } label: { Label("Tools", systemImage: "wrench.and.screwdriver") }
+                        Button { onOpenTheosBuilder() } label: { Label("Theos", systemImage: "hammer") }
+                        Button { onOpenXtoolBuilder() } label: { Label("xtool", systemImage: "cube.transparent") }
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4.5)
-                    .background((pcSync?.isConnected == true) ? Color.green.opacity(0.18) : Color(hex: palette.currentLineBackground))
-                    .foregroundColor((pcSync?.isConnected == true) ? .green : Color(hex: palette.foreground))
-                    .cornerRadius(6)
-                }
-
-                Button {
-                    onCloseDrawer()
-                    onOpenLiveShareSheet()
+                    if workspace.totalDecoratedFilesCount > 0 {
+                        Button { workspace.resetDiffBaselineToCurrentDisk() } label: {
+                            Label(preferences.tr("Xoá dấu thay đổi U/A/M/D", "Clear change marks"), systemImage: "checkmark.seal")
+                        }
+                    }
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "dot.radiowaves.left.and.right")
-                            .font(.system(size: 9.5, weight: .semibold))
-                        Text(liveServer.isShareLinkEnabled ? "Share (\(liveServer.sharedViewerCount))" : "Share :\(liveServer.port)")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4.5)
-                    .background(liveServer.isShareLinkEnabled ? Color.green.opacity(0.18) : Color(hex: palette.currentLineBackground))
-                    .foregroundColor(liveServer.isShareLinkEnabled ? .green : Color(hex: palette.foreground))
-                    .cornerRadius(6)
-                }
-
-                Button {
-                    onCloseDrawer()
-                    onOpenPowerToolsSheet()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "wrench.and.screwdriver")
-                            .font(.system(size: 9.5, weight: .semibold))
-                        Text("Tools")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4.5)
-                    .background(Color(hex: palette.currentLineBackground))
-                    .foregroundColor(Color(hex: palette.accent))
-                    .cornerRadius(6)
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 15))
+                        .foregroundColor(Color(hex: palette.accent))
+                        .frame(width: 30, height: 30)
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.bottom, 6)
+            .padding(.vertical, 4)
+
+            // Only what is running is shown; everything else lives in the menu.
+            if pcSync?.isConnected == true || liveServer.isShareLinkEnabled {
+                HStack(spacing: 6) {
+                    if pcSync?.isConnected == true {
+                        statusPill("desktopcomputer", pcSync?.transportMode == .wifiLAN ? "PC Sync · Wi-Fi" : "PC Sync · 4G/5G") {
+                            onCloseDrawer()
+                            onOpenPCSyncSheet()
+                        }
+                    }
+                    if liveServer.isShareLinkEnabled {
+                        statusPill("dot.radiowaves.left.and.right", "Share (\(liveServer.sharedViewerCount))") {
+                            onCloseDrawer()
+                            onOpenLiveShareSheet()
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 5)
+            }
 
             if let banner = workspace.statusBannerMessage, !banner.isEmpty {
                 HStack(spacing: 6) {
@@ -805,56 +733,40 @@ public struct LeftExplorerDrawer: View {
                 .padding(.bottom, 6)
             }
 
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    ForEach(workspace.fileTree) { node in
-                        FileNodeRow(
-                            node: node,
-                            depth: 0,
-                            workspace: workspace,
-                            activeURL: workspace.activeTabID,
-                            palette: palette,
-                            onSelectFile: { url in
-                                if url.pathExtension.lowercased() == "zip" {
-                                    workspace.extractZipAtURL(url)
-                                } else {
-                                    workspace.openFile(at: url)
-                                    onCloseDrawer()
-                                }
-                            },
-                            onExtractZip: { url in
-                                workspace.extractZipAtURL(url)
-                            },
-                            onNewFileInDir: { dir in
-                                targetParentDir = dir
-                                newItemName = ""
-                                showNewFileAlert = true
-                            },
-                            onNewFolderInDir: { dir in
-                                targetParentDir = dir
-                                newItemName = ""
-                                showNewFolderAlert = true
-                            },
-                            onRename: { url in
-                                renameText = url.lastPathComponent
-                                renameTargetURL = url
-                                showRenameAlert = true
-                            },
-                            onDelete: { url in
-                                workspace.deleteItem(at: url)
-                            },
-                            onRestoreDeleted: { url in
-                                workspace.restoreDeletedFile(at: url)
-                            },
-                            onDismissDeleted: { url in
-                                workspace.dismissDeletedGhost(at: url)
-                            }
-                        )
+            FileTreeView(
+                workspace: workspace,
+                palette: palette,
+                onSelectFile: { url in
+                    if url.pathExtension.lowercased() == "zip" {
+                        workspace.extractZipAtURL(url)
+                    } else {
+                        workspace.openFile(at: url)
+                        onCloseDrawer()
                     }
+                },
+                onExtractZip: { workspace.extractZipAtURL($0) },
+                onNewFile: { dir in
+                    targetParentDir = dir
+                    newItemName = ""
+                    showNewFileAlert = true
+                },
+                onNewFolder: { dir in
+                    targetParentDir = dir
+                    newItemName = ""
+                    showNewFolderAlert = true
+                },
+                onRename: { url in
+                    renameText = url.lastPathComponent
+                    renameTargetURL = url
+                    showRenameAlert = true
+                },
+                onOpenTerminal: { dir in
+                    let guest = AlpineRuntimeService.shared.guestPath(for: dir)
+                    onCloseDrawer()
+                    NotificationCenter.default.post(name: .cityiscodingRunInTerminal, object: nil,
+                                                    userInfo: ["command": "cd " + SSHWorkspaceService.shellQuote(guest)])
                 }
-                .padding(.horizontal, 6)
-                .padding(.bottom, 12)
-            }
+            )
         }
     }
 
@@ -972,113 +884,22 @@ public struct LeftExplorerDrawer: View {
         }
     }
 
-    // MARK: - 3. Git & GitHub Source Control Section (Phase 2)
+    // Folders without `.git`: commits are saved by the app and only Push sends them to GitHub.
     @ViewBuilder
-    private func gitSourceControlSection(palette: IDEColorPalette) -> some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                // GitHub Account Status & Quick Hub
-                VStack(alignment: .leading, spacing: 6) {
-                    if let acc = githubAuth.activeAccount {
-                        HStack(spacing: 8) {
-                            Image(systemName: acc.hasPrivateRepoAccess ? "checkmark.shield.fill" : "person.crop.circle.badge.checkmark")
-                                .font(.system(size: 15))
-                                .foregroundColor(.green)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text("@\(acc.login)")
-                                    .font(.system(size: 12, weight: .bold))
-                                    .foregroundColor(Color(hex: palette.foreground))
-                                Text(acc.hasPrivateRepoAccess
-                                     ? preferences.tr("Private & Public Repo • \(acc.scopesSummary)", "Private & Public Repos • \(acc.scopesSummary)")
-                                     : preferences.tr("Public Repo only (\(acc.scopesSummary))", "Public Repos only (\(acc.scopesSummary))"))
-                                    .font(.system(size: 9.5))
-                                    .foregroundColor(.green)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                            Button {
-                                onOpenGitHubSheet(0)
-                            } label: {
-                                Text(preferences.tr("Đổi", "Switch"))
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 4)
-                                    .background(Color(hex: palette.editorBackground))
-                                    .foregroundColor(Color(hex: palette.foreground))
-                                    .cornerRadius(5)
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        HStack(spacing: 6) {
-                            Button {
-                                onOpenGitHubSheet(1)
-                            } label: {
-                                Label(preferences.tr("Kho Repo", "Repos"), systemImage: "folder.badge.person.crop")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 5)
-                                    .background(Color.purple.opacity(0.22))
-                                    .foregroundColor(.purple)
-                                    .cornerRadius(6)
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                onOpenGitHubSheet(2)
-                            } label: {
-                                Label(preferences.tr("Publish / PR", "Publish / PR"), systemImage: "arrow.up.forward.app")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 5)
-                                    .background(Color(hex: palette.editorBackground))
-                                    .foregroundColor(Color(hex: palette.accent))
-                                    .cornerRadius(6)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    } else {
-                        Button {
-                            onOpenGitHubSheet(0)
-                        } label: {
-                            HStack(spacing: 8) {
-                                Image(systemName: "key.fill")
-                                    .font(.system(size: 14))
-                                    .foregroundColor(.purple)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(preferences.tr("Kết nối Tài khoản GitHub", "Connect GitHub Account"))
-                                        .font(.system(size: 11.5, weight: .bold))
-                                        .foregroundColor(Color(hex: palette.foreground))
-                                    Text(preferences.tr("1-chạm để đọc Private Repo, Pull & Push", "1-tap for Private Repos, Pull & Push"))
-                                        .font(.system(size: 9.5))
-                                        .foregroundColor(Color(hex: palette.gutterForeground))
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 10))
-                                    .foregroundColor(Color(hex: palette.gutterForeground))
-                            }
-                            .padding(8)
-                            .background(Color.purple.opacity(0.14))
-                            .cornerRadius(7)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(7)
-                .background(Color(hex: palette.currentLineBackground))
-                .cornerRadius(7)
-
-                if !gitService.statusBanner.isEmpty {
-                    Text(gitService.statusBanner)
-                        .font(.system(size: 11))
-                        .foregroundColor(Color(hex: palette.accent))
-                        .padding(7)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(hex: palette.currentLineBackground))
-                        .cornerRadius(6)
-                }
-
+    private func simulatedGitBox(palette: IDEColorPalette) -> some View {
+        if gitService.aheadCount > 0 {
+            Label("\(gitService.aheadCount) commit mới lưu trên máy, CHƯA có trên GitHub: bấm Push.", systemImage: "arrow.up.circle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            Text(gitService.remoteOriginURL.isEmpty
+                 ? "Thư mục này không có .git và chưa gắn repo GitHub: commit chỉ lưu trên máy. Đặt repo (Publish / PR) rồi Push."
+                 : "Thư mục không có .git: “Commit” chỉ lưu trên máy, “Push” mới gửi lên GitHub.")
+                .font(.system(size: 10.5))
+                .foregroundColor(Color(hex: palette.gutterForeground))
+                .fixedSize(horizontal: false, vertical: true)
+        }
                 // Commit, Pull & Push Box
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
@@ -1183,7 +1004,7 @@ public struct LeftExplorerDrawer: View {
                                 workspace.resetDiffBaselineToCurrentDisk(with: gitService.commits.first?.snapshotFiles)
                             }
                         } label: {
-                            Label("Commit All", systemImage: "checkmark.circle.fill")
+                            Label("Commit (lưu máy)", systemImage: "checkmark.circle.fill")
                                 .font(.system(size: 10.5, weight: .bold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 6)
@@ -1251,7 +1072,7 @@ public struct LeftExplorerDrawer: View {
                                 }
                             }
                         } label: {
-                            Label("Push", systemImage: "arrow.up.to.line")
+                            Label("Commit & Push", systemImage: "arrow.up.to.line")
                                 .font(.system(size: 10.5, weight: .bold))
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 6)
@@ -1410,6 +1231,124 @@ public struct LeftExplorerDrawer: View {
                 }
 
                 Divider().overlay(Color.white.opacity(0.08))
+    }
+
+    // MARK: - 3. Git & GitHub Source Control Section (Phase 2)
+    @ViewBuilder
+    private func gitSourceControlSection(palette: IDEColorPalette) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                // GitHub Account Status & Quick Hub
+                VStack(alignment: .leading, spacing: 6) {
+                    if let acc = githubAuth.activeAccount {
+                        HStack(spacing: 8) {
+                            Image(systemName: acc.hasPrivateRepoAccess ? "checkmark.shield.fill" : "person.crop.circle.badge.checkmark")
+                                .font(.system(size: 15))
+                                .foregroundColor(.green)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("@\(acc.login)")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundColor(Color(hex: palette.foreground))
+                                Text(acc.hasPrivateRepoAccess
+                                     ? preferences.tr("Private & Public Repo • \(acc.scopesSummary)", "Private & Public Repos • \(acc.scopesSummary)")
+                                     : preferences.tr("Public Repo only (\(acc.scopesSummary))", "Public Repos only (\(acc.scopesSummary))"))
+                                    .font(.system(size: 9.5))
+                                    .foregroundColor(.green)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Button {
+                                onOpenGitHubSheet(0)
+                            } label: {
+                                Text(preferences.tr("Đổi", "Switch"))
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 4)
+                                    .background(Color(hex: palette.editorBackground))
+                                    .foregroundColor(Color(hex: palette.foreground))
+                                    .cornerRadius(5)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        HStack(spacing: 6) {
+                            Button {
+                                onOpenGitHubSheet(1)
+                            } label: {
+                                Label(preferences.tr("Kho Repo", "Repos"), systemImage: "folder.badge.person.crop")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 5)
+                                    .background(Color.purple.opacity(0.22))
+                                    .foregroundColor(.purple)
+                                    .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                onOpenGitHubSheet(2)
+                            } label: {
+                                Label(preferences.tr("Publish / PR", "Publish / PR"), systemImage: "arrow.up.forward.app")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 5)
+                                    .background(Color(hex: palette.editorBackground))
+                                    .foregroundColor(Color(hex: palette.accent))
+                                    .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    } else {
+                        Button {
+                            onOpenGitHubSheet(0)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "key.fill")
+                                    .font(.system(size: 14))
+                                    .foregroundColor(.purple)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(preferences.tr("Kết nối Tài khoản GitHub", "Connect GitHub Account"))
+                                        .font(.system(size: 11.5, weight: .bold))
+                                        .foregroundColor(Color(hex: palette.foreground))
+                                    Text(preferences.tr("1-chạm để đọc Private Repo, Pull & Push", "1-tap for Private Repos, Pull & Push"))
+                                        .font(.system(size: 9.5))
+                                        .foregroundColor(Color(hex: palette.gutterForeground))
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(Color(hex: palette.gutterForeground))
+                            }
+                            .padding(8)
+                            .background(Color.purple.opacity(0.14))
+                            .cornerRadius(7)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(7)
+                .background(Color(hex: palette.currentLineBackground))
+                .cornerRadius(7)
+
+                if !gitService.statusBanner.isEmpty {
+                    Text(gitService.statusBanner)
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(hex: palette.accent))
+                        .padding(7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(hex: palette.currentLineBackground))
+                        .cornerRadius(6)
+                }
+
+                if VMGitService.isRepository(workspace.rootURL) && !sshService.isConnected {
+                    GitRealPanel(root: workspace.rootURL, palette: palette,
+                                 saveEditors: { workspace.saveAllTabs() },
+                                 reloadEditors: { workspace.reloadOpenTabsFromDisk(); workspace.reloadTree() },
+                                 openFile: { workspace.openFile(at: workspace.rootURL.appendingPathComponent($0)) })
+                    Divider().overlay(Color.white.opacity(0.08))
+                } else {
+                    simulatedGitBox(palette: palette)
+                }
 
                 // Clone GitHub Repo (Auth handled automatically via GitHubAccountService)
                 VStack(alignment: .leading, spacing: 6) {
@@ -1911,151 +1850,5 @@ public struct LeftExplorerDrawer: View {
                 }
             }
         }
-    }
-}
-
-private struct FileNodeRow: View {
-    let node: FileNode
-    let depth: Int
-    @ObservedObject var workspace: WorkspaceManager
-    let activeURL: URL?
-    let palette: IDEColorPalette
-    let onSelectFile: (URL) -> Void
-    let onExtractZip: (URL) -> Void
-    let onNewFileInDir: (URL) -> Void
-    let onNewFolderInDir: (URL) -> Void
-    let onRename: (URL) -> Void
-    let onDelete: (URL) -> Void
-    let onRestoreDeleted: (URL) -> Void
-    let onDismissDeleted: (URL) -> Void
-
-    @State private var isExpanded: Bool = false
-    @State private var didSetInitialExpansion = false
-
-    private var itemDiffStatus: WorkspaceFileDiffStatus {
-        if node.isDirectory {
-            return workspace.folderDiffStatus(for: node)
-        }
-        return workspace.diffStatus(for: node.url, isDeletedGhost: node.isDeletedGhost)
-    }
-
-    private var itemTitleColor: Color {
-        if let hex = itemDiffStatus.colorHex(isDark: palette.isDark) {
-            return Color(hex: hex)
-        }
-        return Color(hex: palette.foreground)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Button {
-                didSetInitialExpansion = true
-                if node.isDirectory {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        isExpanded.toggle()
-                    }
-                    if isExpanded && node.isLazy { workspace.loadLazyChildren(of: node) }
-                } else if node.isDeletedGhost {
-                    onRestoreDeleted(node.url)
-                } else {
-                    onSelectFile(node.url)
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    if node.isDirectory {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundColor(Color(hex: palette.gutterForeground))
-                            .frame(width: 12)
-                        Image(systemName: "folder")
-                            .symbolRenderingMode(.hierarchical)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundColor(Color(hex: palette.accent))
-                    } else {
-                        Spacer().frame(width: 12)
-                        FileLanguageIconView(language: node.language, fileName: node.name, size: 12.5)
-                            .opacity(node.isDeletedGhost ? 0.55 : 1.0)
-                    }
-
-                    Text(node.name)
-                        .font(.system(size: 12.5, weight: activeURL == node.url ? .bold : .regular))
-                        .foregroundColor(itemTitleColor)
-                        .strikethrough(itemDiffStatus.isStrikethrough, color: itemTitleColor)
-                        .lineLimit(1)
-
-                    Spacer(minLength: 4)
-
-                    if node.isDirectory {
-                        if let hex = itemDiffStatus.colorHex(isDark: palette.isDark) {
-                            Circle()
-                                .fill(Color(hex: hex))
-                                .frame(width: 6, height: 6)
-                                .padding(.trailing, 2)
-                        }
-                    } else {
-                        if node.isDeletedGhost {
-                            Image(systemName: "arrow.uturn.backward")
-                                .font(.system(size: 9.5, weight: .bold))
-                                .foregroundColor(itemTitleColor)
-                        }
-
-                        if let badge = itemDiffStatus.badgeText {
-                            Text(badge)
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundColor(itemTitleColor)
-                                .frame(minWidth: 12, alignment: .trailing)
-                        }
-                    }
-                }
-                .padding(.leading, CGFloat(depth * 13))
-                .padding(.vertical, 5)
-                .padding(.horizontal, 5)
-                .background(activeURL == node.url ? Color(hex: palette.currentLineBackground) : Color.clear)
-                .cornerRadius(6)
-            }
-            .contextMenu {
-                if node.isDeletedGhost {
-                    Button { onRestoreDeleted(node.url) } label: {
-                        Label("Khôi phục File vừa xóa", systemImage: "arrow.uturn.backward")
-                    }
-                    Button { onDismissDeleted(node.url) } label: {
-                        Label("Ẩn khỏi danh sách xóa", systemImage: "eye.slash")
-                    }
-                } else {
-                    if node.isDirectory {
-                        Button { onNewFileInDir(node.url) } label: { Label("Tạo File trong này", systemImage: "doc.badge.plus") }
-                        Button { onNewFolderInDir(node.url) } label: { Label("Tạo Thư mục con", systemImage: "folder.badge.plus") }
-                    } else if node.url.pathExtension.lowercased() == "zip" {
-                        Button { onExtractZip(node.url) } label: { Label("Giải nén .zip tại đây", systemImage: "archivebox.fill") }
-                    }
-                    Button { onRename(node.url) } label: { Label("Đổi tên", systemImage: "pencil") }
-                    Button(role: .destructive) { onDelete(node.url) } label: { Label("Xóa", systemImage: "trash") }
-                }
-            }
-
-            if node.isDirectory, isExpanded, node.isLazy {
-                ProgressView().scaleEffect(0.6).padding(.leading, CGFloat(depth + 1) * 14 + 8)
-            }
-            if node.isDirectory, isExpanded, let children = node.children {
-                ForEach(children) { child in
-                    FileNodeRow(
-                        node: child,
-                        depth: depth + 1,
-                        workspace: workspace,
-                        activeURL: activeURL,
-                        palette: palette,
-                        onSelectFile: onSelectFile,
-                        onExtractZip: onExtractZip,
-                        onNewFileInDir: onNewFileInDir,
-                        onNewFolderInDir: onNewFolderInDir,
-                        onRename: onRename,
-                        onDelete: onDelete,
-                        onRestoreDeleted: onRestoreDeleted,
-                        onDismissDeleted: onDismissDeleted
-                    )
-                }
-            }
-        }
-        // Folders start collapsed (also the first level): expanding every folder on open froze big projects / ~.
     }
 }

@@ -459,7 +459,9 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
         if chosen == "default" || (!service.models.isEmpty && !service.suggestedModels.contains(chosen)) { chosen = "auto" }
         let modelArg = chosen.isEmpty ? "" : " --model " + SSHWorkspaceService.shellQuote(chosen)
         let id = "a" + String(UUID().uuidString.prefix(8)).lowercased()
+        let probe = AIStreamProbe.current
         let script = prelude + """
+        exec </dev/null
         printf %s '\(b64)' | base64 -d > "$D/\(id).prompt"
         cd \(SSHWorkspaceService.shellQuote(directory)) 2>/dev/null || cd /root
         NO_COLOR=1 cursor-agent -p --output-format stream-json --force --trust\(modelArg) "$(cat "$D/\(id).prompt")"
@@ -519,6 +521,8 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
                 return
             }
             switch event["type"] as? String ?? "" {
+            case "system":
+                if let model = event["model"] as? String { probe?.noteModel(model) }
             case "assistant":
                 let content = (event["message"] as? [String: Any])?["content"] as? [[String: Any]] ?? []
                 let text = content.compactMap { ($0["type"] as? String) == "text" ? $0["text"] as? String : nil }.joined()
@@ -566,6 +570,7 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
                                                              environment: ["TERM": "dumb", "NO_COLOR": "1"], cwd: directory)
                 state.process = process
                 var resumed = false
+                let liveness = VMGuestSSH.shared.watchLiveness(process)
                 let watchdog = DispatchWorkItem { [weak process] in process?.signal(15) }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 45 * 60, execute: watchdog)
                 process.onOutput = { bytes in
@@ -577,6 +582,7 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
                     }
                 }
                 process.onExit = { status in
+                    liveness.cancel()
                     watchdog.cancel()
                     guard !resumed else { return }
                     resumed = true
@@ -597,13 +603,20 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
             }.value
             var touched = Set(snapshot.files.keys).union(startedBefore.keys).union(startedNew)
             if !snapshot.truncated && !after.truncated { touched.formUnion(after.files.keys) }
-            for rel in touched.sorted() {
-                let old = before(rel)
-                let now = after.files[rel] ?? (try? String(contentsOf: hostRoot.appendingPathComponent(rel), encoding: .utf8))
-                if now == nil, old == nil { continue }
-                if now == nil, after.truncated || FileManager.default.fileExists(atPath: hostRoot.appendingPathComponent(rel).path) { continue }
-                if now != old { editSink?(rel, old, now ?? "") }
-            }
+            // Comparing many megabytes of text stays off the main thread.
+            var known: [String: String] = [:]
+            for rel in touched { if let old = before(rel) { known[rel] = old } }
+            let changes = await Task.detached(priority: .userInitiated) { () -> [(String, String?, String)] in
+                touched.sorted().compactMap { rel in
+                    let url = hostRoot.appendingPathComponent(rel)
+                    let old = known[rel]
+                    let now = after.files[rel] ?? (try? String(contentsOf: url, encoding: .utf8))
+                    if now == nil, old == nil { return nil }
+                    if now == nil, after.truncated || FileManager.default.fileExists(atPath: url.path) { return nil }
+                    return now != old ? (rel, old, now ?? "") : nil
+                }
+            }.value
+            for change in changes { editSink?(change.0, change.1, change.2) }
         }
         guard code == 0, !state.isError else {
             let text = ([state.resultText] + state.plain).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
