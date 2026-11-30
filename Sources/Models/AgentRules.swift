@@ -554,6 +554,17 @@ public enum AgentRules {
         return String(String(mapped).split(separator: "-").joined(separator: "-").prefix(48))
     }
 
+    /// The file name as typed (some tools pick rules by name), or nil when it cannot be one. Without a Markdown
+    /// extension, `defaultExtension` is added.
+    public static func validFileName(_ typed: String, defaultExtension: String) -> String? {
+        let name = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name.count <= 100, !name.contains("/"), !name.contains("\\"), name != ".", name != "..",
+              !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
+        if [".cursorrules", ".windsurfrules", ".clinerules"].contains(name) { return name }
+        if ["md", "mdc", "txt"].contains((name as NSString).pathExtension.lowercased()) { return name }
+        return name + "." + defaultExtension
+    }
+
     /// The text of a new rule file, in Cursor's front-matter format (also read by Cursor itself).
     public static func fileText(mode: AgentRule.Mode, description: String, globs: String, body: String) -> String {
         let summary = description.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
