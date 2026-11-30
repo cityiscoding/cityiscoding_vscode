@@ -53,6 +53,8 @@ public struct AIAgentSidePanel: View {
     @ObservedObject private var browser = AgentBrowser.shared
     @ObservedObject private var skillLibrary = AgentSkillLibrary.shared
     @ObservedObject private var copilot = CopilotCLIService.shared
+    @ObservedObject private var ruleLibrary = AgentRuleLibrary.shared
+    @State private var showRules = false
 
     /// Cityiscoding's agent colour (assistant header, command names).
     private static let agentTint = Color(hex: "#B07CFF")
@@ -135,6 +137,9 @@ public struct AIAgentSidePanel: View {
             let slug = AgentMemoryStore.slug(session.title)
             guard !slug.isEmpty else { continue }
             items.append(("@chat:" + slug, preferences.tr("phiên cũ · ", "old chat · ") + session.title))
+        }
+        for rule in ruleLibrary.rules {
+            items.append(("@rule:" + rule.name, preferences.tr("quy tắc · ", "rule · ") + rule.source))
         }
         // Suggestions use the already-loaded tree so typing never walks a large project on the main actor.
         // Typed/pasted mentions that are not in this tree are resolved by AIAgentService at send time with a
@@ -402,6 +407,7 @@ public struct AIAgentSidePanel: View {
             // Active Context & Quick /Skill + @Mention Bar
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
+                    rulesChip(palette: palette)
                     if let active = workspace.activeTab {
                         Button {
                             insertAtEnd("@\(workspace.relativePath(for: active.fileURL)) ")
@@ -469,6 +475,9 @@ public struct AIAgentSidePanel: View {
                 .padding(.vertical, 6)
             }
             .background(Color(hex: palette.sidebarBackground))
+            .sheet(isPresented: $showRules) { AgentRulesSheet(aiService: aiService) }
+            .onReceive(NotificationCenter.default.publisher(for: .cityiscodingShowRules)) { _ in showRules = true }
+            .task(id: workspace.rootURL) { await ruleLibrary.reload(projectRoot: workspace.rootURL) }
 
             Divider().overlay(Color.white.opacity(0.08))
 
@@ -677,6 +686,26 @@ public struct AIAgentSidePanel: View {
         }
         .sheet(isPresented: $showSkillCreatorSheet) {
             skillCreatorSheet
+        }
+    }
+
+    // MARK: - Rules
+
+    /// "Rules 3 · reviewer": what every model will be told, one tap from the list.
+    private func rulesChip(palette: IDEColorPalette) -> some View {
+        let count = ruleLibrary.rules.filter { ruleLibrary.isEnabled($0) }.count
+        let role = aiService.roleName
+        return Button {
+            showRules = true
+        } label: {
+            Label(preferences.tr("Quy tắc", "Rules") + (count > 0 ? " \(count)" : "") + (role.map { " · " + $0 } ?? ""),
+                  systemImage: "list.bullet.rectangle")
+                .font(.system(size: 10, weight: .semibold))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(Self.agentTint.opacity(count > 0 || role != nil ? 0.24 : 0.12))
+                .foregroundColor(Self.agentTint)
+                .cornerRadius(6)
         }
     }
 
@@ -1227,6 +1256,17 @@ public struct AIAgentSidePanel: View {
                     .foregroundColor(Color(hex: palette.accent))
             } else {
                 AgentReplyHeader(title: "Cityiscoding Agent", model: msg.modelLabel ?? "", palette: palette, tint: Self.agentTint)
+                if let applied = msg.appliedRules {
+                    Button {
+                        showRules = true
+                    } label: {
+                        Label(applied.joined(separator: ", "), systemImage: "list.bullet.rectangle")
+                            .font(.system(size: 9.5))
+                            .lineLimit(1)
+                            .foregroundColor(Color(hex: palette.gutterForeground))
+                    }
+                    .buttonStyle(.plain)
+                }
             }
 
             if !msg.attachedImages.isEmpty {
@@ -1254,7 +1294,7 @@ public struct AIAgentSidePanel: View {
                     .foregroundColor(Color(hex: palette.foreground))
                     .textSelection(.enabled)
             } else {
-                AgentTimelineView(items: AgentTimeline.parse(msg.text, isStreaming: msg.isStreaming), isStreaming: msg.isStreaming,
+                AgentTimelineView(items: Self.timelineItems(msg), isStreaming: msg.isStreaming,
                                   palette: palette, tint: Self.agentTint, markdown: renderedMarkdown)
             }
 
@@ -1304,7 +1344,8 @@ public struct AIAgentSidePanel: View {
             }
 
             if !msg.toolCalls.isEmpty {
-                AgentStepGroup(steps: msg.toolCalls.map { Self.activity(for: $0) }, palette: palette)
+                let unlisted = Self.callsWithoutLine(msg)
+                if !unlisted.isEmpty { AgentStepGroup(steps: unlisted.map { Self.activity(for: $0) }, palette: palette) }
                 if msg.toolCalls.contains(where: { $0.name == "browse" }) { browserButton(msg.toolCalls, palette: palette) }
             }
 
@@ -1338,16 +1379,29 @@ public struct AIAgentSidePanel: View {
             if case .steps(let steps) = item { return total + steps.count }
             return total
         }
-        let steps = textSteps + msg.toolCalls.count + msg.proposedCommands.filter { $0.state == .done }.count
+        let steps = textSteps + Self.callsWithoutLine(msg).count + msg.proposedCommands.filter { $0.state == .done }.count
         if steps > 0 { parts.append(preferences.tr("\(steps) bước", "\(steps) steps")) }
         if !msg.proposedEdits.isEmpty { parts.append(preferences.tr("\(msg.proposedEdits.count) file", "\(msg.proposedEdits.count) files")) }
         return parts.joined(separator: " · ")
     }
 
+    /// The reply's text with every tool line carrying its result.
+    private static func timelineItems(_ msg: AIChatMessage) -> [AgentTimelineItem] {
+        let items = AgentTimeline.parse(msg.text, isStreaming: msg.isStreaming, results: msg.toolResults ?? [:])
+        var own: [String: AgentActivity] = [:]
+        for call in msg.toolCalls { own[call.id.uuidString] = activity(for: call) }
+        return AgentTimeline.overlay(items, own)
+    }
+
+    /// Tool calls that have no line in the text to show their result on.
+    private static func callsWithoutLine(_ msg: AIChatMessage) -> [AgentToolCall] {
+        msg.toolCalls.filter { !msg.text.contains(AgentTimeline.toolTag($0.id.uuidString)) }
+    }
+
     private static func activity(for call: AgentToolCall) -> AgentActivity {
         let detail = call.summary.hasPrefix(call.name + " ") ? String(call.summary.dropFirst(call.name.count + 1)) : ""
         let state: AgentActivity.State = call.state == .pending ? .running : (call.state == .done ? .done : .failed)
-        return AgentActivity(id: call.id.uuidString, name: call.name, detail: detail, state: state, output: String(call.result.prefix(4000)))
+        return AgentActivity(id: call.id.uuidString, name: call.name, detail: detail, state: state, output: AgentToolResult.clipped(call.result))
     }
 
     private func continueStoppedTask() {
@@ -1614,16 +1668,9 @@ public struct AIAgentSidePanel: View {
                 }
             }
             if !command.output.isEmpty {
-                ScrollView([.horizontal, .vertical], showsIndicators: true) {
-                    Text(command.output)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundColor(Color(hex: palette.foreground))
-                        .padding(6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxHeight: 150)
-                .background(Color.black.opacity(0.28))
-                .cornerRadius(6)
+                AgentCommandOutput(output: command.output,
+                                   failed: command.state == .done && ((command.exitCode ?? -1) != 0 || command.timedOut),
+                                   palette: palette)
             }
             if command.state == .pending {
                 if aiService.browsedThisRequest, command.reachesNetwork, !command.isRisky {
@@ -1759,9 +1806,17 @@ public struct AIAgentSidePanel: View {
             attachmentNotice = images.isEmpty ? nil : preferences.tr("Claude Code (tài khoản) chưa nhận ảnh đính kèm.", "Claude Code (account) does not take image attachments yet.")
             let prompt = claudePrompt(text)
             let root = workspace.rootURL
+            let activeFile = workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) }
             Task {
                 await ProjectMapService.shared.ensureFresh(root: root)
-                await claude.send(prompt, display: text, ssh: ssh)
+                await ruleLibrary.reload(projectRoot: root)
+                var rules = ruleLibrary.selection(files: activeFile.map { [$0] } ?? [], request: text, role: aiService.roleName)
+                // Claude Code reads CLAUDE.md and .claude/ itself (not Cityiscoding's global copy over SSH).
+                rules.applied.removeAll { $0.rule.readByClaude && $0.rule.scope == .project }
+                rules.available.removeAll { $0.readByClaude && $0.scope == .project }
+                let block = AgentRules.render(rules, bytes: 24_000)
+                let note = rules.labels.isEmpty ? "" : "📋 " + preferences.tr("Kèm theo: ", "Attached: ") + rules.labels.joined(separator: ", ")
+                await claude.send(prompt, display: text, rules: block, rulesNote: note, ssh: ssh)
             }
             return
         }

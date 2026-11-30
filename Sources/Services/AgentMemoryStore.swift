@@ -6,8 +6,8 @@ import Foundation
 ///   which model did it), rebuilt from the messages, so a model picked mid-session knows the state of the work.
 /// - **Older turns**: the history window sends the last turns verbatim; everything before is condensed here (or the
 ///   `/compact` summary written by a model replaces it).
-/// - **Project memory** `.cityiscoding/agent-memory.md`: durable notes for this project (`/remember`, `/init`),
-///   plus the project's own `AGENTS.md` / `CLAUDE.md` instructions, sent to every model.
+/// - **Project memory** `.cityiscoding/agent-memory.md`: durable notes for this project (`/remember`, `/init`), sent
+///   to every model. The project's rule files (`CLAUDE.md`, `.cursor/rules`…) are handled by `AgentRuleLibrary`.
 /// - **`@chat:<name>`**: pulls another session's summary, log and last requests into the current one.
 enum AgentMemoryStore {
     static func memoryURL(root: URL) -> URL {
@@ -18,18 +18,6 @@ enum AgentMemoryStore {
         guard let text = try? String(contentsOf: memoryURL(root: root), encoding: .utf8) else { return "" }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.count > maxChars ? "…" + String(trimmed.suffix(maxChars)) : trimmed
-    }
-
-    /// The project's own agent instructions (first found, clipped).
-    static func readProjectInstructions(root: URL, maxChars: Int = 3000) -> String {
-        for name in ["AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md", ".cursorrules"] {
-            if let text = try? String(contentsOf: root.appendingPathComponent(name), encoding: .utf8) {
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { continue }
-                return "(\(name))\n" + (trimmed.count > maxChars ? String(trimmed.prefix(maxChars)) + "\n…" : trimmed)
-            }
-        }
-        return ""
     }
 
     @discardableResult
@@ -87,7 +75,7 @@ enum AgentMemoryStore {
         guard real.count > keepRecent else { return "" }
         var lines: [String] = []
         for message in real.dropLast(keepRecent) {
-            let text = message.text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+            let text = AgentTimeline.stripToolTags(message.text).replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
             guard !text.isEmpty else { continue }
             if message.role == .user {
                 lines.append("User: " + String(text.prefix(220)))
@@ -104,7 +92,7 @@ enum AgentMemoryStore {
     /// What Claude Code did in its own conversation (for an API model taking over, and the reverse).
     static func claudeDigest(_ messages: [ClaudeCodeMessage], maxLines: Int = 30) -> String {
         messages.suffix(80).compactMap { message -> String? in
-            let text = message.text.replacingOccurrences(of: "\n", with: " ")
+            let text = AgentTimeline.stripToolTags(message.text).replacingOccurrences(of: "\n", with: " ")
             switch message.role {
             case .user: return "User: " + String(text.prefix(200))
             case .assistant: return "Claude Code: " + String(text.prefix(200))

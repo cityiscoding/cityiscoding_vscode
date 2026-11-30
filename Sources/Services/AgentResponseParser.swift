@@ -68,7 +68,7 @@ enum AgentResponseParser {
             if hit.kind == "tool" {
                 if let match = AgentTools.parse(raw, at: hit.range.lowerBound) {
                     addTool(match.call)
-                    visible += "\n🔧 `\(match.call.summary)`\n"
+                    visible += "\n🔧 `\(match.call.summary)`\(AgentTimeline.toolTag(tools[tools.count - 1].id.uuidString))\n"
                     cursor = match.end
                 } else {
                     if !partial { visible += raw[hit.range.lowerBound...] }

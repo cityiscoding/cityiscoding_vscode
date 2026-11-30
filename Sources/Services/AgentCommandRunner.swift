@@ -4,6 +4,8 @@ import UIKit
 extension Notification.Name {
     /// userInfo: "command" (shell line), optional "cwd" (guest path). Opens a terminal tab that runs it.
     static let cityiscodingRunInTerminal = Notification.Name("cityiscoding.runInTerminal")
+    /// Opens the rules and roles sheet of the agent panel.
+    static let cityiscodingShowRules = Notification.Name("cityiscoding.showRules")
 }
 
 /// Everything a slash command may act on.
@@ -178,6 +180,41 @@ enum AgentCommandRunner {
         case "claude-cost":
             ctx.note("Claude Code: " + (claude.runNote.isEmpty ? tr("chưa có số liệu (chạy một yêu cầu trước).", "no data yet.") : claude.runNote))
             return .handled
+        case "rules":
+            let rules = AgentRuleLibrary.shared
+            await rules.reload(projectRoot: root, force: true)
+            let lines = rules.rules.map { rule -> String in
+                let kind: String
+                switch rule.mode {
+                case .always: kind = tr("luôn áp dụng", "always")
+                case .globs: kind = tr("khi đụng ", "for ") + rule.globs.joined(separator: ", ")
+                case .onDemand: kind = tr("khi liên quan", "when relevant")
+                case .manual: kind = tr("gõ @rule:\(rule.name)", "type @rule:\(rule.name)")
+                }
+                return (rules.isEnabled(rule) ? "☑ " : "☐ ") + rule.source + " — " + kind
+            }
+            ctx.note(lines.isEmpty
+                ? tr("Chưa có quy tắc nào. Thêm trong bảng Quy tắc, hoặc đặt CLAUDE.md / AGENTS.md / .cursor/rules vào dự án.",
+                     "No rules yet. Add one in the Rules sheet, or put CLAUDE.md / AGENTS.md / .cursor/rules in the project.")
+                : lines.joined(separator: "\n"))
+            NotificationCenter.default.post(name: .cityiscodingShowRules, object: nil)
+            return .handled
+        case "role":
+            let rules = AgentRuleLibrary.shared
+            await rules.reload(projectRoot: root, force: true)
+            if args.isEmpty {
+                ctx.note(tr("Vai trò đang dùng: ", "Current role: ") + (service.roleName ?? tr("không", "none")) + "\n"
+                    + rules.allRoles.map { "/role \($0.name) — \($0.summary)" }.joined(separator: "\n") + "\n/role off")
+            } else if ["off", "none", "tat", "tắt"].contains(args.lowercased()) {
+                service.setRole(nil)
+                ctx.note(tr("Đã bỏ vai trò.", "Role cleared."))
+            } else if let role = rules.role(named: args) {
+                service.setRole(role.name)
+                ctx.note(tr("Vai trò: \(role.name). Mọi model trong chat này sẽ theo.", "Role: \(role.name). Every model in this chat follows it."))
+            } else {
+                ctx.note(tr("Không có vai trò “\(args)”. Gõ /role để xem danh sách.", "No role “\(args)”. Type /role for the list."))
+            }
+            return .handled
         case "memory":
             let file = ctx.claudeActive ? root.appendingPathComponent("CLAUDE.md") : AgentMemoryStore.memoryURL(root: root)
             if !FileManager.default.fileExists(atPath: file.path) {
@@ -225,7 +262,7 @@ enum AgentCommandRunner {
             let last = ctx.claudeActive
                 ? claude.messages.last { $0.role == .assistant }?.text
                 : service.messages.last { $0.role == .assistant }?.text
-            UIPasteboard.general.string = last ?? ""
+            UIPasteboard.general.string = AgentTimeline.stripToolTags(last ?? "")
             ctx.note(last == nil ? tr("Chưa có câu trả lời.", "No answer yet.") : tr("Đã sao chép câu trả lời cuối.", "Last answer copied."))
             return .handled
         case "skills":

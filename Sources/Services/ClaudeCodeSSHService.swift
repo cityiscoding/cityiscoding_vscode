@@ -700,7 +700,10 @@ exit 0
     }
 
     /// `display` is what the chat shows when `prompt` also carries editor context.
-    public func send(_ prompt: String, display: String? = nil, ssh: any ClaudeShellHost) async {
+    /// `rules` is what Claude Code cannot read by itself (role, Cursor rules, global rules): it goes into the system
+    /// prompt of every run, so editing a rule applies from the next message.
+    public func send(_ prompt: String, display: String? = nil, rules: String = "", rulesNote: String = "",
+                     ssh: any ClaudeShellHost) async {
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isRunning else { return }
         guard ssh.isConnected else {
@@ -719,6 +722,7 @@ exit 0
         consumedLines = 0
         changedRemoteFiles = []
         messages.append(ClaudeCodeMessage(role: .user, text: display ?? text))
+        if !rulesNote.isEmpty { append(.system, rulesNote) }
 
         let id = "r" + String(UUID().uuidString.prefix(8)).lowercased()
         currentRunID = id
@@ -727,6 +731,7 @@ exit 0
         let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedModel.isEmpty { args += ["--model", trimmedModel] }
         if let sessionID { args += ["--resume", sessionID] }
+        if !rules.isEmpty { args += ["--append-system-prompt", rules] }
         let argString = args.map { shellQuote($0) }.joined(separator: " ")
 
         let promptB64 = Data(capped.utf8).base64EncodedString()
@@ -877,7 +882,7 @@ exit 0
         // An edit's preview already says what changed.
         let isEdit = !(messages[index].activity?.added.isEmpty ?? true) || !(messages[index].activity?.removed.isEmpty ?? true)
         if !isEdit || messages[index].activity?.state == .failed {
-            messages[index].activity?.output = String(output.prefix(4000))
+            messages[index].activity?.output = AgentToolResult.clipped(output)
         }
     }
 

@@ -99,8 +99,8 @@ struct AgentActivityRow: View {
     private var dotColor: Color {
         switch activity.state {
         case .running: return Color(hex: palette.accent)
-        case .done: return .green
-        case .failed: return .orange
+        case .done: return activity.hasProblem ? .orange : .green
+        case .failed: return .red
         }
     }
 
@@ -116,6 +116,11 @@ struct AgentActivityRow: View {
                     .lineLimit(expanded ? nil : 1)
                     .truncationMode(.middle)
                 Spacer(minLength: 0)
+                if !activity.output.isEmpty {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(Color(hex: palette.gutterForeground))
+                }
             }
             if !activity.summary.isEmpty && activity.todos.isEmpty {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
@@ -131,17 +136,13 @@ struct AgentActivityRow: View {
             }
             if hasDiff {
                 diffPreview.padding(.leading, 14)
-            } else if expanded && !activity.output.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    Text(Self.head(activity.output, lines: 60))
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundColor(Color(hex: palette.foreground))
-                        .textSelection(.enabled)
-                        .padding(7)
+            }
+            if !activity.output.isEmpty && activity.todos.isEmpty {
+                if expanded {
+                    AgentFullOutput(output: activity.output, palette: palette).padding(.leading, 14)
+                } else if let preview = activity.preview {
+                    AgentPreviewLines(preview: preview, palette: palette).padding(.leading, 14)
                 }
-                .background(Color.black.opacity(0.28))
-                .cornerRadius(6)
-                .padding(.leading, 14)
             }
         }
         .contentShape(Rectangle())
@@ -190,9 +191,100 @@ struct AgentActivityRow: View {
         text.isEmpty ? [] : text.trimmingCharacters(in: .newlines).components(separatedBy: "\n")
     }
 
-    private static func head(_ text: String, lines count: Int) -> String {
-        let all = text.components(separatedBy: "\n")
-        return all.count <= count ? text : all.prefix(count).joined(separator: "\n") + "\n… \(all.count - count) dòng nữa"
+}
+
+/// The first (or the erroneous) lines of a result, always visible under its step.
+struct AgentPreviewLines: View {
+    let preview: AgentOutputPreview
+    let palette: IDEColorPalette
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 7) {
+            Rectangle()
+                .fill(preview.problem ? Color.red.opacity(0.8) : Color(hex: palette.gutterForeground).opacity(0.5))
+                .frame(width: 2)
+            VStack(alignment: .leading, spacing: 1) {
+                ForEach(Array(preview.lines.enumerated()), id: \.offset) { _, line in
+                    Text(line.isEmpty ? " " : line)
+                        .foregroundColor(preview.problem ? Color.orange : Color(hex: palette.foreground).opacity(0.8))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                if preview.hidden > 0 {
+                    Text("… +\(preview.hidden) dòng · chạm để xem")
+                        .foregroundColor(Color(hex: palette.gutterForeground))
+                }
+            }
+            .font(.system(size: 10.5, design: .monospaced))
+            Spacer(minLength: 0)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// The whole result, scrollable, with a copy button.
+struct AgentFullOutput: View {
+    let output: String
+    let palette: IDEColorPalette
+    @State private var copied = false
+
+    private var shown: String {
+        let all = output.components(separatedBy: "\n")
+        return all.count <= 400 ? output : all.prefix(400).joined(separator: "\n") + "\n… \(all.count - 400) dòng nữa"
+    }
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 0) {
+            ScrollView([.horizontal, .vertical], showsIndicators: true) {
+                Text(shown)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundColor(Color(hex: palette.foreground))
+                    .textSelection(.enabled)
+                    .padding(7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 280)
+            Button {
+                UIPasteboard.general.string = output
+                copied = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+            } label: {
+                Label(copied ? "Đã chép" : "Sao chép", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 10, weight: .semibold))
+            }
+            .buttonStyle(.plain)
+            .foregroundColor(copied ? .green : Color(hex: palette.accent))
+            .padding(6)
+        }
+        .background(Color.black.opacity(0.28))
+        .cornerRadius(6)
+    }
+}
+
+/// A command's output: its last lines (or the error) until it is expanded.
+struct AgentCommandOutput: View {
+    let output: String
+    let failed: Bool
+    let palette: IDEColorPalette
+    @State private var expanded = false
+
+    var body: some View {
+        let preview = AgentOutputPreview.make(output: output, failed: failed, scanForErrors: true, fromEnd: true, count: 4)
+        VStack(alignment: .leading, spacing: 4) {
+            if expanded {
+                AgentFullOutput(output: output, palette: palette)
+            } else {
+                AgentPreviewLines(preview: preview, palette: palette)
+            }
+            if expanded || preview.hidden > 0 {
+                Button(expanded ? "Thu gọn" : "Xem toàn bộ") { withAnimation(.easeOut(duration: 0.18)) { expanded.toggle() } }
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .buttonStyle(.plain)
+                    .foregroundColor(Color(hex: palette.accent))
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { if !expanded { withAnimation(.easeOut(duration: 0.18)) { expanded = true } } }
     }
 }
 
@@ -211,7 +303,7 @@ struct AgentStepGroup: View {
         let visible: [AgentActivity] = {
             if showAll || !folds { return steps }
             if running { return Array(steps.suffix(3)) }
-            return steps.filter { !$0.added.isEmpty || !$0.removed.isEmpty || !$0.todos.isEmpty || $0.state == .failed }
+            return steps.filter { !$0.added.isEmpty || !$0.removed.isEmpty || !$0.todos.isEmpty || $0.hasProblem }
         }()
         VStack(alignment: .leading, spacing: 7) {
             if folds {
@@ -223,6 +315,11 @@ struct AgentStepGroup: View {
                             .font(.system(size: 9, weight: .bold))
                         Text(running ? "\(steps.count) bước" : AgentActivity.overview(steps))
                             .font(.system(size: 11, weight: .semibold))
+                        if steps.contains(where: { $0.hasProblem }) {
+                            Text("· \(steps.filter { $0.hasProblem }.count) lỗi")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundColor(.orange)
+                        }
                     }
                     .foregroundColor(Color(hex: palette.gutterForeground))
                 }

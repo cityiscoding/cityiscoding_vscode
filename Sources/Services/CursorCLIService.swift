@@ -384,6 +384,8 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
     public static var editSink: ((String, String?, String) -> Void)?
     /// Each tool Cursor starts ("name detail", false) and finishes (true), for the run detail panel.
     public static var activitySink: ((String, Bool) -> Void)?
+    /// (tool line id, result) of each finished tool, shown under its line.
+    public static var resultSink: ((String, AgentToolResult) -> Void)?
 
     /// Project-relative path for a path Cursor printed (absolute guest path or relative to the project).
     nonisolated static func relativePath(_ raw: String, directory: String) -> String? {
@@ -502,6 +504,9 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
             var isError = false
             var changed: [String] = []
             var process: AlpineProcess?
+            /// Cursor's `call_id` → the id on the tool's line.
+            var toolLines: [String: String] = [:]
+            var toolCount = 0
         }
         let state = RunState()
         func handle(_ line: String) {
@@ -530,11 +535,19 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
                 } else if subtype == "completed" {
                     activitySink?("\(tool.name) \(tool.detail)", true)
                 }
+                let callID = (event["call_id"] as? String) ?? "\(tool.name) \(tool.detail)"
                 if subtype == "started" {
                     if let rel { noteStart(rel) }
-                    emit("\n\n" + (tool.writes ? "✏️" : "🔧") + " `\(tool.name)\(tool.detail.isEmpty ? "" : " " + tool.detail)`")
+                    state.toolCount += 1
+                    let lineID = "\(id)-\(state.toolCount)"
+                    state.toolLines[callID] = lineID
+                    emit("\n\n" + (tool.writes ? "✏️" : "🔧") + " `\(tool.name)\(tool.detail.isEmpty ? "" : " " + tool.detail)`"
+                        + AgentTimeline.toolTag(lineID))
                     state.emittedText = true
-                } else if subtype == "completed", tool.writes, !tool.detail.isEmpty {
+                } else if subtype == "completed", let lineID = state.toolLines[callID], let result = AgentToolResult.cursor(call) {
+                    resultSink?(lineID, result)
+                }
+                if subtype == "completed", tool.writes, !tool.detail.isEmpty {
                     if !state.changed.contains(tool.detail) { state.changed.append(tool.detail) }
                     if let rel { report(rel) }
                     bridge.reloadFromDisk()

@@ -33,17 +33,34 @@ public struct AgentActivity: Equatable, Identifiable {
         self.todos = todos
     }
 
-    /// The result in one short line under the step ("⎿ 124 dòng").
+    /// The result in one short line under the step ("⎿ 124 dòng"). Empty when `preview` shows the lines themselves.
     public var summary: String {
         if !added.isEmpty || !removed.isEmpty {
             return "+\(Self.lineCount(added)) −\(Self.lineCount(removed)) dòng"
         }
         let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return state == .running ? "đang chạy…" : "" }
-        let lines = trimmed.components(separatedBy: "\n")
-        if state == .failed || lines.count == 1 { return String(lines[0].prefix(120)) }
-        return "\(lines.count) dòng"
+        if trimmed.isEmpty { return state == .running ? "đang chạy…" : (state == .failed ? "lỗi" : "") }
+        if preview != nil { return "" }
+        let count = trimmed.components(separatedBy: "\n").count
+        return count == 1 ? String(trimmed.prefix(120)) : "\(count) dòng"
     }
+
+    /// A few lines of the result, to see at a glance whether the step went well. A file that was read is not
+    /// previewed (its line count is enough) unless the read failed.
+    public var preview: AgentOutputPreview? {
+        guard todos.isEmpty, !output.isEmpty else { return nil }
+        let kind = category
+        // A task list's words ("fix error handling") are not errors, and more of it is worth seeing.
+        let isPlan = name.lowercased().contains("todo")
+        if state != .failed, !isPlan, kind == .read || kind == .edit { return nil }
+        let preview = AgentOutputPreview.make(output: output, failed: state == .failed,
+                                              scanForErrors: !isPlan && (kind == .command || kind == .web || kind == .other),
+                                              fromEnd: kind == .command, count: isPlan ? 8 : 3)
+        return preview.lines.isEmpty ? nil : preview
+    }
+
+    /// Failed, or its output shows an error.
+    public var hasProblem: Bool { state == .failed || (preview?.problem ?? false) }
 
     static func lineCount(_ text: String) -> Int {
         text.isEmpty ? 0 : text.trimmingCharacters(in: .newlines).components(separatedBy: "\n").count
@@ -92,6 +109,21 @@ public enum AgentTimelineItem: Equatable {
 }
 
 public enum AgentTimeline {
+    /// Puts the state and output of the app's own tools (`activities`, by line id) on their lines.
+    public static func overlay(_ items: [AgentTimelineItem], _ activities: [String: AgentActivity]) -> [AgentTimelineItem] {
+        guard !activities.isEmpty else { return items }
+        return items.map { item in
+            guard case .steps(let steps) = item else { return item }
+            return .steps(steps.map { step in
+                guard let known = activities[step.id] else { return step }
+                var merged = step
+                merged.state = known.state
+                merged.output = known.output
+                return merged
+            })
+        }
+    }
+
     /// Tool lines are what the CLI agents emit: 🔧 `name detail` / ✏️ `name detail`.
     static func step(from line: String, id: Int) -> AgentActivity? {
         guard line.hasPrefix("✏️") || line.hasPrefix("🔧"), let open = line.firstIndex(of: "`"),
@@ -99,11 +131,30 @@ public enum AgentTimeline {
         let inner = line[line.index(after: open)..<close]
         let parts = inner.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
         guard let name = parts.first else { return nil }
-        return AgentActivity(id: "line-\(id)", name: String(name), detail: parts.count > 1 ? String(parts[1]) : "")
+        return AgentActivity(id: toolID(in: line[line.index(after: close)...]) ?? "line-\(id)", name: String(name),
+                             detail: parts.count > 1 ? String(parts[1]) : "")
     }
 
-    /// A reply's markdown-ish text. While streaming, the last step is the one still running.
-    public static func parse(_ text: String, isStreaming: Bool) -> [AgentTimelineItem] {
+    /// The tag that ties a tool line to its result: ` ⟨t:ID⟩` after the closing backtick.
+    public static func toolTag(_ id: String) -> String {
+        let clean = String(id.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }.prefix(64))
+        return clean.isEmpty ? "" : " ⟨t:\(clean)⟩"
+    }
+
+    static func toolID(in suffix: Substring) -> String? {
+        guard let start = suffix.range(of: "⟨t:"), let end = suffix.range(of: "⟩", range: start.upperBound..<suffix.endIndex) else { return nil }
+        return String(suffix[start.upperBound..<end.lowerBound])
+    }
+
+    /// The reply without the tags, for the history sent to a model and for copying.
+    public static func stripToolTags(_ text: String) -> String {
+        guard text.contains("⟨t:") else { return text }
+        return text.replacingOccurrences(of: #" ?⟨t:[A-Za-z0-9_\-]*⟩"#, with: "", options: .regularExpression)
+    }
+
+    /// A reply's markdown-ish text. `results` are the outputs of its tagged tool lines. While streaming, a tagged step
+    /// without a result is still running; so is an untagged one that ends the text.
+    public static func parse(_ text: String, isStreaming: Bool, results: [String: AgentToolResult] = [:]) -> [AgentTimelineItem] {
         var items: [AgentTimelineItem] = []
         var prose: [Substring] = []
         var steps: [AgentActivity] = []
@@ -139,9 +190,15 @@ public enum AgentTimeline {
                 code = []
                 continue
             }
-            if let parsed = step(from: trimmed, id: stepID) {
+            if var parsed = step(from: trimmed, id: stepID) {
                 stepID += 1
                 flushProse()
+                if let result = results[parsed.id] {
+                    parsed.state = result.failed ? .failed : .done
+                    parsed.output = result.output
+                } else if isStreaming, !results.isEmpty, !parsed.id.hasPrefix("line-") {
+                    parsed.state = .running
+                }
                 steps.append(parsed)
                 continue
             }
@@ -156,7 +213,9 @@ public enum AgentTimeline {
             flushSteps()
             prose.append(line)
         }
-        if isStreaming, code == nil, prose.isEmpty, !steps.isEmpty { steps[steps.count - 1].state = .running }
+        if isStreaming, code == nil, prose.isEmpty, let last = steps.last, results[last.id] == nil {
+            steps[steps.count - 1].state = .running
+        }
         flushSteps()
         flushProse()
         // A fence still open while streaming.

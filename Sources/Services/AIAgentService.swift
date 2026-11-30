@@ -305,6 +305,10 @@ public struct AIChatMessage: Identifiable, Codable, Equatable {
     public var stop: AgentStopInfo?
     /// Seconds the reply took, for the footer under it.
     public var elapsed: Double?
+    /// Role and rule files sent with the request.
+    public var appliedRules: [String]?
+    /// Results of the tool lines in the text (CLI agents that run their own tools).
+    public var toolResults: [String: AgentToolResult]?
 
     public init(
         id: UUID = UUID(),
@@ -330,7 +334,7 @@ public struct AIChatMessage: Identifiable, Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case id, role, text, attachedImages, proposedEdits, proposedCommands, isStreaming, modelLabel, timestamp
-        case toolCalls, isToolReport, stop, elapsed
+        case toolCalls, isToolReport, stop, elapsed, appliedRules, toolResults
     }
 
     public init(from decoder: Decoder) throws {
@@ -348,6 +352,8 @@ public struct AIChatMessage: Identifiable, Codable, Equatable {
         isToolReport = try c.decodeIfPresent(Bool.self, forKey: .isToolReport) ?? false
         stop = try? c.decodeIfPresent(AgentStopInfo.self, forKey: .stop)
         elapsed = try c.decodeIfPresent(Double.self, forKey: .elapsed)
+        appliedRules = try c.decodeIfPresent([String].self, forKey: .appliedRules)
+        toolResults = try? c.decodeIfPresent([String: AgentToolResult].self, forKey: .toolResults)
     }
 }
 
@@ -359,6 +365,8 @@ public struct AIChatSession: Identifiable, Codable, Equatable {
     public var messages: [AIChatMessage]
     /// `/compact` summary of the turns that were folded away (read by every model, and by `@chat:` from other chats).
     public var summary: String?
+    /// The role every model plays in this chat (`/role`).
+    public var role: String?
 
     public init(id: UUID = UUID(), title: String, messages: [AIChatMessage]) {
         self.id = id
@@ -718,6 +726,17 @@ public final class AIAgentService: ObservableObject {
         }
     }
 
+    // MARK: - Role
+
+    /// The role of the chat on screen; a new chat starts with the same one.
+    public var roleName: String? { sessions.first { $0.id == activeSessionID }?.role }
+
+    public func setRole(_ name: String?) {
+        guard let index = sessions.firstIndex(where: { $0.id == activeSessionID }) else { return }
+        sessions[index].role = name
+        persistSessions()
+    }
+
     // MARK: - Multi-Session Chat History
     private var sessionsFileURL: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -776,7 +795,8 @@ public final class AIAgentService: ObservableObject {
 
     public func createNewSession() {
         stopGenerating()
-        let fresh = AIChatSession(title: "Phiên mới", messages: [Self.defaultWelcomeMessage])
+        var fresh = AIChatSession(title: "Phiên mới", messages: [Self.defaultWelcomeMessage])
+        fresh.role = roleName
         sessions.insert(fresh, at: 0)
         if sessions.count > 15 {
             sessions = Array(sessions.prefix(15))
@@ -1054,7 +1074,7 @@ public final class AIAgentService: ObservableObject {
     /// Markdown of the current chat (for /export).
     public func exportMarkdown() -> String {
         messages.filter { $0.role != .system }.map { message in
-            (message.role == .user ? "### Bạn\n\n" : "### Agent" + (message.modelLabel.map { " (\($0))" } ?? "") + "\n\n") + message.text
+            (message.role == .user ? "### Bạn\n\n" : "### Agent" + (message.modelLabel.map { " (\($0))" } ?? "") + "\n\n") + AgentTimeline.stripToolTags(message.text)
         }.joined(separator: "\n\n")
     }
 
@@ -1296,6 +1316,7 @@ public final class AIAgentService: ObservableObject {
             .filter { !$0.isEmpty }
             .joined(separator: "\n\n")
         let extra = await buildSharedContext(userText: userText, skillInstructions: &activeSkillInstructions)
+        await AgentRuleLibrary.shared.reload(projectRoot: projectRootProvider?())
 
         let screenshotText = await Self.screenshotText(attachedImages)
         commandRounds = 0
@@ -1390,7 +1411,7 @@ public final class AIAgentService: ObservableObject {
                 .trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?)]}"))
             let token = rawToken.hasPrefix("./") ? String(rawToken.dropFirst(2)) : rawToken
             let low = token.lowercased()
-            if reserved.contains(low) || low.hasPrefix("chat:") || seen.contains(low) { continue }
+            if reserved.contains(low) || low.hasPrefix("chat:") || low.hasPrefix("rule:") || seen.contains(low) { continue }
             guard !rawToken.hasPrefix("/"), WorkspaceManager.isSafeRelativeSyncPath(token) else { continue }
             if token.caseInsensitiveCompare(activeFilePath ?? "") == .orderedSame { continue }
             seen.insert(low)
@@ -1548,7 +1569,8 @@ public final class AIAgentService: ObservableObject {
         onPrint("\u{001B}[1;35m[\(cliName.uppercased()) • \(displayModel)]\u{001B}[0m Thinking & editing files...\n")
         messages.append(AIChatMessage(role: .user, text: "[\(cliName) CLI @ \(displayDir)] \(promptText)"))
 
-        let cliContext = PromptContext(
+        await AgentRuleLibrary.shared.reload(projectRoot: workspace.rootURL)
+        var cliContext = PromptContext(
             workspaceTree: scannedTree,
             activeFilePath: workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) },
             activeFileContent: scannedSnapshot + (workspace.activeTab.map { "\n--- ACTIVE TAB ---\n\($0.content)" } ?? ""),
@@ -1560,6 +1582,10 @@ public final class AIAgentService: ObservableObject {
             activeSkillInstructions: resolveActiveSkills(in: promptText),
             requestText: promptText
         )
+        cliContext.rules = ruleSelection(request: promptText, activeFile: cliContext.activeFilePath)
+        if !cliContext.rules.labels.isEmpty {
+            onPrint("\u{001B}[36m[RULES]\u{001B}[0m \(cliContext.rules.labels.joined(separator: ", "))\n")
+        }
         let systemPrompt = hydratedActive.format == .appleOnDevice
             ? buildCompactSystemPrompt(cliContext)
             : buildSystemPrompt(cliContext)
@@ -1590,7 +1616,7 @@ public final class AIAgentService: ObservableObject {
                         temperature: hop.temperature,
                         maxOutputTokens: hop.maxOutputTokens,
                         customConfig: hop.customConfig,
-                        systemBuilder: { [self] budget in self.buildSystemPrompt(cliContext, budget: budget) }
+                        systemBuilder: { [self, cliContext] budget in self.buildSystemPrompt(cliContext, budget: budget) }
                     )
                     for try await chunk in stream {
                         accumulated += chunk
@@ -1768,6 +1794,8 @@ public final class AIAgentService: ObservableObject {
         var requestText: String = ""
         var screenshotText: String = ""
         var terminalTail: String = ""
+        /// Rules and role of this request, picked before the request is built (never read from disk while shrinking it).
+        var rules = AgentRuleSelection()
     }
 
     /// Classic text endpoints cannot inspect image pixels. OCR also supplies the
@@ -1797,8 +1825,6 @@ public final class AIAgentService: ObservableObject {
         var sections: [String] = [environmentSection(), handoffSection()].filter { !$0.isEmpty }
         let root = projectRootProvider?()
         if let root {
-            let instructions = AgentMemoryStore.readProjectInstructions(root: root)
-            if !instructions.isEmpty { sections.append("Project instructions:\n" + instructions) }
             let memory = AgentMemoryStore.readProjectMemory(root: root)
             if !memory.isEmpty { sections.append("Project memory (.cityiscoding/agent-memory.md — durable notes; add with /remember):\n" + memory) }
         }
@@ -1881,18 +1907,31 @@ public final class AIAgentService: ObservableObject {
             return
         }
 
+        var context = context
+        context.rules = ruleSelection(request: context.requestText, activeFile: context.activeFilePath)
         let systemPrompt = profile.format == .appleOnDevice
             ? buildCompactSystemPrompt(context)
             : buildSystemPrompt(context)
         let history = buildHistory()
 
         let displayModel = model.isEmpty ? "custom-post" : model
-        let placeholder = AIChatMessage(role: .assistant, text: "", isStreaming: true, modelLabel: displayModel)
+        var placeholder = AIChatMessage(role: .assistant, text: "", isStreaming: true, modelLabel: displayModel)
+        placeholder.appliedRules = context.rules.labels.isEmpty ? nil : context.rules.labels
         messages.append(placeholder)
         let messageID = placeholder.id
         // Cursor CLI changes the files itself; each change it makes becomes a diff card of this reply.
         CursorCLIService.editSink = { [weak self] rel, before, after in
             self?.upsertExternalEdit(messageID: messageID, relativePath: rel, before: before, after: after)
+        }
+        CursorCLIService.resultSink = { [weak self] id, result in
+            self?.updateMessage(messageID) {
+                var results = $0.toolResults ?? [:]
+                // The chat is saved on the device: keep the newest results only.
+                if results.count >= 60, let old = results.keys.sorted().first { results[old] = nil }
+                results[id] = result
+                $0.toolResults = results
+            }
+            self?.streamRevision &+= 1
         }
         CursorCLIService.activitySink = { [weak self] tool, finished in
             if finished { self?.monitor.toolFinished(ok: true) } else { self?.monitor.toolStarted(tool) }
@@ -1931,7 +1970,7 @@ public final class AIAgentService: ObservableObject {
             }
             lastHop = hop
             lastHopName = hop.model.isEmpty ? hop.profileName : hop.model
-            let builder: (Int) -> String = { [self] budget in
+            let builder: (Int) -> String = { [self, context] budget in
                 self.buildSystemPrompt(context, budget: budget)
             }
             if let bounded = try? AIContextBudget.prepare(system: systemPrompt, history: hopHistory,
@@ -2140,6 +2179,16 @@ public final class AIAgentService: ObservableObject {
         }
     }
 
+    /// Rules for the open file, the files named in the request and the ones this chat has been working on.
+    private func ruleSelection(request: String, activeFile: String?) -> AgentRuleSelection {
+        var files = activeFile.map { [$0] } ?? []
+        for message in messages.suffix(12) {
+            files += message.proposedEdits.map(\.relativePath)
+            files += message.toolCalls.compactMap { $0.attributes["path"] }
+        }
+        return AgentRuleLibrary.shared.selection(files: files, request: request, role: roleName)
+    }
+
     private func finishStopped(_ id: UUID, accumulated: String) {
         activityStatus = ""
         updateMessage(id) {
@@ -2208,7 +2257,7 @@ public final class AIAgentService: ObservableObject {
         let nonStreaming = messages.filter { $0.role != .system && !$0.isStreaming }
         var turns: [AIChatTurn] = []
         for (idx, msg) in nonStreaming.enumerated() {
-            var text = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            var text = AgentTimeline.stripToolTags(msg.text).trimmingCharacters(in: .whitespacesAndNewlines)
             if idx < nonStreaming.count - 1 {
                 text = Self.compactFileEditBlocks(in: text)
             }
@@ -2355,8 +2404,12 @@ public final class AIAgentService: ObservableObject {
         """ + (budget >= 3000 ? "\n" + AgentTools.promptGuide : "\nTools: <read_file path=\"p\" lines=\"1-80\"/>, <find_files name=\"file\"/>, <read_terminal/>.")
         guard budget >= 800 else { return AIContextBudget.clipped(rules, bytes: budget) }
         var sections = [rules, "Active file: \(ctx.activeFilePath ?? "None")"]
+        // The user's rules and role come before any context, so a small endpoint shortens the context instead.
+        // They stay after "Active file:": the CLI agents keep only the prompt from that line on.
+        let userRules = AgentRules.render(ctx.rules, bytes: min(24_000, max(min(1500, budget / 2), budget * 3 / 10)))
+        if !userRules.isEmpty { sections.append(userRules) }
         let references = ctx.requestText + "\n" + ctx.screenshotText + "\n" + ctx.diagnosticsSummary + "\n" + ctx.lastConsoleOutput + "\n" + ctx.terminalTail
-        let fileBudget = max(0, (budget - rules.utf8.count - 300) * 60 / 100)
+        let fileBudget = max(0, (budget - rules.utf8.count - userRules.utf8.count - 300) * 60 / 100)
         if let content = ctx.activeFileContent {
             sections.append("Active file content:\n" + AIContextBudget.fileContext(
                 content, path: ctx.activeFilePath, references: references, bytes: fileBudget))

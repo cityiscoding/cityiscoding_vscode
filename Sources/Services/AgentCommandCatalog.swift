@@ -218,7 +218,9 @@ public enum AgentCommandCatalog {
             AgentCommand("/autoskills", "", tr("Cài skill phù hợp stack dự án (npx autoskills)", "Install skills for the project's stack (npx autoskills)"), group: g, action: .app("autoskills")),
             AgentCommand("/map", "[tìm]", tr("Bản đồ dự án / tìm file liên quan", "Project map / find related files"), group: g, action: .app("map")),
             AgentCommand("/graphify", "", tr("Dựng đồ thị tri thức dự án (graphify, máy ảo)", "Build the project knowledge graph (graphify, VM)"), group: g, action: .app("graphify")),
-            AgentCommand("/status", "", tr("Model, nhà cung cấp, tuỳ chọn đang dùng", "Model, provider and options in use"), group: g, action: .app("status"))
+            AgentCommand("/status", "", tr("Model, nhà cung cấp, tuỳ chọn đang dùng", "Model, provider and options in use"), group: g, action: .app("status")),
+            AgentCommand("/rules", "", tr("Quy tắc đang áp dụng (CLAUDE.md, .cursor/rules…), bật/tắt, thêm", "Rules in use (CLAUDE.md, .cursor/rules…): toggle, add"), group: g, action: .app("rules")),
+            AgentCommand("/role", "[tên|off]", tr("Chọn vai trò cho mọi model trong chat này", "Pick the role every model plays in this chat"), group: g, action: .app("role"))
         ]
     }
 
