@@ -86,8 +86,8 @@ public struct LinuxDistro: Identifiable, Equatable {
         id: "ubuntu-24.04-minimal", name: "Ubuntu 24.04 Minimal", family: .ubuntu, kind: .cloudImage,
         baseURL: "https://cloud-images.ubuntu.com/minimal/releases/noble/release/", fileName: "ubuntu-24.04-minimal-cloudimg-arm64.img",
         checksumFileName: "SHA256SUMS", downloadMB: 200, minDiskGB: 8, minMemoryMB: 768,
-        viSummary: "Ubuntu bản tối giản, chỉ có terminal: sudo, apt, glibc. Tải nhỏ nhất trong các bản có apt.",
-        enSummary: "Minimal Ubuntu, terminal only: sudo, apt, glibc. The smallest download among the apt systems.")
+        viSummary: "Ubuntu bản tối giản, chỉ có terminal: sudo, apt, glibc. Tải nhỏ nhất trong các bản có apt. Chưa kiểm chứng khởi động.",
+        enSummary: "Minimal Ubuntu, terminal only: sudo, apt, glibc. The smallest download among the apt systems. First boot not yet verified.")
 
     public static let ubuntu2204 = LinuxDistro(
         id: "ubuntu-22.04", name: "Ubuntu 22.04 LTS", family: .ubuntu, kind: .cloudImage,
