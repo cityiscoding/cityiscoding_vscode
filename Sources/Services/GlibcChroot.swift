@@ -44,7 +44,7 @@ bind() {
 mountpoint -q "$R/proc" 2>/dev/null || { mkdir -p "$R/proc"; mount -t proc proc "$R/proc" 2>/dev/null; }
 for p in /sys /dev /dev/pts /dev/shm /tmp /root /home /workspace /documents /var/cache /var/lib/cityiscoding-home; do bind "$p"; done
 mkdir -p /var/lib/cityiscoding-home /var/cache/xdg
-export HOME=/var/lib/cityiscoding-home TMPDIR=/tmp XDG_CACHE_HOME=/var/cache/xdg XDG_DATA_HOME=/var/cache/xdg XDG_STATE_HOME=/var/cache/xdg
+export HOME="${A3012_AGENT_HOME:-/var/lib/cityiscoding-home}" TMPDIR=/tmp XDG_CACHE_HOME=/var/cache/xdg XDG_DATA_HOME=/var/cache/xdg XDG_STATE_HOME=/var/cache/xdg
 cp -f /etc/resolv.conf "$R/etc/resolv.conf" 2>/dev/null
 cp -f /etc/hosts "$R/etc/hosts" 2>/dev/null
 mkdir -p "$R/etc/ssl/certs"

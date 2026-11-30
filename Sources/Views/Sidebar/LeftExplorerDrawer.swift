@@ -83,6 +83,7 @@ public struct LeftExplorerDrawer: View {
     @State private var remoteBranches: [String] = []
     @State private var isLoadingBranches: Bool = false
     @State private var showCreateBranchAlert: Bool = false
+    @State private var showCodespaces = false
     @State private var newBranchNameInput: String = ""
 
     // SSH UI state
@@ -1297,6 +1298,28 @@ public struct LeftExplorerDrawer: View {
                                     .cornerRadius(6)
                             }
                             .buttonStyle(.plain)
+                        }
+
+                        Button {
+                            showCodespaces = true
+                        } label: {
+                            Label(preferences.tr("Codespaces & git clone", "Codespaces & git clone"), systemImage: "cloud")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 5)
+                                .background(Color(hex: palette.accent).opacity(0.18))
+                                .foregroundColor(Color(hex: palette.accent))
+                                .cornerRadius(6)
+                        }
+                        .buttonStyle(.plain)
+                        .sheet(isPresented: $showCodespaces) {
+                            CodespacesSheet(suggestedRepository: VMGitService.shared.snapshot.githubSlug ?? gitService.remoteOriginURL,
+                                            parent: workspace.documentsDirectory,
+                                            onOpenProject: { url in
+                                                workspace.refreshAvailableWorkspaces()
+                                                workspace.switchWorkspaceFolder(to: url)
+                                                liveServer.updateRootDirectory(workspace.rootURL)
+                                            })
                         }
                     } else {
                         Button {

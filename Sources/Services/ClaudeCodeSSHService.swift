@@ -226,11 +226,11 @@ public final class ClaudeCodeSSHService: ObservableObject {
 
     private enum Scripts {
         /// PATH covers the native installer (~/.local/bin); $D is the scratch folder on the host.
-        static let prelude = "export PATH=\"$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH\"; [ -f /etc/alpine-release ] && export USE_BUILTIN_RIPGREP=0; D=\"$HOME/.3012-claude\"; mkdir -p \"$D\"\n" + vmConfigDir
+        static var prelude: String { "export PATH=\"$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH\"; [ -f /etc/alpine-release ] && export USE_BUILTIN_RIPGREP=0; D=\"$HOME/.3012-claude\"; mkdir -p \"$D\"\n" + AgentAccountStorage.exports(.claude) + vmConfigDir }
 
         /// Terminal VM whose /root is the iPhone folder (9p, cache=none): Claude Code's config, lock files and
         /// credentials go to the VM disk instead (CLAUDE_CONFIG_DIR); file locking and renames on that share stall.
-        static let vmConfigDir = "if [ -f /etc/alpine-release ] && awk '$2==\"/root\" && $3==\"9p\" {f=1} END {exit !f}' /proc/mounts 2>/dev/null; then export CLAUDE_CONFIG_DIR=/var/lib/cityiscoding-home/.claude; mkdir -p \"$CLAUDE_CONFIG_DIR\"; chmod 700 /var/lib/cityiscoding-home \"$CLAUDE_CONFIG_DIR\" 2>/dev/null; fi\n"
+        static let vmConfigDir = "if [ -n \"$A3012_CLAUDE_DIR\" ]; then export CLAUDE_CONFIG_DIR=\"$A3012_CLAUDE_DIR\"; elif [ -f /etc/alpine-release ] && awk '$2==\"/root\" && $3==\"9p\" {f=1} END {exit !f}' /proc/mounts 2>/dev/null; then export CLAUDE_CONFIG_DIR=/var/lib/cityiscoding-home/.claude; mkdir -p \"$CLAUDE_CONFIG_DIR\"; chmod 700 /var/lib/cityiscoding-home \"$CLAUDE_CONFIG_DIR\" 2>/dev/null; fi\n"
 
         /// Runs one prompt (read from $ID.prompt) detached from the SSH session and records its output in files.
         static let run = #"""
@@ -688,6 +688,14 @@ exit 0
     /// An informational line in the Claude chat (slash command results); never sent to Claude.
     public func postNote(_ text: String) {
         messages.append(ClaudeCodeMessage(role: .system, text: text))
+    }
+
+    /// Another account is active: a session belongs to the account that made it.
+    public func switchedAccount(ssh: any ClaudeShellHost) async {
+        sessionID = nil
+        sessionModel = ""
+        postNote("Đã đổi tài khoản Claude: tin nhắn tiếp theo bắt đầu phiên mới.")
+        await refreshStatus(ssh: ssh)
     }
 
     public func newConversation() {

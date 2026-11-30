@@ -41,7 +41,7 @@ public final class CursorCLIService: ObservableObject {
     private static let modelsKey = "3012.cursor.models"
     private static let namesKey = "3012.cursor.modelNames"
     private static let checkedKey = "3012.cursor.updateCheckedAt"
-    static let wrapperMarker = "cityiscoding-cursor-agent v2"
+    static let wrapperMarker = "cityiscoding-cursor-agent v3"
     static let installDir = "/opt/cityiscoding-glibc/opt/cursor-agent"
     /// The chroot wrapper body, running the CLI's own launcher inside the rootfs.
     static var wrapperProgram: String {
@@ -56,7 +56,7 @@ public final class CursorCLIService: ObservableObject {
         }
     }
 
-    nonisolated static let prelude = """
+    nonisolated static let basePrelude = """
 export PATH="/usr/local/bin:$PATH"
 export HOME=/var/lib/cityiscoding-home
 mkdir -p "$HOME" /var/cache/xdg /tmp
@@ -64,6 +64,7 @@ export TMPDIR=/tmp XDG_CACHE_HOME=/var/cache/xdg XDG_DATA_HOME=/var/cache/xdg XD
 for f in .cursor .config/cursor; do [ -e "$HOME/$f" ] || [ ! -e "/root/$f" ] || { mkdir -p "$(dirname "$HOME/$f")"; cp -a "/root/$f" "$HOME/$f" 2>/dev/null; }; done
 D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
 """ + "\n"
+    nonisolated static var prelude: String { basePrelude + (basePrelude.hasSuffix("\n") ? "" : "\n") + AgentAccountStorage.exports(.cursor) }
 
 
     public var isInstalled: Bool { if case .installed = status { return true } else { return false } }
@@ -199,6 +200,12 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
     }
 
     // MARK: - Sign-in (the CLI's own browser login)
+
+    public func switchedAccount() async {
+        signedIn = false
+        await refreshStatus()
+        AgentAccountService.shared.note(.cursor, info: signedIn ? "đã đăng nhập" : "chưa đăng nhập")
+    }
 
     public func beginLogin() async {
         guard !loggingIn, await vmReady() else { return }

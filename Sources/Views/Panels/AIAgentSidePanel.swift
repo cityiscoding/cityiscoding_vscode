@@ -55,6 +55,8 @@ public struct AIAgentSidePanel: View {
     @ObservedObject private var copilot = CopilotCLIService.shared
     @ObservedObject private var ruleLibrary = AgentRuleLibrary.shared
     @State private var showRules = false
+    @State private var showAccounts = false
+    @ObservedObject private var accounts = AgentAccountService.shared
 
     /// Cityiscoding's agent colour (assistant header, command names).
     private static let agentTint = Color(hex: "#B07CFF")
@@ -408,6 +410,7 @@ public struct AIAgentSidePanel: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     rulesChip(palette: palette)
+                    accountChip(palette: palette)
                     if let active = workspace.activeTab {
                         Button {
                             insertAtEnd("@\(workspace.relativePath(for: active.fileURL)) ")
@@ -707,6 +710,29 @@ public struct AIAgentSidePanel: View {
                 .foregroundColor(Self.agentTint)
                 .cornerRadius(6)
         }
+    }
+
+    /// Which account of the active agent CLI is in use; one tap to switch.
+    @ViewBuilder
+    private func accountChip(palette: IDEColorPalette) -> some View {
+        let format = aiService.activeProfile?.format
+        let kind: AgentAccountKind? = claudeActive || format == .claudeCode ? .claude
+            : (format == .copilotCLI ? .copilot : (format == .cursorCLI ? .cursor : nil))
+        let account = kind.map { accounts.current($0) }
+        Button {
+            showAccounts = true
+        } label: {
+            Label(account.map { $0.info.hasPrefix("@") ? $0.info : $0.label } ?? preferences.tr("Tài khoản", "Accounts"),
+                  systemImage: "person.crop.circle")
+                .font(.system(size: 10, weight: .semibold))
+                .lineLimit(1)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(Color(hex: palette.currentLineBackground))
+                .foregroundColor(Color(hex: palette.foreground))
+                .cornerRadius(6)
+        }
+        .sheet(isPresented: $showAccounts) { AgentAccountsSheet() }
     }
 
     // MARK: - Claude account conversation

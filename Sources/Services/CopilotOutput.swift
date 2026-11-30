@@ -97,7 +97,7 @@ public enum CopilotOutput {
     /// Lets `copilot login` keep its token when there is no system keychain (the VM has none), without a prompt.
     /// `storeTokenPlaintext` is the CLI's own setting in `~/.copilot/settings.json`.
     public static let allowPlaintextStoreScript = #"""
-S="$HOME/.copilot/settings.json"; mkdir -p "$HOME/.copilot"
+H="${COPILOT_HOME:-$HOME/.copilot}"; S="$H/settings.json"; mkdir -p "$H"
 if [ ! -s "$S" ] || [ "$(tr -d ' \n\r\t' < "$S")" = "{}" ]; then
   printf '{\n  "storeTokenPlaintext": true\n}\n' > "$S"
 elif grep -q '"storeTokenPlaintext"' "$S"; then

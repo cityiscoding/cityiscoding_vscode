@@ -57,9 +57,10 @@ public final class CopilotCLIService: ObservableObject {
     }
     /// The CLI confirmed its own sign-in (the app does not read the CLI's credentials). The key is new: older builds
     /// stored `true` as soon as the CLI had merely created its config folder.
-    @Published public private(set) var signedInByCLI: Bool = UserDefaults.standard.bool(forKey: "3012.copilot.cliVerified") {
-        didSet { UserDefaults.standard.set(signedInByCLI, forKey: "3012.copilot.cliVerified") }
+    @Published public private(set) var signedInByCLI: Bool = UserDefaults.standard.bool(forKey: CopilotCLIService.verifiedKey) {
+        didSet { UserDefaults.standard.set(signedInByCLI, forKey: Self.verifiedKey) }
     }
+    nonisolated static var verifiedKey: String { "3012.copilot.cliVerified" + AgentAccountStorage.activeID(.copilot) }
     /// Bumped when a sign-in started in the app is verified (the chat then resends the waiting message).
     @Published public private(set) var loginSucceededCount = 0
     private var rpcInFlight = false
@@ -90,7 +91,8 @@ public final class CopilotCLIService: ObservableObject {
     /// The standalone binary is installed and upgraded by the app (button "Cài / cập nhật"); the CLI's own
     /// auto-update is off because on Alpine it drops packages into ~/.cache/copilot/pkg that fail to load
     /// (github/copilot-cli#3696, and the Node-API errors seen with the npm package on Alpine).
-    nonisolated static let prelude = """
+    nonisolated static var prelude: String { basePrelude + AgentAccountStorage.exports(.copilot) }
+    nonisolated static let basePrelude = """
 export PATH="/usr/local/bin:$HOME/.local/bin:$PATH"
 export COPILOT_AUTO_UPDATE=false
 export HOME=/var/lib/cityiscoding-home
@@ -141,6 +143,19 @@ D="$HOME/.3012-copilot"; mkdir -p "$D"; chmod 700 "$D"
     }
 
     public func refreshStatus() async {
+        await refreshStatus(loadModels: true)
+    }
+
+    /// Another account is active: forget what was known about the previous one and ask the CLI again.
+    public func switchedAccount() async {
+        cancelLogin()
+        signedInByCLI = UserDefaults.standard.bool(forKey: Self.verifiedKey)
+        probedThisLaunch = false
+        models = []
+        modelNames = [:]
+        modelsMessage = ""
+        UserDefaults.standard.removeObject(forKey: Self.modelsKey)
+        UserDefaults.standard.removeObject(forKey: Self.modelNamesKey)
         await refreshStatus(loadModels: true)
     }
 
@@ -412,7 +427,7 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         : > "$D/login.out"; : > "$D/login.done"
         rm -f /tmp/3012-copilot-login.fifo; mkfifo /tmp/3012-copilot-login.fifo
         S=""; command -v setsid >/dev/null 2>&1 && S=setsid
-        nohup $S sh -c 'F=/tmp/3012-copilot-login.fifo; O="$HOME/.3012-copilot/login.out"; sleep 900 > $F & HOLD=$!; script -qefc "copilot login --device-code" /dev/null < $F >> "$O" 2>&1; RC=$?; if grep -qi "unknown option" "$O"; then : > "$O"; script -qefc "copilot login" /dev/null < $F >> "$O" 2>&1; RC=$?; fi; chmod 600 "$HOME/.copilot/config.json" 2>/dev/null; echo "exit:$RC" > "$HOME/.3012-copilot/login.done"; kill $HOLD 2>/dev/null' </dev/null >/dev/null 2>&1 &
+        nohup $S sh -c 'F=/tmp/3012-copilot-login.fifo; O="$HOME/.3012-copilot/login.out"; sleep 900 > $F & HOLD=$!; script -qefc "copilot login --device-code" /dev/null < $F >> "$O" 2>&1; RC=$?; if grep -qi "unknown option" "$O"; then : > "$O"; script -qefc "copilot login" /dev/null < $F >> "$O" 2>&1; RC=$?; fi; chmod 600 "${COPILOT_HOME:-$HOME/.copilot}/config.json" 2>/dev/null; echo "exit:$RC" > "$HOME/.3012-copilot/login.done"; kill $HOLD 2>/dev/null' </dev/null >/dev/null 2>&1 &
         echo started
         """
         let started = await VMGuestSSH.shared.run(script, timeout: 30)
@@ -538,9 +553,13 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         // Do not queue behind a model list that takes minutes.
         if rpcInFlight { return nil }
         let answer = await rpc("auth.getStatus", export: "", wait: 25)
-        if let authenticated = answer.reply?.result?["isAuthenticated"] as? Bool { return authenticated }
+        if let authenticated = answer.reply?.result?["isAuthenticated"] as? Bool {
+            let login = answer.reply?.result?["login"] as? String ?? ""
+            AgentAccountService.shared.note(.copilot, info: authenticated ? (login.isEmpty ? "đã đăng nhập" : "@" + login) : "chưa đăng nhập")
+            return authenticated
+        }
         let result = await VMGuestSSH.shared.run(Self.prelude + """
-        grep -qE '(gho|ghu|github_pat)_[A-Za-z0-9_]{16,}' "$HOME/.copilot/config.json" 2>/dev/null && echo CREDS_YES
+        grep -qE '(gho|ghu|github_pat)_[A-Za-z0-9_]{16,}' "${COPILOT_HOME:-$HOME/.copilot}/config.json" 2>/dev/null && echo CREDS_YES
         true
         """, timeout: 30)
         return result.output.contains("CREDS_YES") ? true : nil
