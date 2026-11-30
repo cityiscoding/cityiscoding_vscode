@@ -112,12 +112,13 @@ public final class CodespacesService: ObservableObject {
               || apt-get install -y gh openssh-client >/dev/null 2>&1
             command -v ssh >/dev/null 2>&1 || apk --wait 300 add --no-cache openssh-client >/dev/null 2>&1
             command -v gh >/dev/null 2>&1 || { echo NOGH; exit 1; }
-            D=/var/lib/cityiscoding-git; umask 077; mkdir -p "$D"; printf %s '\(secret)' | base64 -d > "$D/gh-token"
+            D=/var/lib/cityiscoding-git; umask 077; mkdir -p "$D" /var/lib/cityiscoding-home; printf %s '\(secret)' | base64 -d > "$D/gh-token"
             echo READY
             """, timeout: 360)
             if result.output.contains("READY") {
                 // The token is read from the private file: it never appears on the terminal's screen or history.
-                line = "GH_TOKEN=\"$(cat /var/lib/cityiscoding-git/gh-token)\" gh codespace ssh -c \(codespace.name)"
+                // /root is the shared folder, where ssh refuses private keys: gh gets a home on the VM disk.
+                line = "HOME=/var/lib/cityiscoding-home GH_TOKEN=\"$(cat /var/lib/cityiscoding-git/gh-token)\" gh codespace ssh -c \(codespace.name)"
                 message = "Đã mở tab terminal. Thư mục dự án trong codespace: /workspaces/\(codespace.repository.split(separator: "/").last ?? "")"
             } else {
                 message = "Không cài được gh trong máy ảo (kiểm tra mạng của máy ảo)."
@@ -127,7 +128,7 @@ public final class CodespacesService: ObservableObject {
     }
 
     /// A real `git clone` into a folder of the user's choosing under the projects folder.
-    public func clone(repository: String, folder: String, parent: URL) async -> URL? {
+    public func clone(repository: String, folder: String, parent: URL, branch: String = "") async -> URL? {
         guard let slug = GitHubCodespace.slug(repository) else {
             message = "Nhập repo dạng chủ/tên hoặc link GitHub."
             return nil
@@ -151,6 +152,8 @@ public final class CodespacesService: ObservableObject {
         await perform("Đang git clone \(slug)…") {
             let guest = SSHWorkspaceService.shellQuote(AlpineRuntimeService.shared.guestPath(for: destination))
             let secret = Data(GitHubAccountService.shared.activeToken.utf8).base64EncodedString()
+            let ref = branch.trimmingCharacters(in: .whitespaces)
+            let branchArgument = ref.isEmpty ? "" : "--branch " + SSHWorkspaceService.shellQuote(ref)
             let result = await VMGuestSSH.shared.run("""
             command -v git >/dev/null 2>&1 || apk --wait 300 add --no-cache git >/dev/null 2>&1
             D=/var/lib/cityiscoding-git; umask 077; mkdir -p "$D"
@@ -159,7 +162,7 @@ public final class CodespacesService: ObservableObject {
             chmod 700 "$D/askpass"; umask 022
             export GIT_TERMINAL_PROMPT=0
             [ -s "$D/token" ] && export GIT_ASKPASS="$D/askpass"
-            git -c credential.helper= clone https://github.com/\(slug).git \(guest) 2>&1
+            git -c credential.helper= clone \(branchArgument) https://github.com/\(slug).git \(guest) 2>&1
             RC=$?; rm -f "$D/token"; exit $RC
             """, timeout: 900)
             if result.code == 0 {

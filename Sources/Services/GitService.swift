@@ -491,6 +491,24 @@ public final class GitService: ObservableObject {
         statusBanner = L10n.tr("Đang tải repository \(owner)/\(repo) từ GitHub...", "Cloning \(owner)/\(repo) from GitHub...")
         defer { isBusy = false }
 
+        // With the VM running this is a real `git clone` (history, commit, push). The archive download below makes
+        // a folder without `.git` and is only the fallback.
+        if VMGuestSSH.shared.isConnected {
+            var name = repo
+            var number = 2
+            while FileManager.default.fileExists(atPath: parentDocumentsURL.appendingPathComponent(name).path) {
+                name = "\(repo)-\(number)"
+                number += 1
+            }
+            if let cloned = await CodespacesService.shared.clone(repository: "\(owner)/\(repo)", folder: name,
+                                                                 parent: parentDocumentsURL, branch: branchOverride ?? "") {
+                statusBanner = CodespacesService.shared.message
+                return cloned
+            }
+            statusBanner = L10n.tr("git clone không được (\(CodespacesService.shared.message)). Đang tải bản .zip (không có .git)…",
+                                   "git clone failed; downloading an archive without .git…")
+        }
+
         do {
             let pat = resolvedGitHubToken
             let metaReq = makeGitHubRequest(url: metaURL, pat: pat)

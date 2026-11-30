@@ -9,6 +9,8 @@ struct GitRealPanel: View {
     /// Saves the editor before a command and reloads it after one that changes files.
     let saveEditors: () -> Void
     let reloadEditors: () -> Void
+    /// A commit or pull succeeded: the explorer's change marks start over.
+    let committed: () -> Void
     let openFile: (String) -> Void
 
     @ObservedObject private var git = VMGitService.shared
@@ -131,7 +133,7 @@ struct GitRealPanel: View {
                 .cornerRadius(7)
             button("Commit & Push", "arrow.up.circle.fill", fill: Color.green.opacity(0.9), text: .black, enabled: canCommit) {
                 let text = message
-                act {
+                act(resetsMarks: true) {
                     let ok = await git.commitAndPush(text, root: root)
                     if ok { message = "" }
                     return ok
@@ -140,14 +142,14 @@ struct GitRealPanel: View {
             HStack(spacing: 6) {
                 button("Commit", "checkmark", fill: Color(hex: palette.currentLineBackground), text: Color(hex: palette.foreground), enabled: canCommit) {
                     let text = message
-                    act {
+                    act(resetsMarks: true) {
                         let ok = await git.commit(text, root: root)
                         if ok { message = "" }
                         return ok
                     }
                 }
                 button("Pull", "arrow.down", fill: Color(hex: palette.currentLineBackground), text: Color(hex: palette.foreground),
-                       enabled: git.busy.isEmpty) { act { await git.pull(root: root) } }
+                       enabled: git.busy.isEmpty) { act(resetsMarks: true) { await git.pull(root: root) } }
                 button("Push" + (snapshot.unpushedCount > 0 ? " \(snapshot.unpushedCount)" : ""), "arrow.up",
                        fill: Color(hex: palette.currentLineBackground), text: Color(hex: palette.foreground),
                        enabled: git.busy.isEmpty) { act { await git.push(root: root) } }
@@ -297,11 +299,12 @@ struct GitRealPanel: View {
         }
     }
 
-    private func act(_ operation: @escaping () async -> Bool) {
+    private func act(resetsMarks: Bool = false, _ operation: @escaping () async -> Bool) {
         saveEditors()
         Task {
-            _ = await operation()
+            let ok = await operation()
             reloadEditors()
+            if ok && resetsMarks { committed() }
         }
     }
 }

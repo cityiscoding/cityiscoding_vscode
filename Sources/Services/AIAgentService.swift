@@ -2074,13 +2074,22 @@ public final class AIAgentService: ObservableObject {
                 // A stream that goes silent must never leave the chat looking frozen: say so, and give up at last.
                 let silence = SilenceClock()
                 let silenceLimit: TimeInterval = hop.format.isAgentHosted ? 600 : 240
+                let hosted = hop.format.isAgentHosted
                 let silenceWatch = Task { @MainActor [weak self] in
+                    var thought = ""
                     while !Task.isCancelled {
                         try? await Task.sleep(nanoseconds: 5_000_000_000)
                         guard !Task.isCancelled, let self, self.activeGenerationID == generationID else { return }
+                        // A model that is still thinking is not silent.
+                        if probe.reasoningTail != thought {
+                            thought = probe.reasoningTail
+                            silence.last = Date()
+                        }
                         let quiet = Date().timeIntervalSince(max(silence.last, self.lastToolEvent))
                         // A tool the agent is running may rightly be quiet for a while.
-                        if quiet > silenceLimit {
+                        // A CLI agent in the VM may rightly be silent for long (npm install on the emulated CPU); its
+                        // process is watched separately, so it is never stopped for being quiet.
+                        if !hosted, quiet > silenceLimit {
                             silence.gaveUp = true
                             self.generationTask?.cancel()
                             return
@@ -2088,7 +2097,7 @@ public final class AIAgentService: ObservableObject {
                         if quiet > 45, waiting.done {
                             let tool = self.monitor.snapshot.currentTool
                             self.activityStatus = (tool.isEmpty ? "Không có dữ liệu mới" : "Đang chạy \(tool.prefix(60))")
-                                + " · \(Int(quiet))s (tự dừng sau \(Int(silenceLimit / 60)) phút im lặng, ■ để dừng ngay)"
+                                + " · \(Int(quiet))s" + (hosted ? " · ■ để dừng" : " (tự dừng sau \(Int(silenceLimit / 60)) phút im lặng)")
                         }
                     }
                 }

@@ -639,7 +639,9 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         printf %s '\(b64)' | base64 -d > "$D/\(id).prompt"
         cd \(directory) 2>/dev/null || cd "$HOME"
         run() { NO_COLOR=1 copilot -p "$(cat "$D/\(id).prompt")"\(modelArg)\(allow) "$@" 2>"$D/\(id).err"; }
-        run --output-format json; RC=$?
+        # The newest raw event stream is kept in the VM: it shows what this CLI version really sends.
+        ( run --output-format json; echo $? > "$D/\(id).rc" ) | tee "$D/last-run.jsonl"
+        RC=$(cat "$D/\(id).rc" 2>/dev/null || echo 1); rm -f "$D/\(id).rc"
         # An older CLI says at once that it does not know the flag: fall back to the plain answer.
         if [ $RC != 0 ] && grep -qi 'unknown option\\|invalid.*output-format' "$D/\(id).err"; then run -s; RC=$?; fi
         # Errors only matter when the run failed; warnings of a good run stay out of the answer.

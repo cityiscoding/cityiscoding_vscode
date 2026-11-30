@@ -174,7 +174,19 @@ fi
             case "session.error":
                 events.append(.error(string("message")))
             default:
-                break
+                // The CLI's names are not documented: anything that looks like the assistant speaking is the answer.
+                let lower = type.lowercased()
+                guard !nested, lower.contains("assistant") || lower.contains("message"),
+                      !lower.contains("user"), !lower.contains("system"), !lower.contains("reasoning") else { break }
+                let id = string("messageId")
+                let isDelta = lower.contains("delta")
+                if !isDelta, !id.isEmpty, streamed.contains(id) { break }
+                let text = [string("deltaContent"), string("content"), string("text")].first { !$0.isEmpty } ?? ""
+                if !text.isEmpty {
+                    if isDelta { streamed.insert(id) }
+                    events.append(.text((sawText && !isDelta ? "\n\n" : "") + text))
+                    sawText = true
+                }
             }
             return events
         }

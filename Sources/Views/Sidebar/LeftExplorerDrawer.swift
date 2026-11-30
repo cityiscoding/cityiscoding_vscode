@@ -1367,6 +1367,7 @@ public struct LeftExplorerDrawer: View {
                     GitRealPanel(root: workspace.rootURL, palette: palette,
                                  saveEditors: { workspace.saveAllTabs() },
                                  reloadEditors: { workspace.reloadOpenTabsFromDisk(); workspace.reloadTree() },
+                                 committed: { workspace.resetDiffBaselineToCurrentDisk() },
                                  openFile: { workspace.openFile(at: workspace.rootURL.appendingPathComponent($0)) })
                     Divider().overlay(Color.white.opacity(0.08))
                 } else {
