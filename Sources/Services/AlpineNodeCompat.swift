@@ -99,6 +99,15 @@ public final class AlpineNodeCompat: ObservableObject {
         return ok
     }
 
+    /// Another machine: its Node has not been looked at.
+    public func forgetMachine() {
+        guard !isWorking else { return }
+        state = .unknown
+        detail = ""
+        lastFailure = nil
+        UserDefaults.standard.removeObject(forKey: Self.verifiedKey)
+    }
+
     /// Forget the "verified" mark (for example after the extension host died with SIGILL) so the next start tests again.
     public func invalidate() {
         UserDefaults.standard.removeObject(forKey: Self.verifiedKey)
@@ -113,6 +122,12 @@ public final class AlpineNodeCompat: ObservableObject {
         state = .checking
         detail = ""
         guard await alpine.prepare() else { return fail("Không khởi động được Alpine.") }
+
+        // Debian 11 only ships Node 12: put the official Node.js 22 in place before testing what is there.
+        if alpine.usesVM, allowInstall, VirtualMachineService.shared.terminalDistro.family != .alpine {
+            detail = "Đang kiểm tra phiên bản Node.js…"
+            _ = await runApk("[ ! -x /usr/local/sbin/cityiscoding-node-lts ] || /usr/local/sbin/cityiscoding-node-lts 2>&1", alpine: alpine)
+        }
 
         let before = await installedFingerprint(alpine)
         let defaults = UserDefaults.standard

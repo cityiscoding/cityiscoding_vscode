@@ -46,12 +46,19 @@ struct AgentClaudeSignIn: View {
                     .font(.system(size: 11.5, weight: .bold))
                     .disabled(code.isEmpty || claude.loginPhase == .verifying)
                 }
+            } else if case .failed(let reason) = claude.status {
+                note(reason, color: .orange)
+                primary(claude.isInstalling ? "Đang cài Claude Code…" : "Cài lại Claude Code", "arrow.clockwise",
+                        busy: claude.isInstalling) { await claude.install(ssh: VMGuestSSH.shared) }
             } else if claude.isReady && !expired {
                 note("Đã đăng nhập" + (claude.accountLabel.isEmpty ? "" : ": " + claude.accountLabel), color: .green)
             } else {
                 primary("Đăng nhập Claude", "person.badge.key", busy: claude.loginPhase == .starting) {
                     await claude.beginLogin(kind: .subscription, ssh: VMGuestSSH.shared)
                 }
+            }
+            if claude.isInstalling, let line = claude.installLog.split(separator: "\n").last {
+                note(String(line.prefix(200)), color: Color(hex: palette.gutterForeground))
             }
             if !claude.loginMessage.isEmpty { note(claude.loginMessage, color: Color(hex: palette.gutterForeground)) }
         }

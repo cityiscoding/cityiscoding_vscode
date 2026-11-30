@@ -10,9 +10,6 @@ struct AgentAccountsSheet: View {
     @ObservedObject private var cursor = CursorCLIService.shared
     @ObservedObject private var vm = VMGuestSSH.shared
     @Environment(\.dismiss) private var dismiss
-    @State private var editing: String?
-    @State private var newName = ""
-    @State private var deleting: AgentAccount?
 
     var body: some View {
         CompatibleNavigationContainer {
@@ -26,26 +23,13 @@ struct AgentAccountsSheet: View {
                 }
                 ForEach(AgentAccountKind.allCases) { kind in
                     Section {
-                        ForEach(service.accounts(kind)) { account in
-                            row(account)
-                        }
+                        AgentAccountRows(kind: kind)
                         signIn(kind)
-                        Button {
-                            Task { await service.add(kind, label: "") }
-                        } label: {
-                            Label("Thêm tài khoản \(kind.title)", systemImage: "plus.circle")
-                        }
-                        .disabled(!vm.isConnected)
                     } header: {
                         Text(kind.title)
                     }
                 }
                 githubSection
-                if !service.message.isEmpty || !service.switching.isEmpty {
-                    Section {
-                        Text(service.switching.isEmpty ? service.message : "Đang chuyển sang \(service.switching)…").font(.footnote)
-                    }
-                }
                 Section {} footer: {
                     Text("Mỗi tài khoản dùng một thư mục cấu hình riêng trong máy ảo; CLI chính thức tự đăng nhập và tự giữ token ở đó, Cityiscoding không đọc. Tab terminal mở sau khi đổi cũng dùng tài khoản đã chọn (tab đang mở giữ tài khoản cũ). Máy chủ SSH của bạn không bị đổi. Chuyển tài khoản Cursor chưa được kiểm chứng trên máy.")
                 }
@@ -54,67 +38,6 @@ struct AgentAccountsSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button("Xong") { dismiss() } }
-            }
-        }
-        .task(id: vm.isConnected) { await readIdentities() }
-        .confirmationDialog("Xoá tài khoản “\(deleting?.label ?? "")” khỏi máy ảo?",
-                            isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
-                            titleVisibility: .visible) {
-            Button("Xoá", role: .destructive) {
-                if let account = deleting { Task { await service.delete(account) } }
-                deleting = nil
-            }
-            Button("Huỷ", role: .cancel) { deleting = nil }
-        }
-    }
-
-    /// What each CLI currently says about the active account, so the rows show who is signed in.
-    private func readIdentities() async {
-        guard vm.isConnected else { return }
-        await ClaudeCodeSSHService.vm.refreshStatus(ssh: VMGuestSSH.shared)
-        await cursor.refreshStatus()
-        if cursor.isInstalled { await cursor.refreshAccountIdentity() }
-    }
-
-    private func isActive(_ account: AgentAccount) -> Bool { (service.active[account.kind] ?? "") == account.id }
-
-    @ViewBuilder
-    private func row(_ account: AgentAccount) -> some View {
-        let key = account.kind.rawValue + account.id
-        if editing == key {
-            HStack {
-                TextField("Tên tài khoản", text: $newName)
-                Button("Lưu") {
-                    service.rename(account, to: newName)
-                    editing = nil
-                }
-            }
-        } else {
-            Button {
-                Task { await service.select(account) }
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: isActive(account) ? "checkmark.circle.fill" : "circle")
-                        .foregroundColor(isActive(account) ? .green : .secondary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(account.label).foregroundColor(.primary)
-                        if !account.info.isEmpty {
-                            Text(account.info).font(.caption).foregroundColor(.secondary).lineLimit(1)
-                        }
-                    }
-                    Spacer()
-                }
-            }
-            .swipeActions(edge: .trailing) {
-                if !account.isDefault {
-                    Button(role: .destructive) { deleting = account } label: { Label("Xoá", systemImage: "trash") }
-                    Button {
-                        newName = account.label
-                        editing = key
-                    } label: {
-                        Label("Đổi tên", systemImage: "pencil")
-                    }
-                }
             }
         }
     }

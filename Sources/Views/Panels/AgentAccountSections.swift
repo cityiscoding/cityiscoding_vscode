@@ -20,6 +20,9 @@ struct ClaudeSubscriptionQuickSection: View {
 
     var body: some View {
         Section {
+            if claude.isInstalling, let line = claude.installLog.split(separator: "\n").last {
+                HStack { ProgressView(); Text(String(line.prefix(200))).font(.footnote).foregroundColor(.secondary) }
+            }
             if claude.isReady {
                 Label("Đã đăng nhập" + (claude.loginKind.map { " · " + $0.title } ?? "")
                       + (claude.accountLabel.isEmpty ? "" : " · " + claude.accountLabel), systemImage: "checkmark.seal.fill")
@@ -37,7 +40,7 @@ struct ClaudeSubscriptionQuickSection: View {
                 Label("Kiểu đăng nhập khác (Console API, gateway)…", systemImage: "slider.horizontal.3")
             }
         } header: {
-            Text("Account Claude mua gói (Pro / Max / Team)")
+            Text("Claude Code trong máy ảo (gói Pro / Max / Team)")
         } footer: {
             Text("Dùng Claude Code chính thức trong máy ảo terminal: CLI tự đăng nhập với Anthropic, Cityiscoding chỉ mở trang đăng nhập và chuyển mã bạn dán vào CLI. App không đọc hay lưu thông tin đăng nhập.")
         }
@@ -136,9 +139,12 @@ struct ClaudeSubscriptionQuickSection: View {
         }
         await claude.refreshStatus(ssh: host)
         if case .notInstalled = claude.status {
-            note = "Đang cài Claude Code chính thức (npm)…"
+            note = "Đang cài Claude Code chính thức…"
             await claude.install(ssh: host)
-            await claude.refreshStatus(ssh: host)
+            if case .notInstalled = claude.status {
+                note = "Chưa cài được Claude Code: " + (claude.installLog.split(separator: "\n").last.map(String.init) ?? "không rõ lỗi")
+                return
+            }
         }
         if claude.isReady {
             note = "Claude Code đã đăng nhập sẵn."
@@ -163,9 +169,11 @@ struct CopilotCLISection: View {
     @ObservedObject private var copilot = CopilotCLIService.shared
     @ObservedObject private var github = GitHubAccountService.shared
     @ObservedObject private var vmSSH = VMGuestSSH.shared
+    @ObservedObject private var updater = AgentAutoUpdater.shared
 
     var body: some View {
         Section {
+            AgentAccountRows(kind: .copilot)
             statusRow
             Picker("Gói Copilot đã mua", selection: $copilot.plan) {
                 ForEach(CopilotCLIService.Plan.allCases) { Text($0.title).tag($0) }
@@ -229,10 +237,12 @@ struct CopilotCLISection: View {
             Label("Copilot CLI \(version)" + (copilot.canAnswer ? " · sẵn sàng" : " · chưa đăng nhập"),
                   systemImage: copilot.canAnswer ? "checkmark.seal.fill" : "exclamationmark.circle")
                 .foregroundColor(copilot.canAnswer ? .green : .orange)
-            Button(copilot.isInstalling ? "Đang cập nhật…" : "Cập nhật Copilot CLI (bản mới nhất)") {
-                Task { await copilot.install() }
+            if let latest = updater.available[.copilot], latest.compare(version, options: .numeric) == .orderedDescending {
+                Button(copilot.isInstalling ? "Đang cập nhật…" : "Cập nhật lên Copilot CLI \(latest)") {
+                    Task { await copilot.install() }
+                }
+                .disabled(copilot.isInstalling || !vmSSH.connected)
             }
-            .disabled(copilot.isInstalling || !vmSSH.connected)
         case .notInstalled:
             Button(copilot.isInstalling ? "Đang cài Copilot CLI…" : "Cài Copilot CLI chính thức") {
                 Task { await copilot.install() }
@@ -340,9 +350,17 @@ enum ClaudeLoginOpener {
 /// signed in by the CLI on cursor.com, and the model list Cursor returns for that account.
 struct CursorCLISection: View {
     @ObservedObject private var cursor = CursorCLIService.shared
+    @ObservedObject private var updater = AgentAutoUpdater.shared
+
+    /// The newer release the last check found, if it is not the installed one.
+    private var newerVersion: String? {
+        guard case .installed(let current) = cursor.status, let latest = updater.available[.cursor], latest != current else { return nil }
+        return latest
+    }
 
     var body: some View {
         Section {
+            AgentAccountRows(kind: .cursor)
             HStack {
                 switch cursor.status {
                 case .installed(let version):
@@ -364,10 +382,12 @@ struct CursorCLISection: View {
                 Spacer()
                 if cursor.busy { ProgressView() }
             }
-            Button(cursor.isInstalled ? "Cập nhật Cursor CLI (bản mới nhất)" : "Cài Cursor CLI chính thức") {
-                Task { await cursor.install() }
+            if !cursor.isInstalled || newerVersion != nil {
+                Button(newerVersion.map { "Cập nhật lên Cursor CLI \($0)" } ?? "Cài Cursor CLI chính thức") {
+                    Task { await cursor.install() }
+                }
+                .disabled(cursor.busy)
             }
-            .disabled(cursor.busy)
             Toggle("Tự động cập nhật Cursor CLI mỗi ngày", isOn: $cursor.autoUpdate)
             if cursor.loggingIn {
                 if let url = cursor.loginURL {
@@ -381,14 +401,6 @@ struct CursorCLISection: View {
                     Label(cursor.signedIn ? "Đăng nhập lại tài khoản Cursor" : "Đăng nhập tài khoản Cursor", systemImage: "person.badge.key")
                 }
                 .disabled(cursor.busy)
-                if cursor.signedIn {
-                    Button(role: .destructive) {
-                        Task { await cursor.logout() }
-                    } label: {
-                        Label("Đăng xuất Cursor", systemImage: "rectangle.portrait.and.arrow.right")
-                    }
-                    .disabled(cursor.busy)
-                }
             }
             if !cursor.loginMessage.isEmpty {
                 Text(cursor.loginMessage).font(.footnote).foregroundColor(.secondary)
@@ -441,9 +453,9 @@ struct AgentUpdateSection: View {
             }
             .disabled(updater.running)
         } header: {
-            Text("Cập nhật Cursor, Copilot, Agent free")
+            Text("Cập nhật Cursor, Copilot, Claude, Agent free")
         } footer: {
-            Text("Kiểm tra khi mở app: model miễn phí mỗi 6 giờ, Cursor / Copilot CLI và danh sách model mỗi ngày. Bản CLI mới chỉ tải khi có Wi-Fi, máy ảo đang chạy và agent không bận (bấm nút để cập nhật ngay trên mọi mạng).")
+            Text("Kiểm tra khi mở app: model miễn phí mỗi 6 giờ, Cursor / Copilot / Claude Code và danh sách model mỗi ngày. Bản CLI mới chỉ tải khi có Wi-Fi, máy ảo đang chạy và agent không bận (bấm nút để cập nhật ngay trên mọi mạng).")
         }
     }
 

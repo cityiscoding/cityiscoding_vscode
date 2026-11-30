@@ -6,6 +6,8 @@ import Foundation
 public enum AgentAccountKind: String, CaseIterable, Codable, Identifiable {
     case claude, copilot, cursor
     public var id: String { rawValue }
+    /// Copilot CLI has no sign-out command.
+    public var canSignOut: Bool { self != .copilot }
     public var title: String {
         switch self {
         case .claude: return "Claude"

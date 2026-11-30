@@ -1202,7 +1202,9 @@ public final class VirtualMachineService: ObservableObject {
         if jitFromDebugger && !interpreter { accel += ",split-wx=on" }
         switch vm.architecture {
         case .aarch64:
-            args += ["-machine", "virt,gic-version=3", "-cpu", desktop ? DesktopVMProfile.cpuModel(vm.desktopOS) : "cortex-a72"]
+            // Terminal VMs: ARMv8.2 (atomics). Current arm64 builds of tools such as Claude Code are reported to crash
+            // on the ARMv8.0 Cortex-A72.
+            args += ["-machine", "virt,gic-version=3", "-cpu", desktop ? DesktopVMProfile.cpuModel(vm.desktopOS) : "cortex-a76"]
             if let code = firmware(for: vm)?.code.path {
                 if FileManager.default.fileExists(atPath: efiVarsURL(for: vm).path) {
                     args += ["-drive", "if=pflash,format=raw,unit=0,file=\(Self.escape(code)),readonly=on",

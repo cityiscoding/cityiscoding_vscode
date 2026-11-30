@@ -258,8 +258,8 @@ struct VMSetupView: View {
         } header: {
             Text(preferences.tr("1. Bản Linux", "1. Linux"))
         } footer: {
-            Text(preferences.tr("Ảnh đĩa là bản chính thức (cloud image), tải từ máy chủ của Alpine / Debian, kiểm tra mã băm rồi tự cấu hình lần đầu qua mạng. Trên Debian, lệnh apk cũng chạy được.",
-                                "Disk images are the official cloud images, downloaded from Alpine / Debian, checksum-verified and configured over the network on first boot. On Debian the apk command works too."))
+            Text(preferences.tr("Ảnh đĩa là bản chính thức (cloud image), tải từ máy chủ của Alpine / Debian / Ubuntu, kiểm tra mã băm rồi tự cấu hình lần đầu qua mạng. Trên Debian, lệnh apk cũng chạy được.",
+                                "Disk images are the official cloud images, downloaded from Alpine / Debian / Ubuntu, checksum-verified and configured over the network on first boot. On Debian the apk command works too."))
         }
     }
 

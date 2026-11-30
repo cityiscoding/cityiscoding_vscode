@@ -11,12 +11,13 @@ final class AgentAutoUpdater: ObservableObject {
     static let shared = AgentAutoUpdater()
 
     enum Kind: String, CaseIterable, Identifiable {
-        case cursor, copilot, freeModels, providerModels
+        case cursor, copilot, claude, freeModels, providerModels
         var id: String { rawValue }
         var title: String {
             switch self {
             case .cursor: return "Cursor CLI"
             case .copilot: return "GitHub Copilot CLI"
+            case .claude: return "Claude Code (máy ảo)"
             case .freeModels: return "Agent free (model miễn phí)"
             case .providerModels: return "Danh sách model API"
             }
@@ -25,6 +26,7 @@ final class AgentAutoUpdater: ObservableObject {
             switch self {
             case .cursor: return "cursorarrow.rays"
             case .copilot: return "person.crop.circle.badge.checkmark"
+            case .claude: return "sparkles"
             case .freeModels: return "gift"
             case .providerModels: return "list.bullet.rectangle"
             }
@@ -49,6 +51,8 @@ final class AgentAutoUpdater: ObservableObject {
 
     @Published private(set) var items: [Kind: Item] = [:]
     @Published private(set) var running = false
+    /// The newest release each CLI check saw (the settings offer an update only when it differs).
+    @Published private(set) var available: [Kind: String] = [:]
     @Published var enabled: Bool = UserDefaults.standard.object(forKey: "3012.agents.autoUpdate") as? Bool ?? true {
         didSet {
             UserDefaults.standard.set(enabled, forKey: "3012.agents.autoUpdate")
@@ -116,6 +120,7 @@ final class AgentAutoUpdater: ObservableObject {
         guard force || enabled else { return }
         if force || due(.cursor) { await updateCursor(force: force) }
         if force || due(.copilot) { await updateCopilot(force: force) }
+        if force || due(.claude) { await updateClaude(force: force) }
     }
 
     private func updateFreeModels() async {
@@ -156,6 +161,7 @@ final class AgentAutoUpdater: ObservableObject {
             set(.cursor, .failed("Không đọc được bản mới nhất"), current)
             return
         }
+        available[.cursor] = latest
         if latest == current {
             finished(.cursor, .upToDate, current)
             return
@@ -193,6 +199,7 @@ final class AgentAutoUpdater: ObservableObject {
             set(.copilot, .failed("Không đọc được bản mới nhất"), current)
             return
         }
+        available[.copilot] = latest
         if latest.compare(current, options: .numeric) != .orderedDescending {
             finished(.copilot, .upToDate, current)
             return
@@ -208,6 +215,60 @@ final class AgentAutoUpdater: ObservableObject {
         } else {
             finished(.copilot, .failed("Cập nhật chưa thành công (xem nhật ký Copilot)"), current)
         }
+    }
+
+    private func updateClaude(force: Bool) async {
+        let claude = ClaudeCodeSSHService.vm
+        if !VirtualMachineService.shared.isPrimaryRunning {
+            set(.claude, .waiting("Chờ máy ảo khởi động"))
+            return
+        }
+        if claude.status == .unknown { await claude.refreshStatus(ssh: VMGuestSSH.shared) }
+        let current: String
+        switch claude.status {
+        case .ready(let version, _), .needsLogin(let version): current = String(version.prefix { $0 != " " })
+        case .notInstalled:
+            finished(.claude, .notInstalled, "Chưa cài")
+            return
+        default: return
+        }
+        set(.claude, .checking, current)
+        guard let latest = await Self.latestClaudeVersion() else {
+            set(.claude, .failed("Không đọc được bản mới nhất"), current)
+            return
+        }
+        if latest.compare(current, options: .numeric) != .orderedDescending {
+            finished(.claude, .upToDate, current)
+            return
+        }
+        if let reason = blocker(force: force) {
+            set(.claude, .waiting(reason), "\(current) → \(latest)")
+            return
+        }
+        set(.claude, .updating, "\(current) → \(latest)")
+        await claude.install(ssh: VMGuestSSH.shared)
+        switch claude.status {
+        case .ready(let version, _), .needsLogin(let version):
+            let now = String(version.prefix { $0 != " " })
+            if now.compare(current, options: .numeric) == .orderedDescending {
+                finished(.claude, .upToDate, now)
+                return
+            }
+        default: break
+        }
+        finished(.claude, .failed("Cập nhật chưa thành công (xem nhật ký Claude Code)"), current)
+    }
+
+    /// The newest release the official installer would fetch ("2.1.3").
+    private static func latestClaudeVersion() async -> String? {
+        guard let url = URL(string: "https://downloads.claude.ai/claude-code-releases/latest") else { return nil }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              text.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+"#, options: .regularExpression) != nil else { return nil }
+        return text
     }
 
     /// Tag of github/copilot-cli's newest release, without the "v".

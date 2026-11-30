@@ -120,8 +120,9 @@ public final class AlpineProvisioner: ObservableObject {
         static let auto = "3012.alpine.provision.auto"
         static let profile = "3012.alpine.provision.profile"
         static let wifiOnly = "3012.alpine.provision.wifiOnly"
-        static let unavailable = "3012.alpine.provision.unavailable"
-        static let lastOK = "3012.alpine.provision.lastOK"
+        // v2: a broken apt (Debian 11) had every package recorded as "does not exist" and never asked for again.
+        static let unavailable = "3012.alpine.provision.unavailable.v2"
+        static let lastOK = "3012.alpine.provision.lastOK.v2"
         static let lastProfile = "3012.alpine.provision.lastOKProfile"
     }
 
@@ -218,6 +219,10 @@ public final class AlpineProvisioner: ObservableObject {
         guard !isRunning else { return }
         let alpine = AlpineRuntimeService.shared
         guard alpine.state == .ready else { return }
+        // "Already complete" is about one machine: another VM (a Debian after an Alpine) starts from nothing.
+        let machine = lastOKKey
+        if machine != checkedMachine { forgetMachine() }
+        checkedMachine = machine
         if !force, !autoProvision { return }
         if !force {
             if phase == .finished, let last = lastCheck, Date().timeIntervalSince(last) < 6 * 3600 { return }
@@ -265,7 +270,7 @@ public final class AlpineProvisioner: ObservableObject {
         }
 
         let missing = await missingByGroup(alpine: alpine, nodeReady: nodeReady)
-        let groups = activeGroups
+        let groups = systemGroups
         let pending = groups.filter { !(missing[$0.id] ?? []).isEmpty }
         for group in groups {
             groupStates[group.id] = (missing[group.id] ?? []).isEmpty ? .ok : .pending
@@ -286,7 +291,7 @@ public final class AlpineProvisioner: ObservableObject {
         }
 
         if !hasNetwork {
-            phase = .failed("Không có mạng để cài gói Alpine")
+            phase = .failed("Không có mạng để cài gói")
             return
         }
 
@@ -378,8 +383,24 @@ public final class AlpineProvisioner: ObservableObject {
 
     // MARK: - Steps
 
+    /// Debian / Ubuntu extras of the base group: what an agent reaches for and a cloud image may not have.
+    nonisolated static let aptExtras = ["sudo", "procps", "psmisc", "lsof", "iproute2", "iputils-ping"]
+
+    private var usesApt: Bool { VirtualMachineService.shared.terminalDistro.family != .alpine && AlpineRuntimeService.shared.usesVM }
+
+    /// The groups of the chosen profile, with the packages this system's package manager needs.
+    private var systemGroups: [AlpineToolGroup] {
+        guard usesApt else { return activeGroups }
+        return activeGroups.map { group in
+            guard group.id == "base" else { return group }
+            return AlpineToolGroup(id: group.id, viTitle: group.viTitle, enTitle: group.enTitle,
+                                   packages: group.packages + Self.aptExtras, minProfile: group.minProfile)
+        }
+    }
+
     /// Installed first, in their own transaction.
     static let firstWave: Set<String> = [
+        "sudo",
         "bash", "curl", "ca-certificates", "git", "openssh-client", "ripgrep", "jq", "make", "tmux", "socat",
         "util-linux-misc", "python3", "py3-pip", "npm", "build-base", "nano", "less", "tar", "unzip",
     ]
@@ -391,7 +412,7 @@ public final class AlpineProvisioner: ObservableObject {
         let release = await alpineRelease(alpine: alpine)
         let skip = Set(loadUnavailable(release: release))
         unavailablePackages = Array(skip).sorted()
-        let groups = activeGroups
+        let groups = systemGroups
         let wanted = Array(Set(groups.flatMap { $0.packages })).filter { !skip.contains($0) }.sorted()
         let installed = await installedSet(of: wanted, alpine: alpine)
         var result: [String: [String]] = [:]
@@ -404,6 +425,21 @@ public final class AlpineProvisioner: ObservableObject {
             result["devtools"] = (result["devtools"] ?? []).filter { !Self.nodeDependentPackages.contains($0) }
         }
         return result
+    }
+
+    private var checkedMachine = ""
+
+    /// The VM stopped or another one is in use: what was found on it says nothing about the next.
+    public func forgetMachine() {
+        guard !isRunning else { return }
+        checkedMachine = ""
+        lastCheck = nil
+        phase = .idle
+        groupStates = [:]
+        unavailablePackages = []
+        log = []
+        progress = 0
+        currentItem = ""
     }
 
     /// The toolchain changed behind the provisioner's back (Node repair): look again soon.
@@ -461,7 +497,10 @@ public final class AlpineProvisioner: ObservableObject {
                 continue
             }
             let lowered = tail.lowercased()
-            if lowered.contains("network error") || lowered.contains("temporary error") || lowered.contains("could not resolve")
+            if lowered.contains("apt update failed") {
+                outcome.error = "apt update lỗi: " + (Self.firstErrorLine(in: tail) ?? "xem nhật ký cài đặt")
+                outcome.networkProblem = true
+            } else if lowered.contains("network error") || lowered.contains("temporary error") || lowered.contains("could not resolve")
                 || lowered.contains("dns") || lowered.contains("operation timed out") {
                 outcome.error = "Mất kết nối mạng khi cài gói"
                 outcome.networkProblem = true
@@ -481,6 +520,8 @@ public final class AlpineProvisioner: ObservableObject {
         [ -e /usr/bin/lua ] || { [ -e /usr/bin/lua5.4 ] && ln -sf /usr/bin/lua5.4 /usr/bin/lua; }; \
         [ -e /etc/pip.conf ] || printf '[global]\\nbreak-system-packages = true\\n' > /etc/pip.conf; \
         [ -x /usr/local/sbin/cityiscoding-node-setup ] && /usr/local/sbin/cityiscoding-node-setup >/dev/null 2>&1; \
+        command -v fd >/dev/null 2>&1 || { command -v fdfind >/dev/null 2>&1 && ln -sf "$(command -v fdfind)" /usr/local/bin/fd; }; \
+        command -v yarn >/dev/null 2>&1 || { command -v yarnpkg >/dev/null 2>&1 && ln -sf "$(command -v yarnpkg)" /usr/local/bin/yarn; }; \
         command -v git >/dev/null 2>&1 && { git config --global --get-all safe.directory >/dev/null 2>&1 || git config --global --add safe.directory '*'; }; \
         true
         """
@@ -502,7 +543,7 @@ public final class AlpineProvisioner: ObservableObject {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty else { continue }
             if let step = Self.stepNumbers(in: line) { lastStep = step }
-            if line.hasPrefix("(") || line.hasPrefix("ERROR") || line.hasPrefix("WARNING") || line.hasPrefix("fetch") {
+            if Self.isProgressLine(line) {
                 appendLog(line)
                 currentItem = line
             }
@@ -511,6 +552,11 @@ public final class AlpineProvisioner: ObservableObject {
             let within = Double(done) / Double(total)
             progress = (Double(groupIndex) + within) / Double(max(groupCount, 1))
         }
+    }
+
+    /// apk and apt lines worth showing while packages install.
+    nonisolated static func isProgressLine(_ line: String) -> Bool {
+        ["(", "ERROR", "WARNING", "fetch", "Get:", "Setting up ", "Unpacking ", "E:", "Err:", "Cityiscoding:"].contains { line.hasPrefix($0) }
     }
 
     private func appendLog(_ line: String) {
@@ -541,7 +587,7 @@ public final class AlpineProvisioner: ObservableObject {
     nonisolated static func firstErrorLine(in text: String) -> String? {
         text.components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { $0.hasPrefix("ERROR") }
+            .first { $0.hasPrefix("E:") || $0.hasPrefix("ERROR") }
             .map { String($0.prefix(160)) }
     }
 

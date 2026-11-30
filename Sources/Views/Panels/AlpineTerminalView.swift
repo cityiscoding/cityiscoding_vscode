@@ -734,6 +734,14 @@ struct TerminalTabsHost<SSHView: View>: View {
                             .foregroundColor(Color(hex: palette.gutterForeground))
                             .lineLimit(1)
                     }
+                    if !provisioner.isRunning, alpine.state == .ready, case .failed(let reason) = provisioner.phase {
+                        Button { showProvisionSheet = true } label: {
+                            Label(preferences.tr("Cài gói lỗi: ", "Package install failed: ") + reason, systemImage: "exclamationmark.triangle")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(.orange)
+                                .lineLimit(1)
+                        }
+                    }
                     if alpine.state == .installing || alpine.state == .booting {
                         ProgressView().scaleEffect(0.7)
                         Text(alpine.state == .installing ? preferences.tr("Đang cài Alpine…", "Installing Alpine…") : preferences.tr("Đang khởi động…", "Booting…"))

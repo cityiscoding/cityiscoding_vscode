@@ -224,6 +224,8 @@ public final class AlpineRuntimeService: ObservableObject {
         guard usesVM else { return }
         if state == .ready || state == .booting { state = .stopped }
         vmPostBootDone = false
+        AlpineProvisioner.shared.forgetMachine()
+        AlpineNodeCompat.shared.forgetMachine()
     }
 
     private func prepareVM(progress: ((String) -> Void)?) async -> Bool {
@@ -275,12 +277,13 @@ public final class AlpineRuntimeService: ObservableObject {
                 // Proves iPhone ↔ Linux sharing works (token written in the guest, read on the iPhone).
                 await VirtualMachineService.shared.checkShares()
                 await self.refreshEnvironmentSummary(force: true)
+                // Packages first and on their own: a slow or stuck CLI check must not hold them back.
+                Task { @MainActor in await AlpineProvisioner.shared.runIfNeeded() }
                 await ClaudeCodeSSHService.vm.syncAfterConnect(ssh: VMGuestSSH.shared)
                 Task { @MainActor in
                     await CursorCLIService.shared.refreshStatus()
                     await AgentAutoUpdater.shared.run()
                 }
-                await AlpineProvisioner.shared.runIfNeeded()
             }
         }
         return true

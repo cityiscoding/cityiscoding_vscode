@@ -22,6 +22,15 @@ public enum GuestScripts {
             + "chmod 755 /usr/local/sbin/cityiscoding-mirror\n"
             + "mkdir -p /usr/local/bin\ncat > /usr/local/bin/lightpanda <<'A3012_LIGHTPANDA'\n" + lightpanda + "\nA3012_LIGHTPANDA\n"
             + "chmod 755 /usr/local/bin/lightpanda\n"
+            + GuestToolScripts.install(GuestToolScripts.claudeInstall, at: "/usr/local/sbin/cityiscoding-claude-install", tag: "A3012_CLAUDE_INSTALL")
+            + "if ! grep -q '\(GuestToolScripts.claudeWrapperMarker)' /usr/local/sbin/claude 2>/dev/null; then\n"
+            + GuestToolScripts.removeNpmClaude + "\n"
+            + GuestToolScripts.install(GuestToolScripts.claudeWrapper, at: "/usr/local/sbin/claude", tag: "A3012_CLAUDE")
+            + "fi\n"
+            + "if [ \"$OS_ID\" != alpine ]; then\n"
+            + GuestToolScripts.install(GuestToolScripts.aptHeal, at: "/usr/local/sbin/cityiscoding-apt-heal", tag: "A3012_APT_HEAL")
+            + GuestToolScripts.install(GuestToolScripts.nodeLTS, at: "/usr/local/sbin/cityiscoding-node-lts", tag: "A3012_NODE_LTS")
+            + "fi\n"
             + "if [ \"$OS_ID\" = alpine ]; then\n"
             + "mkdir -p /usr/local/bin\ncat > /usr/local/bin/apt <<'A3012_APT'\n" + aptOnAlpine + "\nA3012_APT\n"
             + "chmod 755 /usr/local/bin/apt; ln -sf /usr/local/bin/apt /usr/local/bin/apt-get\n"
@@ -205,7 +214,7 @@ public enum GuestScripts {
     # bash dotfiles often replace PS1; keep reporting the folder to the app anyway.
     [ -n "${BASH_VERSION:-}" ] && PROMPT_COMMAND='printf "\033]7;file://localhost%s\007" "$PWD"'
     if [ -n "${A3012_CWD:-}" ] && [ -d "$A3012_CWD" ]; then cd "$A3012_CWD"; else cd /root 2>/dev/null; fi
-    export USE_BUILTIN_RIPGREP=0
+    [ -f /etc/alpine-release ] && export USE_BUILTIN_RIPGREP=0
     # Caches stay on the VM disk (fast) even when /root is a folder on the iPhone.
     export npm_config_cache=/var/cache/npm PIP_CACHE_DIR=/var/cache/pip XDG_CACHE_HOME=/var/cache/xdg
     # Chrome has no Linux ARM64 download: puppeteer uses the distribution's Chromium (cityiscoding-node-deps chromium).
@@ -277,8 +286,11 @@ public enum GuestScripts {
       [ "${1:-}" = chromium ] && { apk --wait 900 add --no-cache chromium nss freetype harfbuzz ttf-freefont || exit 1; }
     else
       export DEBIAN_FRONTEND=noninteractive
-      apt-get -o DPkg::Lock::Timeout=900 update
-      apt-get -o DPkg::Lock::Timeout=900 install -y nodejs npm build-essential python3 python3-setuptools pkg-config git libnode-dev \
+      if [ -x /usr/local/sbin/cityiscoding-apt-heal ]; then /usr/local/sbin/cityiscoding-apt-heal; else apt-get -o DPkg::Lock::Timeout=900 update; fi
+      [ -x /usr/local/sbin/cityiscoding-node-lts ] && /usr/local/sbin/cityiscoding-node-lts
+      node_pkgs="nodejs npm libnode-dev"
+      [ -x /opt/cityiscoding-node/bin/node ] && node_pkgs=
+      apt-get -o DPkg::Lock::Timeout=900 install -y $node_pkgs build-essential python3 python3-setuptools pkg-config git \
         libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev libpixman-1-dev || exit 1
       if [ "${1:-}" = chromium ]; then
         apt-get -o DPkg::Lock::Timeout=900 install -y chromium || echo "Ubuntu chỉ có chromium qua snap: dùng Debian cho puppeteer." >&2
@@ -347,7 +359,7 @@ public enum GuestScripts {
     /// Alpine-style `apk` on Debian / Ubuntu so app features and scripts written for Alpine work there too.
     private static let apkOnDebian = #"""
     #!/bin/sh
-    # cityiscoding-apk v1: apk on Debian/Ubuntu is apt/dpkg underneath (Alpine package names are translated).
+    # cityiscoding-apk v2: apk on Debian/Ubuntu is apt/dpkg underneath (Alpine package names are translated).
     export DEBIAN_FRONTEND=noninteractive
     APT="apt-get -y -o DPkg::Lock::Timeout=900 -o Dpkg::Use-Pty=0"
     map() {
@@ -396,14 +408,27 @@ public enum GuestScripts {
         pixman-dev) echo libpixman-1-dev ;;
         openssh) echo openssh-server ;;
         shadow) echo passwd ;;
+        github-cli) echo gh ;;
         *) echo "$1" ;;
       esac
     }
     base() { n=${1%%@*}; n=${n%%=*}; n=${n%%<*}; n=${n%%>*}; n=${n%%~*}; printf '%s' "$n"; }
-    installed() { dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null | grep -qx installed; }
+    installed() {
+      # The official Node.js build (old distros) stands in for the distribution's Node packages.
+      if [ -x /opt/cityiscoding-node/bin/node ]; then
+        case "$1" in nodejs|npm|libnode-dev|yarnpkg|node-typescript) return 0 ;; esac
+      fi
+      dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null | grep -qx installed
+    }
     STAMP=/var/lib/apt/3012-updated
+    do_update() {
+      if [ -x /usr/local/sbin/cityiscoding-apt-heal ]; then /usr/local/sbin/cityiscoding-apt-heal; else $APT update; fi
+    }
+    have_lists() { ls /var/lib/apt/lists/*_Packages* >/dev/null 2>&1; }
     refresh() {
-      if [ ! -e "$STAMP" ] || [ -n "$(find "$STAMP" -mtime +0 2>/dev/null)" ]; then $APT update && touch "$STAMP"; fi
+      if [ ! -e "$STAMP" ] || [ -n "$(find "$STAMP" -mtime +0 2>/dev/null)" ] || ! have_lists; then
+        do_update && touch "$STAMP"
+      fi
     }
     cmd=; names=; exists=; verbose=
     while [ $# -gt 0 ]; do
@@ -422,8 +447,14 @@ public enum GuestScripts {
         want=
         for p in $(mapped); do installed "$p" || want="$want $p"; done
         [ -n "$want" ] || exit 0
-        refresh
+        refreshed=1
+        refresh || refreshed=
         $APT install --no-install-recommends $want && exit 0
+        # Without package lists every name would look missing, and the app would never ask for it again.
+        if [ -z "$refreshed" ] || ! have_lists; then
+          echo "ERROR: apt update failed (temporary error): xem /etc/apt/sources.list và mạng của máy ảo" >&2
+          exit 2
+        fi
         # Report names that do not exist here the way apk does, so callers can skip them and retry.
         for n in $names; do
           b=$(base "$n"); m=$(map "$b")
@@ -447,7 +478,7 @@ public enum GuestScripts {
           exit 0
         fi
         exec apt-cache show $(mapped) ;;
-      update) $APT update && touch "$STAMP" ;;
+      update) do_update && touch "$STAMP" ;;
       upgrade) refresh; exec $APT upgrade ;;
       search) exec apt-cache search $names ;;
       list) exec dpkg -l $names ;;
@@ -567,25 +598,6 @@ public enum GuestScripts {
       ) </dev/null >/dev/null 2>&1 &
     fi
     ( /usr/local/sbin/cityiscoding-node-setup </dev/null >/dev/null 2>&1 & )
-    if ! grep -q 'cityiscoding-vm-claude v1' /usr/local/sbin/claude 2>/dev/null; then
-    cat > /usr/local/sbin/claude <<'A3012_CLAUDE'
-    #!/bin/sh
-    # cityiscoding-vm-claude v1: installs the official Claude Code npm package on first use, then runs it unchanged.
-    REAL=/usr/local/bin/claude
-    D="$HOME/.3012-claude"; mkdir -p "$D"
-    if [ ! -x "$REAL" ]; then
-      echo "3012: đang cài Claude Code (npm install -g @anthropic-ai/claude-code)…"
-      apk --wait 900 add --no-cache nodejs npm libgcc libstdc++ ripgrep bash util-linux-misc >/dev/null || { echo "3012: cài gói thất bại"; exit 1; }
-      npm install -g @anthropic-ai/claude-code || exit 1
-    fi
-    export USE_BUILTIN_RIPGREP=0
-    "$REAL" "$@"
-    RC=$?
-    touch "$D/touch"
-    exit $RC
-    A3012_CLAUDE
-    chmod 755 /usr/local/sbin/claude
-    fi
     if ! grep -rqs 'A3012_' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; then
       printf 'AcceptEnv LANG LC_* A3012_*\n' >> /etc/ssh/sshd_config
       reload_sshd
@@ -618,7 +630,11 @@ public enum GuestScripts {
     """#
 
     /// First boot of a Debian / Ubuntu cloud image (run by cloud-init as root).
-    public static let cloudFirstBoot = #"""
+    public static let cloudFirstBoot = cloudFirstBootHead + "\n"
+        + GuestToolScripts.install(GuestToolScripts.aptHeal, at: "/usr/local/sbin/cityiscoding-apt-heal", tag: "A3012_APT_HEAL")
+        + cloudFirstBootTail
+
+    private static let cloudFirstBootHead = #"""
     #!/bin/sh
     # cityiscoding first boot
     say() { echo "3012: $*" > /dev/ttyAMA0 2>/dev/null; echo "3012: $*"; }
@@ -653,8 +669,11 @@ public enum GuestScripts {
       grep -q "^$tag " /etc/fstab || echo "$tag $dir 9p trans=virtio,version=9p2000.L,msize=262144,cache=mmap,nofail,x-systemd.requires=systemd-modules-load.service 0 0" >> /etc/fstab
     done
     say "[4/4] sudo, git, tmux… (cần mạng / needs network)"
-    apt-get -o DPkg::Lock::Timeout=900 update &&
-      apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends sudo git curl ca-certificates tmux socat rsync procps psmisc nano less unzip ||
+    """#
+
+    private static let cloudFirstBootTail = #"""
+    /usr/local/sbin/cityiscoding-apt-heal || say "apt update lỗi / apt update failed"
+    apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends sudo git curl ca-certificates tmux socat rsync procps psmisc nano less unzip ||
       say "apt lỗi, bộ công cụ sẽ được cài lại sau / apt failed, tools will be retried later"
     touch /etc/cloud/cloud-init.disabled
     sync

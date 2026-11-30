@@ -293,12 +293,18 @@ if ! command -v script >/dev/null 2>&1 && [ -f /etc/alpine-release ]; then
   apk --wait 1200 add --no-cache util-linux-misc >> "$D/login.out" 2>&1
 fi
 command -v claude >/dev/null 2>&1 || { echo "3012: không tìm thấy lệnh claude" >> "$D/login.out"; echo "exit:127" > "$D/login.done"; exit 0; }
+if [ "$(command -v claude)" = /usr/local/sbin/claude ] && [ -x /usr/local/sbin/cityiscoding-claude-install ] && ! claude --cityiscoding-installed; then
+  echo "Cityiscoding: chưa có Claude Code trên máy ảo, đang cài (gói chính thức)…" >> "$D/login.out"
+  /usr/local/sbin/cityiscoding-claude-install >> "$D/login.out" 2>&1 || { echo "exit:1" > "$D/login.done"; exit 0; }
+fi
 T=""; command -v timeout >/dev/null 2>&1 && T="timeout 240"
 S0=$(date +%s)
 V=$($T claude --version 2>&1 | head -n 1)
 echo "3012: claude --version → ${V:-không phản hồi} ($(( $(date +%s) - S0 )) s)${CLAUDE_CONFIG_DIR:+, cấu hình: $CLAUDE_CONFIG_DIR}" >> "$D/login.out"
 [ -n "$V" ] || { echo "exit:124" > "$D/login.done"; exit 0; }
 echo "3012: đang khởi động Claude Code (máy ảo giả lập CPU, lần đầu có thể mất 30–90 giây)…" >> "$D/login.out"
+# Only addresses printed after this line can be the sign-in page.
+echo "__CC_CLI_START__" >> "$D/login.out"
 [ -p "$D/login.fifo" ] || mkfifo "$D/login.fifo" || exit 1
 sleep 900 > "$D/login.fifo" &
 HOLD=$!
@@ -333,8 +339,12 @@ exit 0
         for f in /etc/profile "$HOME/.profile" "$HOME/.bashrc" "$HOME/.ashrc"; do [ -f "$f" ] && . "$f" >/dev/null 2>&1 < /dev/null; done
         [ -n "$A3012_APP_CCD" ] && export CLAUDE_CONFIG_DIR="$A3012_APP_CCD"
         export PATH="$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH"
-        if command -v claude >/dev/null 2>&1; then
-          echo "__CC_VERSION__:$(claude --version 2>/dev/null | head -n 1)"
+        # In the VM `claude` is the app's wrapper: ask it whether the program is there (asking must not install it).
+        P=$(command -v claude 2>/dev/null)
+        if [ "$P" = /usr/local/sbin/claude ] && grep -q '\(GuestToolScripts.claudeWrapperMarker)' "$P" 2>/dev/null && ! "$P" --cityiscoding-installed; then P=; fi
+        T=""; command -v timeout >/dev/null 2>&1 && T="timeout 150"
+        if [ -n "$P" ]; then
+          echo "__CC_VERSION__:$($T claude --version 2>/dev/null | head -n 1)"
           B="${ANTHROPIC_BASE_URL:-}"
           if [ -z "$B" ] && command -v node >/dev/null 2>&1; then B=$(node -e 'try{const s=require(process.env.HOME+"/.claude/settings.json");process.stdout.write(String((s.env||{}).ANTHROPIC_BASE_URL||""))}catch(e){}' 2>/dev/null); fi
           echo "__CC_BASE__:$B"
@@ -342,7 +352,7 @@ exit 0
           T=""; [ -n "${ANTHROPIC_AUTH_TOKEN:-}${ANTHROPIC_API_KEY:-}" ] && T=yes
           if [ -z "$T" ] && command -v node >/dev/null 2>&1; then T=$(node -e 'try{const e=(require(process.env.HOME+"/.claude/settings.json").env||{});process.stdout.write(e.ANTHROPIC_AUTH_TOKEN||e.ANTHROPIC_API_KEY?"yes":"")}catch(e){}' 2>/dev/null); fi
           echo "__CC_GWTOKEN__:$T"
-          claude auth status 2>/dev/null
+          $T claude auth status 2>/dev/null
           echo "__CC_AUTH_EXIT__:$?"
         else
           echo "__CC_MISSING__"
@@ -389,6 +399,9 @@ exit 0
         }
         let versionLine = output[versionRange.upperBound...].components(separatedBy: .newlines).first ?? ""
         let version = versionLine.trimmingCharacters(in: .whitespaces)
+        guard !version.isEmpty else {
+            return .failed("Claude Code đã cài nhưng không phản hồi (claude --version). Máy ảo có thể thiếu RAM; bấm Cài lại.")
+        }
         var authExit: Int?
         if let exitRange = output.range(of: "__CC_AUTH_EXIT__:", options: .backwards) {
             let digits = output[exitRange.upperBound...].prefix { $0.isNumber }
@@ -416,12 +429,7 @@ exit 0
         installLog = isVM ? "Đang cài Claude Code (gói npm chính thức) trong máy ảo…\n" : "Đang cài Claude Code trên máy chủ…\n"
         defer { isInstalling = false }
         if isVM {
-            // Alpine (musl): the official npm package with the system ripgrep, as Claude Code's docs describe.
-            installLog += await ssh.executeCommandOnVPS(shellPrelude + """
-            apk --wait 900 add --no-cache nodejs npm libgcc libstdc++ ripgrep bash curl util-linux-misc 2>&1 | tail -n 5
-            npm install -g @anthropic-ai/claude-code@latest 2>&1 | tail -n 15
-            command -v claude >/dev/null 2>&1 && claude --version
-            """)
+            await installInVM(ssh: ssh)
             await refreshStatus(ssh: ssh)
             return
         }
@@ -438,6 +446,38 @@ exit 0
         """
         installLog += await ssh.executeCommandOnVPS(script)
         await refreshStatus(ssh: ssh)
+    }
+
+    /// The VM installer runs detached (it takes minutes on an emulated CPU); its output is shown as it grows.
+    private func installInVM(ssh: any ClaudeShellHost) async {
+        let installer = "/usr/local/sbin/cityiscoding-claude-install"
+        let started = await ssh.executeCommandOnVPS(shellPrelude + """
+        if [ ! -x \(installer) ]; then echo missing; exit 0; fi
+        : > "$D/install.log"
+        rm -f "$D/install.done"
+        nohup sh -c '\(installer) --update > "$1/install.log" 2>&1; echo "exit:$?" > "$1/install.done"' sh "$D" </dev/null >/dev/null 2>&1 &
+        echo started
+        """)
+        guard started.contains("started") else {
+            installLog += started.contains("missing")
+                ? "Máy ảo chưa được chuẩn bị xong. Đợi terminal kết nối rồi bấm lại.\n"
+                : "Không khởi động được trình cài: \(started.prefix(200))\n"
+            return
+        }
+        let header = installLog
+        let startedAt = Date()
+        while Date().timeIntervalSince(startedAt) < 45 * 60 {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            let output = await ssh.executeCommandOnVPS(shellPrelude + """
+            tail -c 3000 "$D/install.log" 2>/dev/null
+            printf '\\n__CC_INSTALL__:%s\\n' "$(cat "$D/install.done" 2>/dev/null)"
+            """)
+            // A dropped channel has no marker: the installer keeps running, ask again.
+            guard let marker = output.range(of: "__CC_INSTALL__:", options: .backwards) else { continue }
+            installLog = header + Self.stripANSI(String(output[..<marker.lowerBound]))
+            if output[marker.upperBound...].hasPrefix("exit:") { return }
+        }
+        installLog += "\nQuá 45 phút chưa cài xong. Xem nhật ký trong máy ảo: ~/.3012-claude/install.log\n"
     }
 
     public func logout(ssh: any ClaudeShellHost) async {
@@ -577,7 +617,8 @@ exit 0
         let startedAt = Date()
         var lastVisible = ""
         var lastChange = Date()
-        while !Task.isCancelled, Date().timeIntervalSince(startedAt) < 15 * 60 {
+        // Installing first (when missing) takes many minutes on an emulated CPU.
+        while !Task.isCancelled, Date().timeIntervalSince(startedAt) < 45 * 60 {
             let command = shellPrelude + "tail -c 8000 \"$D/login.out\" 2>/dev/null\nprintf '\\n__CC_LOGIN_DONE__:%s\\n' \"$(cat \"$D/login.done\" 2>/dev/null)\"\n"
             let output = await ssh.executeCommandOnVPS(command)
             let doneMarker = "__CC_LOGIN_DONE__:"
@@ -594,7 +635,7 @@ exit 0
             // The VM's xdg-open shim hands the sign-in page to the terminal as OSC 777 (stripped from `text`), and
             // Claude Code then prints no URL of its own: read those requests from the raw output first.
             if let url = Self.openRequestURLs(in: output).compactMap({ Self.findLoginURL(in: $0) }).last
-                ?? Self.findLoginURL(in: text), loginURL != url {
+                ?? Self.findLoginURL(in: Self.cliOutput(text)), loginURL != url {
                 // A localhost callback (redirect_uri=http://localhost:PORT/callback) must reach the CLI in the VM.
                 if isVM { await TerminalLoopbackBridge.prepare(for: url) }
                 loginURL = url
@@ -607,7 +648,7 @@ exit 0
                 // Live progress instead of a silent spinner: the last line the CLI (or 3012's script) printed.
                 let lastLine = visible.components(separatedBy: .newlines)
                     .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .last { !$0.isEmpty } ?? ""
+                    .last { !$0.isEmpty && !$0.hasPrefix("__CC_") } ?? ""
                 let seconds = Int(Date().timeIntervalSince(startedAt))
                 loginMessage = (lastLine.isEmpty ? "Đang chờ Claude Code…" : String(lastLine.prefix(200))) + " (\(seconds) s)"
                 // Keep waiting while the VM makes progress (apk waiting for its lock, npm installing, node starting
@@ -615,7 +656,7 @@ exit 0
                 if visible != lastVisible { lastVisible = visible; lastChange = Date() }
                 let slow = AlpineRuntimeService.shared.usesVM && VirtualMachineService.shared.runningWithoutJIT
                 let silenceLimit: TimeInterval = slow ? 600 : 360
-                let busy = visible.contains("Waiting for repository lock") || visible.contains("Installing") || visible.contains("npm") || visible.contains("đang khởi động") || visible.contains("chuẩn bị")
+                let busy = visible.contains("Waiting for repository lock") || visible.contains("Installing") || visible.contains("npm") || visible.contains("đang cài") || visible.contains("đang khởi động") || visible.contains("chuẩn bị")
                 if Date().timeIntervalSince(lastChange) > (busy ? silenceLimit * 2 : silenceLimit) {
                     let tail = visible.trimmingCharacters(in: .whitespacesAndNewlines).suffix(400)
                     loginPhase = .failed("Claude Code chưa đưa ra liên kết đăng nhập (\(seconds / 60) phút, \(Int(silenceLimit / 60)) phút không có tiến triển). Máy ảo báo: " + (tail.isEmpty ? "(không có nội dung)" : String(tail)) + "\nThử: mở terminal, gõ claude rồi /login.")
@@ -651,7 +692,7 @@ exit 0
             try? await Task.sleep(nanoseconds: 1_500_000_000)
         }
         if !Task.isCancelled {
-            loginPhase = .failed("Hết thời gian chờ đăng nhập (15 phút).")
+            loginPhase = .failed("Hết thời gian chờ đăng nhập (45 phút).")
         }
     }
 
@@ -1047,6 +1088,13 @@ exit 0
     }
 
     /// The sign-in page the CLI prints (claude.ai / claude.com / anthropic.com OAuth link).
+    /// What came after the CLI started: the installer's own messages are not searched for the sign-in address.
+    /// The start marker may have scrolled out of the tail that is read, and then everything is the CLI's.
+    nonisolated static func cliOutput(_ text: String) -> String {
+        if let start = text.range(of: "__CC_CLI_START__", options: .backwards) { return String(text[start.upperBound...]) }
+        return text.contains("Cityiscoding: đang cài") ? "" : text
+    }
+
     nonisolated static func findLoginURL(in text: String) -> URL? {
         guard let regex = try? NSRegularExpression(pattern: #"https://[^\s"'<>]+"#) else { return nil }
         let ns = text as NSString

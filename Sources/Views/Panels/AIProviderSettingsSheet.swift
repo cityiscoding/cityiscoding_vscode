@@ -8,8 +8,6 @@ public struct AIProviderSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var editingProfileID: UUID?
     @State private var showCatalogSheet = false
-    @ObservedObject private var claudeVM = ClaudeCodeSSHService.vm
-    @State private var showClaudeVM = false
 
     public init(aiService: AIAgentService) {
         self.aiService = aiService
@@ -31,6 +29,8 @@ public struct AIProviderSettingsSheet: View {
                 } footer: {
                     Text("Một chạm. Chat đi Pollinations (không key), hết hạn mức nhảy OpenRouter model :free (SuperCLI DeepSeek Flash, GPT-OSS, Qwen, Llama…). Không Docker.")
                 }
+
+                AgentAccountQuickSection()
 
                 Section {
                     if aiService.profiles.isEmpty {
@@ -64,27 +64,12 @@ public struct AIProviderSettingsSheet: View {
                 }
 
                 Section {
-                    if claudeVM.isReady {
-                        Label("Claude Code" + (claudeVM.loginKind.map { " · " + $0.title } ?? "")
-                              + (claudeVM.accountLabel.isEmpty ? "" : " · " + claudeVM.accountLabel),
-                              systemImage: "checkmark.seal.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(.green)
-                    } else {
-                        Text("Chưa đăng nhập. Gõ claude trong terminal (lần đầu tự cài gói npm chính thức) rồi đăng nhập ngay trong CLI, hoặc mở màn hình bên dưới và chọn kiểu đăng nhập.")
-                            .font(.footnote)
-                            .foregroundColor(.secondary)
-                    }
-                    Button {
-                        showClaudeVM = true
-                    } label: {
-                        Label("Đăng nhập Claude Code trong máy ảo…", systemImage: "person.badge.key")
-                    }
+                    AgentAccountRows(kind: .claude)
                 } header: {
-                    Text("Claude Code (máy ảo terminal)")
-                } footer: {
-                    Text("Claude Code chính thức tự đăng nhập (tài khoản gói đăng ký, tài khoản API Console hoặc gateway). Khi đăng nhập xong, Cityiscoding tự nhận diện kiểu đăng nhập và tạo agent “Claude Code · …” ở danh sách trên. App không đọc thông tin đăng nhập.")
+                    Text("Tài khoản Claude")
                 }
+
+                ClaudeSubscriptionQuickSection()
 
                 AgentUpdateSection()
 
@@ -122,9 +107,6 @@ public struct AIProviderSettingsSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Xong") { dismiss() }
                 }
-            }
-            .sheet(isPresented: $showClaudeVM) {
-                ClaudeVMLoginHost()
             }
             .sheet(isPresented: $showCatalogSheet) {
                 ModelCatalogSheet(aiService: aiService)

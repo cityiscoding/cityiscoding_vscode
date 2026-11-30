@@ -57,8 +57,8 @@ public struct LinuxDistro: Identifiable, Equatable {
         id: "debian-11", name: "Debian 11 (bullseye)", family: .debian, kind: .cloudImage,
         baseURL: "https://cloud.debian.org/images/cloud/bullseye/latest/", fileName: "debian-11-generic-arm64.qcow2",
         checksumFileName: "SHA512SUMS", downloadMB: 317, minDiskGB: 8, minMemoryMB: 768,
-        viSummary: "Debian nhẹ nhất, cho script yêu cầu Debian 11. Đã hết hỗ trợ bảo mật (LTS) từ 8/2026.",
-        enSummary: "The lightest Debian, for scripts that require Debian 11. Long-term support ended in August 2026.")
+        viSummary: "Debian nhẹ nhất, cho script yêu cầu Debian 11. Đã hết hỗ trợ bảo mật (LTS) từ 8/2026; Node của distro quá cũ nên app cài Node.js 22 chính thức.",
+        enSummary: "The lightest Debian, for scripts that require Debian 11. Long-term support ended in August 2026; its Node is too old, so the app installs the official Node.js 22.")
 
     public static let debian12 = LinuxDistro(
         id: "debian-12", name: "Debian 12 (bookworm)", family: .debian, kind: .cloudImage,
@@ -81,6 +81,14 @@ public struct LinuxDistro: Identifiable, Equatable {
         viSummary: "Ubuntu Server: apt, sudo. Nặng hơn Debian, khởi động lâu hơn.",
         enSummary: "Ubuntu Server: apt, sudo. Heavier than Debian and slower to boot.")
 
+    /// The official "minimal" cloud image: no desktop and no manuals, about a third of the server image.
+    public static let ubuntuMinimal = LinuxDistro(
+        id: "ubuntu-24.04-minimal", name: "Ubuntu 24.04 Minimal", family: .ubuntu, kind: .cloudImage,
+        baseURL: "https://cloud-images.ubuntu.com/minimal/releases/noble/release/", fileName: "ubuntu-24.04-minimal-cloudimg-arm64.img",
+        checksumFileName: "SHA256SUMS", downloadMB: 200, minDiskGB: 8, minMemoryMB: 768,
+        viSummary: "Ubuntu bản tối giản, chỉ có terminal: sudo, apt, glibc. Tải nhỏ nhất trong các bản có apt.",
+        enSummary: "Minimal Ubuntu, terminal only: sudo, apt, glibc. The smallest download among the apt systems.")
+
     public static let ubuntu2204 = LinuxDistro(
         id: "ubuntu-22.04", name: "Ubuntu 22.04 LTS", family: .ubuntu, kind: .cloudImage,
         baseURL: "https://cloud-images.ubuntu.com/jammy/current/", fileName: "jammy-server-cloudimg-arm64.img",
@@ -89,9 +97,9 @@ public struct LinuxDistro: Identifiable, Equatable {
         enSummary: "Older Ubuntu Server, for scripts that require 22.04.")
 
     /// What the setup screen offers.
-    public static let selectable: [LinuxDistro] = [alpine, alpineCloud, debian13, debian11]
+    public static let selectable: [LinuxDistro] = [alpine, alpineCloud, ubuntuMinimal, debian13, debian12, debian11]
     /// Every system a VM on disk may be: machines made by earlier builds keep working.
-    public static let all: [LinuxDistro] = selectable + [debian12, ubuntu2404, ubuntu2204]
+    public static let all: [LinuxDistro] = selectable + [ubuntu2404, ubuntu2204]
 
     public static func find(_ id: String?) -> LinuxDistro {
         all.first { $0.id == id } ?? alpine

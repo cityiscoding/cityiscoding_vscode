@@ -1,0 +1,217 @@
+import Foundation
+
+/// Scripts installed into the terminal VM that keep its package manager, Node.js and Claude Code working.
+/// Foundation only, so they can be exercised outside the app.
+public enum GuestToolScripts {
+
+    /// `apt-get update` that survives an optional suite the mirrors have removed (`bullseye-backports` is gone from
+    /// deb.debian.org; today's cloud image no longer lists it, a source added by hand or an older image may).
+    /// `A3012_APT_ETC` / `A3012_OS_RELEASE` point it at test files.
+    public static let aptHeal = #"""
+    #!/bin/sh
+    # cityiscoding-apt-heal v1
+    export DEBIAN_FRONTEND=noninteractive
+    ETC=${A3012_APT_ETC:-/etc/apt}
+    OSR=${A3012_OS_RELEASE:-/etc/os-release}
+    CODE=$(. "$OSR" 2>/dev/null; echo "${VERSION_CODENAME:-}")
+    LOG=$(mktemp) || exit 1
+    trap 'rm -f "$LOG"' EXIT
+    update() {
+      LC_ALL=C apt-get -o DPkg::Lock::Timeout=900 -o Acquire::Retries=3 update > "$LOG" 2>&1
+      rc=$?
+      cat "$LOG"
+      return $rc
+    }
+    # "E: The repository '<uri> <suite> Release' no longer has a Release file." (only printed for a real 404)
+    gone() {
+      sed -n -E "s/^E: The repository '.* ([^ ]+) Release' (no longer has|does not have) a Release file\.$/\1/p" "$LOG" | sort -u
+    }
+    drop_suite() {
+      s=$1
+      for f in "$ETC"/sources.list "$ETC"/sources.list.d/*.list; do
+        [ -f "$f" ] || continue
+        awk -v s="$s" '($1 == "deb" || $1 == "deb-src") {
+            i = 2
+            if ($i ~ /^\[/) { while (i <= NF && $i !~ /\]$/) i++; i++ }
+            if ($(i + 1) == s) { print "# cityiscoding: suite removed from the mirrors: " $0; next }
+          }
+          { print }' "$f" > "$f.cityiscoding" && cat "$f.cityiscoding" > "$f"
+        rm -f "$f.cityiscoding"
+      done
+      for f in "$ETC"/sources.list.d/*.sources; do
+        [ -f "$f" ] || continue
+        awk -v s="$s" '/^Suites:/ {
+            out = "Suites:"; n = 0
+            for (i = 2; i <= NF; i++) if ($i != s) { out = out " " $i; n++ }
+            if (n == 0) { print; print "Enabled: no" } else print out
+            next
+          }
+          { print }' "$f" > "$f.cityiscoding" && cat "$f.cityiscoding" > "$f"
+        rm -f "$f.cityiscoding"
+      done
+    }
+    # A first boot cut short leaves dpkg half configured, and then every install fails.
+    [ -z "${A3012_APT_ETC:-}" ] && dpkg --configure -a > /dev/null 2>&1
+    update && exit 0
+    changed=
+    for s in $(gone); do
+      case "$s" in
+        "$CODE-backports"|"$CODE-updates")
+          echo "Cityiscoding: kho '$s' không còn trên máy chủ, tắt kho này / suite removed from the mirrors, disabling it"
+          drop_suite "$s"; changed=1 ;;
+      esac
+    done
+    [ -n "$changed" ] || exit 100
+    update
+    """#
+
+    /// Debian 11 ships Node 12, which current tools cannot run on: install the official Node.js 22 LTS build
+    /// (checksum verified) when the distribution has nothing from Node 18 on.
+    public static let nodeLTS = #"""
+    #!/bin/sh
+    # cityiscoding-node-lts v1
+    NEED=18
+    DIR=/opt/cityiscoding-node
+    major() { printf '%s' "$1" | sed -E 's/^[^0-9]*([0-9]+:)?v?([0-9]+).*/\2/'; }
+    [ -x "$DIR/bin/node" ] && exit 0
+    if command -v node >/dev/null 2>&1; then
+      have=$(major "$(node --version 2>/dev/null)")
+      [ "${have:-0}" -ge $NEED ] 2>/dev/null && exit 0
+    fi
+    cand=$(LC_ALL=C apt-cache policy nodejs 2>/dev/null | sed -n 's/^ *Candidate: *//p')
+    if [ -z "$cand" ] || [ "$cand" = "(none)" ]; then
+      /usr/local/sbin/cityiscoding-apt-heal >/dev/null 2>&1
+      cand=$(LC_ALL=C apt-cache policy nodejs 2>/dev/null | sed -n 's/^ *Candidate: *//p')
+    fi
+    # Unknown (no network yet): decide on a later run. New enough: the distribution's package is used.
+    case "$cand" in ""|"(none)") exit 0 ;; esac
+    [ "$(major "$cand")" -ge $NEED ] 2>/dev/null && exit 0
+    [ "$(uname -m)" = aarch64 ] || exit 0
+    command -v curl >/dev/null 2>&1 || apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends curl ca-certificates || exit 1
+    command -v xz >/dev/null 2>&1 || apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends xz-utils || exit 1
+    echo "Cityiscoding: distro chỉ có Node $cand, cài Node.js 22 LTS chính thức / installing official Node.js 22 LTS"
+    BASE=https://nodejs.org/dist/latest-v22.x
+    T=$(mktemp -d /var/tmp/cityiscoding-node.XXXXXX) || exit 1
+    trap 'rm -rf "$T"' EXIT
+    curl -fsSL --retry 3 -o "$T/SHASUMS256.txt" "$BASE/SHASUMS256.txt" || exit 1
+    file=$(awk '$2 ~ /-linux-arm64\.tar\.xz$/ {print $2; exit}' "$T/SHASUMS256.txt")
+    [ -n "$file" ] || exit 1
+    curl -fsSL --retry 3 -o "$T/$file" "$BASE/$file" || exit 1
+    (cd "$T" && grep " $file\$" SHASUMS256.txt | sha256sum -c - >/dev/null) || { echo "Cityiscoding: Node.js tải về sai checksum" >&2; exit 1; }
+    rm -rf "$DIR.new"
+    mkdir -p "$DIR.new" && tar -xJf "$T/$file" -C "$DIR.new" --strip-components=1 || exit 1
+    # Global packages go to /usr/local, which is on PATH.
+    mkdir -p "$DIR.new/etc" && echo 'prefix=/usr/local' > "$DIR.new/etc/npmrc"
+    rm -rf "$DIR" && mv "$DIR.new" "$DIR" || exit 1
+    mkdir -p /usr/local/bin
+    for b in node npm npx corepack; do [ -e "$DIR/bin/$b" ] && ln -sfn "$DIR/bin/$b" "/usr/local/bin/$b"; done
+    /usr/local/bin/npm install -g --no-fund --no-audit yarn typescript >/dev/null 2>&1
+    /usr/local/bin/node --version
+    """#
+
+    /// Installs or updates the official Claude Code. Debian / Ubuntu: Anthropic's native installer, kept on the VM
+    /// disk (the VM's home is a folder shared with the iPhone). Alpine: the official npm package, system ripgrep.
+    public static let claudeInstall = #"""
+    #!/bin/sh
+    # cityiscoding-claude-install v1 [--update]
+    H=/var/lib/cityiscoding-home
+    NATIVE=$H/.local/bin/claude
+    say() { echo "Cityiscoding: $*"; }
+    mkdir -p "$H" /var/lock
+    installed() { [ -x "$NATIVE" ] || { [ -f /etc/alpine-release ] && [ -x /usr/local/bin/claude ]; }; }
+    if command -v flock >/dev/null 2>&1; then
+      exec 9>/var/lock/cityiscoding-claude.lock
+      if ! flock -n 9; then
+        say "đang có một lần cài Claude Code khác, chờ…"
+        flock -w 2400 9 || { say "chờ quá lâu"; exit 1; }
+        [ "${1:-}" != --update ] && installed && exit 0
+      fi
+    fi
+    if [ -f /etc/alpine-release ]; then
+      say "đang cài Claude Code (gói npm chính thức)…"
+      apk --wait 900 add --no-cache nodejs npm libgcc libstdc++ ripgrep bash curl util-linux-misc || { say "cài gói thất bại"; exit 1; }
+      npm install -g @anthropic-ai/claude-code@latest
+      exit $?
+    fi
+    if ! command -v curl >/dev/null 2>&1 || ! command -v bash >/dev/null 2>&1; then
+      say "cài curl…"
+      /usr/local/sbin/cityiscoding-apt-heal >/dev/null 2>&1
+      apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends curl ca-certificates bash || { say "không cài được curl"; exit 1; }
+    fi
+    free=$(df -Pk "$H" | awk 'NR==2 {print $4}')
+    [ "${free:-0}" -ge 1000000 ] || say "ổ đĩa máy ảo còn dưới 1 GB, việc cài có thể thất bại"
+    F=$(mktemp /var/tmp/claude-install.XXXXXX) || exit 1
+    say "đang tải trình cài chính thức của Claude Code…"
+    curl -fsSL --retry 3 --connect-timeout 30 -o "$F" https://claude.ai/install.sh || { say "không tải được trình cài (kiểm tra mạng)"; rm -f "$F"; exit 1; }
+    if ! head -n 1 "$F" | grep -q '^#!'; then
+      say "máy chủ trả về nội dung không phải trình cài (mạng chặn, hoặc khu vực chưa được hỗ trợ)"
+      rm -f "$F"; exit 1
+    fi
+    say "đang cài Claude Code (bản tải lớn, máy ảo giả lập CPU nên có thể mất nhiều phút)…"
+    ( while sleep 15; do
+        mb=$(du -smc "$H/.claude/downloads" "$H/.local/share/claude" 2>/dev/null | awk 'END {print $1+0}')
+        say "đang cài Claude Code… ${mb} MB đã ghi"
+      done ) 9>&- &
+    beat=$!
+    env -u CLAUDE_CONFIG_DIR -u DISABLE_UPDATES HOME="$H" bash "$F" < /dev/null
+    rc=$?
+    kill "$beat" 2>/dev/null
+    rm -f "$F"
+    if [ $rc -ne 0 ] || [ ! -x "$NATIVE" ]; then
+      say "cài Claude Code thất bại (mã $rc). Máy ảo cần đủ RAM: tắt bớt tiến trình, hoặc tăng RAM trong cài đặt máy ảo."
+      exit 1
+    fi
+    say "đã cài Claude Code"
+    """#
+
+    /// What `claude` is in the VM: the official program, run unchanged. The marker in the second line is how the
+    /// boot hooks know whether the one on the disk is current.
+    public static let claudeWrapperMarker = "cityiscoding-vm-claude v2"
+    public static let claudeWrapper = #"""
+    #!/bin/sh
+    # cityiscoding-vm-claude v2: runs the official Claude Code unchanged; installs it first when it is missing.
+    NATIVE=/var/lib/cityiscoding-home/.local/bin/claude
+    real() {
+      if [ -x "$NATIVE" ]; then echo "$NATIVE"
+      elif [ -f /etc/alpine-release ] && [ -x /usr/local/bin/claude ]; then echo /usr/local/bin/claude
+      else return 1; fi
+    }
+    if [ "${1:-}" = --cityiscoding-installed ]; then real >/dev/null; exit; fi
+    case "${1:-}" in
+      update|upgrade|install) exec /usr/local/sbin/cityiscoding-claude-install --update ;;
+    esac
+    if ! real >/dev/null; then
+      # A version or status question never starts an installation.
+      case "${1:-} ${2:-}" in
+        "--version "*|"-v "*|"auth status"*) echo "Claude Code chưa được cài trên máy ảo này." >&2; exit 127 ;;
+      esac
+      /usr/local/sbin/cityiscoding-claude-install >&2 || exit 1
+    fi
+    REAL=$(real) || exit 1
+    D="$HOME/.3012-claude"; mkdir -p "$D"
+    if [ -f /etc/alpine-release ]; then export USE_BUILTIN_RIPGREP=0; else unset USE_BUILTIN_RIPGREP; fi
+    # Updates go through cityiscoding-claude-install, which keeps the program on the VM disk.
+    [ "$REAL" = "$NATIVE" ] && export DISABLE_AUTOUPDATER=1 DISABLE_INSTALLATION_CHECKS=1
+    "$REAL" "$@"
+    RC=$?
+    touch "$D/touch"
+    exit $RC
+    """#
+
+    /// The first wrapper installed the npm package with the distribution's npm; on Debian / Ubuntu that leftover sits
+    /// at /usr/local/bin/claude, ahead of the new wrapper on PATH, and cannot run on an old Node. Removed once, when
+    /// the wrapper is upgraded. `A3012_USR_LOCAL` points it at a test folder.
+    public static let removeNpmClaude = #"""
+    if [ "$OS_ID" != alpine ]; then
+      U=${A3012_USR_LOCAL:-/usr/local}
+      case "$(readlink -f "$U/bin/claude" 2>/dev/null)" in
+        */lib/node_modules/@anthropic-ai/claude-code/*) rm -rf "$U/lib/node_modules/@anthropic-ai/claude-code" "$U/bin/claude" ;;
+      esac
+    fi
+    """#
+
+    /// Writes `body` to `path` and makes it executable (for the boot hooks and the first boot).
+    static func install(_ body: String, at path: String, tag: String) -> String {
+        "cat > \(path) <<'\(tag)'\n\(body)\n\(tag)\nchmod 755 \(path)\n"
+    }
+}
