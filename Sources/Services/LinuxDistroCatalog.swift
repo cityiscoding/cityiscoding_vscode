@@ -57,8 +57,8 @@ public struct LinuxDistro: Identifiable, Equatable {
         id: "debian-11", name: "Debian 11 (bullseye)", family: .debian, kind: .cloudImage,
         baseURL: "https://cloud.debian.org/images/cloud/bullseye/latest/", fileName: "debian-11-generic-arm64.qcow2",
         checksumFileName: "SHA512SUMS", downloadMB: 317, minDiskGB: 8, minMemoryMB: 768,
-        viSummary: "Debian nhẹ nhất, cho script yêu cầu Debian 11. Đã hết hỗ trợ bảo mật (LTS) từ 8/2026; Node của distro quá cũ nên app cài Node.js 22 chính thức.",
-        enSummary: "The lightest Debian, for scripts that require Debian 11. Long-term support ended in August 2026; its Node is too old, so the app installs the official Node.js 22.")
+        viSummary: "Debian nhẹ nhất, cho script yêu cầu Debian 11. Đã hết hỗ trợ bảo mật (LTS) từ 8/2026 (app lấy gói từ archive.debian.org); Node của distro quá cũ nên app cài Node.js 22 chính thức.",
+        enSummary: "The lightest Debian, for scripts that require Debian 11. Long-term support ended in August 2026 (packages come from archive.debian.org); its Node is too old, so the app installs the official Node.js 22.")
 
     public static let debian12 = LinuxDistro(
         id: "debian-12", name: "Debian 12 (bookworm)", family: .debian, kind: .cloudImage,

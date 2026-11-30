@@ -30,6 +30,8 @@ public enum GuestScripts {
             + "if [ \"$OS_ID\" != alpine ]; then\n"
             + GuestToolScripts.install(GuestToolScripts.aptHeal, at: "/usr/local/sbin/cityiscoding-apt-heal", tag: "A3012_APT_HEAL")
             + GuestToolScripts.install(GuestToolScripts.nodeLTS, at: "/usr/local/sbin/cityiscoding-node-lts", tag: "A3012_NODE_LTS")
+            // Machines installed before this fix: point their sources where the files are.
+            + "/usr/local/sbin/cityiscoding-apt-heal --sources-only\n"
             + "fi\n"
             + "if [ \"$OS_ID\" = alpine ]; then\n"
             + "mkdir -p /usr/local/bin\ncat > /usr/local/bin/apt <<'A3012_APT'\n" + aptOnAlpine + "\nA3012_APT\n"
@@ -425,8 +427,10 @@ public enum GuestScripts {
       if [ -x /usr/local/sbin/cityiscoding-apt-heal ]; then /usr/local/sbin/cityiscoding-apt-heal; else $APT update; fi
     }
     have_lists() { ls /var/lib/apt/lists/*_Packages* >/dev/null 2>&1; }
+    updated_now=
     refresh() {
       if [ ! -e "$STAMP" ] || [ -n "$(find "$STAMP" -mtime +0 2>/dev/null)" ] || ! have_lists; then
+        updated_now=1
         do_update && touch "$STAMP"
       fi
     }
@@ -450,6 +454,11 @@ public enum GuestScripts {
         refreshed=1
         refresh || refreshed=
         $APT install --no-install-recommends $want && exit 0
+        # Lists from earlier today may name versions the mirrors have replaced: update and try once more.
+        if [ -z "$updated_now" ] && do_update; then
+          touch "$STAMP"
+          $APT install --no-install-recommends $want && exit 0
+        fi
         # Without package lists every name would look missing, and the app would never ask for it again.
         if [ -z "$refreshed" ] || ! have_lists; then
           echo "ERROR: apt update failed (temporary error): xem /etc/apt/sources.list và mạng của máy ảo" >&2

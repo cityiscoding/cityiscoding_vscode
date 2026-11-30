@@ -4,8 +4,11 @@ import Foundation
 /// Foundation only, so they can be exercised outside the app.
 public enum GuestToolScripts {
 
-    /// `apt-get update` that survives an optional suite the mirrors have removed (`bullseye-backports` is gone from
-    /// deb.debian.org; today's cloud image no longer lists it, a source added by hand or an older image may).
+    /// Keeps apt usable on systems whose mirrors have moved on.
+    /// - Debian 11 is past its end of life: security.debian.org still lists its fixes but no longer has the files, so
+    ///   installing git, curl, sudo, python3… failed with 404 (a new VM ended up without any of them). The same index
+    ///   and the files are on archive.debian.org. `--sources-only` does just this, without the network.
+    /// - An optional suite the mirrors removed (`bullseye-backports` added by hand) no longer fails the update.
     /// `A3012_APT_ETC` / `A3012_OS_RELEASE` point it at test files.
     public static let aptHeal = #"""
     #!/bin/sh
@@ -14,6 +17,20 @@ public enum GuestToolScripts {
     ETC=${A3012_APT_ETC:-/etc/apt}
     OSR=${A3012_OS_RELEASE:-/etc/os-release}
     CODE=$(. "$OSR" 2>/dev/null; echo "${VERSION_CODENAME:-}")
+    STAMP=${A3012_APT_STAMP:-/var/lib/apt/3012-updated}
+    if [ "$CODE" = bullseye ]; then
+      moved=
+      for f in "$ETC"/sources.list "$ETC"/sources.list.d/*.list "$ETC"/sources.list.d/*.sources "$ETC"/mirrors/*.list; do
+        [ -f "$f" ] || continue
+        grep -qE 'https?://(security|deb)\.debian\.org/debian-security' "$f" || continue
+        sed -i -E 's#https?://(security|deb)\.debian\.org/debian-security/?#http://archive.debian.org/debian-security#g' "$f" && moved=1
+      done
+      if [ -n "$moved" ]; then
+        echo "Cityiscoding: Debian 11 đã hết hỗ trợ, kho bảo mật chuyển sang archive.debian.org / security archive moved"
+        rm -f "$STAMP"
+      fi
+    fi
+    [ "${1:-}" = --sources-only ] && exit 0
     LOG=$(mktemp) || exit 1
     trap 'rm -f "$LOG"' EXIT
     update() {
