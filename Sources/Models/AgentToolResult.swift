@@ -17,6 +17,37 @@ public struct AgentToolResult: Codable, Equatable {
         return String(clean.prefix(limit * 3 / 8)) + "\n… (đã lược \(clean.count - limit) ký tự) …\n" + String(clean.suffix(limit * 5 / 8))
     }
 
+    /// "file:line text" for entries that name a file, otherwise the strings inside; "N kết quả" when there are none.
+    static func readable(_ value: Any, limit: Int = 40) -> [String] {
+        var lines: [String] = []
+        var largestList = 0
+        func walk(_ value: Any, depth: Int) {
+            guard depth < 6, lines.count < limit else { return }
+            if let text = value as? String {
+                if !text.isEmpty { lines.append(text) }
+            } else if let list = value as? [Any] {
+                largestList = max(largestList, list.count)
+                for item in list { walk(item, depth: depth + 1) }
+            } else if let object = value as? [String: Any] {
+                if let file = (object["file"] as? String) ?? (object["path"] as? String) ?? (object["name"] as? String) {
+                    let number = (object["line"] as? NSNumber) ?? (object["lineNumber"] as? NSNumber)
+                    let text = (object["text"] as? String) ?? (object["content"] as? String) ?? ""
+                    var line = file + (number.map { ":\($0.intValue)" } ?? "")
+                    if !text.isEmpty { line += "  " + text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    lines.append(line)
+                    for key in object.keys.sorted() where object[key] is [Any] || object[key] is [String: Any] {
+                        walk(object[key]!, depth: depth + 1)
+                    }
+                } else {
+                    for key in object.keys.sorted() { walk(object[key]!, depth: depth + 1) }
+                }
+            }
+        }
+        walk(value, depth: 0)
+        if lines.isEmpty, largestList > 0 { lines.append("\(largestList) kết quả") }
+        return lines
+    }
+
     /// The result of a Cursor `tool_call` "completed" event. Cursor does not document every shape, so this accepts
     /// `{"result": {"success": {…}}}` and friends and collects whatever text they carry.
     public static func cursor(_ call: [String: Any]) -> AgentToolResult? {
@@ -45,12 +76,8 @@ public struct AgentToolResult: Codable, Equatable {
                 failed = true
                 parts.append("exit \(exit.intValue)")
             }
-            // A shape this does not know (search matches, listings): show it as it is, if it says anything.
-            if parts.isEmpty, exit == nil, !fields.isEmpty, JSONSerialization.isValidJSONObject(fields),
-               let data = try? JSONSerialization.data(withJSONObject: fields, options: [.prettyPrinted, .sortedKeys]),
-               let text = String(data: data, encoding: .utf8) {
-                parts.append(text)
-            }
+            // A shape this does not know (search matches, listings): its file names and texts, never raw JSON.
+            if parts.isEmpty, exit == nil, !fields.isEmpty { parts += readable(fields) }
         } else if let text = value as? String {
             parts.append(text)
         }
