@@ -1459,7 +1459,7 @@ public final class TheosBuildService: ObservableObject {
         let slug = Self.sanitizeRemoteSlug(workspaceRoot.lastPathComponent)
         let homeOut = await sshService.executeCommandOnVPS("printf '%s' \"$HOME\"").trimmingCharacters(in: .whitespacesAndNewlines)
         let homeBase = (homeOut.isEmpty || homeOut.contains("[SSH Error]") || !homeOut.hasPrefix("/")) ? "/tmp" : homeOut
-        let remoteProjDir = "\(homeBase)/Cityiscoding-Workspaces/\(slug)"
+        let remoteProjDir = "\(homeBase)/3012-Workspaces/\(slug)"
         let quotedProjDir = SSHWorkspaceService.shellQuote(remoteProjDir)
 
         let mkdirOut = await sshService.executeCommandOnVPS("mkdir -p \(quotedProjDir)")

@@ -342,9 +342,9 @@ exit 0
         # In the VM `claude` is the app's wrapper: ask it whether the program is there (asking must not install it).
         P=$(command -v claude 2>/dev/null)
         if [ "$P" = /usr/local/sbin/claude ] && grep -q '\(GuestToolScripts.claudeWrapperMarker)' "$P" 2>/dev/null && ! "$P" --cityiscoding-installed; then P=; fi
-        T=""; command -v timeout >/dev/null 2>&1 && T="timeout 150"
+        TO=""; command -v timeout >/dev/null 2>&1 && TO="timeout 240"
         if [ -n "$P" ]; then
-          echo "__CC_VERSION__:$($T claude --version 2>/dev/null | head -n 1)"
+          echo "__CC_VERSION__:$($TO claude --version 2>/dev/null | head -n 1)"
           B="${ANTHROPIC_BASE_URL:-}"
           if [ -z "$B" ] && command -v node >/dev/null 2>&1; then B=$(node -e 'try{const s=require(process.env.HOME+"/.claude/settings.json");process.stdout.write(String((s.env||{}).ANTHROPIC_BASE_URL||""))}catch(e){}' 2>/dev/null); fi
           echo "__CC_BASE__:$B"
@@ -352,7 +352,7 @@ exit 0
           T=""; [ -n "${ANTHROPIC_AUTH_TOKEN:-}${ANTHROPIC_API_KEY:-}" ] && T=yes
           if [ -z "$T" ] && command -v node >/dev/null 2>&1; then T=$(node -e 'try{const e=(require(process.env.HOME+"/.claude/settings.json").env||{});process.stdout.write(e.ANTHROPIC_AUTH_TOKEN||e.ANTHROPIC_API_KEY?"yes":"")}catch(e){}' 2>/dev/null); fi
           echo "__CC_GWTOKEN__:$T"
-          $T claude auth status 2>/dev/null
+          $TO claude auth status 2>/dev/null
           echo "__CC_AUTH_EXIT__:$?"
         else
           echo "__CC_MISSING__"
