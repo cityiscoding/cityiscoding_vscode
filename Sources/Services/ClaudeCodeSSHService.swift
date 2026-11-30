@@ -252,9 +252,12 @@ shift 2
 : > "$D/$ID.err"
 # Login environment: a third-party gateway exported in a profile (ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN …)
 # must reach the CLI exactly as in an interactive terminal.
+# The account chosen in the app (its config folder) survives the profiles, which may point somewhere else.
+A3012_APP_CCD="${CLAUDE_CONFIG_DIR:-}"
 for f in /etc/profile "$HOME/.profile" "$HOME/.bashrc" "$HOME/.ashrc"; do
   [ -f "$f" ] && . "$f" >/dev/null 2>&1 < /dev/null
 done
+[ -n "$A3012_APP_CCD" ] && export CLAUDE_CONFIG_DIR="$A3012_APP_CCD"
 export PATH="$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH"
 if [ ! -d "$WD" ]; then
   # Terminal VM: the shared folders may not be mounted yet (mounted on demand, same options as 3012's hooks).
@@ -326,7 +329,9 @@ exit 0
         }
         status = .checking
         let script = shellPrelude + """
+        A3012_APP_CCD="${CLAUDE_CONFIG_DIR:-}"
         for f in /etc/profile "$HOME/.profile" "$HOME/.bashrc" "$HOME/.ashrc"; do [ -f "$f" ] && . "$f" >/dev/null 2>&1 < /dev/null; done
+        [ -n "$A3012_APP_CCD" ] && export CLAUDE_CONFIG_DIR="$A3012_APP_CCD"
         export PATH="$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH"
         if command -v claude >/dev/null 2>&1; then
           echo "__CC_VERSION__:$(claude --version 2>/dev/null | head -n 1)"

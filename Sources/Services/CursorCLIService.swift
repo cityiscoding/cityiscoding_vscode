@@ -207,8 +207,11 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
         cancelLogin()
         loginURL = nil
         loginMessage = ""
-        signedIn = UserDefaults.standard.bool(forKey: Self.accountKey("3012.cursor.signedIn"))
-        accountEmail = UserDefaults.standard.string(forKey: Self.accountKey("3012.cursor.accountEmail")) ?? ""
+        // Read what was remembered before anything writes to this account's keys.
+        let remembered = UserDefaults.standard.bool(forKey: Self.accountKey("3012.cursor.signedIn"))
+        let email = UserDefaults.standard.string(forKey: Self.accountKey("3012.cursor.accountEmail")) ?? ""
+        signedIn = false
+        accountEmail = email
         models = []
         modelNames = [:]
         UserDefaults.standard.removeObject(forKey: Self.modelsKey)
@@ -216,9 +219,10 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
         await refreshStatus()
         guard isInstalled else { return }
         await refreshAccountIdentity()
-        // A model list is proof of the sign-in; an identity without one is shown as it is.
-        if await fetchModels() { signedIn = true }
+        signedIn = remembered || !accountEmail.isEmpty
         publishAccountInfo()
+        // The model list takes minutes on the emulated CPU: switching does not wait for it.
+        if signedIn { Task { await fetchModels() } }
     }
 
     private func publishAccountInfo() {
