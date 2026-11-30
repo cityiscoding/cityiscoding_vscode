@@ -325,16 +325,13 @@ public struct LeftExplorerDrawer: View {
                         .font(.system(size: 10.5, weight: .bold))
                         .foregroundColor(Color(hex: palette.gutterForeground))
                     Spacer()
-                    Button {
+                    IDEIconButton(icon: "xmark", label: "Đóng sidebar", color: Color(hex: palette.gutterForeground), size: 13) {
                         onCloseDrawer()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 15))
-                            .foregroundColor(Color(hex: palette.gutterForeground))
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 9)
+                .padding(.leading, 12)
+                .padding(.trailing, 6)
+                .padding(.vertical, 3)
                 .background(Color(hex: palette.headerBackground))
 
                 Group {
@@ -888,6 +885,11 @@ public struct LeftExplorerDrawer: View {
     // Folders without `.git`: commits are saved by the app and only Push sends them to GitHub.
     @ViewBuilder
     private func simulatedGitBox(palette: IDEColorPalette) -> some View {
+        GitAdoptCard(root: workspace.rootURL, suggested: gitService.remoteOriginURL, branch: gitService.currentBranch,
+                     palette: palette, adopted: {
+            workspace.resetDiffBaselineToCurrentDisk()
+            workspace.reloadTree()
+        })
         if gitService.aheadCount > 0 {
             Label("\(gitService.aheadCount) commit mới lưu trên máy, CHƯA có trên GitHub: bấm Push.", systemImage: "arrow.up.circle.fill")
                 .font(.system(size: 11, weight: .semibold))
@@ -1005,13 +1007,15 @@ public struct LeftExplorerDrawer: View {
                                 workspace.resetDiffBaselineToCurrentDisk(with: gitService.commits.first?.snapshotFiles)
                             }
                         } label: {
-                            Label("Commit (lưu máy)", systemImage: "checkmark.circle.fill")
-                                .font(.system(size: 10.5, weight: .bold))
+                            Label("Commit (lưu máy)", systemImage: "checkmark.circle")
+                                .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                                .background(Color(hex: palette.accent))
-                                .foregroundColor(.white)
-                                .cornerRadius(6)
+                                .padding(.vertical, 8)
+                                .background(Color(hex: palette.editorBackground))
+                                .foregroundColor(Color(hex: palette.foreground))
+                                .cornerRadius(8)
                         }
                         .buttonStyle(.plain)
 
@@ -1074,12 +1078,14 @@ public struct LeftExplorerDrawer: View {
                             }
                         } label: {
                             Label("Commit & Push", systemImage: "arrow.up.to.line")
-                                .font(.system(size: 10.5, weight: .bold))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 6)
-                                .background(Color.green.opacity(0.85))
-                                .foregroundColor(.black)
-                                .cornerRadius(6)
+                                .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(Color(hex: palette.accent))
+                                .foregroundColor(Color.white)
+                                .cornerRadius(8)
                         }
                         .buttonStyle(.plain)
                     }
@@ -1277,12 +1283,14 @@ public struct LeftExplorerDrawer: View {
                                 onOpenGitHubSheet(1)
                             } label: {
                                 Label(preferences.tr("Kho Repo", "Repos"), systemImage: "folder.badge.person.crop")
-                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
                                     .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 5)
-                                    .background(Color.purple.opacity(0.22))
-                                    .foregroundColor(.purple)
-                                    .cornerRadius(6)
+                                    .padding(.vertical, 8)
+                                    .background(Color(hex: palette.editorBackground))
+                                    .foregroundColor(Color(hex: palette.foreground))
+                                    .cornerRadius(8)
                             }
                             .buttonStyle(.plain)
 
@@ -1290,12 +1298,14 @@ public struct LeftExplorerDrawer: View {
                                 onOpenGitHubSheet(2)
                             } label: {
                                 Label(preferences.tr("Publish / PR", "Publish / PR"), systemImage: "arrow.up.forward.app")
-                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
                                     .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 5)
+                                    .padding(.vertical, 8)
                                     .background(Color(hex: palette.editorBackground))
-                                    .foregroundColor(Color(hex: palette.accent))
-                                    .cornerRadius(6)
+                                    .foregroundColor(Color(hex: palette.foreground))
+                                    .cornerRadius(8)
                             }
                             .buttonStyle(.plain)
                         }
@@ -1303,13 +1313,15 @@ public struct LeftExplorerDrawer: View {
                         Button {
                             showCodespaces = true
                         } label: {
-                            Label(preferences.tr("Codespaces & git clone", "Codespaces & git clone"), systemImage: "cloud")
-                                .font(.system(size: 10.5, weight: .semibold))
+                            Label("Codespaces & git clone", systemImage: "cloud")
+                                .font(.system(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 5)
-                                .background(Color(hex: palette.accent).opacity(0.18))
-                                .foregroundColor(Color(hex: palette.accent))
-                                .cornerRadius(6)
+                                .padding(.vertical, 8)
+                                .background(Color(hex: palette.editorBackground))
+                                .foregroundColor(Color(hex: palette.foreground))
+                                .cornerRadius(8)
                         }
                         .buttonStyle(.plain)
                         .sheet(isPresented: $showCodespaces) {

@@ -63,9 +63,8 @@ public enum AgentAccountStorage {
         guard isValid(id) else { return "" }
         switch kind {
         case .claude:
-            // The VM keeps it on its own disk; an SSH host keeps it under the user's home.
-            return "if [ -f /etc/alpine-release ]; then A3012_CLAUDE_DIR=\(folder(kind, id)); else A3012_CLAUDE_DIR=\"$HOME/.claude-accounts/\(id)\"; fi\n"
-                + "export A3012_CLAUDE_DIR CLAUDE_CONFIG_DIR=\"$A3012_CLAUDE_DIR\"; mkdir -p \"$A3012_CLAUDE_DIR\"; chmod 700 \"$A3012_CLAUDE_DIR\"\n"
+            // Only the terminal VM has several accounts (on its own disk, not on the shared /root).
+            return "export A3012_CLAUDE_DIR=\(folder(kind, id)) CLAUDE_CONFIG_DIR=\(folder(kind, id)); mkdir -p \"$A3012_CLAUDE_DIR\"; chmod 700 \"$A3012_CLAUDE_DIR\"\n"
         case .copilot:
             return "export COPILOT_HOME=\(folder(kind, id)); mkdir -p \"$COPILOT_HOME\"; chmod 700 \"$COPILOT_HOME\"\n"
         case .cursor:
@@ -74,6 +73,40 @@ public enum AgentAccountStorage {
     }
 
     public static func exports(_ kind: AgentAccountKind) -> String { exports(kind, id: activeID(kind)) }
+
+    public static let activeFolder = "/var/lib/cityiscoding-home/accounts"
+
+    /// Records the active accounts in the VM so that commands typed in a terminal use them too.
+    public static func publishScript(_ ids: [AgentAccountKind: String]) -> String {
+        var lines = ["mkdir -p \(activeFolder)"]
+        for kind in AgentAccountKind.allCases {
+            let id = ids[kind] ?? ""
+            let file = "\(activeFolder)/\(kind.rawValue).active"
+            lines.append(isValid(id) ? "printf %s \(id) > \(file)" : "rm -f \(file)")
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Part of the VM's shell profile: variables of a previous choice are dropped first (a tmux server keeps them),
+    /// then the ones of the recorded active accounts are set. `base` is the accounts folder.
+    public static func profileScript(base: String = activeFolder) -> String {
+        """
+        case "${CLAUDE_CONFIG_DIR:-}" in \(base)/*) unset CLAUDE_CONFIG_DIR A3012_CLAUDE_DIR ;; esac
+        case "${COPILOT_HOME:-}" in \(base)/*) unset COPILOT_HOME ;; esac
+        case "${A3012_AGENT_HOME:-}" in \(base)/*) unset A3012_AGENT_HOME ;; esac
+        for a3012_kind in claude copilot cursor; do
+          a3012_id=$(cat "\(base)/$a3012_kind.active" 2>/dev/null)
+          case "$a3012_id" in ''|*[!0-9a-f]*) continue ;; esac
+          a3012_dir="\(base)/$a3012_kind-$a3012_id"
+          case $a3012_kind in
+            claude) export A3012_CLAUDE_DIR="$a3012_dir" CLAUDE_CONFIG_DIR="$a3012_dir" ;;
+            copilot) export COPILOT_HOME="$a3012_dir" ;;
+            cursor) export A3012_AGENT_HOME="$a3012_dir" ;;
+          esac
+        done
+        unset a3012_kind a3012_id a3012_dir
+        """
+    }
 
     /// Removes an extra account's folder (never the default one).
     public static func removal(_ kind: AgentAccountKind, id: String) -> String {

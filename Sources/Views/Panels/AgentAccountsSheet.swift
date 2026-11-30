@@ -3,14 +3,13 @@ import UIKit
 
 /// Accounts of every agent in one place: tap to switch, add, sign in, rename, delete.
 struct AgentAccountsSheet: View {
+    @ObservedObject var preferences: EditorPreferences
     @ObservedObject private var service = AgentAccountService.shared
     @ObservedObject private var github = GitHubAccountService.shared
     @ObservedObject private var copilot = CopilotCLIService.shared
     @ObservedObject private var cursor = CursorCLIService.shared
-    @ObservedObject private var claude = ClaudeCodeSSHService.vm
     @ObservedObject private var vm = VMGuestSSH.shared
     @Environment(\.dismiss) private var dismiss
-    @State private var code = ""
     @State private var editing: String?
     @State private var newName = ""
     @State private var deleting: AgentAccount?
@@ -48,7 +47,7 @@ struct AgentAccountsSheet: View {
                     }
                 }
                 Section {} footer: {
-                    Text("Mỗi tài khoản dùng một thư mục cấu hình riêng trong máy ảo; CLI chính thức tự đăng nhập và tự giữ token ở đó, Cityiscoding không đọc. Lệnh claude / copilot / cursor-agent bạn gõ tay trong terminal vẫn dùng tài khoản chính. Chuyển tài khoản Cursor chưa được kiểm chứng trên máy.")
+                    Text("Mỗi tài khoản dùng một thư mục cấu hình riêng trong máy ảo; CLI chính thức tự đăng nhập và tự giữ token ở đó, Cityiscoding không đọc. Tab terminal mở sau khi đổi cũng dùng tài khoản đã chọn (tab đang mở giữ tài khoản cũ). Máy chủ SSH của bạn không bị đổi. Chuyển tài khoản Cursor chưa được kiểm chứng trên máy.")
                 }
             }
             .navigationTitle("Tài khoản agent")
@@ -57,6 +56,7 @@ struct AgentAccountsSheet: View {
                 ToolbarItem(placement: .confirmationAction) { Button("Xong") { dismiss() } }
             }
         }
+        .task(id: vm.isConnected) { await readIdentities() }
         .confirmationDialog("Xoá tài khoản “\(deleting?.label ?? "")” khỏi máy ảo?",
                             isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
                             titleVisibility: .visible) {
@@ -66,6 +66,14 @@ struct AgentAccountsSheet: View {
             }
             Button("Huỷ", role: .cancel) { deleting = nil }
         }
+    }
+
+    /// What each CLI currently says about the active account, so the rows show who is signed in.
+    private func readIdentities() async {
+        guard vm.isConnected else { return }
+        await ClaudeCodeSSHService.vm.refreshStatus(ssh: VMGuestSSH.shared)
+        await cursor.refreshStatus()
+        if cursor.isInstalled { await cursor.refreshAccountIdentity() }
     }
 
     private func isActive(_ account: AgentAccount) -> Bool { (service.active[account.kind] ?? "") == account.id }
@@ -116,23 +124,7 @@ struct AgentAccountsSheet: View {
     private func signIn(_ kind: AgentAccountKind) -> some View {
         switch kind {
         case .claude:
-            if let url = claude.loginURL, claude.loginPhase != .succeeded {
-                Link(destination: url) { Label("Mở trang đăng nhập Claude", systemImage: "safari") }
-                HStack {
-                    TextField("Dán mã Claude đưa cho bạn", text: $code)
-                        .autocapitalization(.none)
-                        .disableAutocorrection(true)
-                    Button("Gửi") {
-                        let value = code
-                        code = ""
-                        Task { await claude.submitLoginCode(value, ssh: VMGuestSSH.shared) }
-                    }
-                    .disabled(code.isEmpty)
-                }
-            } else {
-                signInButton(kind, busy: claude.loginPhase == .starting)
-            }
-            if !claude.loginMessage.isEmpty { Text(claude.loginMessage).font(.caption).foregroundColor(.secondary) }
+            AgentClaudeSignIn(palette: preferences.activePalette)
         case .copilot:
             if copilot.loggingIn, !copilot.loginCode.isEmpty {
                 HStack {

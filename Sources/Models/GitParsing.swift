@@ -152,6 +152,40 @@ public enum GitParsing {
         return parts.count == 2 ? parts.joined(separator: "/") : nil
     }
 
+    /// A branch name that is safe to put in a command.
+    public static func isSafeBranch(_ name: String) -> Bool {
+        !name.isEmpty && name.count <= 200 && !name.hasPrefix("-") && !name.contains("..")
+            && name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-_./".contains($0)) }
+    }
+
+    /// Turns a folder without `.git` into a clone of `slug` **without touching any file**: history is fetched and
+    /// HEAD and the index are pointed at the remote branch (`reset --mixed`), so what differs shows up as local
+    /// changes. Never a checkout, never a hard reset. `$G` carries the credential options of the caller.
+    public static func adoptScript(slug: String, branch: String) -> String {
+        let wanted = isSafeBranch(branch) ? branch : ""
+        return """
+        [ ! -e .git ] || { echo "Thư mục này đã có .git."; exit 2; }
+        git init -q || exit 1
+        undo() { rm -rf .git; exit 1; }
+        git remote add origin https://github.com/\(slug).git || undo
+        git $G fetch -q origin 2>&1 || undo
+        B='\(wanted)'
+        if [ -z "$B" ] || ! git rev-parse -q --verify "refs/remotes/origin/$B" >/dev/null; then
+          H=$(git $G ls-remote --symref origin HEAD 2>/dev/null | sed -n 's#^ref: refs/heads/\\([^[:space:]]*\\)[[:space:]]*HEAD#\\1#p')
+          [ -n "$H" ] && B="$H"
+        fi
+        [ -n "$B" ] || B=main
+        git symbolic-ref HEAD "refs/heads/$B" || undo
+        if git rev-parse -q --verify "refs/remotes/origin/$B" >/dev/null; then
+          git reset -q --mixed "refs/remotes/origin/$B" || undo
+          git branch -q --set-upstream-to="origin/$B" || true
+          echo "Đã bật git thật: nhánh $B. Các khác biệt so với GitHub hiện trong danh sách thay đổi."
+        else
+          echo "Repo trên GitHub chưa có commit: commit đầu tiên của bạn sẽ tạo nhánh $B."
+        fi
+        """
+    }
+
     /// Removes token-looking strings from anything that is shown.
     public static func scrubbed(_ text: String) -> String {
         text.replacingOccurrences(of: #"(ghp|gho|ghu|ghs|github_pat)_[A-Za-z0-9_]{10,}"#, with: "•••", options: .regularExpression)

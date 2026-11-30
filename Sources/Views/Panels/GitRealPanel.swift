@@ -37,6 +37,7 @@ struct GitRealPanel: View {
             }
             syncState
             if let prompt { inputRow(prompt) }
+            missingWarning
             commitBox
             if let outcome = git.outcome { outcomeCard(outcome) }
             changes
@@ -44,6 +45,23 @@ struct GitRealPanel: View {
         }
         .task(id: root) { await git.refresh(root) }
         .onChange(of: vm.isConnected) { _ in Task { await git.refresh(root) } }
+    }
+
+    /// Committing everything also commits deletions: files missing here would disappear from GitHub.
+    @ViewBuilder
+    private var missingWarning: some View {
+        let missing = snapshot.changes.filter { $0.badge == "D" && !$0.staged }.count
+        if missing > 0 {
+            VStack(alignment: .leading, spacing: 5) {
+                Label("\(missing) file có trong git nhưng không có ở đây: commit sẽ XOÁ chúng.", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Khôi phục \(missing) file thiếu") { act(resetsMarks: false) { await git.restoreMissing(root: root) } }
+                    .font(.system(size: 11, weight: .bold))
+                    .disabled(!git.busy.isEmpty)
+            }
+        }
     }
 
     private var header: some View {
@@ -306,5 +324,63 @@ struct GitRealPanel: View {
             reloadEditors()
             if ok && resetsMarks { committed() }
         }
+    }
+}
+
+/// Offered for a folder without `.git` (a downloaded archive): turn it into a real repository, files untouched.
+struct GitAdoptCard: View {
+    let root: URL
+    let suggested: String
+    let branch: String
+    let palette: IDEColorPalette
+    let adopted: () -> Void
+
+    @ObservedObject private var git = VMGitService.shared
+    @ObservedObject private var vm = VMGuestSSH.shared
+    @State private var repository = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("Bật git thật cho dự án này")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundColor(Color(hex: palette.foreground))
+            Text("Tải lịch sử từ GitHub rồi giữ nguyên mọi file của bạn: khác biệt sẽ hiện là thay đổi để commit / push.")
+                .font(.system(size: 10.5))
+                .foregroundColor(Color(hex: palette.gutterForeground))
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("chủ/repo hoặc link GitHub", text: $repository)
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
+                .font(.system(size: 12, design: .monospaced))
+                .padding(8)
+                .background(Color(hex: palette.editorBackground))
+                .cornerRadius(7)
+            Button {
+                Task { if await git.adopt(remote: repository, branch: branch, root: root) { adopted() } }
+            } label: {
+                HStack(spacing: 6) {
+                    if !git.busy.isEmpty { ProgressView().scaleEffect(0.7) }
+                    Label(vm.isConnected ? "Bật git thật" : "Cần máy ảo đang chạy (tab Terminal)", systemImage: "arrow.triangle.branch")
+                        .font(.system(size: 11.5, weight: .bold))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(Color(hex: palette.accent))
+                .foregroundColor(.white)
+                .cornerRadius(8)
+            }
+            .buttonStyle(.plain)
+            .disabled(!vm.isConnected || repository.isEmpty || !git.busy.isEmpty)
+            if let outcome = git.outcome, outcome.title == "Bật git" {
+                Text(outcome.hint.isEmpty ? String(outcome.output.suffix(400)) : outcome.hint)
+                    .font(.system(size: 10.5))
+                    .foregroundColor(outcome.ok ? .green : .orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(10)
+        .background(Color(hex: palette.currentLineBackground))
+        .cornerRadius(9)
+        .onAppear { if repository.isEmpty { repository = GitParsing.githubSlug(suggested) ?? suggested } }
     }
 }

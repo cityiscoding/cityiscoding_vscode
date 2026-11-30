@@ -64,7 +64,14 @@ public final class AgentAccountService: ObservableObject {
         AgentAccountStorage.setActive(account.id, account.kind)
         active[account.kind] = account.id
         message = "Đang dùng \(account.kind.title): \(account.label)."
+        await publishToVM()
         await refresh(account.kind)
+    }
+
+    /// So that `claude`, `copilot` and `cursor-agent` typed in a new terminal use the same accounts.
+    public func publishToVM() async {
+        guard VMGuestSSH.shared.isConnected else { return }
+        _ = await VMGuestSSH.shared.run(AgentAccountStorage.publishScript(active), timeout: 30)
     }
 
     private func refresh(_ kind: AgentAccountKind) async {

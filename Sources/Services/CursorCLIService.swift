@@ -24,12 +24,14 @@ public final class CursorCLIService: ObservableObject {
     @Published public private(set) var loginURL: URL?
     @Published public private(set) var loginMessage = ""
     @Published public private(set) var loggingIn = false
-    @Published public private(set) var signedIn: Bool = UserDefaults.standard.bool(forKey: "3012.cursor.signedIn") {
-        didSet { UserDefaults.standard.set(signedIn, forKey: "3012.cursor.signedIn") }
+    @Published public private(set) var signedIn: Bool = UserDefaults.standard.bool(forKey: CursorCLIService.accountKey("3012.cursor.signedIn")) {
+        didSet { UserDefaults.standard.set(signedIn, forKey: Self.accountKey("3012.cursor.signedIn")) }
     }
+    /// What is remembered about a sign-in belongs to the account that made it.
+    nonisolated static func accountKey(_ base: String) -> String { base + AgentAccountStorage.activeID(.cursor) }
     /// Identity the CLI already stored (email / login name). Tokens are not read.
-    @Published public private(set) var accountEmail: String = UserDefaults.standard.string(forKey: "3012.cursor.accountEmail") ?? "" {
-        didSet { UserDefaults.standard.set(accountEmail, forKey: "3012.cursor.accountEmail") }
+    @Published public private(set) var accountEmail: String = UserDefaults.standard.string(forKey: CursorCLIService.accountKey("3012.cursor.accountEmail")) ?? "" {
+        didSet { UserDefaults.standard.set(accountEmail, forKey: Self.accountKey("3012.cursor.accountEmail")) }
     }
     /// Install the newest CLI release automatically (checked at most once a day while the VM runs).
     @Published public var autoUpdate: Bool = UserDefaults.standard.object(forKey: "3012.cursor.autoUpdate") as? Bool ?? true {
@@ -202,9 +204,26 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
     // MARK: - Sign-in (the CLI's own browser login)
 
     public func switchedAccount() async {
-        signedIn = false
+        cancelLogin()
+        loginURL = nil
+        loginMessage = ""
+        signedIn = UserDefaults.standard.bool(forKey: Self.accountKey("3012.cursor.signedIn"))
+        accountEmail = UserDefaults.standard.string(forKey: Self.accountKey("3012.cursor.accountEmail")) ?? ""
+        models = []
+        modelNames = [:]
+        UserDefaults.standard.removeObject(forKey: Self.modelsKey)
+        UserDefaults.standard.removeObject(forKey: Self.namesKey)
         await refreshStatus()
-        AgentAccountService.shared.note(.cursor, info: signedIn ? "đã đăng nhập" : "chưa đăng nhập")
+        guard isInstalled else { return }
+        await refreshAccountIdentity()
+        // A model list is proof of the sign-in; an identity without one is shown as it is.
+        if await fetchModels() { signedIn = true }
+        publishAccountInfo()
+    }
+
+    private func publishAccountInfo() {
+        let state = signedIn ? "đã đăng nhập" : "chưa đăng nhập"
+        AgentAccountService.shared.note(.cursor, info: accountEmail.isEmpty ? state : accountEmail + " · " + state)
     }
 
     public func beginLogin() async {
@@ -314,6 +333,7 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
             }
         if let email = emails.first {
             accountEmail = email
+            publishAccountInfo()
         }
     }
 

@@ -104,6 +104,10 @@ public final class VMGitService: ObservableObject {
         let login = GitHubAccountService.shared.activeAccount?.login ?? "cityiscoding"
         let quoted = SSHWorkspaceService.shellQuote(message)
         return """
+        # Files older versions of the app kept in the project (they hold file contents) stay out of every commit,
+        # without touching the user's .gitignore.
+        X="$(git rev-parse --git-path info/exclude)"; mkdir -p "$(dirname "$X")"; touch "$X"
+        for p in .3012git.json .3012baseline.json .3012deleted.json .3012meta/ .ExternalMirror/; do grep -qxF "$p" "$X" || printf '%s\\n' "$p" >> "$X"; done
         git add -A || exit 1
         N=""; git config user.name >/dev/null 2>&1 || N="-c user.name=\(login)"
         E=""; git config user.email >/dev/null 2>&1 || E="-c user.email=\(login)@users.noreply.github.com"
@@ -160,6 +164,32 @@ public final class VMGitService: ObservableObject {
         let quoted = SSHWorkspaceService.shellQuote(path)
         return await perform("Bỏ thay đổi \(path)", root: root,
                              untracked ? "rm -f -- \(quoted)" : "git checkout HEAD -- \(quoted) 2>&1")
+    }
+
+    /// Brings back only the files that are missing from the folder; changed files are not touched.
+    public func restoreMissing(root: URL) async -> Bool {
+        await perform("Khôi phục file bị thiếu", root: root, "git ls-files -z --deleted | xargs -0 -r git checkout -- 2>&1")
+    }
+
+    /// Gives a folder made from a downloaded archive a real repository, keeping every file as it is.
+    public func adopt(remote: String, branch: String, root: URL) async -> Bool {
+        let typed = remote.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let slug = GitParsing.githubSlug(typed) ?? GitHubCodespace.slug(typed) else {
+            outcome = Outcome(title: "Bật git", ok: false, hint: "Nhập địa chỉ repo GitHub dạng chủ/tên.", output: "")
+            return false
+        }
+        guard VMGuestSSH.shared.isConnected else {
+            outcome = Outcome(title: "Bật git", ok: false, hint: "Mở tab Terminal và đợi máy ảo chạy trước.", output: "")
+            return false
+        }
+        loadedRoot = root
+        // The remote is not in the repository yet, so the credentials are set up for the address being added.
+        snapshot = GitRepoSnapshot()
+        snapshot.remote = "https://github.com/\(slug).git"
+        let auth = await authentication()
+        let ok = await perform("Bật git", root: root, "G=''\n" + auth + GitParsing.adoptScript(slug: slug, branch: branch), timeout: 600)
+        await forgetToken()
+        return ok
     }
 
     /// The diff of one changed file (its content when git does not track it yet).

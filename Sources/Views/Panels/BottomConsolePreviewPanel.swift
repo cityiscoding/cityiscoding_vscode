@@ -354,40 +354,15 @@ public struct BottomConsolePreviewPanel: View {
                     }
                 }
 
-                Button {
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                        detent = .compact
-                    }
-                } label: {
-                    Image(systemName: "minus.rectangle")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
-                        .frame(width: 30, height: 30)
-                        .contentShape(Rectangle())
+                IDEIconButton(icon: "minus", label: "Thu nhỏ terminal", color: Color(hex: palette.gutterForeground)) {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) { detent = .compact }
                 }
-                .accessibilityLabel("Thu nhỏ terminal")
-
-                Button {
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                        detent = detent == .expanded ? .half : .expanded
-                    }
-                } label: {
-                    Image(systemName: detent == .expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(Color(hex: palette.foreground))
-                        .frame(width: 34, height: 30)
-                        .contentShape(Rectangle())
+                IDEIconButton(icon: detent == .expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                              label: "Phóng to terminal", color: Color(hex: palette.foreground), size: 13) {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) { detent = detent == .expanded ? .half : .expanded }
                 }
-                .accessibilityLabel("Phóng to terminal")
-
-                Button {
+                IDEIconButton(icon: "chevron.down", label: "Đóng bảng dưới", color: Color(hex: palette.gutterForeground)) {
                     onClose()
-                } label: {
-                    Image(systemName: "chevron.down.circle.fill")
-                        .font(.system(size: 17))
-                        .foregroundColor(Color(hex: palette.gutterForeground))
-                        .frame(width: 34, height: 30)
-                        .contentShape(Rectangle())
                 }
             }
             .padding(.horizontal, 10)

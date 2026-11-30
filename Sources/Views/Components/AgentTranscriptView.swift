@@ -400,7 +400,7 @@ struct AgentStopCard: View {
         switch info.kind {
         case .policy: return ("hand.raised.fill", .orange)
         case .quota: return ("hourglass", .orange)
-        case .auth, .signInCopilot: return ("person.badge.key.fill", Color(hex: palette.accent))
+        case .auth, .signInCopilot, .signInClaude: return ("person.badge.key.fill", Color(hex: palette.accent))
         case .network: return ("wifi.exclamationmark", .orange)
         case .tooLarge: return ("doc.badge.ellipsis", .orange)
         case .model, .empty: return ("questionmark.circle.fill", .orange)
@@ -434,6 +434,7 @@ struct AgentStopCard: View {
                 }
             }
             if info.kind == .signInCopilot { AgentCopilotSignIn(palette: palette) }
+            if info.kind == .signInClaude { AgentClaudeSignIn(palette: palette, expired: true) }
             HStack(spacing: 8) {
                 if info.kind.canContinue, let onContinue { button("Tiếp tục", "play.fill", prominent: true, onContinue) }
                 if info.kind.canRetry, let onRetry { button("Thử lại", "arrow.clockwise", prominent: !info.kind.canContinue, onRetry) }

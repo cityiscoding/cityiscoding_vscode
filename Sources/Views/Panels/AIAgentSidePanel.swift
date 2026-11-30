@@ -56,6 +56,8 @@ public struct AIAgentSidePanel: View {
     @ObservedObject private var ruleLibrary = AgentRuleLibrary.shared
     @State private var showRules = false
     @State private var showAccounts = false
+    /// "Claude (sign in)" was picked while Claude Code is not signed in: the card is shown in the chat.
+    @State private var showClaudeSignIn = false
     @ObservedObject private var accounts = AgentAccountService.shared
 
     /// Cityiscoding's agent colour (assistant header, command names).
@@ -270,6 +272,15 @@ public struct AIAgentSidePanel: View {
                             }
                         }
                     }
+                    if !claudeVM.isReady {
+                        Section(preferences.tr("Tài khoản Claude", "Claude account")) {
+                            Button {
+                                showClaudeSignIn = true
+                            } label: {
+                                Label(preferences.tr("Claude (đăng nhập)…", "Claude (sign in)…"), systemImage: "person.badge.key")
+                            }
+                        }
+                    }
                     if !aiService.profiles.isEmpty {
                         Section(preferences.tr("Nhà cung cấp", "Providers")) {
                             ForEach(aiService.profiles) { profile in
@@ -378,28 +389,11 @@ public struct AIAgentSidePanel: View {
 
                 Spacer(minLength: 8)
 
-                HStack(spacing: 14) {
-                    Button {
-                        showConfigSheet = true
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 14))
-                            .foregroundColor(Color(hex: palette.foreground))
-                            .frame(width: 32, height: 32)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel(preferences.tr("Cấu hình AI", "AI settings"))
-
-                    Button {
-                        onClose()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(Color(hex: palette.gutterForeground))
-                            .frame(width: 32, height: 32)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel(preferences.tr("Đóng", "Close"))
+                HStack(spacing: 4) {
+                    IDEIconButton(icon: "slider.horizontal.3", label: preferences.tr("Cấu hình AI", "AI settings"),
+                                  color: Color(hex: palette.foreground)) { showConfigSheet = true }
+                    IDEIconButton(icon: "xmark", label: preferences.tr("Đóng", "Close"),
+                                  color: Color(hex: palette.gutterForeground), size: 13) { onClose() }
                 }
             }
             .padding(.horizontal, 10)
@@ -415,26 +409,18 @@ public struct AIAgentSidePanel: View {
                         Button {
                             insertAtEnd("@\(workspace.relativePath(for: active.fileURL)) ")
                         } label: {
-                            Label(active.title, systemImage: "doc.text.fill")
-                                .font(.system(size: 10, weight: .semibold))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 4)
-                                .background(Color(hex: palette.accent).opacity(0.2))
-                                .foregroundColor(Color(hex: palette.accent))
-                                .cornerRadius(6)
+                            IDEChipLabel(text: active.title, icon: "doc.text.fill", tint: Color(hex: palette.accent),
+                                         foreground: Color(hex: palette.foreground), fill: Color(hex: palette.currentLineBackground),
+                                         highlighted: true)
                         }
                     }
                     if workspace.selectedSnippetInActiveTab() != nil {
                         Button {
                             insertAtEnd("@selection ")
                         } label: {
-                            Label("@selection", systemImage: "selection.pin.in.out")
-                                .font(.system(size: 10, weight: .semibold))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 4)
-                                .background(Color.purple.opacity(0.22))
-                                .foregroundColor(.purple)
-                                .cornerRadius(6)
+                            IDEChipLabel(text: "@selection", icon: "selection.pin.in.out", tint: .purple,
+                                         foreground: Color(hex: palette.foreground), fill: Color(hex: palette.currentLineBackground),
+                                         highlighted: true)
                         }
                     }
 
@@ -452,26 +438,16 @@ public struct AIAgentSidePanel: View {
                                 insertAtEnd("\(chip) ")
                             }
                         } label: {
-                            Text(chip)
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 4)
-                                .background(Color(hex: palette.currentLineBackground))
-                                .foregroundColor(chip.hasPrefix("/") ? Color.orange : Color.cyan)
-                                .cornerRadius(6)
+                            IDEChipLabel(text: chip, tint: Color(hex: palette.accent), foreground: Color(hex: palette.foreground),
+                                         fill: Color(hex: palette.currentLineBackground), monospaced: true)
                         }
                     }
 
                     Button {
                         showSkillCreatorSheet = true
                     } label: {
-                        Label("+ /Skill", systemImage: "plus")
-                            .font(.system(size: 10, weight: .medium))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 4)
-                            .background(Color(hex: palette.currentLineBackground))
-                            .foregroundColor(Color(hex: palette.gutterForeground))
-                            .cornerRadius(6)
+                        IDEChipLabel(text: "Skill", icon: "plus", tint: Color(hex: palette.gutterForeground),
+                                     foreground: Color(hex: palette.gutterForeground), fill: Color(hex: palette.currentLineBackground))
                     }
                 }
                 .padding(.horizontal, 10)
@@ -701,14 +677,9 @@ public struct AIAgentSidePanel: View {
         return Button {
             showRules = true
         } label: {
-            Label(preferences.tr("Quy tắc", "Rules") + (count > 0 ? " \(count)" : "") + (role.map { " · " + $0 } ?? ""),
-                  systemImage: "list.bullet.rectangle")
-                .font(.system(size: 10, weight: .semibold))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(Self.agentTint.opacity(count > 0 || role != nil ? 0.24 : 0.12))
-                .foregroundColor(Self.agentTint)
-                .cornerRadius(6)
+            IDEChipLabel(text: preferences.tr("Quy tắc", "Rules") + (count > 0 ? " \(count)" : "") + (role.map { " · " + $0 } ?? ""),
+                         icon: "list.bullet.rectangle", tint: Self.agentTint, foreground: Color(hex: palette.foreground),
+                         fill: Color(hex: palette.currentLineBackground), highlighted: role != nil)
         }
     }
 
@@ -722,17 +693,41 @@ public struct AIAgentSidePanel: View {
         Button {
             showAccounts = true
         } label: {
-            Label(account.map { $0.info.hasPrefix("@") ? $0.info : $0.label } ?? preferences.tr("Tài khoản", "Accounts"),
-                  systemImage: "person.crop.circle")
-                .font(.system(size: 10, weight: .semibold))
-                .lineLimit(1)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(Color(hex: palette.currentLineBackground))
-                .foregroundColor(Color(hex: palette.foreground))
-                .cornerRadius(6)
+            IDEChipLabel(text: account.map { $0.info.hasPrefix("@") || $0.info.contains("@") ? $0.info : $0.label }
+                            ?? preferences.tr("Tài khoản", "Accounts"),
+                         icon: "person.crop.circle", tint: Color(hex: palette.accent), foreground: Color(hex: palette.foreground),
+                         fill: Color(hex: palette.currentLineBackground))
         }
-        .sheet(isPresented: $showAccounts) { AgentAccountsSheet() }
+        .sheet(isPresented: $showAccounts) { AgentAccountsSheet(preferences: preferences) }
+        .task(id: vmSSH.connected) { await accounts.publishToVM() }
+    }
+
+    private func claudeSignedIn() {
+        let waiting = !claudeActive && aiService.messages.last?.stop?.kind == .signInClaude
+        guard showClaudeSignIn || waiting else { return }
+        showClaudeSignIn = false
+        useClaude()
+        if waiting { resendToClaude(aiService.messages.last { $0.role == .user && !$0.isToolReport }?.text) }
+    }
+
+    private func claudeSignedInAgain() {
+        guard claudeVMActive, !claude.isRunning, let last = claude.messages.last, last.role == .error,
+              AgentStopInfo.isClaudeAuthFailure(last.text) else { return }
+        resendToClaude(claude.messages.last { $0.role == .user }?.text)
+    }
+
+    private func useClaude() {
+        claudeSSH.useAsAgent = false
+        claudeVM.useAsAgent = true
+    }
+
+    private func resendToClaude(_ text: String?) {
+        guard let text, !text.isEmpty else { return }
+        Task {
+            // The status is applied first, so the message goes to the Claude conversation.
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            if claudeVMActive { submitPrompt(text) }
+        }
     }
 
     // MARK: - Claude account conversation
@@ -775,7 +770,9 @@ public struct AIAgentSidePanel: View {
                     .foregroundColor(.orange)
                     .padding(.horizontal, 10)
             }
-            if claude.messages.last?.role == .error {
+            if let last = claude.messages.last, last.role == .error, claude.isVM, AgentStopInfo.isClaudeAuthFailure(last.text) {
+                AgentClaudeSignIn(palette: palette, expired: true).padding(.horizontal, 10)
+            } else if claude.messages.last?.role == .error {
                 Button {
                     submitPrompt(preferences.tr("Tiếp tục nhiệm vụ đang dở từ đúng chỗ dừng.", "Continue the unfinished task from where it stopped."))
                 } label: {
@@ -1039,6 +1036,21 @@ public struct AIAgentSidePanel: View {
                                 .id("thinking-indicator")
                         }
                     }
+                    if showClaudeSignIn {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Label(preferences.tr("Đăng nhập Claude", "Sign in to Claude"), systemImage: "sparkles")
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundColor(Color(hex: palette.foreground))
+                                Spacer()
+                                Button { showClaudeSignIn = false } label: { Image(systemName: "xmark").font(.system(size: 11, weight: .bold)) }
+                            }
+                            AgentClaudeSignIn(palette: palette)
+                        }
+                        .padding(10)
+                        .background(Color(hex: palette.currentLineBackground))
+                        .cornerRadius(10)
+                    }
                     Color.clear.frame(height: 1).id("chat-end")
                 }
                 .padding(10)
@@ -1102,6 +1114,13 @@ public struct AIAgentSidePanel: View {
             .onChange(of: claude.messages) { _ in
                 if claudeActive, followingChat { proxy.scrollTo("chat-end", anchor: .bottom) }
             }
+            .modifier(ClaudeSignInWatcher(
+                ready: claudeVM.isReady,
+                phase: claudeVM.loginPhase,
+                // Signed in from the chat: Claude becomes the agent and the waiting message is sent.
+                onReady: { claudeSignedIn() },
+                // A new sign-in after Claude refused the old one.
+                onSignedInAgain: { claudeSignedInAgain() }))
             // Signed in to Copilot from the chat: send the message that was waiting for it.
             .onChange(of: copilot.loginSucceededCount) { _ in
                 guard !claudeActive, aiService.messages.last?.stop?.kind == .signInCopilot else { return }

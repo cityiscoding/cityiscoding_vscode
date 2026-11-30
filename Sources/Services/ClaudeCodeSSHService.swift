@@ -173,6 +173,10 @@ public final class ClaudeCodeSSHService: ObservableObject {
     }
 
     private func statusDidChange() {
+        if isVM {
+            if case .ready(_, let account) = status { AgentAccountService.shared.note(.claude, info: account.isEmpty ? "đã đăng nhập" : account) }
+            if case .needsLogin = status { AgentAccountService.shared.note(.claude, info: "chưa đăng nhập") }
+        }
         guard case .ready = status else { return }
         noteIntent()
         guard !agentChoiceMade else { return }
@@ -226,7 +230,9 @@ public final class ClaudeCodeSSHService: ObservableObject {
 
     private enum Scripts {
         /// PATH covers the native installer (~/.local/bin); $D is the scratch folder on the host.
-        static var prelude: String { "export PATH=\"$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH\"; [ -f /etc/alpine-release ] && export USE_BUILTIN_RIPGREP=0; D=\"$HOME/.3012-claude\"; mkdir -p \"$D\"\n" + AgentAccountStorage.exports(.claude) + vmConfigDir }
+        static let basePrelude = "export PATH=\"$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH\"; [ -f /etc/alpine-release ] && export USE_BUILTIN_RIPGREP=0; D=\"$HOME/.3012-claude\"; mkdir -p \"$D\"\n"
+        /// Extra accounts exist in the terminal VM only: the user's SSH server keeps its own configuration.
+        static func prelude(vm: Bool) -> String { basePrelude + (vm ? AgentAccountStorage.exports(.claude) : "") + vmConfigDir }
 
         /// Terminal VM whose /root is the iPhone folder (9p, cache=none): Claude Code's config, lock files and
         /// credentials go to the VM disk instead (CLAUDE_CONFIG_DIR); file locking and renames on that share stall.
@@ -319,7 +325,7 @@ exit 0
             return
         }
         status = .checking
-        let script = Scripts.prelude + """
+        let script = shellPrelude + """
         for f in /etc/profile "$HOME/.profile" "$HOME/.bashrc" "$HOME/.ashrc"; do [ -f "$f" ] && . "$f" >/dev/null 2>&1 < /dev/null; done
         export PATH="$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH"
         if command -v claude >/dev/null 2>&1; then
@@ -406,7 +412,7 @@ exit 0
         defer { isInstalling = false }
         if isVM {
             // Alpine (musl): the official npm package with the system ripgrep, as Claude Code's docs describe.
-            installLog += await ssh.executeCommandOnVPS(Scripts.prelude + """
+            installLog += await ssh.executeCommandOnVPS(shellPrelude + """
             apk --wait 900 add --no-cache nodejs npm libgcc libstdc++ ripgrep bash curl util-linux-misc 2>&1 | tail -n 5
             npm install -g @anthropic-ai/claude-code@latest 2>&1 | tail -n 15
             command -v claude >/dev/null 2>&1 && claude --version
@@ -414,7 +420,7 @@ exit 0
             await refreshStatus(ssh: ssh)
             return
         }
-        let script = Scripts.prelude + """
+        let script = shellPrelude + """
         (curl -fsSL https://claude.ai/install.sh | bash) 2>&1 | tail -n 25
         if ! command -v claude >/dev/null 2>&1; then
           echo "--- thử npm ---"
@@ -431,7 +437,7 @@ exit 0
 
     public func logout(ssh: any ClaudeShellHost) async {
         guard ssh.isConnected else { return }
-        _ = await ssh.executeCommandOnVPS(Scripts.prelude + "claude auth logout 2>&1 | tail -n 3")
+        _ = await ssh.executeCommandOnVPS(shellPrelude + "claude auth logout 2>&1 | tail -n 3")
         await refreshStatus(ssh: ssh)
     }
 
@@ -492,7 +498,7 @@ exit 0
         let b64 = Data(prompt.utf8).base64EncodedString()
         let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let modelArg = (trimmedModel.isEmpty || trimmedModel == "default") ? "" : " --model " + SSHWorkspaceService.shellQuote(trimmedModel)
-        let script = Scripts.prelude + """
+        let script = Scripts.prelude(vm: true) + """
         printf %s '\(b64)' | base64 -d > "$D/agent.prompt"
         cd \(service.remoteDirectoryExpression()) 2>/dev/null || cd "$HOME"
         claude -p --output-format text\(modelArg) < "$D/agent.prompt" 2>&1
@@ -518,7 +524,7 @@ exit 0
                                          "ANTHROPIC_MODEL": model.trimmingCharacters(in: .whitespacesAndNewlines)]
         let json = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
         let b64 = json.base64EncodedString()
-        let script = Scripts.prelude + """
+        let script = shellPrelude + """
         mkdir -p "$HOME/.claude"
         printf %s '\(b64)' | base64 -d > "$D/gw.json"
         node -e '
@@ -544,7 +550,7 @@ exit 0
         loginPhase = .starting
         loginURL = nil
         loginMessage = ""
-        var script = Scripts.prelude
+        var script = shellPrelude
         script += Scripts.write(Scripts.login, name: "login.sh")
         script += """
             : > "$D/login.out"
@@ -567,7 +573,7 @@ exit 0
         var lastVisible = ""
         var lastChange = Date()
         while !Task.isCancelled, Date().timeIntervalSince(startedAt) < 15 * 60 {
-            let command = Scripts.prelude + "tail -c 8000 \"$D/login.out\" 2>/dev/null\nprintf '\\n__CC_LOGIN_DONE__:%s\\n' \"$(cat \"$D/login.done\" 2>/dev/null)\"\n"
+            let command = shellPrelude + "tail -c 8000 \"$D/login.out\" 2>/dev/null\nprintf '\\n__CC_LOGIN_DONE__:%s\\n' \"$(cat \"$D/login.done\" 2>/dev/null)\"\n"
             let output = await ssh.executeCommandOnVPS(command)
             let doneMarker = "__CC_LOGIN_DONE__:"
             let text = Self.stripANSI(output)
@@ -614,7 +620,7 @@ exit 0
             if text.contains("Login successful") {
                 loginPhase = .verifying
                 // The CLI waits for Enter after "Login successful".
-                _ = await ssh.executeCommandOnVPS(Scripts.prelude + "if [ -p \"$D/login.fifo\" ] && [ ! -s \"$D/login.done\" ]; then printf '\\n' | timeout 5 tee \"$D/login.fifo\" >/dev/null; fi; echo ok")
+                _ = await ssh.executeCommandOnVPS(shellPrelude + "if [ -p \"$D/login.fifo\" ] && [ ! -s \"$D/login.done\" ]; then printf '\\n' | timeout 5 tee \"$D/login.fifo\" >/dev/null; fi; echo ok")
                 await refreshStatus(ssh: ssh)
                 if case .ready = status {
                     loginPhase = .succeeded
@@ -655,7 +661,7 @@ exit 0
         guard loginPhase == .waitingForCode || loginPhase == .starting else { return }
         loginMessage = ""
         let encoded = Data(code.utf8).base64EncodedString()
-        let script = Scripts.prelude + """
+        let script = shellPrelude + """
         T=""; command -v timeout >/dev/null 2>&1 && T="timeout 5"
         if [ -p "$D/login.fifo" ] && [ ! -s "$D/login.done" ]; then
           ( printf %s '\(encoded)' | base64 -d; printf '\\n' ) | $T tee "$D/login.fifo" >/dev/null && echo sent || echo failed
@@ -680,7 +686,7 @@ exit 0
         loginURL = nil
         loginMessage = ""
         guard ssh.isConnected else { return }
-        _ = await ssh.executeCommandOnVPS(Scripts.prelude + "P=$(cat \"$D/login.pid\" 2>/dev/null); if [ -n \"$P\" ]; then kill -TERM -- \"-$P\" 2>/dev/null; kill -TERM \"$P\" 2>/dev/null; fi; : > \"$D/login.done\"; echo ok")
+        _ = await ssh.executeCommandOnVPS(shellPrelude + "P=$(cat \"$D/login.pid\" 2>/dev/null); if [ -n \"$P\" ]; then kill -TERM -- \"-$P\" 2>/dev/null; kill -TERM \"$P\" 2>/dev/null; fi; : > \"$D/login.done\"; echo ok")
     }
 
     // MARK: - Running prompts
@@ -689,6 +695,8 @@ exit 0
     public func postNote(_ text: String) {
         messages.append(ClaudeCodeMessage(role: .system, text: text))
     }
+
+    private var shellPrelude: String { Scripts.prelude(vm: isVM) }
 
     /// Another account is active: a session belongs to the account that made it.
     public func switchedAccount(ssh: any ClaudeShellHost) async {
@@ -743,7 +751,7 @@ exit 0
         let argString = args.map { shellQuote($0) }.joined(separator: " ")
 
         let promptB64 = Data(capped.utf8).base64EncodedString()
-        var launch = Scripts.prelude
+        var launch = shellPrelude
         launch += Scripts.write(Scripts.run, name: "run.sh")
         launch += "printf %s '\(promptB64)' | base64 -d > \"$D/\(id).prompt\"\n"
         launch += "WD=\(remoteDirectoryExpression())\n"
@@ -774,7 +782,7 @@ exit 0
 
     public func stop(ssh: any ClaudeShellHost) async {
         guard let id = currentRunID, ssh.isConnected else { return }
-        _ = await ssh.executeCommandOnVPS(Scripts.prelude + "P=$(cat \"$D/\(id).pid\" 2>/dev/null); if [ -n \"$P\" ]; then kill -TERM -- \"-$P\" 2>/dev/null; kill -TERM \"$P\" 2>/dev/null; fi; echo 143 > \"$D/\(id).exit\"; echo ok")
+        _ = await ssh.executeCommandOnVPS(shellPrelude + "P=$(cat \"$D/\(id).pid\" 2>/dev/null); if [ -n \"$P\" ]; then kill -TERM -- \"-$P\" 2>/dev/null; kill -TERM \"$P\" 2>/dev/null; fi; echo 143 > \"$D/\(id).exit\"; echo ok")
         runNote = "Đã gửi lệnh dừng."
     }
 
@@ -791,7 +799,7 @@ exit 0
         let deadline = Date().addingTimeInterval(60 * 60)
         while !Task.isCancelled, Date() < deadline {
             // The exit code is read first, so a finished run is always read to its last line.
-            var command = Scripts.prelude
+            var command = shellPrelude
             command += "ID=\(runID)\n"
             command += "E=\"$(cat \"$D/$ID.exit\" 2>/dev/null)\"\n"
             command += "sed -n '\(consumedLines + 1),$p' \"$D/$ID.jsonl\" 2>/dev/null\n"
@@ -837,11 +845,11 @@ exit 0
 
     private func finishRun(id: String, exitCode: Int, ssh: any ClaudeShellHost) async {
         if exitCode != 0 && !sawResult {
-            let errorText = await ssh.executeCommandOnVPS(Scripts.prelude + "tail -c 1500 \"$D/\(id).err\" 2>/dev/null")
+            let errorText = await ssh.executeCommandOnVPS(shellPrelude + "tail -c 1500 \"$D/\(id).err\" 2>/dev/null")
             let cleaned = errorText.trimmingCharacters(in: .whitespacesAndNewlines)
             append(.error, cleaned.isEmpty ? "Claude Code kết thúc với mã \(exitCode)." : cleaned)
         }
-        let note = await ssh.executeCommandOnVPS(Scripts.prelude + "head -c 400 \"$D/\(id).note\" 2>/dev/null; rm -f \"$D/\(id).prompt\" \"$D/\(id).jsonl\" \"$D/\(id).err\" \"$D/\(id).exit\" \"$D/\(id).pid\" \"$D/\(id).note\"")
+        let note = await ssh.executeCommandOnVPS(shellPrelude + "head -c 400 \"$D/\(id).note\" 2>/dev/null; rm -f \"$D/\(id).prompt\" \"$D/\(id).jsonl\" \"$D/\(id).err\" \"$D/\(id).exit\" \"$D/\(id).pid\" \"$D/\(id).note\"")
         let trimmedNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedNote.hasPrefix("3012:") { append(.system, trimmedNote) }
         isRunning = false

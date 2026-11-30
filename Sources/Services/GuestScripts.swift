@@ -217,6 +217,8 @@ public enum GuestScripts {
     export BROWSER=/usr/local/bin/xdg-open
     # Claude Code's config and login on the VM disk when /root is the iPhone folder (same as the app uses).
     if awk '$2=="/root" && $3=="9p" {f=1} END {exit !f}' /proc/mounts 2>/dev/null; then export CLAUDE_CONFIG_DIR=/var/lib/cityiscoding-home/.claude; fi
+    # The accounts chosen in the app.
+    \#(AgentAccountStorage.profileScript())
     # Terminal tabs live in tmux sessions named by the app: their processes survive a dropped SSH connection,
     # the app going to the background and closing/reopening the tab view; closing the tab ends the session.
     if [ -n "${A3012_TMUX:-}" ] && [ -z "${TMUX:-}" ] && [ -t 0 ] && command -v tmux >/dev/null 2>&1; then

@@ -5,12 +5,12 @@ public struct AgentStopInfo: Codable, Equatable {
     public enum Kind: String, Codable, Equatable {
         /// The provider's safety / usage-policy filter. Never retried or routed to another model by the app.
         case policy
-        case quota, auth, signInCopilot, network, tooLarge, model, empty, roundLimit, unfinished, error
+        case quota, auth, signInCopilot, signInClaude, network, tooLarge, model, empty, roundLimit, unfinished, error
 
         /// "Tiếp tục" makes sense: the work so far is fine, the model only has to carry on.
         public var canContinue: Bool { [.roundLimit, .unfinished, .network, .quota, .empty].contains(self) }
         /// The same request can simply be sent again.
-        public var canRetry: Bool { [.quota, .auth, .network, .empty, .model, .error, .signInCopilot].contains(self) }
+        public var canRetry: Bool { [.quota, .auth, .network, .empty, .model, .error, .signInCopilot, .signInClaude].contains(self) }
         public var suggestsModelChange: Bool { [.quota, .auth, .tooLarge, .model, .empty].contains(self) }
     }
 
@@ -72,6 +72,14 @@ public struct AgentStopInfo: Codable, Equatable {
         return !".!?…:)]}\"'`>*_|。！？".contains(last) && !(last.unicodeScalars.first?.properties.isEmojiPresentation ?? false)
     }
 
+    /// Claude Code says it has no usable sign-in (not signed in, expired).
+    public static func isClaudeAuthFailure(_ message: String) -> Bool {
+        let text = message.lowercased()
+        return ["please run /login", "run `claude login`", "claude auth login", "invalid api key", "authentication_error",
+                "oauth token has expired", "oauth token revoked", "not logged in", "invalid bearer token",
+                "chưa đăng nhập"].contains { text.contains($0) }
+    }
+
     /// `status` is the HTTP status when there is one, `urlError` the URLError code for a transport failure.
     public static func from(message: String, status: Int?, urlError: Int?, domain: String, code: Int,
                             provider: String, model: String) -> AgentStopInfo {
@@ -83,6 +91,10 @@ public struct AgentStopInfo: Codable, Equatable {
         if domain == "Copilot" && code == 401 {
             return make(.signInCopilot, "GitHub Copilot chưa đăng nhập",
                         "Bấm Đăng nhập: app mở trang GitHub và sao chép mã sẵn. Xác nhận xong, tin nhắn này được gửi lại tự động.")
+        }
+        if domain == "ClaudeCode" && isClaudeAuthFailure(message) {
+            return make(.signInClaude, "Claude chưa đăng nhập",
+                        "Đăng nhập ngay bên dưới: mở trang Claude, dán mã quay lại. Xong, tin nhắn này được gửi lại bằng Claude.")
         }
         if isPolicyRefusal(message) {
             return make(.policy, "Nhà cung cấp từ chối theo chính sách nội dung",
