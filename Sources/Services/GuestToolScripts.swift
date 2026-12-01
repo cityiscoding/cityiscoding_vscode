@@ -90,7 +90,16 @@ public enum GuestToolScripts {
     NEED=18
     DIR=/opt/cityiscoding-node
     major() { printf '%s' "$1" | sed -E 's/^[^0-9]*([0-9]+:)?v?([0-9]+).*/\2/'; }
-    [ -x "$DIR/bin/node" ] && exit 0
+    # The links and the two global tools are checked on every run: an install cut short (app closed, machine
+    # stopped) left Node in place but never got yarn and typescript.
+    finish() {
+      mkdir -p /usr/local/bin
+      for b in node npm npx corepack; do [ -e "$DIR/bin/$b" ] && ln -sfn "$DIR/bin/$b" "/usr/local/bin/$b"; done
+      [ -x /usr/local/bin/yarn ] && [ -x /usr/local/bin/tsc ] && return 0
+      PATH="/usr/local/bin:$PATH" /usr/local/bin/npm install -g --no-fund --no-audit yarn typescript >/dev/null 2>&1 ||
+        echo "Cityiscoding: chưa cài được yarn / typescript, sẽ thử lại / will retry" >&2
+    }
+    [ -x "$DIR/bin/node" ] && { finish; exit 0; }
     # A recent enough Node that is already there (with npm) is left alone.
     if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
       have=$(major "$(node --version 2>/dev/null)")
@@ -117,9 +126,7 @@ public enum GuestToolScripts {
     # Global packages go to /usr/local, which is on PATH.
     mkdir -p "$DIR.new/etc" && echo 'prefix=/usr/local' > "$DIR.new/etc/npmrc"
     rm -rf "$DIR" && mv "$DIR.new" "$DIR" || exit 1
-    mkdir -p /usr/local/bin
-    for b in node npm npx corepack; do [ -e "$DIR/bin/$b" ] && ln -sfn "$DIR/bin/$b" "/usr/local/bin/$b"; done
-    /usr/local/bin/npm install -g --no-fund --no-audit yarn typescript >/dev/null 2>&1
+    finish
     /usr/local/bin/node --version
     """#
 

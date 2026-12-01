@@ -382,7 +382,7 @@ public enum GuestScripts {
         openssl-dev) echo libssl-dev ;;
         sqlite) echo sqlite3 ;;
         xz) echo xz-utils ;;
-        bind-tools) echo dnsutils ;;
+        bind-tools) echo bind9-dnsutils ;;
         util-linux-misc) echo "bsdutils util-linux" ;;
         libstdc++) echo libstdc++6 ;;
         libgcc) echo libgcc-s1 ;;
@@ -427,6 +427,12 @@ public enum GuestScripts {
       if [ -x /usr/local/sbin/cityiscoding-apt-heal ]; then /usr/local/sbin/cityiscoding-apt-heal; else $APT update; fi
     }
     have_lists() { ls /var/lib/apt/lists/*_Packages* >/dev/null 2>&1; }
+    # `apt-cache show` also succeeds for a name that is only referred to (ruff on Debian 13): it was not reported as
+    # missing, so one such name failed the whole batch. A virtual name with one provider still installs.
+    installable() {
+      c=$(LC_ALL=C apt-cache policy "$1" 2>/dev/null | sed -n 's/^ *Candidate: *//p')
+      case "$c" in ""|"(none)") $APT install -s "$1" >/dev/null 2>&1 ;; *) return 0 ;; esac
+    }
     updated_now=
     refresh() {
       if [ ! -e "$STAMP" ] || [ -n "$(find "$STAMP" -mtime +0 2>/dev/null)" ] || ! have_lists; then
@@ -468,7 +474,7 @@ public enum GuestScripts {
         for n in $names; do
           b=$(base "$n"); m=$(map "$b")
           [ "$m" = - ] && continue
-          for p in $m; do apt-cache show "$p" >/dev/null 2>&1 || { echo "  $b (no such package):" >&2; break; }; done
+          for p in $m; do installable "$p" || { echo "  $b (no such package):" >&2; break; }; done
         done
         exit 1 ;;
       del) pkgs=$(mapped); [ -n "$pkgs" ] || exit 0; exec $APT remove $pkgs ;;
