@@ -117,7 +117,7 @@ public struct OpenFolderHubSheet: View {
                             HStack(spacing: 12) {
                                 Image(systemName: "arrow.triangle.branch")
                                     .font(.system(size: 17))
-                                    .foregroundColor(.purple)
+                                    .foregroundColor(.accentColor)
                                     .frame(width: 24)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(L10n.tr("Clone từ Tài khoản GitHub (Private & Public)", "Clone from GitHub Account (Private & Public)"))

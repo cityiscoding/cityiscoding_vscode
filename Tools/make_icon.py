@@ -69,6 +69,22 @@ def svg(monochrome=False):
     return "\n".join(lines) + "\n"
 
 
+def banner():
+    """The README banner: the mark, the wordmark and one line of description on VS Code's dark surface."""
+    mark = svg().split("\n")
+    shapes = "\n".join(line for line in mark if line.lstrip().startswith(("<polygon", "<polyline", "<rect x=")))
+    return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1360 400" width="1360" height="400">
+  <rect width="1360" height="400" rx="40" fill="#1F1F1F"/>
+  <g transform="translate(60 40) scale(0.3125)">
+    <rect width="1024" height="1024" rx="228" fill="#181818" stroke="#2B2B2B" stroke-width="6"/>
+{shapes}
+  </g>
+  <text x="440" y="200" font-family="SF Mono, Menlo, Consolas, monospace" font-size="96" font-weight="800" fill="#CCCCCC">City<tspan fill="#3794FF">is</tspan>coding<tspan fill="{MINT}">_</tspan></text>
+  <text x="444" y="262" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="30" fill="#868686">Native code editor, Linux VM terminal &amp; AI agent for iPhone and iPad</text>
+</svg>
+'''
+
+
 def main():
     master = render()
     for path in sorted(glob.glob(os.path.join(ICONSET, "*.png"))):
@@ -83,6 +99,8 @@ def main():
         handle.write(svg())
     with open(SYMBOL, "w") as handle:
         handle.write(svg(monochrome=True))
+    with open("Resources/Brand/cityiscoding-banner.svg", "w") as handle:
+        handle.write(banner())
 
 
 if __name__ == "__main__":

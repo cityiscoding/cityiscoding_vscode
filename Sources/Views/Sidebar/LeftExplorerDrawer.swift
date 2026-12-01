@@ -1340,7 +1340,7 @@ public struct LeftExplorerDrawer: View {
                             HStack(spacing: 8) {
                                 Image(systemName: "key.fill")
                                     .font(.system(size: 14))
-                                    .foregroundColor(.purple)
+                                    .foregroundColor(Color(hex: palette.accent))
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(preferences.tr("Kết nối Tài khoản GitHub", "Connect GitHub Account"))
                                         .font(.system(size: 11.5, weight: .bold))
@@ -1355,7 +1355,7 @@ public struct LeftExplorerDrawer: View {
                                     .foregroundColor(Color(hex: palette.gutterForeground))
                             }
                             .padding(8)
-                            .background(Color.purple.opacity(0.14))
+                            .background(Color(hex: palette.accent).opacity(0.14))
                             .cornerRadius(7)
                         }
                         .buttonStyle(.plain)
@@ -1405,7 +1405,7 @@ public struct LeftExplorerDrawer: View {
                         } label: {
                             Text(preferences.tr("Chọn từ Kho Repo ↗", "Browse Repos ↗"))
                                 .font(.system(size: 10, weight: .semibold))
-                                .foregroundColor(.purple)
+                                .foregroundColor(Color(hex: palette.accent))
                         }
                         .buttonStyle(.plain)
                     }

@@ -689,8 +689,8 @@ public final class EditorPreferences: ObservableObject {
     public static let appAccentPresets: [(name: String, hex: String)] = [
         ("Theo Theme", ""),
         ("VS Code Blue", "#0078D4"),
-        ("Cityiscoding Violet", "#9C6BFF"),
-        ("Cityiscoding Mint", "#38E1C6"),
+        ("Violet", "#9C6BFF"),
+        ("VS Code Teal", "#4EC9B0"),
         ("iOS Blue", "#0A84FF"),
         ("Cyan", "#38BDF8"),
         ("Indigo", "#6366F1"),
