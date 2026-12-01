@@ -698,7 +698,11 @@ public enum GuestScripts {
         d-i clock-setup/ntp boolean false
         d-i partman-auto/disk string /dev/vda
         d-i partman-auto/method string regular
-        d-i partman-auto/choose_recipe select atomic
+        d-i partman-partitioning/choose_label select gpt
+        d-i partman-partitioning/default_label string gpt
+        d-i partman-auto/expert_recipe string cityiscoding :: 538 538 538 free $iflabel{ gpt } $reusemethod{ } method{ efi } format{ } . 2000 10000 -1 ext4 method{ format } format{ } use_filesystem{ } filesystem{ ext4 } mountpoint{ / } .
+        d-i partman-auto/choose_recipe select cityiscoding
+        d-i partman-basicfilesystems/no_swap boolean false
         d-i partman-partitioning/confirm_write_new_label boolean true
         d-i partman/choose_partition select finish
         d-i partman/confirm boolean true
