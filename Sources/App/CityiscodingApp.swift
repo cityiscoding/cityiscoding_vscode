@@ -241,6 +241,10 @@ public struct MainIDEWorkspaceView: View {
                             }
                         }
 
+                        if !isFullScreenZenMode && horizontalSizeClass == .regular && !editorTakesOver {
+                            statusBar(palette: palette)
+                        }
+
                         // iPhone activity bar stays on screen with the software keyboard (GeometryReader does not
                         // shrink for it). Compact while the keyboard is up; hide-keyboard lives on the bar.
                         if editorTakesOver {
@@ -292,11 +296,11 @@ public struct MainIDEWorkspaceView: View {
                         .onEnded { value in
                             guard abs(value.translation.width) > abs(value.translation.height) * 1.5 else { return }
                             if value.startLocation.x < 24 && value.translation.width > 55 {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                withAnimation(IDEMotion.panel) {
                                     showLeftExplorer = true
                                 }
                             } else if value.startLocation.x > geo.size.width - 24 && value.translation.width < -55 {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                withAnimation(IDEMotion.panel) {
                                     showRightAIPanel = true
                                 }
                             }
@@ -1157,7 +1161,7 @@ public struct MainIDEWorkspaceView: View {
                     }
                 },
                 onToggleAI: {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                    withAnimation(IDEMotion.panel) {
                         showRightAIPanel.toggle()
                     }
                 },
@@ -1916,7 +1920,7 @@ public struct MainIDEWorkspaceView: View {
         showLeftExplorer = false
         if !item.webviewViews.isEmpty {
             // Webview views live in the right panel (Cursor-style secondary side bar).
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { showRightAIPanel = true }
+            withAnimation(IDEMotion.panel) { showRightAIPanel = true }
             selectRightSidebar(item)
         } else if let view = item.treeViews.first {
             activityTreeTarget = ActivityTreeTarget(ext: ext, view: view)
@@ -1924,7 +1928,7 @@ public struct MainIDEWorkspaceView: View {
     }
 
     private func handleActivity(_ item: IDEActivityItem) {
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+        withAnimation(IDEMotion.panel) {
             applyActivity(item)
         }
     }
@@ -1962,68 +1966,46 @@ public struct MainIDEWorkspaceView: View {
         let isUltraNarrow = containerWidth < 355
         let isCompactPhone = containerWidth < 395
 
-        HStack(spacing: isUltraNarrow ? 3 : 5) {
-            // Brand Emblem + Activity Drawer Button
+        HStack(spacing: isUltraNarrow ? 4 : 6) {
+            // The mark opens the sidebar, as VS Code's top-left corner holds its menu.
             Button {
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                IDEHaptics.selection()
+                withAnimation(IDEMotion.panel) {
                     if !showLeftExplorer { explorerActivity = .explorer }
                     showLeftExplorer.toggle()
                 }
             } label: {
-                HStack(spacing: 3) {
-                    if !isUltraNarrow {
-                        IDECodeMarkVector(size: isCompactPhone ? 18 : 22)
-                    }
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "sidebar.left")
-                            .font(.system(size: isCompactPhone ? 12.5 : 13.5, weight: .semibold))
-                            .foregroundColor(Color(hex: palette.foreground))
-                            .frame(width: 22, height: 30)
-                        if sshService.isConnected {
-                            Circle().fill(Color.green).frame(width: 6, height: 6).offset(x: 1, y: 4)
-                        }
+                ZStack(alignment: .topTrailing) {
+                    IDECodeMarkVector(size: 28)
+                        .frame(width: 34, height: 34)
+                    if sshService.isConnected {
+                        Circle().fill(Color.green).frame(width: 7, height: 7)
                     }
                 }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(IDEPressStyle())
+            .accessibilityLabel(preferences.tr("Mở thanh bên", "Open sidebar"))
 
-            // Current Workspace Badge (Tap for Command Palette & Quick Open)
-            Button {
+            IDECommandCenter(
+                title: workspace.workspaceDisplayName,
+                dot: pcSyncService.isConnected ? (pcSyncService.transportMode == .wifiLAN ? Color.green : Color.cyan) : nil,
+                palette: palette,
+                label: preferences.tr("Tìm lệnh và tệp", "Search commands and files")
+            ) {
                 showCommandPalette = true
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "folder.fill")
-                        .font(.system(size: 10))
-                        .foregroundColor(Color(hex: palette.accent))
-                    Text(workspace.workspaceDisplayName)
-                        .font(.system(size: isCompactPhone ? 10.5 : 11, weight: .semibold))
-                        .foregroundColor(Color(hex: palette.foreground))
-                        .lineLimit(1)
-                    if pcSyncService.isConnected {
-                        Circle()
-                            .fill(pcSyncService.transportMode == .wifiLAN ? Color.green : Color.cyan)
-                            .frame(width: 5.5, height: 5.5)
-                    }
-                }
-                .padding(.horizontal, isCompactPhone ? 6 : 7)
-                .padding(.vertical, 4)
-                .background(Color(hex: palette.currentLineBackground))
-                .cornerRadius(6)
             }
-            .buttonStyle(.plain)
-            .layoutPriority(-1)
 
-            Spacer(minLength: 2)
-
-            // Quick Top Edit Strip: Undo / Redo (+ Copy / Paste when >= 360pt)
+            // Undo / redo while a file is open (copy and paste too where there is room).
             if workspace.activeTab != nil {
-                HStack(spacing: 1) {
+                HStack(spacing: 0) {
                     quickHeaderEditButton(icon: "arrow.uturn.backward", palette: palette) {
                         triggerQuickAction(.undo)
                     }
                     quickHeaderEditButton(icon: "arrow.uturn.forward", palette: palette) {
                         triggerQuickAction(.redo)
                     }
-                    if !isUltraNarrow {
+                    if containerWidth >= 430 {
                         quickHeaderEditButton(icon: "doc.on.doc", palette: palette) {
                             triggerQuickAction(.copy)
                         }
@@ -2032,9 +2014,6 @@ public struct MainIDEWorkspaceView: View {
                         }
                     }
                 }
-                .padding(2)
-                .background(Color(hex: palette.currentLineBackground))
-                .cornerRadius(6)
             }
 
             // 1-Tap Smart Run Button (long press: other ways to run this file or project)
@@ -2054,23 +2033,8 @@ public struct MainIDEWorkspaceView: View {
                     Label(preferences.tr("Chạy ở ô Kết quả", "Run into the Output panel"), systemImage: "text.alignleft")
                 }
             } label: {
-                HStack(spacing: 3) {
-                    if runner.isRunning {
-                        ProgressView().scaleEffect(0.65)
-                    } else {
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 10.5, weight: .bold))
-                    }
-                    Text("Run")
-                        .font(.system(size: 11, weight: .bold))
-                }
-                .padding(.horizontal, isCompactPhone ? 7 : 8)
-                .padding(.vertical, 5)
-                .background(Color.green.opacity(0.88))
-                .foregroundColor(.black)
-                .cornerRadius(6)
-                .fixedSize(horizontal: true, vertical: false)
-            } primaryAction: {
+                IDERunLabel(running: runner.isRunning, compact: isCompactPhone, tint: Color(hex: palette.accent))
+                        } primaryAction: {
                 triggerSmartRun()
             }
             .onAppear { refreshRunPlans() }
@@ -2184,93 +2148,99 @@ public struct MainIDEWorkspaceView: View {
 
             // Coding Agent Button
             Button {
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                IDEHaptics.selection()
+                withAnimation(IDEMotion.panel) {
                     showRightAIPanel.toggle()
                 }
             } label: {
                 HStack(spacing: 4) {
-                    Image(systemName: "cpu")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text(isCompactPhone ? "AI" : "Agent")
-                        .font(.system(size: 11, weight: .semibold))
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 13, weight: .semibold))
+                    if !isCompactPhone {
+                        Text("Agent")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
                 }
-                .padding(.horizontal, isCompactPhone ? 6.5 : 8)
-                .padding(.vertical, 5)
-                .background(showRightAIPanel ? Color(hex: palette.accent) : Color(hex: palette.currentLineBackground))
-                .foregroundColor(showRightAIPanel ? .white : Color(hex: palette.accent))
-                .cornerRadius(6)
+                .padding(.horizontal, isCompactPhone ? 0 : 10)
+                .frame(width: isCompactPhone ? 32 : nil, height: 30)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(showRightAIPanel ? Color(hex: palette.accent) : Color(hex: palette.currentLineBackground)))
+                .foregroundColor(showRightAIPanel ? .white : Color(hex: palette.foreground))
+                .contentShape(Rectangle())
                 .fixedSize(horizontal: true, vertical: false)
             }
+            .buttonStyle(IDEPressStyle())
+            .accessibilityLabel("Agent")
         }
         .padding(.horizontal, isUltraNarrow ? 6 : 8)
-        .frame(height: 38)
+        .frame(height: 44)
         .background(Color(hex: palette.headerBackground).ignoresSafeArea(.container, edges: .top))
+        .overlay(Rectangle().fill(Color(hex: palette.foreground).opacity(0.08)).frame(height: 1), alignment: .bottom)
+    }
+
+    private func statusBar(palette: IDEColorPalette) -> some View {
+        IDEStatusBar(
+            palette: palette,
+            noMachine: preferences.tr("Chưa có Linux", "No Linux yet"),
+            branch: gitService.currentBranch,
+            changes: gitService.changedFiles.count,
+            language: workspace.activeTab?.language.shortBadgeName ?? "",
+            version: (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.0.0",
+            onMachine: { handleActivity(.terminal) },
+            onBranch: { handleActivity(.git) },
+            onLanguage: { showLanguagePickerSheet = true }
+        )
     }
 
     @ViewBuilder
     private func quickHeaderEditButton(icon: String, palette: IDEColorPalette, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 13, weight: .medium))
                 .foregroundColor(Color(hex: palette.foreground))
-                .frame(width: 24, height: 24)
+                .frame(width: 28, height: 32)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(IDEPressStyle())
     }
 
     // MARK: - Dedicated VS Code Open File Tab Strip (Newest Left -> Older pushed Right)
     @ViewBuilder
     private func openFilesTabStrip(palette: IDEColorPalette) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 0) {
             if !editorTakesOver {
-            // Quick '+' New File Button
-            Button {
-                quickNewFileName = ""
-                showQuickNewFileAlert = true
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(Color(hex: palette.accent))
-                    .frame(width: 26, height: 26)
-                    .background(Color(hex: palette.currentLineBackground))
-                    .cornerRadius(6)
-            }
-            .buttonStyle(.plain)
-
-            // Quick 1-Tap Open Standalone File(s) from Files.app
-            Button {
-                presentWorkspaceDocumentPicker(.singleFile)
-            } label: {
-                Image(systemName: "arrow.up.doc")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(Color(hex: palette.foreground))
-                    .frame(width: 26, height: 26)
-                    .background(Color(hex: palette.currentLineBackground))
-                    .cornerRadius(6)
-            }
-            .buttonStyle(.plain)
-
-            // 1-Tap Reopen Last Closed Tab Button
-            if workspace.canReopenClosedTab {
-                Button {
-                    workspace.reopenLastClosedTab()
+                Menu {
+                    Button {
+                        quickNewFileName = ""
+                        showQuickNewFileAlert = true
+                    } label: {
+                        Label(preferences.tr("Tệp mới", "New file"), systemImage: "doc.badge.plus")
+                    }
+                    Button {
+                        presentWorkspaceDocumentPicker(.singleFile)
+                    } label: {
+                        Label(preferences.tr("Mở tệp…", "Open file…"), systemImage: "arrow.up.doc")
+                    }
+                    if workspace.canReopenClosedTab {
+                        Button {
+                            workspace.reopenLastClosedTab()
+                        } label: {
+                            Label(preferences.tr("Mở lại tab vừa đóng", "Reopen closed tab"), systemImage: "arrow.uturn.left.circle")
+                        }
+                    }
                 } label: {
-                    Image(systemName: "arrow.uturn.left.circle")
-                        .font(.system(size: 12, weight: .semibold))
+                    Image(systemName: "plus")
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundColor(Color(hex: palette.foreground))
-                        .frame(width: 26, height: 26)
-                        .background(Color(hex: palette.currentLineBackground))
-                        .cornerRadius(6)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-            }
-
+                .accessibilityLabel(preferences.tr("Tệp mới hoặc mở tệp", "New or open file"))
             }
 
             ScrollViewReader { scrollProxy in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 0) {
                         ForEach(workspace.openTabs) { tab in
                             let isSelected = (workspace.activeTabID == tab.id && extensionManager.activeWebviewPanelID == nil)
                             let isRemoteSFTP = (sshService.remotePathBound(to: tab.fileURL) != nil)
@@ -2283,11 +2253,6 @@ public struct MainIDEWorkspaceView: View {
                             }()
 
                             VStack(spacing: 0) {
-                                // Top VS Code active tab accent bar
-                                Rectangle()
-                                    .fill(isSelected ? Color(hex: palette.accent) : Color.clear)
-                                    .frame(height: 2.5)
-
                                 HStack(spacing: 5) {
                                     if tab.isPinned {
                                         Image(systemName: "pin.fill")
@@ -2303,7 +2268,7 @@ public struct MainIDEWorkspaceView: View {
                                     }
 
                                     Text(tab.title)
-                                        .font(.system(size: 12, weight: isSelected ? .bold : .regular))
+                                        .font(.system(size: 12.5, weight: isSelected ? .medium : .regular))
                                         .foregroundColor(tabStatusColor)
                                         .strikethrough(tabDiffStatus.isStrikethrough, color: tabStatusColor)
                                         .lineLimit(1)
@@ -2323,22 +2288,23 @@ public struct MainIDEWorkspaceView: View {
                                         workspace.closeTab(tab.id)
                                     } label: {
                                         Image(systemName: "xmark")
-                                            .font(.system(size: 8.5, weight: .bold))
+                                            .font(.system(size: 9.5, weight: .semibold))
                                             .foregroundColor(Color(hex: palette.gutterForeground))
-                                            .frame(width: 16, height: 16)
+                                            .frame(width: 24, height: 30)
+                                            .contentShape(Rectangle())
                                     }
-                                    .buttonStyle(.plain)
+                                    .buttonStyle(IDEPressStyle())
                                 }
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
+                                .padding(.leading, 12)
+                                .padding(.trailing, 4)
+                                .frame(height: 36)
                             }
-                            .background(isSelected ? Color(hex: palette.editorBackground) : Color(hex: palette.sidebarBackground).opacity(0.65))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .stroke(isSelected ? Color(hex: palette.accent).opacity(0.45) : Color.white.opacity(0.06), lineWidth: 1)
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                            .opacity(isSelected ? 1.0 : 0.76)
+                            .background(isSelected ? Color(hex: palette.editorBackground) : Color.clear)
+                            .overlay(Rectangle().fill(isSelected ? Color(hex: palette.accent) : Color.clear).frame(height: 2),
+                                     alignment: .top)
+                            .overlay(Rectangle().fill(Color(hex: palette.foreground).opacity(0.08)).frame(width: 1),
+                                     alignment: .trailing)
+                            .contentShape(Rectangle())
                             .id(tab.id)
                             .onTapGesture {
                                 extensionManager.activeWebviewPanelID = nil
@@ -2444,12 +2410,10 @@ public struct MainIDEWorkspaceView: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 8)
-        .frame(height: 35)
-        .background(Color(hex: palette.headerBackground).opacity(0.92))
-        .overlay(alignment: .bottom) {
-            Divider().overlay(Color.white.opacity(0.08))
-        }
+        .padding(.trailing, editorTakesOver ? 8 : 0)
+        .frame(height: 36)
+        .background(Color(hex: palette.headerBackground))
+        .overlay(Rectangle().fill(Color(hex: palette.foreground).opacity(0.08)).frame(height: 1), alignment: .bottom)
     }
 
     // MARK: - Hidden Bluetooth / Magic Keyboard Shortcuts Responder
@@ -2509,13 +2473,13 @@ public struct MainIDEWorkspaceView: View {
                 .keyboardShortcut(.escape, modifiers: [])
             }
             Button("") {
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                withAnimation(IDEMotion.panel) {
                     showLeftExplorer.toggle()
                 }
             }
             .keyboardShortcut("b", modifiers: .command)
             Button("") {
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                withAnimation(IDEMotion.panel) {
                     showRightAIPanel.toggle()
                 }
             }
@@ -2544,7 +2508,8 @@ public struct MainIDEWorkspaceView: View {
                         IDECodeMarkVector(size: 52)
                         VStack(alignment: .leading, spacing: 2) {
                             BrandWordmarkView(height: 22, inkColor: Color(hex: palette.foreground))
-                            Text(preferences.tr("Soạn mã và máy trạm từ xa", "Code editor and remote workstation"))
+                            Text(preferences.tr("Soạn mã và máy trạm từ xa", "Code editor and remote workstation")
+                                 + " · " + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.0.0"))
                                 .font(.system(size: 12))
                                 .foregroundColor(Color(hex: palette.gutterForeground))
                         }
@@ -3049,7 +3014,7 @@ public struct MainIDEWorkspaceView: View {
 
     private func fixDiagnosticWithAgent(_ diag: EditorDiagnostic) {
         guard let active = workspace.activeTab else { return }
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+        withAnimation(IDEMotion.panel) {
             showRightAIPanel = true
         }
         let relPath = workspace.relativePath(for: active.fileURL)
@@ -3076,7 +3041,7 @@ public struct MainIDEWorkspaceView: View {
     private func fixRawErrorWithAgent(_ rawError: String) {
         let active = workspace.activeTab
         let relPath = active.map { workspace.relativePath(for: $0.fileURL) }
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+        withAnimation(IDEMotion.panel) {
             showRightAIPanel = true
         }
         let targetNote = relPath.map { "File hiện tại: \($0)\n" } ?? ""
@@ -3104,7 +3069,7 @@ public struct MainIDEWorkspaceView: View {
         guard let active = workspace.activeTab else { return }
         let relPath = workspace.relativePath(for: active.fileURL)
         let snippet = workspace.selectedSnippetInActiveTab()
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+        withAnimation(IDEMotion.panel) {
             showRightAIPanel = true
         }
         let prompt = "\(slashCommand) @selection (trong \(relPath))\n\(instruction)"

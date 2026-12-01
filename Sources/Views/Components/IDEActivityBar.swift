@@ -160,6 +160,7 @@ struct IDEActivityBar: View {
     private func railButton(_ item: IDEActivityItem) -> some View {
         let active = isActive(item)
         return Button {
+            IDEHaptics.selection()
             onSelect(item)
         } label: {
             ZStack(alignment: .topTrailing) {
@@ -181,29 +182,34 @@ struct IDEActivityBar: View {
     private func barButton(_ item: IDEActivityItem) -> some View {
         let active = isActive(item)
         return Button {
+            IDEHaptics.selection()
             onSelect(item)
         } label: {
             VStack(spacing: 2) {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: item.icon)
                         .font(.system(size: 17, weight: active ? .semibold : .regular))
-                        .frame(height: 22)
+                        .frame(width: 46, height: 26)
+                        .background(Capsule(style: .continuous)
+                            .fill(Color(hex: palette.accent).opacity(active ? 0.20 : 0))
+                            .scaleEffect(x: active ? 1 : 0.6, y: 1))
                     if badge(item) {
-                        Circle().fill(Color(hex: palette.accent)).frame(width: 6, height: 6).offset(x: 5, y: -1)
+                        Circle().fill(Color(hex: palette.accent)).frame(width: 7, height: 7).offset(x: -8, y: 1)
                     }
                 }
                 if !compact {
                     Text(item.title(preferences))
-                        .font(.system(size: 9.5, weight: active ? .semibold : .regular))
+                        .font(.system(size: 10, weight: active ? .semibold : .regular))
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                 }
             }
             .foregroundColor(active ? Color(hex: palette.accent) : Color(hex: palette.gutterForeground))
-            .frame(maxWidth: .infinity, minHeight: compact ? 34 : 44)
+            .frame(maxWidth: .infinity, minHeight: compact ? 34 : 46)
             .contentShape(Rectangle())
+            .animation(IDEMotion.quick, value: active)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(IDEPressStyle())
         .accessibilityLabel(item.title(preferences))
     }
 }

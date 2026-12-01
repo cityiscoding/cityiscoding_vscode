@@ -288,7 +288,7 @@ public enum AIProviderClient {
     }
 
     public static func defaultUserAgentString() -> String {
-        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "5.3.0"
+        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.0.0"
         let os = ProcessInfo.processInfo.operatingSystemVersion
         return "Cityiscoding/\(appVersion) (iOS \(os.majorVersion).\(os.minorVersion))"
     }
