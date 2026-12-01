@@ -1,3 +1,4 @@
 # Guest scripts that already passed the boot test: "<guest> <fingerprint>  # where".
 # `python3 Tools/ci/guest_boot_test.py <guest> --fingerprint` prints the current one.
 netboot dce8f1db70e4e8acefb7  # run 46595412099 (commit 088a7dc), Debian 13 installed in 45 minutes
+dietpi ba47bdaeeab3ee32bb48  # run 46608122485 (commit 5d2b918), configured in 6 minutes

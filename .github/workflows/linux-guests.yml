@@ -6,7 +6,7 @@ name: Linux guests (boot test)
 
 on:
   push:
-    branches: [ 'feature/**' ]
+    branches: [ main, 'feature/**' ]
     paths:
       - 'Sources/Services/GuestScripts.swift'
       - 'Sources/Services/GuestToolScripts.swift'
