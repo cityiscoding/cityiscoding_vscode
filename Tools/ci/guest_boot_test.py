@@ -253,14 +253,17 @@ def ssh(work, port, command, password=None, timeout=300, stdin=None):
     return result.returncode, (result.stdout + result.stderr).strip()
 
 
+# Where sshd has PerSourcePenalties (OpenSSH 9.8+), QEMU's network must be exempt (the app's connections come from it).
+PENALTY_CHECK = ("if sshd -T 2>/dev/null | grep -qi '^persourcepenalties'; then "
+                 "sshd -T | grep -i '^persourcepenaltyexemptlist' | grep -q '10.0.2.0/24'; echo penalties-exempt; fi; ")
 CHECKS = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; command -v git curl sudo tmux socat rsync >/dev/null; "
           "passwd -S root | grep -q '^root L'; sshd -T | grep -q '^maxsessions 64'; sshd -T | grep -q '^passwordauthentication no'; "
           "grep -q '^documents /documents 9p' /etc/fstab; modprobe 9pnet_virtio; mountpoint -q /documents; mountpoint -q /root; "
-          "command -v apk >/dev/null; df -h / | tail -1; echo checks-ok")
+          "command -v apk >/dev/null; " + PENALTY_CHECK + "df -h / | tail -1; echo checks-ok")
 # Alpine as installed by the app: busybox passwd has no -S, and the toolchains come later (AlpineProvisioner).
 CHECKS_ALPINE = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; sshd -T | grep -q '^maxsessions 64'; "
                  "grep -q '^documents /documents 9p' /etc/fstab; modprobe 9pnet_virtio; mountpoint -q /documents; "
-                 "mountpoint -q /root; command -v apt >/dev/null; df -h / | tail -1; echo checks-ok")
+                 "mountpoint -q /root; command -v apt >/dev/null; " + PENALTY_CHECK + "df -h / | tail -1; echo checks-ok")
 
 
 def why_no_login(port):
@@ -326,12 +329,50 @@ def check_shares(work, port):
     annotate("notice", "9p shares: guest → host round trip ok (documents, /root)")
 
 
+SSH_BASE = ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=90",
+            "-o", "LogLevel=ERROR", "-o", "BatchMode=yes"]
+
+
+def open_master(work, port):
+    """One connection kept open for diagnostics: it still works when sshd refuses new ones."""
+    subprocess.run(["ssh", "-i", f"{work}/key", "-p", str(port)] + SSH_BASE +
+                   ["-o", "ControlMaster=yes", "-o", f"ControlPath={work}/cm", "-o", "ControlPersist=3600", "-fN",
+                    "root@127.0.0.1"], capture_output=True, text=True, timeout=180)
+
+
+def via_master(work, port, command, timeout=120):
+    try:
+        result = subprocess.run(["ssh", "-p", str(port)] + SSH_BASE + ["-o", f"ControlPath={work}/cm", "root@127.0.0.1", command],
+                                capture_output=True, text=True, timeout=timeout)
+        return (result.stdout + result.stderr).strip()
+    except subprocess.TimeoutExpired:
+        return "(diagnostics timed out)"
+
+
+def why_no_key_login(work, port):
+    client = subprocess.run(["ssh", "-vvv", "-i", f"{work}/key", "-p", str(port)] + SSH_BASE + ["root@127.0.0.1", "true"],
+                            capture_output=True, text=True, timeout=150)
+    trace = "\n".join(line for line in client.stderr.splitlines() if not line.startswith("debug3"))[-2500:]
+    server = via_master(work, port, "S=$(command -v sshd || echo /usr/sbin/sshd); $S -V 2>&1; "
+                        "$S -T 2>&1 | grep -iE 'penalt|authorizedkeys|strictmodes|maxstartups|maxsessions'; "
+                        "ls -lan /etc/ssh/authorized_keys /root /root/.ssh 2>&1 | head -20; "
+                        "(journalctl -u ssh -u sshd --no-pager -n 40 2>/dev/null || tail -n 40 /var/log/messages 2>/dev/null)")
+    return f"client exit {client.returncode}:\n{trace}\n--- guest (over the open connection):\n{server[-3500:]}"
+
+
 def verify(work, port, checks=CHECKS):
+    open_master(work, port)
     first = run_hooks(work, port, "first boot")
-    # /root is now the shared folder: the app's key must still log in (it is kept in /etc/ssh/authorized_keys).
+    # /root is now the shared folder: the app's key must still log in (it is kept in /etc/ssh/authorized_keys), and a
+    # new connection must be accepted at once (OpenSSH 9.8+ penalties locked the app out).
     code, _ = ssh(work, port, "true", timeout=120)
     if code != 0:
-        raise Failed("key login fails after the hooks mounted the shared /root")
+        raise Failed("key login fails after the hooks mounted the shared /root\n" + why_no_key_login(work, port))
+    # The app opens several connections in a row (terminals, agents, status checks): none may be refused.
+    for attempt in range(1, 6):
+        code, _ = ssh(work, port, "true", timeout=120)
+        if code != 0:
+            raise Failed(f"fresh connection {attempt} of 5 refused after the hooks\n" + why_no_key_login(work, port))
     second = run_hooks(work, port, "second run, idempotent")
     code, output = ssh(work, port, checks)
     if code != 0 or "checks-ok" not in output:

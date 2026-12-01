@@ -113,6 +113,19 @@ public enum GuestScripts {
       if command -v systemctl >/dev/null 2>&1; then systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null
       else rc-service sshd reload; fi >/dev/null 2>&1
     }
+    # OpenSSH 9.8+ (Alpine 3.21+, Debian 13 / DietPi trixie) blocks a source address for a while after unauthenticated,
+    # failed or abnormally ended connections (PerSourcePenalties). Every connection from the app comes from QEMU's
+    # 10.0.2.2, and the app polls sshd while the VM boots and reloads it below: new connections were refused, which
+    # showed as "NIOConnectionError" and as shared folders that never became ready. Exempt QEMU's network and loopback,
+    # first (before any reload), only where sshd knows the option, and keep the old file if sshd rejects the new one.
+    SSHD_BIN=$(command -v sshd || echo /usr/sbin/sshd)
+    if ! grep -qi '^PerSourcePenaltyExemptList' /etc/ssh/sshd_config 2>/dev/null &&
+       { "$SSHD_BIN" -T 2>/dev/null | grep -qi '^persourcepenalt' || grep -aqi persourcepenaltyexemptlist "$SSHD_BIN" 2>/dev/null; }; then
+      cp /etc/ssh/sshd_config /etc/ssh/sshd_config.3012bak
+      sed -i '1i PerSourcePenaltyExemptList 10.0.2.0/24,127.0.0.0/8' /etc/ssh/sshd_config
+      if "$SSHD_BIN" -t 2>/dev/null; then reload_sshd; else mv /etc/ssh/sshd_config.3012bak /etc/ssh/sshd_config; fi
+      rm -f /etc/ssh/sshd_config.3012bak
+    fi
     for m in 9pnet_virtio 9p; do modprobe "$m" 2>/dev/null; done
     # Older builds shared /etc, /opt, /var, /root, /home and /workspace; their fstab lines must go
     # (projects now live directly in /root, which the hooks below mount).

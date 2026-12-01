@@ -108,8 +108,8 @@ public struct LinuxDistro: Identifiable, Equatable {
         id: "ubuntu-24.04-minimal", name: "Ubuntu 24.04 Minimal", family: .ubuntu, kind: .cloudImage,
         baseURL: "https://cloud-images.ubuntu.com/minimal/releases/noble/release/", fileName: "ubuntu-24.04-minimal-cloudimg-arm64.img",
         checksumFileName: "SHA256SUMS", downloadMB: 200, minDiskGB: 8, minMemoryMB: 768,
-        viSummary: "Ubuntu bản tối giản, chỉ có terminal: sudo, apt, glibc. Tải nhỏ nhất trong các bản có apt. Chưa kiểm chứng khởi động.",
-        enSummary: "Minimal Ubuntu, terminal only: sudo, apt, glibc. The smallest download among the apt systems. First boot not yet verified.")
+        viSummary: "Bản có apt nhẹ nhất: Ubuntu tối giản, chỉ terminal (sudo, apt, glibc, không giao diện). Đã kiểm chứng tự động: cài, thư mục chia sẻ, đăng nhập lại.",
+        enSummary: "The lightest apt system: minimal Ubuntu, terminal only (sudo, apt, glibc, no desktop). Verified by CI: install, shared folders, re-login.")
 
     public static let ubuntu2204 = LinuxDistro(
         id: "ubuntu-22.04", name: "Ubuntu 22.04 LTS", family: .ubuntu, kind: .cloudImage,
@@ -118,12 +118,14 @@ public struct LinuxDistro: Identifiable, Equatable {
         viSummary: "Ubuntu Server cũ hơn, cho script yêu cầu 22.04.",
         enSummary: "Older Ubuntu Server, for scripts that require 22.04.")
 
-    /// What the setup screen offers: only the light, prebuilt systems that boot straight from a ready disk image
-    /// (DietPi/Alpine/Debian 13 cloud). The hour-long network installer (`debianNetboot`) and the end-of-life
-    /// `debian11` stay in `all` so machines made by earlier builds keep working, but are no longer offered.
-    public static let selectable: [LinuxDistro] = [dietpi, alpine, debian13]
+    /// What the setup screen offers: only light systems that the CI boot test (Tools/ci/guest_boot_test.py) installs,
+    /// runs the app's hooks on and checks the shared folders of. The hour-long network installer (`debianNetboot`)
+    /// and the end-of-life `debian11` stay in `all` so machines made by earlier builds keep working.
+    public static let selectable: [LinuxDistro] = [dietpi, ubuntuMinimal, alpine, debian13]
     /// Every system a VM on disk may be: machines made by earlier builds keep working.
-    public static let all: [LinuxDistro] = selectable + [alpineCloud, ubuntuMinimal, debian12, ubuntu2404, ubuntu2204]
+    /// (Listed explicitly: 17f7f05 took netboot / Debian 11 out of `selectable`, which silently dropped them from here too,
+    /// so an existing "Debian 13 Netboot" VM was looked up as Alpine.)
+    public static let all: [LinuxDistro] = selectable + [debianNetboot, debian11, alpineCloud, debian12, ubuntu2404, ubuntu2204]
 
     public static func find(_ id: String?) -> LinuxDistro {
         all.first { $0.id == id } ?? alpine
