@@ -6,6 +6,12 @@ struct CloneStatusCard: View {
     var onDismiss: () -> Void
     @State private var showDetails = false
 
+    // Written out: with a private property the generated initialiser would be private too.
+    init(status: CloneStatus, onDismiss: @escaping () -> Void) {
+        self.status = status
+        self.onDismiss = onDismiss
+    }
+
     private var failed: Bool { status.error != nil }
 
     var body: some View {

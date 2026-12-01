@@ -111,6 +111,33 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
         return await task.value
     }
 
+    /// One command over a disk image's published default login, for an image without cloud-init (DietPi). Its SSH
+    /// server (Dropbear) has no AES-GCM, so the wider algorithm set is offered. nil when it cannot connect.
+    func runWithPassword(_ script: String, user: String, password: String, port: Int) async -> String? {
+        let work = Task { () -> String? in
+            guard let client = try? await SSHClient.connect(
+                host: "127.0.0.1",
+                port: port,
+                authenticationMethod: .passwordBased(username: user, password: password),
+                hostKeyValidator: .acceptAnything(),
+                reconnect: .never,
+                algorithms: .all,
+                connectTimeout: .seconds(15)
+            ) else { return nil }
+            let buffer = try? await client.executeCommand("(\n\(script)\n) </dev/null 2>&1; true",
+                                                          maxResponseSize: 256 * 1024, mergeStreams: true, inShell: false)
+            try? await client.close()
+            return buffer.map { String(buffer: $0) }
+        }
+        let timer = Task {
+            try? await Task.sleep(nanoseconds: 90_000_000_000)
+            work.cancel()
+        }
+        let result = await work.value
+        timer.cancel()
+        return result
+    }
+
     nonisolated static func quote(_ raw: String) -> String {
         "'" + raw.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }

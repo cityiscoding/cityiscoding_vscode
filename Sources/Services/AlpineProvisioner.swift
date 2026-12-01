@@ -147,7 +147,7 @@ public final class AlpineProvisioner: ObservableObject {
     /// When the running install began, for the elapsed time shown next to it.
     @Published public private(set) var startedAt: Date?
     /// The package-level state of the running transaction.
-    @Published public private(set) var packages = PackageProgress()
+    @Published public private(set) var packageProgress = PackageProgress()
 
     private let monitor = NWPathMonitor()
     private var hasNetwork = true
@@ -260,7 +260,7 @@ public final class AlpineProvisioner: ObservableObject {
 
         isRunning = true
         startedAt = Date()
-        packages = PackageProgress()
+        packageProgress = PackageProgress()
         defer {
             isRunning = false
             startedAt = nil
@@ -498,7 +498,7 @@ public final class AlpineProvisioner: ObservableObject {
             var tail = ""
             let slow = AlpineRuntimeService.shared.usesVM && VirtualMachineService.shared.runningWithoutJIT
             let command = (slow ? "nice -n 19 " : "") + "apk --wait 300 add --no-cache --no-progress " + remaining.joined(separator: " ")
-            packages = PackageProgress()
+            packageProgress = PackageProgress()
             parsing = PackageProgress()
             let result = await alpine.exec(command, cwd: "/", timeout: 3 * 3600, maxBytes: 4096) { [weak self] bytes in
                 let text = String(decoding: bytes, as: UTF8.self)
@@ -566,7 +566,7 @@ public final class AlpineProvisioner: ObservableObject {
         guard Date().timeIntervalSince(lastPublish) >= 0.25 else { return }
         lastPublish = Date()
         flushLog()
-        packages = parsing
+        packageProgress = parsing
         currentItem = parsing.summary
         if let within = parsing.fraction {
             progress = (Double(groupIndex) + within) / Double(max(groupCount, 1))

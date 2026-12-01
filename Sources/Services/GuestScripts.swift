@@ -656,6 +656,166 @@ public enum GuestScripts {
     fi
     """#
 
+    // MARK: - Debian netboot (mini.iso)
+
+    /// Printed on the serial console by the preseed's last step; the system is on the disk then.
+    public static let netinstDoneMarker = "3012-NETINST-DONE"
+
+    /// Typed at the GRUB command line of the netboot ISO (menu: key `c`). `server` serves the two files below.
+    public static func netinstGrubCommands(server: String) -> [String] {
+        ["linux /linux auto=true priority=critical preseed/url=\(server)/preseed.cfg console=ttyAMA0 ---",
+         "initrd /initrd.gz",
+         "boot"]
+    }
+
+    /// Answers for debian-installer: whole disk, no desktop, only the tools the app needs.
+    public static func netinstPreseed(server: String) -> String {
+        """
+        d-i debian-installer/locale string en_US.UTF-8
+        d-i keyboard-configuration/xkb-keymap select us
+        d-i netcfg/choose_interface select auto
+        d-i netcfg/get_hostname string cityiscoding-vm
+        d-i netcfg/get_domain string
+        d-i netcfg/hostname string cityiscoding-vm
+        d-i mirror/country string manual
+        d-i mirror/http/hostname string deb.debian.org
+        d-i mirror/http/directory string /debian
+        d-i mirror/http/proxy string
+        d-i passwd/root-login boolean true
+        d-i passwd/make-user boolean false
+        d-i passwd/root-password-crypted password !
+        d-i clock-setup/utc boolean true
+        d-i time/zone string UTC
+        d-i clock-setup/ntp boolean false
+        d-i partman-auto/disk string /dev/vda
+        d-i partman-auto/method string regular
+        d-i partman-auto/choose_recipe select atomic
+        d-i partman-partitioning/confirm_write_new_label boolean true
+        d-i partman/choose_partition select finish
+        d-i partman/confirm boolean true
+        d-i partman/confirm_nooverwrite boolean true
+        d-i base-installer/install-recommends boolean false
+        d-i apt-setup/cdrom/set-first boolean false
+        d-i apt-setup/enable-source-repositories boolean false
+        tasksel tasksel/first multiselect
+        d-i pkgsel/include string openssh-server sudo git curl ca-certificates tmux socat rsync procps psmisc nano less unzip
+        d-i pkgsel/upgrade select none
+        popularity-contest popularity-contest/participate boolean false
+        d-i grub-installer/only_debian boolean true
+        d-i grub-installer/force-efi-extra-removable boolean true
+        d-i grub-installer/bootdev string /dev/vda
+        d-i debian-installer/add-kernel-opts string console=ttyAMA0
+        d-i finish-install/reboot_in_progress note
+        d-i preseed/late_command string wget -O /target/tmp/cityiscoding-late.sh \(server)/late.sh && in-target sh /tmp/cityiscoding-late.sh && echo \(netinstDoneMarker) > /dev/ttyAMA0
+
+        """
+    }
+
+    /// Runs inside the freshly installed system (in-target) before the installer reboots.
+    public static func netinstLateScript(publicKey: String) -> String {
+        let key = publicKey.replacingOccurrences(of: "'", with: "")
+        return "#!/bin/sh\nKEY='" + key + "'\n" + #"""
+        set -e
+        mkdir -p /root/.ssh /etc/ssh/authorized_keys /etc/ssh/sshd_config.d /documents /opt/3012-ext /etc/modules-load.d
+        chmod 700 /root/.ssh
+        printf '%s\n' "$KEY" > /root/.ssh/authorized_keys
+        chmod 600 /root/.ssh/authorized_keys
+        printf '%s\n' "$KEY" > /etc/ssh/authorized_keys/root
+        chmod 755 /etc/ssh/authorized_keys
+        chmod 644 /etc/ssh/authorized_keys/root
+        cat > /etc/ssh/sshd_config.d/00-cityiscoding.conf <<'EOF'
+        PermitRootLogin prohibit-password
+        PasswordAuthentication no
+        UseDNS no
+        MaxSessions 64
+        MaxStartups 30:30:100
+        AcceptEnv LANG LC_* A3012_*
+        AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/authorized_keys/%u
+        EOF
+        printf '9p\n9pnet_virtio\n' > /etc/modules-load.d/3012.conf
+        for pair in documents:/documents ext3012:/opt/3012-ext; do
+          tag=${pair%%:*}; dir=${pair#*:}
+          grep -q "^$tag " /etc/fstab || echo "$tag $dir 9p trans=virtio,version=9p2000.L,msize=262144,cache=mmap,nofail,x-systemd.requires=systemd-modules-load.service 0 0" >> /etc/fstab
+        done
+        # No wait at the boot menu: every start costs those seconds on an emulated CPU.
+        sed -i -E 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=0/' /etc/default/grub
+        update-grub >/dev/null 2>&1 || true
+        systemctl enable ssh serial-getty@ttyAMA0.service >/dev/null 2>&1 || true
+        """# + "\n"
+    }
+
+    /// First boot of the DietPi VM image, run over the image's own SSH server (Dropbear, default login): there is no
+    /// cloud-init and its serial console is masked. Installs the app's key and OpenSSH, turns off DietPi's
+    /// interactive first-run setup, locks the default passwords and hands port 22 over to OpenSSH.
+    public static func dietpiFirstBoot(publicKey: String) -> String {
+        let key = publicKey.replacingOccurrences(of: "'", with: "")
+        return "KEY='" + key + "'\n" + dietpiFirstBootHead + "\n"
+            + GuestToolScripts.install(GuestToolScripts.aptHeal, at: "/usr/local/sbin/cityiscoding-apt-heal", tag: "A3012_APT_HEAL")
+            + dietpiFirstBootTail
+    }
+
+    private static let dietpiFirstBootHead = #"""
+    export DEBIAN_FRONTEND=noninteractive
+    say() { echo "Cityiscoding: $*"; echo "Cityiscoding: $*" > /dev/ttyAMA0 2>/dev/null; }
+    say "[1/4] SSH key…"
+    mkdir -p /root/.ssh /etc/ssh/authorized_keys /etc/ssh/sshd_config.d
+    chmod 700 /root/.ssh
+    grep -qxF "$KEY" /root/.ssh/authorized_keys 2>/dev/null || printf '%s\n' "$KEY" >> /root/.ssh/authorized_keys
+    chmod 600 /root/.ssh/authorized_keys
+    cp /root/.ssh/authorized_keys /etc/ssh/authorized_keys/root
+    chmod 755 /etc/ssh/authorized_keys
+    chmod 644 /etc/ssh/authorized_keys/root
+    say "[2/4] tắt trình cài tương tác của DietPi / turning off DietPi's interactive setup…"
+    # Stage 2 = "first-run setup done": a login no longer starts dietpi-update and the software menu.
+    echo 2 > /boot/dietpi/.install_stage
+    sed -i -E 's/^CONFIG_CHECK_DIETPI_UPDATES=.*/CONFIG_CHECK_DIETPI_UPDATES=0/; s/^CONFIG_CHECK_APT_UPDATES=.*/CONFIG_CHECK_APT_UPDATES=0/; s/^CONFIG_SERIAL_CONSOLE_ENABLE=.*/CONFIG_SERIAL_CONSOLE_ENABLE=1/; s/^SURVEY_OPTED_IN=.*/SURVEY_OPTED_IN=0/' /boot/dietpi.txt
+    systemctl disable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1
+    say "[3/4] OpenSSH, git, sudo… (tải từ mạng / needs network)"
+    # No service may start while installing: port 22 still belongs to the server this script runs on.
+    printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
+    chmod 755 /usr/sbin/policy-rc.d
+    """#
+
+    private static let dietpiFirstBootTail = #"""
+    cat > /etc/ssh/sshd_config.d/00-cityiscoding.conf <<'EOF'
+    PermitRootLogin prohibit-password
+    PasswordAuthentication no
+    UseDNS no
+    MaxSessions 64
+    MaxStartups 30:30:100
+    AcceptEnv LANG LC_* A3012_*
+    AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/authorized_keys/%u
+    EOF
+    /usr/local/sbin/cityiscoding-apt-heal || say "apt update lỗi / apt update failed"
+    apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends openssh-server sudo git curl ca-certificates tmux socat rsync procps psmisc nano less unzip
+    RC=$?
+    rm -f /usr/sbin/policy-rc.d
+    [ "$RC" -eq 0 ] || { say "apt lỗi / apt failed ($RC)"; exit "$RC"; }
+    grep -q '^Include /etc/ssh/sshd_config.d/' /etc/ssh/sshd_config || sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
+    ssh-keygen -A >/dev/null 2>&1
+    mkdir -p /run/sshd
+    "$(command -v sshd || echo /usr/sbin/sshd)" -t || { say "cấu hình sshd lỗi / bad sshd configuration"; exit 20; }
+    mkdir -p /documents /opt/3012-ext /etc/modules-load.d
+    printf '9p\n9pnet_virtio\n' > /etc/modules-load.d/3012.conf
+    for pair in documents:/documents ext3012:/opt/3012-ext; do
+      tag=${pair%%:*}; dir=${pair#*:}
+      grep -q "^$tag " /etc/fstab || echo "$tag $dir 9p trans=virtio,version=9p2000.L,msize=262144,cache=mmap,nofail,x-systemd.requires=systemd-modules-load.service 0 0" >> /etc/fstab
+    done
+    # The app's console view: DietPi masks the serial login.
+    systemctl unmask serial-getty@ttyAMA0.service >/dev/null 2>&1
+    systemctl enable --now serial-getty@ttyAMA0.service >/dev/null 2>&1
+    say "[4/4] chuyển sang OpenSSH / switching to OpenSSH…"
+    # The published default passwords of the image must not stay.
+    passwd -l root >/dev/null
+    id dietpi >/dev/null 2>&1 && passwd -l dietpi >/dev/null
+    systemctl unmask ssh.service >/dev/null 2>&1
+    systemctl enable ssh.service >/dev/null 2>&1
+    sync
+    # Detached: stopping Dropbear must not cut off the rest of this command.
+    systemd-run --quiet --no-block sh -c 'sleep 3; systemctl disable --now dropbear.service; systemctl reset-failed ssh.service; systemctl restart ssh.service'
+    say "3012-CLOUD-READY"
+    """#
+
     /// First boot of a Debian / Ubuntu cloud image (run by cloud-init as root).
     public static let cloudFirstBoot = cloudFirstBootHead + "\n"
         + GuestToolScripts.install(GuestToolScripts.aptHeal, at: "/usr/local/sbin/cityiscoding-apt-heal", tag: "A3012_APT_HEAL")

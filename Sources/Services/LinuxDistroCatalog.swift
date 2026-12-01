@@ -8,6 +8,10 @@ public struct LinuxDistro: Identifiable, Equatable {
         case alpineInstaller
         /// A ready-made disk image configured on first boot by cloud-init (no installer to click through).
         case cloudImage
+        /// A ready disk image without cloud-init, configured over its own SSH server (DietPi).
+        case sshImage
+        /// The Debian netboot ISO, installed unattended onto the disk with a preseed file.
+        case netInstaller
     }
 
     public let id: String
@@ -27,6 +31,8 @@ public struct LinuxDistro: Identifiable, Equatable {
     /// with from the `baseURL` index. `fileName` is then empty and the checksum is `<file>.sha512`.
     public var filePattern: String? = nil
 
+    /// The download is the system disk itself (no installer).
+    public var usesDiskImage: Bool { kind == .cloudImage || kind == .sshImage }
     public var packageManager: String { family == .alpine ? "apk" : "apt" }
     /// "Alpine", "Debian 13", "Ubuntu 24.04": machine names and terminal tab titles.
     public var shortName: String {
@@ -52,6 +58,22 @@ public struct LinuxDistro: Identifiable, Equatable {
         viSummary: "Alpine chính thức đã cài sẵn trên ổ đĩa: tải xong là chạy, không qua trình cài đặt.",
         enSummary: "Official Alpine already installed on a disk image: boots right after the download, no installer.",
         filePattern: "alpine-[0-9]+\\.[0-9]+\\.[0-9]+-aarch64-cloudinit-r[0-9]+\\.qcow2")
+
+    /// DietPi's official ARM64 virtual machine image (the x86_64 builds cannot run: the engine is aarch64).
+    public static let dietpi = LinuxDistro(
+        id: "dietpi-trixie", name: "DietPi (Debian 13)", family: .debian, kind: .sshImage,
+        baseURL: "https://dietpi.com/downloads/images/", fileName: "DietPi_VM-UEFI-ARMv8-Trixie.qcow2",
+        checksumFileName: "DietPi_VM-UEFI-ARMv8-Trixie.qcow2.sha256", downloadMB: 289, minDiskGB: 8, minMemoryMB: 768,
+        viSummary: "Debian tối giản đã dựng sẵn cho máy ảo: apt, sudo, glibc. Tải xong là cấu hình tự động, không qua trình cài.",
+        enSummary: "A trimmed Debian built for virtual machines: apt, sudo, glibc. Configured automatically, no installer.")
+
+    /// Debian's network installer, answered by a preseed file. Everything else is downloaded during the install.
+    public static let debianNetboot = LinuxDistro(
+        id: "debian-13-netboot", name: "Debian 13 Netboot (mini.iso)", family: .debian, kind: .netInstaller,
+        baseURL: "https://deb.debian.org/debian/dists/trixie/main/installer-arm64/current/images/", fileName: "netboot/mini.iso",
+        checksumFileName: "SHA256SUMS", downloadMB: 197, minDiskGB: 8, minMemoryMB: 768,
+        viSummary: "Cài Debian sạch từ bộ cài mạng, tự động hoàn toàn. Tải ban đầu nhỏ nhưng còn tải thêm khi cài; lâu nhất (có thể hơn 1 giờ).",
+        enSummary: "A clean Debian from the network installer, fully unattended. Small first download, more during the install; the slowest (can exceed an hour).")
 
     public static let debian11 = LinuxDistro(
         id: "debian-11", name: "Debian 11 (bullseye)", family: .debian, kind: .cloudImage,
@@ -97,9 +119,9 @@ public struct LinuxDistro: Identifiable, Equatable {
         enSummary: "Older Ubuntu Server, for scripts that require 22.04.")
 
     /// What the setup screen offers.
-    public static let selectable: [LinuxDistro] = [alpine, alpineCloud, ubuntuMinimal, debian13, debian12, debian11]
+    public static let selectable: [LinuxDistro] = [alpine, dietpi, debianNetboot, debian13, debian11]
     /// Every system a VM on disk may be: machines made by earlier builds keep working.
-    public static let all: [LinuxDistro] = selectable + [ubuntu2404, ubuntu2204]
+    public static let all: [LinuxDistro] = selectable + [alpineCloud, ubuntuMinimal, debian12, ubuntu2404, ubuntu2204]
 
     public static func find(_ id: String?) -> LinuxDistro {
         all.first { $0.id == id } ?? alpine
@@ -120,6 +142,8 @@ public struct LinuxDistro: Identifiable, Equatable {
             guard parts.count >= 2 else { continue }
             var name = String(parts[parts.count - 1])
             if name.hasPrefix("*") { name.removeFirst() }
+            // debian-installer's list names files by path ("./netboot/mini.iso").
+            if name.hasPrefix("./") { name.removeFirst(2) }
             if name == file, parts[0].allSatisfy({ $0.isHexDigit }) { return parts[0].lowercased() }
         }
         return nil

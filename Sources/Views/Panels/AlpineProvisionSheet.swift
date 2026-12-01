@@ -128,7 +128,7 @@ struct AlpineProvisionSheet: View {
 /// Percentage, current package and elapsed time of the running install.
 struct ProvisionProgressDetail: View {
     @ObservedObject var provisioner = AlpineProvisioner.shared
-    @ObservedObject private var node = AlpineNodeCompat.shared
+    @ObservedObject var node = AlpineNodeCompat.shared
     @ObservedObject var preferences: EditorPreferences
 
     var body: some View {
@@ -167,7 +167,8 @@ struct ProvisionProgressDetail: View {
 
 /// The strip above the terminal while tools install; tapping it shows every group.
 struct ProvisionBanner: View {
-    @ObservedObject private var provisioner = AlpineProvisioner.shared
+    // Not private: that would make the generated initialiser private to this file.
+    @ObservedObject var provisioner = AlpineProvisioner.shared
     @ObservedObject var preferences: EditorPreferences
     var open: () -> Void
 

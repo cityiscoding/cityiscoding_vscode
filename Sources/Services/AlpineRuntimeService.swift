@@ -261,7 +261,7 @@ public final class AlpineRuntimeService: ObservableObject {
         let noJIT = VirtualMachineService.shared.runningWithoutJIT
         progress?(noJIT ? "Đang chờ máy ảo khởi động xong (SSH, chạy không JIT nên lâu hơn)…" : "Đang chờ máy ảo khởi động xong (SSH)…")
         // Debian / Ubuntu start many more services than Alpine and take far longer on an emulated CPU.
-        let slowDistro = vm.linuxDistro.kind == .cloudImage
+        let slowDistro = vm.linuxDistro.family != .alpine
         guard await VMGuestSSH.shared.connect(timeout: noJIT ? (slowDistro ? 2400 : 1200) : (slowDistro ? 900 : 300)) != nil else {
             let message = VMGuestSSH.shared.status
             state = .failed(message)

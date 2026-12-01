@@ -140,9 +140,18 @@ public final class VMGuestSetup: ObservableObject {
     }
 
     private func run(_ vm: VirtualMachineConfig) async {
-        if vm.linuxDistro.kind == .cloudImage {
+        switch vm.linuxDistro.kind {
+        case .cloudImage:
             await runCloudImage(vm)
             return
+        case .sshImage:
+            await runSSHImage(vm)
+            return
+        case .netInstaller:
+            await runNetInstall(vm)
+            return
+        case .alpineInstaller:
+            break
         }
         let vms = VirtualMachineService.shared
         startListening()
@@ -255,6 +264,153 @@ public final class VMGuestSetup: ObservableObject {
         var installed = vms.machines.first { $0.id == vm.id } ?? vm
         installed.installed = true
         vms.update(installed)
+        await bootInstalled(installed)
+    }
+
+    /// DietPi has no cloud-init and its serial login is masked: the first boot is configured over its own SSH
+    /// server with the image's published default password, which the script then locks.
+    private func runSSHImage(_ vm: VirtualMachineConfig) async {
+        let vms = VirtualMachineService.shared
+        let name = vm.linuxDistro.shortName
+        startListening()
+        phase = .booting
+        step = "Đang khởi động \(name) lần đầu (nới phân vùng rồi tự khởi động lại, thường mất 5–15 phút)…"
+        do {
+            try await vms.start(vm, bootInstaller: false)
+        } catch {
+            if !Task.isCancelled { fail(error.localizedDescription) }
+            return
+        }
+        let ssh = VMGuestSSH.shared
+        let port = (vms.machines.first { $0.id == vm.id } ?? vm).sshPort
+        // The script runs detached and logs to a file, so a dropped connection does not stop it.
+        let script = GuestScripts.dietpiFirstBoot(publicKey: ssh.publicKeyLine)
+        let encoded = Data(script.utf8).base64EncodedString()
+        let launch = """
+        if [ ! -e /root/cityiscoding-setup.pid ] || ! kill -0 "$(cat /root/cityiscoding-setup.pid)" 2>/dev/null; then
+          printf %s '\(encoded)' | base64 -d > /root/cityiscoding-setup.sh
+          nohup sh -c 'sh /root/cityiscoding-setup.sh; echo "cityiscoding-exit:$?"' > /root/cityiscoding-setup.log 2>&1 &
+          echo $! > /root/cityiscoding-setup.pid
+        fi
+        echo cityiscoding-started
+        """
+        let deadline = Date().addingTimeInterval(90 * 60)
+        var started = false
+        while true {
+            if Task.isCancelled { return }
+            guard vms.runState.isActive else { fail(stopped("Máy ảo đã dừng khi đang cấu hình lần đầu.")); return }
+            guard Date() < deadline else { fail("Cấu hình lần đầu chưa xong sau 90 phút (xem console)."); return }
+            if !started {
+                let output = await ssh.runWithPassword(launch, user: "root", password: "dietpi", port: port)
+                if output?.contains("cityiscoding-started") == true {
+                    started = true
+                    phase = .installing
+                    step = "\(name): đang cấu hình…"
+                } else if await ssh.connect(timeout: 5) != nil {
+                    // The app's key already works: an earlier attempt had finished the switch to OpenSSH.
+                    break
+                }
+            } else if let log = await ssh.runWithPassword("tail -c 4000 /root/cityiscoding-setup.log", user: "root",
+                                                          password: "dietpi", port: port) {
+                if log.contains(CloudSeed.readyMarker) { break }
+                if log.contains("cityiscoding-exit:") {
+                    let tail = log.split(separator: "\n").suffix(4).joined(separator: "\n")
+                    fail("\(name): cấu hình lỗi. \(tail)")
+                    return
+                }
+                if let line = log.split(separator: "\n").last(where: { !$0.isEmpty }) {
+                    step = "\(name): " + String(line.replacingOccurrences(of: "Cityiscoding: ", with: "").prefix(160))
+                }
+            } else if await ssh.connect(timeout: 5) != nil {
+                // The default password is locked once everything is in place.
+                break
+            }
+            // Each look is a new SSH login: not too often on an emulated CPU.
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+        }
+        // Give the detached switch from Dropbear to OpenSSH its few seconds.
+        try? await Task.sleep(nanoseconds: 8_000_000_000)
+        var installed = vms.machines.first { $0.id == vm.id } ?? vm
+        installed.installed = true
+        vms.update(installed)
+        await bootInstalled(installed)
+    }
+
+    /// The Debian netboot ISO: the app starts the installer from GRUB's command line with a preseed address it
+    /// serves itself, then waits. Questions the preseed does not cover can be answered in the live console.
+    private func runNetInstall(_ vm: VirtualMachineConfig) async {
+        let vms = VirtualMachineService.shared
+        let server = PreseedServer()
+        defer { server.stop() }
+        do {
+            let port = try await server.start()
+            // The VM reaches the app's loopback interface at 10.0.2.2.
+            let base = "http://10.0.2.2:\(port)"
+            server.files = ["/preseed.cfg": GuestScripts.netinstPreseed(server: base),
+                            "/late.sh": GuestScripts.netinstLateScript(publicKey: VMGuestSSH.shared.publicKeyLine)]
+            startListening()
+            phase = .booting
+            step = "Đang boot bộ cài mạng Debian…"
+            try await vms.start(vm, bootInstaller: true)
+            guard await waitFor(["Graphical install"], timeout: 15 * 60, from: 0) != nil else {
+                fail(vms.runState.isActive ? "Không thấy menu GRUB của bộ cài (xem console)." : stopped("Máy ảo đã dừng khi boot bộ cài."))
+                return
+            }
+            let mark = position
+            type("c")
+            guard await waitFor(["grub>"], timeout: 120, from: mark) != nil else {
+                fail("Không mở được dòng lệnh GRUB (xem console).")
+                return
+            }
+            for command in GuestScripts.netinstGrubCommands(server: base) {
+                // GRUB drops characters that arrive faster than it redraws.
+                for character in command {
+                    type(String(character))
+                    try? await Task.sleep(nanoseconds: 40_000_000)
+                }
+                type("\n")
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+            phase = .installing
+            step = "Bộ cài Debian đang chạy tự động…"
+            let stages = [("Configure the network", "Cấu hình mạng"), ("Loading additional components", "Tải thành phần bộ cài"),
+                          ("Partition disks", "Chia ổ đĩa"), ("Installing the base system", "Cài hệ thống cơ bản (lâu nhất)"),
+                          ("Select and install software", "Cài các gói cần thiết"),
+                          ("Install the GRUB boot loader", "Cài trình khởi động"), ("Finishing the installation", "Hoàn tất")]
+            let installStart = Date()
+            let installMark = position
+            var current = 0
+            while true {
+                if Task.isCancelled { return }
+                let output = text(since: installMark)
+                if output.contains(GuestScripts.netinstDoneMarker) { break }
+                for (index, stage) in stages.enumerated() where index >= current && output.contains(stage.0) { current = index + 1 }
+                let minutes = Int(Date().timeIntervalSince(installStart) / 60)
+                if current > 0 {
+                    step = "Bước \(current)/\(stages.count): \(stages[current - 1].1) · \(minutes) phút"
+                }
+                guard vms.runState.isActive else { fail(stopped("Máy ảo đã dừng khi đang cài Debian.")); return }
+                guard Date().timeIntervalSince(installStart) < 5 * 3600 else { fail("Cài đặt chưa xong sau 5 giờ (xem console)."); return }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        } catch {
+            if !Task.isCancelled { fail(error.localizedDescription) }
+            return
+        }
+        // The installer unmounts and reboots by itself. The disc still comes first in the boot order, so its menu
+        // returns: eject it and reset.
+        phase = .rebooting
+        step = "Đã cài xong, đang khởi động lại từ ổ đĩa…"
+        var installed = vms.machines.first { $0.id == vm.id } ?? vm
+        let rebootMark = position
+        let hit = await waitFor(["Graphical install", "login:"], timeout: 30 * 60, from: rebootMark)
+        if Task.isCancelled { return }
+        installed.installed = true
+        vms.update(installed)
+        if hit == "Graphical install", !vms.rebootFromDisk() {
+            fail("Không gỡ được đĩa cài. Hãy tắt máy ảo rồi bật lại.")
+            return
+        }
         await bootInstalled(installed)
     }
 

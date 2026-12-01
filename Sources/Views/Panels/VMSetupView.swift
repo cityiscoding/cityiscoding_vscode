@@ -258,8 +258,8 @@ struct VMSetupView: View {
         } header: {
             Text(preferences.tr("1. Bản Linux", "1. Linux"))
         } footer: {
-            Text(preferences.tr("Ảnh đĩa là bản chính thức (cloud image), tải từ máy chủ của Alpine / Debian / Ubuntu, kiểm tra mã băm rồi tự cấu hình lần đầu qua mạng. Trên Debian, lệnh apk cũng chạy được.",
-                                "Disk images are the official cloud images, downloaded from Alpine / Debian / Ubuntu, checksum-verified and configured over the network on first boot. On Debian the apk command works too."))
+            Text(preferences.tr("Tất cả là bản ARM64 chính thức, kiểm tra mã băm rồi tự cài và tự cấu hình qua mạng. Ubuntu Mini ISO và TurnKey Core không có ở đây vì chỉ phát hành cho máy x86 (amd64). Trên Debian, lệnh apk cũng chạy được.",
+                                "All are official ARM64 builds, checksum-verified, installed and configured automatically. Ubuntu Mini ISO and TurnKey Core are missing because they are published for x86 (amd64) only. On Debian the apk command works too."))
         }
     }
 
@@ -623,9 +623,12 @@ struct VMSetupView: View {
         var iso = isoURL
         downloading = true
         do {
-            if chosen.kind == .cloudImage {
+            if chosen.usesDiskImage {
                 image = try await vms.downloadCloudImage(chosen) { note in downloadNote = note }
                 iso = nil
+            } else if chosen.kind == .netInstaller {
+                // Never an ISO picked for Alpine.
+                iso = try await vms.downloadDebianNetbootISO { note in downloadNote = note }
             } else if iso == nil {
                 iso = try await vms.downloadAlpineISO { note in downloadNote = note }
             }
@@ -648,7 +651,7 @@ struct VMSetupView: View {
                                                    iso: iso, distro: chosen.id, cloudImage: image)
         } else {
             target = await vms.create(name: chosen.shortName, architecture: .aarch64, memoryMB: memoryMB, cpuCount: cpuCount,
-                                      diskSizeGB: diskGB, iso: chosen.kind == .alpineInstaller ? iso : nil,
+                                      diskSizeGB: diskGB, iso: chosen.usesDiskImage ? nil : iso,
                                       distro: chosen.id, cloudImage: image)
         }
         guard let vm = target else { return }

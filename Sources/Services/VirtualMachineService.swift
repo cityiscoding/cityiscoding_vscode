@@ -757,7 +757,8 @@ public final class VirtualMachineService: ObservableObject {
         }.value
         let seed = seedDirectory(for: vm)
         try? FileManager.default.removeItem(at: seed)
-        guard cloudImage != nil else { return }
+        // Only cloud-init reads the seed disk.
+        guard cloudImage != nil, vm.linuxDistro.kind == .cloudImage else { return }
         let family = vm.linuxDistro.family
         try FileManager.default.createDirectory(at: seed, withIntermediateDirectories: true)
         try CloudSeed.metaData(instanceID: vm.id.uuidString)
@@ -820,7 +821,7 @@ public final class VirtualMachineService: ObservableObject {
         let installer = installerURL(for: vm)
         do {
             busyMessage = "Đang làm mới ổ đĩa \(diskSizeGB) GB…"
-            if updated.linuxDistro.kind == .cloudImage, updated.mode == .terminal {
+            if updated.linuxDistro.usesDiskImage, updated.mode == .terminal {
                 guard cloudImage != nil else {
                     busyMessage = ""
                     lastError = "Chưa tải ảnh đĩa của \(updated.linuxDistro.name)."
@@ -844,7 +845,7 @@ public final class VirtualMachineService: ObservableObject {
             // A fresh NVRAM too, so a boot entry from the previous system cannot win over the new one.
             try? FileManager.default.removeItem(at: efiVarsURL(for: vm))
             prepareEFIVars(for: updated)
-            if updated.linuxDistro.kind == .alpineInstaller || updated.mode == .desktop {
+            if !updated.linuxDistro.usesDiskImage || updated.mode == .desktop {
                 guard updated.hasInstaller, FileManager.default.fileExists(atPath: installer.path) else {
                     busyMessage = ""
                     lastError = "Chưa có ISO cho máy ảo. Hãy tải Alpine hoặc chọn file ISO."
@@ -1002,11 +1003,13 @@ public final class VirtualMachineService: ObservableObject {
     }
 
     /// `file` from `base` in the cache: reused when it matches `digest`, otherwise downloaded and verified.
-    private func fetchVerified(_ file: String, from base: URL, digest: String, progress: @escaping (String) -> Void) async throws -> URL {
+    private func fetchVerified(_ file: String, from base: URL, digest: String, saveAs: String? = nil,
+                               progress: @escaping (String) -> Void) async throws -> URL {
         let fm = FileManager.default
+        let local = saveAs ?? file
         try? fm.createDirectory(at: isoCacheDirectory, withIntermediateDirectories: true)
         let expected = digest.lowercased()
-        let target = isoCacheDirectory.appendingPathComponent(file)
+        let target = isoCacheDirectory.appendingPathComponent(local)
         if fm.fileExists(atPath: target.path) {
             progress("Đã có \(file), đang kiểm tra…")
             if await cachedCopyMatches(target, sha: expected) {
@@ -1023,7 +1026,7 @@ public final class VirtualMachineService: ObservableObject {
         let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         let downloaded = try await delegate.download(base.appendingPathComponent(file), session: session)
-        let partial = isoCacheDirectory.appendingPathComponent(file + ".part")
+        let partial = isoCacheDirectory.appendingPathComponent(local + ".part")
         try? fm.removeItem(at: partial)
         try fm.moveItem(at: downloaded, to: partial)
         progress("Đang kiểm tra mã băm…")
@@ -1058,7 +1061,7 @@ public final class VirtualMachineService: ObservableObject {
                 .max { $0.compare($1, options: .numeric) == .orderedAscending } ?? ""
         }
         let file = isoCacheDirectory.appendingPathComponent(name)
-        guard !name.isEmpty, distro.kind == .cloudImage, fm.fileExists(atPath: file.path),
+        guard !name.isEmpty, distro.usesDiskImage, fm.fileExists(atPath: file.path),
               fm.fileExists(atPath: file.appendingPathExtension("sha256").path) else { return nil }
         return file
     }
@@ -1100,6 +1103,20 @@ public final class VirtualMachineService: ObservableObject {
             throw error
         }
         return try await fetchVerified(file, from: base, digest: digest, progress: progress)
+    }
+
+    /// The Debian netboot ISO (`LinuxDistro.debianNetboot`), verified against the installer's checksum list.
+    public func downloadDebianNetbootISO(progress: @escaping (String) -> Void) async throws -> URL {
+        let distro = LinuxDistro.debianNetboot
+        guard let base = URL(string: distro.baseURL), let list = URL(string: distro.checksumURL) else {
+            throw NSError(domain: "VM", code: 12, userInfo: [NSLocalizedDescriptionKey: "Địa chỉ tải không hợp lệ."])
+        }
+        progress("Đang lấy mã kiểm tra của bộ cài mạng Debian…")
+        guard let digest = LinuxDistro.digest(of: distro.fileName, inList: try await checksumList(list)) else {
+            throw NSError(domain: "VM", code: 10, userInfo: [NSLocalizedDescriptionKey: "Không thấy mini.iso trong danh sách mã kiểm tra."])
+        }
+        return try await fetchVerified(distro.fileName, from: base, digest: digest,
+                                       saveAs: "debian-trixie-arm64-netboot.iso", progress: progress)
     }
 
     /// The current Alpine "standard" ISO for aarch64 (the lightest base for a graphical desktop: `setup-desktop`).
@@ -1349,7 +1366,8 @@ public final class VirtualMachineService: ObservableObject {
         jit.refresh()
         var args = qemuArguments(vm, bootInstaller: bootInstaller, jitFromDebugger: jit.state == .debugged, shares: shares, interpreter: interpreter)
         // A cloud image's disk is grown before its first boot: start paused, resize over QMP, continue.
-        pendingResize = vm.needsCloudSeed ? Int64(vm.diskSizeGB) * 1_073_741_824 : nil
+        pendingResize = vm.mode == .terminal && !vm.installed && vm.linuxDistro.usesDiskImage
+            ? Int64(vm.diskSizeGB) * 1_073_741_824 : nil
         if pendingResize != nil { args.append("-S") }
         runningWithShares = shares
         guestHooksReady = false
@@ -1679,7 +1697,7 @@ public final class VirtualMachineService: ObservableObject {
         for listener in consoleListeners.values { listener(bytes) }
         // A slow emulated boot can make systemd give up on a partition and stop at an emergency prompt nobody can
         // answer (root is locked): press Enter so the boot continues.
-        if let vm = runningMachine, vm.linuxDistro.kind == .cloudImage, consoleTail.hasSuffix("Press Enter to continue.\n"),
+        if let vm = runningMachine, vm.linuxDistro.family != .alpine, consoleTail.hasSuffix("Press Enter to continue.\n"),
            Date().timeIntervalSince(lastEmergencyEnter) > 60 {
             lastEmergencyEnter = Date()
             sendToConsole("\n")

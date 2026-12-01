@@ -1453,10 +1453,16 @@ public struct LeftExplorerDrawer: View {
         WorkspaceManager.canonicalPath(workspace.rootURL) == WorkspaceManager.canonicalPath(workspace.documentsDirectory)
     }
 
+    private struct HomeProject: Identifiable {
+        let url: URL
+        let isRepository: Bool
+        var id: URL { url }
+    }
+
     /// Repositories first. The list is the one the workspace keeps, so drawing does not scan the disk.
-    private func homeProjects() -> [(url: URL, isRepository: Bool)] {
-        let projects = workspace.availableWorkspaces.map { (url: $0, isRepository: VMGitService.isRepository($0)) }
-        return projects.filter(\.isRepository) + projects.filter { !$0.isRepository }
+    private func homeProjects() -> [HomeProject] {
+        let projects = workspace.availableWorkspaces.map { HomeProject(url: $0, isRepository: VMGitService.isRepository($0)) }
+        return projects.filter { $0.isRepository } + projects.filter { !$0.isRepository }
     }
 
     @ViewBuilder
@@ -1474,7 +1480,7 @@ public struct LeftExplorerDrawer: View {
                 .font(.system(size: 11))
                 .foregroundColor(Color(hex: palette.gutterForeground))
                 .fixedSize(horizontal: false, vertical: true)
-            ForEach(projects, id: \.url) { project in
+            ForEach(projects) { project in
                 Button {
                     workspace.switchWorkspaceFolder(to: project.url)
                     liveServer.updateRootDirectory(project.url)
