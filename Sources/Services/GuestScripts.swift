@@ -674,8 +674,10 @@ public enum GuestScripts {
          "boot"]
     }
 
-    /// Answers for debian-installer: whole disk, no desktop, only the tools the app needs.
-    public static func netinstPreseed(server: String) -> String {
+    /// Answers for debian-installer: whole disk, no desktop, only the tools the app needs. The installer refuses a
+    /// system with a locked root and no user (it stops to ask), so it gets a throwaway random password that the late
+    /// script locks before the system ever starts.
+    public static func netinstPreseed(server: String, rootPassword: String) -> String {
         """
         d-i debian-installer/locale string en_US.UTF-8
         d-i keyboard-configuration/xkb-keymap select us
@@ -689,7 +691,8 @@ public enum GuestScripts {
         d-i mirror/http/proxy string
         d-i passwd/root-login boolean true
         d-i passwd/make-user boolean false
-        d-i passwd/root-password-crypted password !
+        d-i passwd/root-password password \(rootPassword)
+        d-i passwd/root-password-again password \(rootPassword)
         d-i clock-setup/utc boolean true
         d-i time/zone string UTC
         d-i clock-setup/ntp boolean false
@@ -722,6 +725,8 @@ public enum GuestScripts {
         let key = publicKey.replacingOccurrences(of: "'", with: "")
         return "#!/bin/sh\nKEY='" + key + "'\n" + #"""
         set -e
+        # The installer's throwaway password: key login only from now on.
+        passwd -l root >/dev/null
         mkdir -p /root/.ssh /etc/ssh/authorized_keys /etc/ssh/sshd_config.d /documents /opt/3012-ext /etc/modules-load.d
         chmod 700 /root/.ssh
         printf '%s\n' "$KEY" > /root/.ssh/authorized_keys

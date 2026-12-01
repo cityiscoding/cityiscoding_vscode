@@ -347,7 +347,7 @@ public final class VMGuestSetup: ObservableObject {
             let port = try await server.start()
             // The VM reaches the app's loopback interface at 10.0.2.2.
             let base = "http://10.0.2.2:\(port)"
-            server.files = ["/preseed.cfg": GuestScripts.netinstPreseed(server: base),
+            server.files = ["/preseed.cfg": GuestScripts.netinstPreseed(server: base, rootPassword: UUID().uuidString),
                             "/late.sh": GuestScripts.netinstLateScript(publicKey: VMGuestSSH.shared.publicKeyLine)]
             startListening()
             phase = .booting
@@ -389,6 +389,8 @@ public final class VMGuestSetup: ObservableObject {
                 let minutes = Int(Date().timeIntervalSince(installStart) / 60)
                 if current > 0 {
                     step = "Bước \(current)/\(stages.count): \(stages[current - 1].1) · \(minutes) phút"
+                    // "[!!]" heads the installer's questions: one the preseed did not answer needs the user.
+                    if output.suffix(3000).contains("[!!]") { step += " · nếu đứng lâu, xem console (bộ cài đang hỏi)" }
                 }
                 guard vms.runState.isActive else { fail(stopped("Máy ảo đã dừng khi đang cài Debian.")); return }
                 guard Date().timeIntervalSince(installStart) < 5 * 3600 else { fail("Cài đặt chưa xong sau 5 giờ (xem console)."); return }
