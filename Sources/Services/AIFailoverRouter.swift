@@ -181,11 +181,17 @@ public enum AIFailoverRouter {
 
     // Credentials participate in equality only; never publish this identity in logs or UI.
     private static func identity(base: String, format: AIAPIFormat, key: String, model: String) -> String {
-        var parts = URLComponents(string: base.trimmingCharacters(in: .whitespacesAndNewlines))
-        parts?.scheme = parts?.scheme?.lowercased()
-        parts?.host = parts?.host?.lowercased()
-        parts?.fragment = nil
-        var endpoint = parts?.string ?? base
+        let trimmedBase = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        var endpoint = trimmedBase
+        if var parts = URLComponents(string: trimmedBase) {
+            // Read into locals first: `parts.scheme = parts.scheme?...` would be overlapping exclusive access.
+            let lowerScheme = parts.scheme?.lowercased()
+            let lowerHost = parts.host?.lowercased()
+            parts.scheme = lowerScheme
+            parts.host = lowerHost
+            parts.fragment = nil
+            endpoint = parts.string ?? trimmedBase
+        }
         while endpoint.hasSuffix("/") { endpoint.removeLast() }
         if endpoint.hasSuffix("/chat/completions") { endpoint = String(endpoint.dropLast("/chat/completions".count)) }
         return "\(format)|\(endpoint)|\(key.trimmingCharacters(in: .whitespacesAndNewlines))|\(AIFreeModelCatalog.canonicalModel(model, base: base))"
