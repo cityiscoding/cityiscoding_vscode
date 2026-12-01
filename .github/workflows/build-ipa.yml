@@ -7,6 +7,9 @@ on:
     paths-ignore:
       - 'BuildServer/**'
       - '.github/workflows/build-server.yml'
+      # Guest boot tests (Linux runner) do not change the IPA.
+      - 'Tools/ci/**'
+      - '.github/workflows/linux-guests.yml'
       - '**.md'
   pull_request:
     branches: [ main, master ]

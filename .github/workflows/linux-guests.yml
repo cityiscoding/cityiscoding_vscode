@@ -1,0 +1,54 @@
+name: Linux guests (boot test)
+
+# Boots the terminal VM systems the app sets up itself (Debian netboot, DietPi) in QEMU and checks the installed
+# system, with the guest scripts read from the Swift sources. Emulated, so slow: it only runs when those scripts
+# change, never publishes anything and does not affect the IPA build.
+
+on:
+  push:
+    branches: [ 'feature/**' ]
+    paths:
+      - 'Sources/Services/GuestScripts.swift'
+      - 'Sources/Services/GuestToolScripts.swift'
+      - 'Sources/Services/VMGuestSetup.swift'
+      - 'Tools/ci/**'
+      - '.github/workflows/linux-guests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-guests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  boot:
+    name: Boot ${{ matrix.guest }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        guest: [ netboot, dietpi ]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install QEMU and the AArch64 firmware
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-utils qemu-efi-aarch64 ipxe-qemu sshpass
+
+      - name: Boot, install and check ${{ matrix.guest }}
+        run: python3 Tools/ci/guest_boot_test.py ${{ matrix.guest }} --work "$RUNNER_TEMP/guest"
+
+      - name: Keep the serial console
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: console-${{ matrix.guest }}
+          path: ${{ runner.temp }}/guest/console.log
+          retention-days: 7
+          if-no-files-found: ignore

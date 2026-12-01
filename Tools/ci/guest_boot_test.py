@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""Boots a terminal Linux the way the app sets it up, in QEMU on a CI runner.
+
+Usage: guest_boot_test.py netboot|dietpi --work DIR      (run from the repository root)
+
+The guest scripts are read from the Swift sources, so what is tested is what the app sends. Needs
+qemu-system-aarch64, qemu-img, the AAVMF firmware and (for DietPi) sshpass.
+"""
+import argparse
+import functools
+import hashlib
+import http.server
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import uuid
+
+SCRIPTS = "Sources/Services/GuestScripts.swift"
+TOOL_SCRIPTS = "Sources/Services/GuestToolScripts.swift"
+SETUP = "Sources/Services/VMGuestSetup.swift"
+NETBOOT = "https://deb.debian.org/debian/dists/trixie/main/installer-arm64/current/images/"
+DIETPI = "https://dietpi.com/downloads/images/DietPi_VM-UEFI-ARMv8-Trixie.qcow2"
+ANSI = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[()][0-9A-Za-z]|\x1b[=>]")
+START = time.time()
+
+
+def log(message):
+    print(f"[{time.time() - START:6.0f}s] {message}", flush=True)
+
+
+def annotate(level, message):
+    """A line the run page (and the public API) shows without the full log."""
+    text = message.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+    print(f"::{level}::{text[-3000:]}", flush=True)
+
+
+class Failed(Exception):
+    pass
+
+
+# MARK: - Scripts from the Swift sources
+
+def swift_string(source, after, raw=False):
+    """The multi-line string literal that follows `after`, with Swift's indentation removed."""
+    quote = '#"""' if raw else '"""'
+    begin = source.index(quote, source.index(after)) + len(quote) + 1
+    end = source.index('"""#' if raw else '"""', begin)
+    body = source[begin:end]
+    # The closing delimiter's indentation is what Swift removes from every line.
+    lines = body.split("\n")
+    indent = len(lines[-1])
+    text = "\n".join(line[indent:] for line in lines[:-1])
+    return text if raw else text.replace("\\\\", "\\")
+
+
+def netboot_files(server, key):
+    source = open(SCRIPTS, encoding="utf-8").read()
+    marker = re.search(r'netinstDoneMarker = "([^"]+)"', source).group(1)
+    preseed = swift_string(source, "func netinstPreseed(")
+    preseed = (preseed.replace("\\(rootPassword)", str(uuid.uuid4())).replace("\\(server)", server)
+               .replace("\\(netinstDoneMarker)", marker))
+    late = "#!/bin/sh\nKEY='" + key + "'\n" + swift_string(source, "func netinstLateScript(", raw=True) + "\n"
+    block = source[source.index("func netinstGrubCommands("):]
+    block = block[:block.index("\n    }")]
+    commands = [c.replace("\\(server)", server) for c in re.findall(r'"((?:[^"\\]|\\.)*)"', block)]
+    if "\\(" in preseed or len(commands) != 3:
+        raise Failed("could not read the netboot scripts from the Swift source")
+    return marker, preseed, late, commands
+
+
+def dietpi_launch(key):
+    source = open(SCRIPTS, encoding="utf-8").read()
+    tools = open(TOOL_SCRIPTS, encoding="utf-8").read()
+    heal = swift_string(tools, "static let aptHeal", raw=True)
+    script = ("KEY='" + key + "'\n" + swift_string(source, "let dietpiFirstBootHead", raw=True) + "\n"
+              + "cat > /usr/local/sbin/cityiscoding-apt-heal <<'A3012_APT_HEAL'\n" + heal
+              + "\nA3012_APT_HEAL\nchmod 755 /usr/local/sbin/cityiscoding-apt-heal\n"
+              + swift_string(source, "let dietpiFirstBootTail", raw=True))
+    import base64
+    launch = swift_string(open(SETUP, encoding="utf-8").read(), "let launch = ")
+    return launch.replace("\\(encoded)", base64.b64encode(script.encode()).decode())
+
+
+# MARK: - VM
+
+class VM:
+    def __init__(self, work, disk, disk_format, port, iso=None):
+        code = "/usr/share/AAVMF/AAVMF_CODE.no-secboot.fd"
+        if not os.path.exists(code):
+            code = "/usr/share/AAVMF/AAVMF_CODE.fd"
+        shutil.copy("/usr/share/AAVMF/AAVMF_VARS.fd", f"{work}/efi-vars.fd")
+        args = ["qemu-system-aarch64", "-machine", "virt,gic-version=3", "-cpu", "cortex-a76",
+                "-accel", "tcg,thread=multi,tb-size=512", "-smp", "4", "-m", "768", "-rtc", "base=utc",
+                "-device", "virtio-rng-pci",
+                "-drive", f"if=pflash,format=raw,unit=0,file={code},readonly=on",
+                "-drive", f"if=pflash,format=raw,unit=1,file={work}/efi-vars.fd",
+                "-drive", f"if=none,id=hd0,file={disk},format={disk_format},cache=unsafe,discard=unmap",
+                "-device", "virtio-blk-pci,drive=hd0,bootindex=1"]
+        if iso:
+            args += ["-device", "virtio-scsi-pci,id=scsi0",
+                     "-drive", f"if=none,id=cd0,file={iso},format=raw,media=cdrom,readonly=on",
+                     "-device", "scsi-cd,bus=scsi0.0,drive=cd0,bootindex=0,id=installcd"]
+        args += ["-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:22",
+                 "-device", "virtio-net-pci,netdev=net0,romfile=",
+                 "-display", "none", "-monitor", "none",
+                 "-chardev", f"socket,id=con0,path={work}/s,server=on,wait=off", "-serial", "chardev:con0",
+                 "-qmp", f"unix:{work}/q,server=on,wait=off"]
+        self.text = ""
+        self.log = open(f"{work}/console.log", "wb")
+        self.process = subprocess.Popen(args)
+        self.console = self._connect(f"{work}/s")
+        self.qmp = self._connect(f"{work}/q")
+        threading.Thread(target=self._drain, daemon=True).start()
+        self.command("qmp_capabilities")
+
+    def _connect(self, path):
+        for _ in range(300):
+            if self.process.poll() is not None:
+                raise Failed("QEMU exited at start")
+            connection = socket.socket(socket.AF_UNIX)
+            try:
+                connection.connect(path)
+                return connection
+            except OSError:
+                time.sleep(0.2)
+        raise Failed("no QEMU socket")
+
+    def _drain(self):
+        while True:
+            try:
+                data = self.console.recv(65536)
+            except OSError:
+                return
+            if not data:
+                return
+            self.log.write(data)
+            self.log.flush()
+            self.text += data.decode(errors="replace")
+
+    def command(self, name, **arguments):
+        message = {"execute": name}
+        if arguments:
+            message["arguments"] = arguments
+        self.qmp.sendall((json.dumps(message) + "\n").encode())
+        time.sleep(0.5)
+        return self.qmp.recv(65536).decode()
+
+    def clean(self, since):
+        return ANSI.sub("", self.text[since:]).replace("\r", "")
+
+    def wait(self, needles, timeout, since):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            text = self.clean(since)
+            for needle in needles:
+                if needle in text:
+                    return needle
+            if self.process.poll() is not None:
+                raise Failed("QEMU stopped:\n" + self.tail())
+            time.sleep(0.5)
+        return None
+
+    def tail(self, size=1500):
+        lines = [line.strip() for line in self.clean(max(0, len(self.text) - 8000)).split("\n") if line.strip()]
+        return "\n".join(lines)[-size:]
+
+    def send(self, text):
+        self.console.sendall(text.encode())
+
+    def stop(self):
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
+
+
+def ssh(work, port, command, password=None, timeout=300):
+    options = ["-p", str(port), "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+               "-o", "ConnectTimeout=20", "-o", "LogLevel=ERROR"]
+    if password:
+        argv = ["sshpass", "-p", password, "ssh"] + options + ["-o", "PubkeyAuthentication=no"]
+    else:
+        argv = ["ssh", "-i", f"{work}/key", "-o", "BatchMode=yes"] + options
+    try:
+        result = subprocess.run(argv + ["root@127.0.0.1", command], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, ""
+    return result.returncode, (result.stdout + result.stderr).strip()
+
+
+CHECKS = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; command -v git curl sudo tmux socat rsync >/dev/null; "
+          "passwd -S root | grep -q '^root L'; sshd -T | grep -q '^maxsessions 64'; sshd -T | grep -q '^passwordauthentication no'; "
+          "grep -q '^documents /documents 9p' /etc/fstab; modprobe 9pnet_virtio; df -h / | tail -1; echo checks-ok")
+
+
+def wait_for_key_login(vm, work, port, minutes):
+    deadline = time.time() + minutes * 60
+    while time.time() < deadline:
+        code, _ = ssh(work, port, "true", timeout=60)
+        if code == 0:
+            return
+        if vm.process.poll() is not None:
+            raise Failed("QEMU stopped while waiting for SSH")
+        time.sleep(10)
+    raise Failed("no key login:\n" + vm.tail())
+
+
+def verify(work, port):
+    code, output = ssh(work, port, CHECKS)
+    if code != 0 or "checks-ok" not in output:
+        raise Failed("the installed system fails a check:\n" + output)
+    annotate("notice", output)
+
+
+# MARK: - Netboot
+
+def netboot(work, port, key):
+    sums = urllib.request.urlopen(NETBOOT + "SHA256SUMS", timeout=60).read().decode()
+    digest = next(line.split()[0] for line in sums.splitlines() if line.endswith("./netboot/mini.iso"))
+    iso = f"{work}/mini.iso"
+    urllib.request.urlretrieve(NETBOOT + "netboot/mini.iso", iso)
+    if hashlib.sha256(open(iso, "rb").read()).hexdigest() != digest:
+        raise Failed("mini.iso checksum mismatch")
+    os.makedirs(f"{work}/www", exist_ok=True)
+
+    class Quiet(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            log("served " + self.requestline)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=f"{work}/www"))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    marker, preseed, late, commands = netboot_files(f"http://10.0.2.2:{server.server_address[1]}", key)
+    open(f"{work}/www/preseed.cfg", "w").write(preseed)
+    open(f"{work}/www/late.sh", "w").write(late)
+    with open(f"{work}/disk.img", "wb") as disk:
+        disk.truncate(8 * 1024 ** 3)
+
+    vm = VM(work, f"{work}/disk.img", "raw", port, iso=iso)
+    try:
+        if not vm.wait(["Graphical install"], 900, 0):
+            raise Failed("no GRUB menu:\n" + vm.tail())
+        mark = len(vm.text)
+        vm.send("c")
+        if not vm.wait(["grub>"], 120, mark):
+            raise Failed("no GRUB prompt:\n" + vm.tail())
+        for command in commands:
+            for character in command:
+                vm.send(character)
+                time.sleep(0.04)
+            vm.send("\n")
+            time.sleep(3)
+        log("installer started")
+        stages = ["Configure the network", "Loading additional components", "Partition disks", "Installing the base system",
+                  "Select and install software", "Install the GRUB boot loader", "Finishing the installation"]
+        mark = len(vm.text)
+        seen = set()
+        asking_since = None
+        deadline = time.time() + 150 * 60
+        last = time.time()
+        while marker not in vm.clean(mark):
+            text = vm.clean(mark)
+            for stage in stages:
+                if stage not in seen and stage in text:
+                    seen.add(stage)
+                    log("stage: " + stage)
+            recent = vm.clean(max(0, len(vm.text) - 3000))
+            # A question stays on screen; a progress box is soon drawn over.
+            if "<Go Back>" in recent:
+                asking_since = asking_since or time.time()
+                if time.time() - asking_since > 90:
+                    raise Failed("the installer stopped to ask:\n" + vm.tail())
+            else:
+                asking_since = None
+            if time.time() - last > 300:
+                last = time.time()
+                log("console: " + vm.tail(200).replace("\n", " | "))
+            if vm.process.poll() is not None or time.time() > deadline:
+                raise Failed("the installation did not finish:\n" + vm.tail())
+            time.sleep(2)
+        log("installed (marker seen)")
+        mark = len(vm.text)
+        hit = vm.wait(["Graphical install", "login:"], 1800, mark)
+        log(f"after install: {hit}")
+        if hit == "Graphical install":
+            vm.command("eject", id="installcd", force=True)
+            vm.command("system_reset")
+        wait_for_key_login(vm, work, port, 20)
+        verify(work, port)
+    finally:
+        vm.stop()
+
+
+# MARK: - DietPi
+
+def dietpi(work, port, key):
+    disk = f"{work}/disk.qcow2"
+    expected = urllib.request.urlopen(DIETPI + ".sha256", timeout=60).read().decode().split()[0]
+    request = urllib.request.Request(DIETPI, headers={"User-Agent": "guest-boot-test"})
+    with urllib.request.urlopen(request, timeout=600) as response, open(disk, "wb") as target:
+        shutil.copyfileobj(response, target)
+    if hashlib.sha256(open(disk, "rb").read()).hexdigest() != expected:
+        raise Failed("DietPi image checksum mismatch")
+    launch = dietpi_launch(key)
+    vm = VM(work, disk, "qcow2", port)
+    try:
+        deadline = time.time() + 60 * 60
+        started = False
+        last = ""
+        while True:
+            if time.time() > deadline or vm.process.poll() is not None:
+                raise Failed("DietPi first boot did not finish:\n" + (last or vm.tail()))
+            if not started:
+                code, output = ssh(work, port, launch, password="dietpi", timeout=120)
+                if "cityiscoding-started" in output:
+                    started = True
+                    log("first-boot script started over the default login")
+            else:
+                code, output = ssh(work, port, "tail -c 4000 /root/cityiscoding-setup.log", password="dietpi", timeout=120)
+                if code != 0:
+                    if ssh(work, port, "true", timeout=60)[0] == 0:
+                        break
+                else:
+                    if "3012-CLOUD-READY" in output:
+                        break
+                    if "cityiscoding-exit:" in output:
+                        raise Failed("the first-boot script failed:\n" + output)
+                    if output.splitlines() and output.splitlines()[-1] != last:
+                        last = output.splitlines()[-1]
+                        log(last[:200])
+            time.sleep(10)
+        log("script finished; waiting for OpenSSH")
+        time.sleep(8)
+        wait_for_key_login(vm, work, port, 10)
+        if ssh(work, port, "true", password="dietpi", timeout=60)[0] == 0:
+            raise Failed("the default password still works")
+        verify(work, port)
+    finally:
+        vm.stop()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("guest", choices=["netboot", "dietpi"])
+    parser.add_argument("--work", required=True)
+    arguments = parser.parse_args()
+    work = os.path.abspath(arguments.work)
+    os.makedirs(work, exist_ok=True)
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", f"{work}/key"], check=True)
+    key = open(f"{work}/key.pub").read().strip()
+    try:
+        {"netboot": netboot, "dietpi": dietpi}[arguments.guest](work, 2222, key)
+    except Failed as failure:
+        annotate("error", f"{arguments.guest}: {failure}")
+        sys.exit(1)
+    annotate("notice", f"{arguments.guest}: PASS after {int(time.time() - START) // 60} minutes")
+
+
+if __name__ == "__main__":
+    main()
