@@ -110,8 +110,18 @@ public enum GuestScripts {
     set -u
     OS_ID=$(. /etc/os-release 2>/dev/null; echo "${ID:-alpine}")
     reload_sshd() {
-      if command -v systemctl >/dev/null 2>&1; then systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null
-      else rc-service sshd reload; fi >/dev/null 2>&1
+      {
+        if command -v systemctl >/dev/null 2>&1 && { systemctl reload ssh || systemctl reload sshd; }; then :
+        elif command -v rc-service >/dev/null 2>&1 && rc-service sshd reload; then :
+        else
+          # sshd not run by its service (DietPi's first boot leaves ssh.service inactive): the reload above did nothing,
+          # so the daemon kept a configuration without /etc/ssh/authorized_keys and refused the app's key once /root
+          # became the iPhone folder. Signal the listener (the oldest sshd; sessions are sshd-session or younger).
+          pkill -HUP -o -x sshd || kill -HUP "$(cat /run/sshd.pid 2>/dev/null)"
+        fi
+      } >/dev/null 2>&1
+      # The listener re-executes itself: a connection in that instant is dropped. Give it a moment.
+      sleep 1
     }
     # OpenSSH 9.8+ (Alpine 3.21+, Debian 13 / DietPi trixie) blocks a source address for a while after unauthenticated,
     # failed or abnormally ended connections (PerSourcePenalties). Every connection from the app comes from QEMU's

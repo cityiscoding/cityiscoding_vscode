@@ -365,7 +365,13 @@ def verify(work, port, checks=CHECKS):
     first = run_hooks(work, port, "first boot")
     # /root is now the shared folder: the app's key must still log in (it is kept in /etc/ssh/authorized_keys), and a
     # new connection must be accepted at once (OpenSSH 9.8+ penalties locked the app out).
-    code, _ = ssh(work, port, "true", timeout=120)
+    # Like the app's connect loop: a login right as sshd re-executes may be dropped, so a few tries a few seconds apart.
+    for attempt in range(1, 5):
+        code, _ = ssh(work, port, "true", timeout=120)
+        if code == 0:
+            break
+        log(f"key login after the hooks: attempt {attempt} failed (exit {code})")
+        time.sleep(3)
     if code != 0:
         raise Failed("key login fails after the hooks mounted the shared /root\n" + why_no_key_login(work, port))
     # The app opens several connections in a row (terminals, agents, status checks): none may be refused.
@@ -675,6 +681,8 @@ def main():
         else:
             {"netboot": netboot, "dietpi": dietpi, "alpine": alpine}[arguments.guest](work, 2222, key)
     except Failed as failure:
+        # The whole text in the log (an annotation keeps only its end), then the annotation.
+        print(f"===== FAILURE ({arguments.guest}) =====\n{failure}\n===== END =====", flush=True)
         annotate("error", f"{arguments.guest}: {failure}")
         sys.exit(1)
     except Exception as failure:
