@@ -118,8 +118,10 @@ public struct LinuxDistro: Identifiable, Equatable {
         viSummary: "Ubuntu Server cũ hơn, cho script yêu cầu 22.04.",
         enSummary: "Older Ubuntu Server, for scripts that require 22.04.")
 
-    /// What the setup screen offers.
-    public static let selectable: [LinuxDistro] = [alpine, dietpi, debianNetboot, debian13, debian11]
+    /// What the setup screen offers: only the light, prebuilt systems that boot straight from a ready disk image
+    /// (DietPi/Alpine/Debian 13 cloud). The hour-long network installer (`debianNetboot`) and the end-of-life
+    /// `debian11` stay in `all` so machines made by earlier builds keep working, but are no longer offered.
+    public static let selectable: [LinuxDistro] = [dietpi, alpine, debian13]
     /// Every system a VM on disk may be: machines made by earlier builds keep working.
     public static let all: [LinuxDistro] = selectable + [alpineCloud, ubuntuMinimal, debian12, ubuntu2404, ubuntu2204]
 

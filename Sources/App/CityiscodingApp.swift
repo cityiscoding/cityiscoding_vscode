@@ -1988,7 +1988,8 @@ public struct MainIDEWorkspaceView: View {
             .accessibilityLabel(preferences.tr("Mở thanh bên", "Open sidebar"))
 
             IDECommandCenter(
-                title: workspace.workspaceDisplayName,
+                title: workspace.workspaceDisplayName == "~" ? preferences.tr("Tìm kiếm", "Search") : workspace.workspaceDisplayName,
+                compact: containerWidth < 600,
                 dot: pcSyncService.isConnected ? (pcSyncService.transportMode == .wifiLAN ? Color.green : Color.cyan) : nil,
                 palette: palette,
                 label: preferences.tr("Tìm lệnh và tệp", "Search commands and files")

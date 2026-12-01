@@ -203,14 +203,12 @@ public final class VMGuestSetup: ObservableObject {
         installed.installed = true
         vms.update(installed)
         // Reset inside the running QEMU (no second engine start, no second JIT request).
-        if vms.rebootFromDisk() {
+        if await vms.rebootFromDisk() {
             // The installer's own sshd must be gone before the SSH wait below starts.
             try? await Task.sleep(nanoseconds: 4_000_000_000)
         } else {
-            type("poweroff\n")
-            if !(await vms.waitForExit(timeout: 180)) {
-                await vms.stop(force: true)
-            }
+            if !Task.isCancelled { fail("Hệ thống đã cài xong nhưng không xác nhận được lệnh khởi động lại từ ổ đĩa.") }
+            return
         }
         if Task.isCancelled { return }
         await bootInstalled(installed)
@@ -411,15 +409,15 @@ public final class VMGuestSetup: ObservableObject {
         phase = .rebooting
         step = "Đã cài xong, đang khởi động lại từ ổ đĩa…"
         var installed = vms.machines.first { $0.id == vm.id } ?? vm
-        let rebootMark = position
-        let hit = await waitFor(["Graphical install", "login:"], timeout: 30 * 60, from: rebootMark)
-        if Task.isCancelled { return }
         installed.installed = true
         vms.update(installed)
-        if hit == "Graphical install", !vms.rebootFromDisk() {
-            fail("Không gỡ được đĩa cài. Hãy tắt máy ảo rồi bật lại.")
+        guard !Task.isCancelled else { return }
+        guard await vms.rebootFromDisk() else {
+            if !Task.isCancelled { fail("Hệ thống đã cài xong nhưng không xác nhận được lệnh khởi động lại từ ổ đĩa.") }
             return
         }
+        try? await Task.sleep(nanoseconds: 4_000_000_000)
+        guard !Task.isCancelled else { return }
         await bootInstalled(installed)
     }
 
@@ -451,10 +449,14 @@ public final class VMGuestSetup: ObservableObject {
             fail("Máy ảo đã boot từ ổ đĩa nhưng chưa SSH được: \(VMGuestSSH.shared.status)")
             return
         }
+        guard !Task.isCancelled else { return }
+        guard await AlpineRuntimeService.shared.prepare(), !Task.isCancelled else {
+            if !Task.isCancelled { fail("Máy ảo đã kết nối nhưng thư mục chia sẻ chưa sẵn sàng.") }
+            return
+        }
         stopListening()
         phase = .done
         step = "Máy ảo sẵn sàng."
-        _ = await AlpineRuntimeService.shared.prepare()
     }
 
     // MARK: - Guest scripts
@@ -524,9 +526,19 @@ public final class VMGuestSetup: ObservableObject {
 
     /// Hooks refreshed over SSH after every boot (idempotent, see `GuestScripts.hooks`): shares mounted, starting
     /// folder for terminal tabs, package-command shims, swap and npm settings.
-    public static func refreshGuestHooks() async {
-        let name = VirtualMachineService.shared.primary?.name ?? "Alpine"
-        _ = await VMGuestSSH.shared.run(GuestScripts.hooks(vmName: name), timeout: 240)
-        VirtualMachineService.shared.markGuestHooksReady()
+    @discardableResult
+    public static func refreshGuestHooks() async -> Bool {
+        let vms = VirtualMachineService.shared
+        let id = vms.runningID
+        let name = vms.primary?.name ?? "Alpine"
+        guard !Task.isCancelled, vms.runState.isActive else { return false }
+        let result = await VMGuestSSH.shared.run(GuestScripts.hooks(vmName: name), timeout: 240)
+        guard result.code == 0, !Task.isCancelled, vms.runningID == id, vms.runState.isActive else { return false }
+        // The share check is advisory: a 9p hiccup shows a warning (via shareStatus) but must not make the terminal
+        // unusable — the hooks already ran, so the machine is ready and the user can still work in the disk folder.
+        await vms.checkShares(retry: false)
+        guard !Task.isCancelled, vms.runningID == id, vms.runState.isActive else { return false }
+        vms.markGuestHooksReady()
+        return true
     }
 }

@@ -1296,7 +1296,7 @@ function saveStoredKey(k) {
 }
 
 function randomPermanentKey() {
-  return "k3012_" + crypto.randomBytes(12).toString("base64url");
+  return "city_" + crypto.randomBytes(12).toString("base64url");
 }
 
 function randomPin6() {

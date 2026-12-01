@@ -3,6 +3,20 @@ import Foundation
 import Network
 import SwiftUI
 
+/// Recognises a pasted Permanent Sync Key. The key is opaque; only its shape matters. Both the current
+/// (`city-` / `city_`) and the legacy (`3012-` / `k3012_`) prefixes are accepted so already-paired users keep
+/// working. The scheme URL, PINs and `ws(s)://` URLs are handled before this and never reach it.
+public enum SyncPairingKey {
+    private static let prefixes = ["city-", "city_", "3012-", "k3012_"]
+
+    public static func isRecognized(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 10, !trimmed.contains(" ") else { return false }
+        let lower = trimmed.lowercased()
+        return prefixes.contains { lower.hasPrefix($0) }
+    }
+}
+
 public enum PCSyncTransportMode: String, Equatable {
     case disconnected
     case wifiLAN
@@ -234,7 +248,7 @@ public final class PCSyncService: NSObject, ObservableObject {
             let idx = Int.random(in: 0..<alphabet.count)
             suffix.append(alphabet[idx])
         }
-        let generated = "3012-\(suffix)"
+        let generated = "city-\(suffix)"
         permanentSyncKey = generated
         authToken = generated
         return generated
@@ -365,7 +379,7 @@ public final class PCSyncService: NSObject, ObservableObject {
             quickPairPin = trimmed
             return true
         }
-        if trimmed.hasPrefix("3012-") && trimmed.count >= 12 {
+        if SyncPairingKey.isRecognized(trimmed) {
             permanentSyncKey = trimmed
             authToken = trimmed
             return true

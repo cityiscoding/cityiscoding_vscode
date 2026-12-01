@@ -198,6 +198,8 @@ public final class ClaudeCodeSSHService: ObservableObject {
     }
 
     private var loginTask: Task<Void, Never>?
+    private var loginRunID: String?
+    private var codeSubmittedAt: TimeInterval?
     private var runTask: Task<Void, Never>?
     private var currentRunID: String?
     private var consumedLines = 0
@@ -232,11 +234,11 @@ public final class ClaudeCodeSSHService: ObservableObject {
         /// PATH covers the native installer (~/.local/bin); $D is the scratch folder on the host.
         static let basePrelude = "export PATH=\"$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH\"; [ -f /etc/alpine-release ] && export USE_BUILTIN_RIPGREP=0; D=\"$HOME/.3012-claude\"; mkdir -p \"$D\"\n"
         /// Extra accounts exist in the terminal VM only: the user's SSH server keeps its own configuration.
-        static func prelude(vm: Bool) -> String { basePrelude + (vm ? AgentAccountStorage.exports(.claude) : "") + vmConfigDir }
+        static func prelude(vm: Bool) -> String { basePrelude + (vm ? AgentAccountStorage.exports(.claude) + vmConfigDir : "") }
 
         /// Terminal VM whose /root is the iPhone folder (9p, cache=none): Claude Code's config, lock files and
         /// credentials go to the VM disk instead (CLAUDE_CONFIG_DIR); file locking and renames on that share stall.
-        static let vmConfigDir = "if [ -n \"$A3012_CLAUDE_DIR\" ]; then export CLAUDE_CONFIG_DIR=\"$A3012_CLAUDE_DIR\"; elif [ -f /etc/alpine-release ] && awk '$2==\"/root\" && $3==\"9p\" {f=1} END {exit !f}' /proc/mounts 2>/dev/null; then export CLAUDE_CONFIG_DIR=/var/lib/cityiscoding-home/.claude; mkdir -p \"$CLAUDE_CONFIG_DIR\"; chmod 700 /var/lib/cityiscoding-home \"$CLAUDE_CONFIG_DIR\" 2>/dev/null; fi\n"
+        static let vmConfigDir = "if [ -n \"$A3012_CLAUDE_DIR\" ]; then export CLAUDE_CONFIG_DIR=\"$A3012_CLAUDE_DIR\"; elif awk '$2==\"/root\" && $3==\"9p\" {f=1} END {exit !f}' /proc/mounts 2>/dev/null; then export CLAUDE_CONFIG_DIR=/var/lib/cityiscoding-home/.claude; mkdir -p \"$CLAUDE_CONFIG_DIR\"; chmod 700 /var/lib/cityiscoding-home \"$CLAUDE_CONFIG_DIR\" 2>/dev/null; fi\n"
 
         /// Runs one prompt (read from $ID.prompt) detached from the SSH session and records its output in files.
         static let run = #"""
@@ -281,7 +283,7 @@ echo "$?" > "$D/$ID.exit"
         /// `claude auth login` needs a terminal: `script` provides a wide pty and a FIFO feeds the pasted code to it.
         static let login = #"""
 #!/bin/sh
-D="$HOME/.3012-claude"
+D="${A3012_LOGIN_DIR:-$HOME/.3012-claude}"
 export PATH="$HOME/.local/bin:$HOME/.claude/local:/usr/local/bin:$PATH"
 export COLUMNS=1000 LINES=50 TERM=xterm-256color
 cd "$HOME" || exit 1
@@ -300,11 +302,11 @@ fi
 # Only the sign-in matters here: no update check or telemetry on an emulated CPU. (A separate `claude --version`
 # used to run first, which meant starting the CLI twice.)
 export DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
-echo "Cityiscoding: đang khởi động Claude Code (máy ảo giả lập CPU, thường mất 1–3 phút)…" >> "$D/login.out"
+echo "Cityiscoding: đang khởi động Claude Code (máy ảo giả lập CPU, không có bảo đảm thời gian khởi động)…" >> "$D/login.out"
 # Only addresses printed after this line can be the sign-in page.
 echo "__CC_CLI_START__" >> "$D/login.out"
 [ -p "$D/login.fifo" ] || mkfifo "$D/login.fifo" || exit 1
-sleep 900 > "$D/login.fifo" &
+sleep 1800 > "$D/login.fifo" &
 HOLD=$!
 if [ "$(uname)" = Darwin ]; then
   script -q /dev/null sh -c 'stty cols 1000 rows 50 2>/dev/null; claude auth login '"$1" < "$D/login.fifo" >> "$D/login.out" 2>&1
@@ -589,11 +591,14 @@ exit 0
             status = .notConnected
             return
         }
-        loginTask?.cancel()
+        await cancelLogin(ssh: ssh)
+        let runID = UUID().uuidString
+        loginRunID = runID
+        codeSubmittedAt = nil
         loginPhase = .starting
         loginURL = nil
         loginMessage = ""
-        var script = shellPrelude
+        var script = loginPrelude(runID)
         script += Scripts.write(Scripts.login, name: "login.sh")
         // Starting over is safe: a login left from an earlier attempt is stopped first (checked by its command line,
         // a process number from before a reboot may belong to something else now).
@@ -605,6 +610,7 @@ exit 0
             : > "$D/login.out"
             : > "$D/login.done"
             S=""; command -v setsid >/dev/null 2>&1 && S=setsid
+            export A3012_LOGIN_DIR="$D"
             nohup $S sh "$D/login.sh" \(kind.loginFlags) </dev/null >/dev/null 2>&1 &
             echo $! > "$D/login.pid"
             echo started
@@ -613,45 +619,77 @@ exit 0
         for attempt in 1...3 where !output.contains("started") && output.contains("[SSH]") {
             loginMessage = "Máy ảo đang bận, thử lại lần \(attempt)…"
             try? await Task.sleep(nanoseconds: UInt64(attempt) * 2_000_000_000)
-            guard loginPhase == .starting else { return }
+            guard loginRunID == runID, loginPhase == .starting else { return }
             output = await ssh.executeCommandOnVPS(script)
         }
+        guard loginRunID == runID else { return }
         guard output.contains("started") else {
             loginPhase = .failed("Máy ảo chưa nhận lệnh đăng nhập. Đợi vài giây rồi bấm lại.\nChi tiết: \(output.prefix(200))")
             return
         }
         loginMessage = ""
-        loginTask = Task { await self.pollLogin(ssh: ssh) }
+        loginTask = Task { await self.pollLogin(runID: runID, ssh: ssh) }
     }
 
-    private func pollLogin(ssh: any ClaudeShellHost) async {
-        let startedAt = Date()
+    private func pollLogin(runID: String, ssh: any ClaudeShellHost) async {
+        let startedAt = ProcessInfo.processInfo.systemUptime
         var lastVisible = ""
-        var lastChange = Date()
+        var lastChange = startedAt
+        var cliStartedAt: TimeInterval?
+        var urlSeenAt: TimeInterval?
+        var lastTransportAt = startedAt
         // Installing first (when missing) takes many minutes on an emulated CPU.
-        while !Task.isCancelled, Date().timeIntervalSince(startedAt) < 45 * 60 {
-            let command = shellPrelude + "tail -c 8000 \"$D/login.out\" 2>/dev/null\nprintf '\\n__CC_LOGIN_DONE__:%s\\n' \"$(cat \"$D/login.done\" 2>/dev/null)\"\n"
+        while !Task.isCancelled, loginRunID == runID, ProcessInfo.processInfo.systemUptime - startedAt < 25 * 60 {
+            let command = loginPrelude(runID) + "P=$(cat \"$D/login.pid\" 2>/dev/null); if kill -0 \"$P\" 2>/dev/null; then echo __CC_ALIVE__; fi\ntail -c 8000 \"$D/login.out\" 2>/dev/null\nprintf '\\n__CC_LOGIN_DONE__:%s\\n' \"$(cat \"$D/login.done\" 2>/dev/null)\"\n"
             let output = await ssh.executeCommandOnVPS(command)
+            guard !Task.isCancelled, loginRunID == runID else { return }
+            let now = ProcessInfo.processInfo.systemUptime
             let doneMarker = "__CC_LOGIN_DONE__:"
             let text = Self.stripANSI(output)
-            let processEnded = text.range(of: doneMarker, options: .backwards).map { range in
+            let processEnded = !text.contains("__CC_ALIVE__") || (text.range(of: doneMarker, options: .backwards).map { range in
                 !text[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            } ?? false
+            } ?? false)
 
             // A dropped SSH channel (no marker) is not the end of the login: it keeps running detached.
             guard text.contains(doneMarker) else {
+                if now - lastTransportAt > 60 {
+                    await cleanupLogin(runID, ssh: ssh)
+                    guard loginRunID == runID else { return }
+                    loginPhase = .failed("Không đọc được trạng thái CLI qua SSH trong 60 giây. Kết nối lại và thử lại.")
+                    return
+                }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 continue
             }
+            lastTransportAt = now
             // The VM's xdg-open shim hands the sign-in page to the terminal as OSC 777 (stripped from `text`), and
             // Claude Code then prints no URL of its own: read those requests from the raw output first.
-            if let url = Self.openRequestURLs(in: output).compactMap({ Self.findLoginURL(in: $0) }).last
-                ?? Self.findLoginURL(in: Self.cliOutput(text)), loginURL != url {
+            if let url = Self.openRequestURLs(in: output).compactMap({ Self.findLoginURL(in: $0) }).first
+                ?? Self.findLoginURL(in: Self.cliOutput(text)), loginURL == nil {
                 // A localhost callback (redirect_uri=http://localhost:PORT/callback) must reach the CLI in the VM.
                 if isVM { await TerminalLoopbackBridge.prepare(for: url) }
                 loginURL = url
+                if urlSeenAt == nil { urlSeenAt = now }
             }
             let visible = (text.components(separatedBy: doneMarker).first ?? text)
+            let newProgress = visible != lastVisible
+            let delta = visible.hasPrefix(lastVisible) ? String(visible.dropFirst(lastVisible.count)) : (newProgress ? visible : "")
+            if newProgress { lastVisible = visible; lastChange = now }
+            if visible.contains("__CC_CLI_START__"), cliStartedAt == nil { cliStartedAt = now }
+            let stageExpired = codeSubmittedAt.map { now - $0 > 120 } ?? false
+            if stageExpired, loginPhase == .verifying {
+                loginPhase = .waitingForCode
+                codeSubmittedAt = nil
+                loginMessage = "CLI chưa xác nhận mã. Có thể gửi lại mã hoặc bắt đầu phiên mới."
+            }
+            if (cliStartedAt.map { loginURL == nil && now - $0 > 180 } ?? false)
+                || (urlSeenAt.map { now - $0 > 15 * 60 } ?? false)
+                || (loginURL == nil && now - lastChange > 180) {
+                await cleanupLogin(runID, ssh: ssh)
+                guard loginRunID == runID else { return }
+                loginPhase = .failed("CLI không tiến triển trong thời gian cho phép. Máy ảo giả lập/thiếu RAM có thể không đáp ứng yêu cầu Claude Code (4 GB RAM trở lên). Bắt đầu lại hoặc dùng máy SSH đủ tài nguyên.")
+                return
+            }
             if loginURL != nil, loginPhase == .starting {
                 loginPhase = .waitingForCode
                 loginMessage = ""
@@ -660,25 +698,18 @@ exit 0
                 let lastLine = visible.components(separatedBy: .newlines)
                     .map { $0.trimmingCharacters(in: .whitespaces) }
                     .last { !$0.isEmpty && !$0.hasPrefix("__CC_") } ?? ""
-                let seconds = Int(Date().timeIntervalSince(startedAt))
+                let seconds = Int(now - startedAt)
                 loginMessage = (lastLine.isEmpty ? "Đang chờ Claude Code…" : String(lastLine.prefix(200))) + " (\(seconds) s)"
-                // Keep waiting while the VM makes progress (apk waiting for its lock, npm installing, node starting
-                // on an emulated CPU); give up only after a long silence with no sign-in link.
-                if visible != lastVisible { lastVisible = visible; lastChange = Date() }
-                let slow = AlpineRuntimeService.shared.usesVM && VirtualMachineService.shared.runningWithoutJIT
-                let silenceLimit: TimeInterval = slow ? 600 : 360
-                let busy = visible.contains("Waiting for repository lock") || visible.contains("Installing") || visible.contains("npm") || visible.contains("đang cài") || visible.contains("đang khởi động") || visible.contains("chuẩn bị")
-                if Date().timeIntervalSince(lastChange) > (busy ? silenceLimit * 2 : silenceLimit) {
-                    let tail = visible.trimmingCharacters(in: .whitespacesAndNewlines).suffix(400)
-                    loginPhase = .failed("Claude Code chưa đưa ra liên kết đăng nhập (\(seconds / 60) phút, \(Int(silenceLimit / 60)) phút không có tiến triển). Máy ảo báo: " + (tail.isEmpty ? "(không có nội dung)" : String(tail)) + "\nThử: mở terminal, gõ claude rồi /login.")
-                    return
-                }
+
             }
-            if text.contains("Login successful") {
+            if visible.contains("Login successful") {
                 loginPhase = .verifying
                 // The CLI waits for Enter after "Login successful".
-                _ = await ssh.executeCommandOnVPS(shellPrelude + "if [ -p \"$D/login.fifo\" ] && [ ! -s \"$D/login.done\" ]; then printf '\\n' | timeout 5 tee \"$D/login.fifo\" >/dev/null; fi; echo ok")
+                _ = await ssh.executeCommandOnVPS(loginPrelude(runID) + "if [ -p \"$D/login.fifo\" ] && [ ! -s \"$D/login.done\" ]; then printf '\\n' | timeout 5 tee \"$D/login.fifo\" >/dev/null; fi; echo ok")
                 await refreshStatus(ssh: ssh)
+                guard !Task.isCancelled, loginRunID == runID else { return }
+                await cleanupLogin(runID, ssh: ssh)
+                guard loginRunID == runID else { return }
                 if case .ready = status {
                     loginPhase = .succeeded
                 } else {
@@ -686,13 +717,18 @@ exit 0
                 }
                 return
             }
-            let lowered = text.lowercased()
+            let lowered = delta.lowercased()
             if lowered.contains("invalid code") || lowered.contains("invalid authorization") || lowered.contains("code expired") {
+                loginPhase = .waitingForCode
+                codeSubmittedAt = nil
                 loginMessage = "Mã không hợp lệ hoặc đã hết hạn. Mở lại trang đăng nhập và thử mã mới."
             }
             if processEnded {
                 // The CLI exited without reporting success.
                 await refreshStatus(ssh: ssh)
+                guard !Task.isCancelled, loginRunID == runID else { return }
+                await cleanupLogin(runID, ssh: ssh)
+                guard loginRunID == runID else { return }
                 if case .ready = status {
                     loginPhase = .succeeded
                 } else {
@@ -702,8 +738,10 @@ exit 0
             }
             try? await Task.sleep(nanoseconds: 1_500_000_000)
         }
-        if !Task.isCancelled {
-            loginPhase = .failed("Hết thời gian chờ đăng nhập (45 phút).")
+        if !Task.isCancelled, loginRunID == runID {
+            await cleanupLogin(runID, ssh: ssh)
+            guard loginRunID == runID else { return }
+            loginPhase = .failed("Hết thời gian chờ đăng nhập (25 phút).")
         }
     }
 
@@ -716,9 +754,10 @@ exit 0
             return
         }
         guard loginPhase == .waitingForCode || loginPhase == .starting else { return }
+        guard let runID = loginRunID else { return }
         loginMessage = ""
         let encoded = Data(code.utf8).base64EncodedString()
-        let script = shellPrelude + """
+        let script = loginPrelude(runID) + """
         T=""; command -v timeout >/dev/null 2>&1 && T="timeout 5"
         if [ -p "$D/login.fifo" ] && [ ! -s "$D/login.done" ]; then
           ( printf %s '\(encoded)' | base64 -d; printf '\\n' ) | $T tee "$D/login.fifo" >/dev/null && echo sent || echo failed
@@ -727,7 +766,9 @@ exit 0
         fi
         """
         let result = await ssh.executeCommandOnVPS(script)
+        guard loginRunID == runID else { return }
         if result.contains("sent") {
+            codeSubmittedAt = ProcessInfo.processInfo.systemUptime
             loginPhase = .verifying
         } else if result.contains("ended") {
             loginPhase = .failed("Phiên đăng nhập trên máy chủ đã kết thúc. Bấm Đăng nhập để bắt đầu lại.")
@@ -736,14 +777,33 @@ exit 0
         }
     }
 
+    private func loginPrelude(_ runID: String) -> String {
+        shellPrelude + "D=\"$D/login-\(runID)\"; mkdir -p \"$D\"\n"
+    }
+
+    private func cleanupLogin(_ runID: String, ssh: any ClaudeShellHost) async {
+        guard ssh.isConnected else { return }
+        _ = await ssh.executeCommandOnVPS(loginPrelude(runID) + """
+        P=$(cat "$D/login.pid" 2>/dev/null)
+        case "$P" in ''|*[!0-9]*) exit 0;; esac
+        if grep -Fqa "$D/login.sh" "/proc/$P/cmdline" 2>/dev/null; then
+          kill -TERM -- "-$P" 2>/dev/null
+          pkill -TERM -P "$P" 2>/dev/null
+          kill -TERM "$P" 2>/dev/null
+        fi
+        echo cancelled > "$D/login.done"
+        """)
+    }
+
     public func cancelLogin(ssh: any ClaudeShellHost) async {
+        let runID = loginRunID
+        loginRunID = nil
         loginTask?.cancel()
         loginTask = nil
         loginPhase = .idle
         loginURL = nil
         loginMessage = ""
-        guard ssh.isConnected else { return }
-        _ = await ssh.executeCommandOnVPS(shellPrelude + "P=$(cat \"$D/login.pid\" 2>/dev/null); if [ -n \"$P\" ]; then kill -TERM -- \"-$P\" 2>/dev/null; kill -TERM \"$P\" 2>/dev/null; fi; : > \"$D/login.done\"; echo ok")
+        if let runID { await cleanupLogin(runID, ssh: ssh) }
     }
 
     // MARK: - Running prompts
@@ -1093,7 +1153,7 @@ exit 0
     /// URLs a program asked the guest's `xdg-open` shim to open (OSC 777 `cityiscoding-open`, possibly inside tmux
     /// passthrough), in order.
     nonisolated static func openRequestURLs(in raw: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: #"\u001B\]777;cityiscoding-open;([^\u0007\u001B]+)"#) else { return [] }
+        guard let regex = try? NSRegularExpression(pattern: #"\u001B\]777;cityiscoding-open;([^\u0007\u001B]+)(?:\u0007|\u001B\\)"#) else { return [] }
         let ns = raw as NSString
         return regex.matches(in: raw, range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range(at: 1)) }
     }
@@ -1107,15 +1167,25 @@ exit 0
     }
 
     nonisolated static func findLoginURL(in text: String) -> URL? {
-        guard let regex = try? NSRegularExpression(pattern: #"https://[^\s"'<>]+"#) else { return nil }
-        let ns = text as NSString
-        var best: URL?
-        for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+        // PTYs can hard-wrap a long authorization query. Join only continuation lines made entirely of URL
+        // characters, never prose after a URL. Require the CLI's actual authorization parameters, not docs links.
+        let clean = stripANSI(text)
+        let joined = clean.replacingOccurrences(of: #"(?<=\S)\n[ \t]*(?=[A-Za-z0-9%_~&=+/?#.-]+(?:\s|$))"#,
+                                                with: "", options: .regularExpression)
+        guard let regex = try? NSRegularExpression(pattern: #"https://[^\s\"'<>\u001B]+"#) else { return nil }
+        let ns = joined as NSString
+        for match in regex.matches(in: joined, range: NSRange(location: 0, length: ns.length)) {
             let raw = ns.substring(with: match.range)
-            guard let url = URL(string: raw), let host = url.host?.lowercased() else { continue }
-            let trustedHost = ["claude.ai", "claude.com", "anthropic.com", "console.anthropic.com"].contains { host == $0 || host.hasSuffix("." + $0) }
-            if trustedHost { best = url }
+            guard let parts = URLComponents(string: raw), let url = parts.url,
+                  let host = parts.host?.lowercased(), parts.user == nil, parts.password == nil,
+                  parts.port == nil || parts.port == 443 else { continue }
+            let trustedHost = ["claude.ai", "claude.com", "anthropic.com"].contains { host == $0 || host.hasSuffix("." + $0) }
+            let query = parts.queryItems ?? []
+            if trustedHost, parts.path.hasSuffix("/authorize"),
+               ["client_id", "redirect_uri", "state", "code_challenge"].allSatisfy({ name in
+                   query.contains { $0.name == name && !($0.value ?? "").isEmpty }
+               }), !raw.contains("%\n") { return url }
         }
-        return best
+        return nil
     }
 }

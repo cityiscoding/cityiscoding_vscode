@@ -26,6 +26,39 @@ public enum AIProviderError: LocalizedError {
     }
 }
 
+/// Shared Classic capacity is backend-wide, not a different service for each profile/model.
+private final class AIFreeRequestState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var received = false
+    func markReceived() { lock.lock(); received = true; lock.unlock() }
+    var hasReceived: Bool { lock.lock(); defer { lock.unlock() }; return received }
+}
+
+public enum AIClassicCooldown {
+    private static let lock = NSLock()
+    private static var until = Date.distantPast
+
+    public static func error(base: String) -> Error? {
+        guard AIFreeModelCatalog.isClassic(base) else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        guard until > Date() else { return nil }
+        return AIProviderError.unavailable("Pollinations Classic đang quá tải hoặc ngoại tuyến. Thử lại sau \(Int(ceil(until.timeIntervalSinceNow))) giây; Agent free không chuyển sang nhà cung cấp trả phí.")
+    }
+
+    static func record(_ response: HTTPURLResponse, base: String) {
+        guard AIFreeModelCatalog.isClassic(base), [429, 500, 502, 503, 504, 529].contains(response.statusCode) else { return }
+        let raw = response.value(forHTTPHeaderField: "Retry-After") ?? ""
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        // Classic's own hint is "Retry after 10s"; honour Retry-After when present, else back off ~12 s (not a full
+        // minute) and never park longer than 5 minutes, so Agent free becomes usable again quickly.
+        let delay = min(max(1, Double(raw) ?? formatter.date(from: raw)?.timeIntervalSinceNow ?? 12), 300)
+        lock.lock(); until = max(until, Date().addingTimeInterval(delay)); lock.unlock()
+    }
+}
+
 public struct AIAttachmentImage: Identifiable, Codable, Equatable, Sendable {
     public let id: UUID
     public let jpegData: Data
@@ -361,7 +394,7 @@ public enum AIProviderClient {
     }
 
     private static func listOpenAICompatibleModels(base: String, key: String) async throws -> [AIModelInfo] {
-        guard let url = AIURLBuilder.modelsURL(base: base) else { throw AIProviderError.invalidURL(base) }
+        guard let url = AIFreeModelCatalog.isClassic(base) ? URL(string: "https://text.pollinations.ai/models") : AIURLBuilder.modelsURL(base: base) else { throw AIProviderError.invalidURL(base) }
         var req = URLRequest(url: url)
         req.timeoutInterval = 30
         applyStandardHeaders(to: &req)
@@ -465,11 +498,17 @@ public enum AIProviderClient {
         let base = normalizedBase(baseURL)
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         return AsyncThrowingStream { continuation in
+            let freeState = AIFreeRequestState()
             let task = Task {
                 await AIStreamProbe.$current.withValue(probe) {
                 do {
+                    try Task.checkCancellation()
+                    if let error = AIClassicCooldown.error(base: rawBase) { throw error }
                     var produced = false
-                    let emit: (String) -> Void = { produced = true; continuation.yield($0) }
+                    let emit: (String) -> Void = {
+                        if !$0.isEmpty { produced = true; freeState.markReceived() }
+                        continuation.yield($0)
+                    }
                     // Provider options (/effort, /think, /verbosity): if the provider or model rejects them (HTTP 400
                     // before any text), the request is sent again without them and the user is told.
                     func withOptions(_ body: (AIRequestOptions) async throws -> Void) async throws {
@@ -547,7 +586,15 @@ public enum AIProviderClient {
                 }
                 }
             }
-            continuation.onTermination = { @Sendable _ in task.cancel() }
+            // Only anonymous Classic has this short first-output deadline. Paid reasoning and CLI agents retain their limits.
+            let deadline = Task {
+                guard AIFreeModelCatalog.isClassic(rawBase), key.isEmpty else { return }
+                do { try await Task.sleep(nanoseconds: 25_000_000_000) } catch { return }
+                guard !Task.isCancelled, !freeState.hasReceived else { return }
+                continuation.finish(throwing: AIProviderError.unavailable("Pollinations Classic không trả lời trong 25 giây. Dịch vụ miễn phí có thể đang ngoại tuyến; không chuyển sang model trả phí."))
+                task.cancel()
+            }
+            continuation.onTermination = { @Sendable _ in deadline.cancel(); task.cancel() }
         }
     }
 
@@ -1483,6 +1530,8 @@ public enum AIProviderClient {
 
         let (bytes, response) = try await streamSession.bytes(for: request)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            AIClassicCooldown.record(http, base: request.url?.absoluteString ?? "")
+            if let error = AIClassicCooldown.error(base: request.url?.absoluteString ?? "") { throw error }
             var body = Data()
             for try await byte in bytes {
                 body.append(byte)

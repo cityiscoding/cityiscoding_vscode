@@ -35,6 +35,8 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
 
     private var client: SSHClient?
     private var connecting: Task<SSHClient?, Never>?
+    private var connectGeneration = 0
+    private var connectDeadline = Date.distantPast
 
     private init() {}
 
@@ -46,6 +48,7 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
     }
 
     func vmStopped() {
+        connectGeneration &+= 1
         let old = client
         client = nil
         connected = false
@@ -57,16 +60,21 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
     /// Connects (or reuses the connection). `timeout` covers the guest still booting: sshd answers only at the end.
     @discardableResult
     public func connect(timeout: TimeInterval = 20) async -> SSHClient? {
+        guard !Task.isCancelled else { return nil }
         if let client, client.isConnected { return client }
-        if let task = connecting { return await task.value }
+        connectDeadline = max(connectDeadline, Date().addingTimeInterval(timeout))
+        if let task = connecting {
+            let result = await task.value
+            return Task.isCancelled ? nil : result
+        }
         guard let vm = VirtualMachineService.shared.primary else {
             status = "Chưa có máy ảo terminal."
             return nil
         }
         let port = vm.sshPort
+        let generation = connectGeneration
         let task = Task { @MainActor () -> SSHClient? in
-            defer { self.connecting = nil }
-            let deadline = Date().addingTimeInterval(timeout)
+            defer { if self.connectGeneration == generation { self.connecting = nil; self.connectDeadline = .distantPast } }
             let keyPair = KeychainVault.generateOrLoadDeviceEd25519Key(keyID: Self.keyID)
             guard let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: keyPair.rawPrivateKey) else {
                 self.status = "Không đọc được khoá SSH của máy ảo."
@@ -74,7 +82,7 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
             }
             var lastError = ""
             repeat {
-                if Task.isCancelled { return nil }
+                if Task.isCancelled || self.connectGeneration != generation { return nil }
                 guard VirtualMachineService.shared.runState.isActive else {
                     self.status = "Máy ảo chưa chạy."
                     return nil
@@ -86,8 +94,12 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
                         authenticationMethod: .ed25519(username: "root", privateKey: key),
                         hostKeyValidator: .acceptAnything(),
                         reconnect: .never,
-                        connectTimeout: .seconds(8)
+                        connectTimeout: .seconds(45)
                     )
+                    guard !Task.isCancelled, self.connectGeneration == generation, VirtualMachineService.shared.runState.isActive else {
+                        try? await client.close()
+                        return nil
+                    }
                     client.onDisconnect { [weak self] in
                         Task { @MainActor in
                             guard let self, self.client === client else { return }
@@ -103,12 +115,13 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
                     lastError = error.localizedDescription
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
                 }
-            } while Date() < deadline
+            } while Date() < self.connectDeadline
             self.status = "Không SSH được vào máy ảo: \(lastError)"
             return nil
         }
         connecting = task
-        return await task.value
+        let result = await task.value
+        return Task.isCancelled ? nil : result
     }
 
     /// Commands over a disk image's published default login, for an image without cloud-init (DietPi), all on one
@@ -171,9 +184,15 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
             if !hooksReady {
                 await backend.deliver(Array("\u{1B}[2m[Cityiscoding] Đang gắn thư mục chia sẻ iPhone ↔ Linux…\u{1B}[0m\r\n".utf8))
                 for _ in 0..<240 {
-                    if await MainActor.run(body: { VirtualMachineService.shared.guestHooksReady }) { break }
+                    if Task.isCancelled || !VirtualMachineService.shared.runState.isActive { break }
+                    if case .failed = AlpineRuntimeService.shared.state { break }
+                    if VirtualMachineService.shared.guestHooksReady { break }
                     try? await Task.sleep(nanoseconds: 500_000_000)
                 }
+            }
+            guard !Task.isCancelled, VirtualMachineService.shared.guestHooksReady, VirtualMachineService.shared.runState.isActive else {
+                backend.fail("\r\n[Thư mục chia sẻ chưa sẵn sàng hoặc máy ảo đã dừng.]\r\n")
+                return
             }
             let request = SSHChannelRequestEvent.PseudoTerminalRequest(
                 wantReply: true, term: "xterm-256color",
@@ -198,7 +217,7 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
             } catch let failed as SSHClient.CommandFailed {
                 backend.finish(code: Int32(failed.exitCode))
             } catch {
-                backend.finish(code: 0)
+                backend.finish(code: 255)
             }
         }
         return process
@@ -299,7 +318,7 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
     }
 
     private func runOnce(_ script: String, timeout: TimeInterval, maxBytes: Int) async -> (code: Int32, output: String, refused: Bool) {
-        guard let client = await connect(timeout: 30) else { return (-1, status, false) }
+        guard !Task.isCancelled, let client = await connect(timeout: 30), !Task.isCancelled else { return (-1, status, false) }
         let marker = "__3012_EXIT:"
         // Nothing can type into this channel: a command that asks a question must get end-of-file, not wait forever.
         let wrapped = "(\n\(script)\n) </dev/null 2>&1; printf '\\n\(marker)%d__' $?"
@@ -307,9 +326,9 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
             do {
                 let buffer = try await client.executeCommand(wrapped, maxResponseSize: maxBytes, mergeStreams: true, inShell: false)
                 let raw = String(buffer: buffer)
-                guard let range = raw.range(of: marker, options: .backwards) else { return (0, raw, false) }
+                guard let range = raw.range(of: marker, options: .backwards) else { return (-1, raw, false) }
                 let body = String(raw[..<range.lowerBound]).trimmingCharacters(in: CharacterSet(charactersIn: "\n"))
-                let code = Int32(raw[range.upperBound...].prefix { $0.isNumber || $0 == "-" }) ?? 0
+                let code = Int32(raw[range.upperBound...].prefix { $0.isNumber || $0 == "-" }) ?? -1
                 return (code, body, false)
             } catch let failed as SSHClient.CommandFailed {
                 return (Int32(failed.exitCode), "", false)

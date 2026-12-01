@@ -187,10 +187,10 @@ public enum GuestToolScripts {
 
     /// What `claude` is in the VM: the official program, run unchanged. The marker in the second line is how the
     /// boot hooks know whether the one on the disk is current.
-    public static let claudeWrapperMarker = "cityiscoding-vm-claude v2"
+    public static let claudeWrapperMarker = "cityiscoding-vm-claude v3"
     public static let claudeWrapper = #"""
     #!/bin/sh
-    # cityiscoding-vm-claude v2: runs the official Claude Code unchanged; installs it first when it is missing.
+    # cityiscoding-vm-claude v3: runs the official Claude Code unchanged; installs it first when it is missing.
     NATIVE=/var/lib/cityiscoding-home/.local/bin/claude
     real() {
       if [ -x "$NATIVE" ]; then echo "$NATIVE"
@@ -209,6 +209,11 @@ public enum GuestToolScripts {
       /usr/local/sbin/cityiscoding-claude-install >&2 || exit 1
     fi
     REAL=$(real) || exit 1
+    # Only disposable caches move off the shared home; never move or inspect authentication files.
+    if [ -z "${XDG_CACHE_HOME:-}" ]; then
+      export XDG_CACHE_HOME=/var/cache/cityiscoding-claude
+      mkdir -p "$XDG_CACHE_HOME"; chmod 700 "$XDG_CACHE_HOME" 2>/dev/null
+    fi
     D="$HOME/.3012-claude"; mkdir -p "$D"
     if [ -f /etc/alpine-release ]; then export USE_BUILTIN_RIPGREP=0; else unset USE_BUILTIN_RIPGREP; fi
     # Updates go through cityiscoding-claude-install, which keeps the program on the VM disk.

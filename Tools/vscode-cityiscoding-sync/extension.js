@@ -62,7 +62,7 @@ function decryptE2EE(b64, key32) {
 }
 
 function randomPermanentKey() {
-  return "k3012_" + crypto.randomBytes(12).toString("base64url");
+  return "city_" + crypto.randomBytes(12).toString("base64url");
 }
 
 function randomPin6() {
@@ -867,7 +867,7 @@ class SyncController {
         action: "key"
       },
       {
-        label: "$(link) Sao chép Link Ghép Đôi 1 chạm (3012sync://)",
+        label: "$(link) Sao chép Link Ghép Đôi 1 chạm",
         description: "Mở trên iPhone để lưu tự động",
         action: "deeplink"
       },
@@ -892,7 +892,7 @@ class SyncController {
       if (!this.active) await this.start({ withPin: false });
       const url = `3012sync://pair?relay=${encodeURIComponent(this.relayUrl())}&key=${encodeURIComponent(this.permanentKey)}`;
       await vscode.env.clipboard.writeText(url);
-      vscode.window.showInformationMessage("Đã sao chép link ghép đôi 3012sync:// vào Clipboard.");
+      vscode.window.showInformationMessage("Đã sao chép link ghép đôi vào Clipboard.");
     } else if (picked.action === "push") {
       if (!this.active) await this.start({ withPin: false });
       const snap = this.collectSnapshot();

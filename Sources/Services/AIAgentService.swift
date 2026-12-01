@@ -993,7 +993,13 @@ public final class AIAgentService: ObservableObject {
                     baseURL: AIFreeModelCatalog.openRouterBase,
                     apiKey: apiKey(for: profiles.first(where: { $0.presetID == "openrouter" }) ?? profile)
                 )) ?? []
+                let classic = (try? await AIProviderClient.listModels(
+                    format: .openAICompatible, baseURL: AIFreeModelCatalog.classicBase, apiKey: "")) ?? []
                 models = AIFreeModelCatalog.mergeLive(AIFreeModelCatalog.filterOpenRouterFree(liveOR))
+                if !classic.isEmpty {
+                    models.removeAll { AIFreeModelCatalog.pollinationsModels.contains($0.id) || $0.id == "openai" }
+                    models.append(contentsOf: classic)
+                }
             } else {
                 models = try await AIProviderClient.listModels(format: profile.format, baseURL: discoveryBaseURL, apiKey: key)
             }
@@ -1101,6 +1107,8 @@ public final class AIAgentService: ObservableObject {
         let history = [AIChatTurn(role: .user, text: prompt, attachments: [])]
         var lastError: Error?
         for (index, hop) in hops.enumerated() {
+            try Task.checkCancellation()
+            if let error = AIClassicCooldown.error(base: hop.baseURL) { lastError = error; continue }
             let hopHistory = index == 0 ? history : AIFailoverRouter.continueHistory(history, draft: output)
             do {
                 let stream = AIProviderClient.streamChat(
@@ -1612,6 +1620,8 @@ public final class AIAgentService: ObservableObject {
         var lastError: Error?
         do {
             for (index, hop) in hops.enumerated() {
+                try Task.checkCancellation()
+                if let error = AIClassicCooldown.error(base: hop.baseURL) { lastError = error; continue }
                 let hopHistory = index == 0 ? cliHistory : AIFailoverRouter.continueHistory(cliHistory, draft: accumulated)
                 do {
                     let stream = AIProviderClient.streamChat(
@@ -1966,6 +1976,7 @@ public final class AIAgentService: ObservableObject {
         let startedAt = Date()
 
         hopLoop: for (index, hop) in hops.enumerated() {
+            if let error = AIClassicCooldown.error(base: hop.baseURL) { lastError = error; continue }
             guard self.activeGenerationID == generationID else { return }
             if index > 0 {
                 let note = AIFailoverRouter.switchNote(from: lastHopName, to: hop, error: lastError)

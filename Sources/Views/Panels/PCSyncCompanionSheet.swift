@@ -237,7 +237,7 @@ public struct PCSyncCompanionSheet: View {
                 }
 
                 HStack(spacing: 8) {
-                    TextField("3012-XXXX-...", text: $pcSync.permanentSyncKey)
+                    TextField(preferences.tr("Dán khóa đồng bộ", "Paste sync key"), text: $pcSync.permanentSyncKey)
                         .font(.system(.caption, design: .monospaced))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled(true)
@@ -363,12 +363,12 @@ public struct PCSyncCompanionSheet: View {
             .padding(.vertical, 2)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text(preferences.tr("Dán link ghép đôi (3012sync://pair?...)", "Paste Pairing URL (3012sync://pair?...)"))
+                Text(preferences.tr("Dán liên kết ghép đôi hoặc khóa đồng bộ", "Paste pairing link or sync key"))
                     .font(.caption.bold())
                     .foregroundColor(.secondary)
 
                 HStack(spacing: 8) {
-                    TextField("3012sync://pair?...", text: $pairingInput)
+                    TextField(preferences.tr("Liên kết ghép đôi", "Pairing link"), text: $pairingInput)
                         .font(.system(.caption, design: .monospaced))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled(true)

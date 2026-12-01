@@ -26,7 +26,7 @@ struct VMSetupView: View {
     @ObservedObject private var jit = JITStatusService.shared
 
     @State private var usage: Usage = .terminal
-    @State private var distroID = LinuxDistro.alpine.id
+    @State private var distroID = LinuxDistro.dietpi.id
     @State private var desktopOS: DesktopVMProfile.GuestOS = .linux
     @State private var isoURL: URL?
     @State private var downloading = false
@@ -530,7 +530,11 @@ struct VMSetupView: View {
                                         "QEMU exited in this session: swipe Cityiscoding away, reopen it, then tap Install and boot. Cityiscoding already adjusted the settings for the error above."))
                         .font(.system(size: 12)).foregroundColor(.orange)
                 } else {
-                    Button(preferences.tr("Thử lại", "Retry")) { Task { await startInstall() } }
+                    Button(preferences.tr("Thử lại, giữ ổ đĩa", "Retry, keep disk")) {
+                        if let vm = vms.primary, vm.mode == .terminal {
+                            if vm.installed { setup.finishFromDisk(vm) } else { setup.install(vm) }
+                        }
+                    }
                         .disabled(isBusy)
                 }
             }

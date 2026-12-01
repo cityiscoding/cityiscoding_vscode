@@ -22,7 +22,7 @@ public enum AIFailoverRouter {
     }
 
     public static func isRetryable(_ error: Error, producedText: Bool) -> Bool {
-        if error is CancellationError { return false }
+        if error is CancellationError || producedText { return false }
         if isPolicyRefusal(error) { return false }
         // Errors of the CLI agents (Cursor / Copilot / Claude Code): another model only helps when this one is not
         // on the plan; login, project or install errors are the same for every model (and each run takes minutes).
@@ -65,9 +65,9 @@ public enum AIFailoverRouter {
         var seen = Set<String>()
 
         func push(_ profile: AIProviderProfile, key: String, model: String) {
-            let m = model.trimmingCharacters(in: .whitespacesAndNewlines)
+            let m = AIFreeModelCatalog.canonicalModel(model.trimmingCharacters(in: .whitespacesAndNewlines), base: profile.baseURL)
             guard !m.isEmpty || profile.format == .customPost else { return }
-            let token = "\(profile.id.uuidString)|\(m.lowercased())"
+            let token = identity(base: profile.baseURL, format: profile.format, key: key, model: m)
             guard seen.insert(token).inserted else { return }
             hops.append(Hop(
                 profileID: profile.id,
@@ -89,7 +89,8 @@ public enum AIFailoverRouter {
                 ids.append("auto")
             }
             if profile.presetID == "agent-free" {
-                ids.append(contentsOf: AIFreeModelCatalog.pollinationsModels)
+                ids.append(contentsOf: profile.cachedModels.map(\.id).filter { AIFreeModelCatalog.pollinationsModels.contains($0) })
+                if ids.isEmpty { ids = AIFreeModelCatalog.pollinationsModels }
                 return ids
             }
             if !resolved.isEmpty { ids.append(resolved) }
@@ -111,8 +112,15 @@ public enum AIFailoverRouter {
         let useNoKeyFirst = primary.presetID == "agent-free"
             || (primary.requiresAPIKey && primaryKey.isEmpty)
         func appendPollinations() {
-            for ep in AIFreeModelCatalog.noKeyEndpoints {
-                let token = "nokey|\(ep.baseURL)|\(ep.model.lowercased())"
+            let live = primary.presetID == "agent-free"
+                ? primary.cachedModels.map(\.id).filter { !$0.contains("/") && !$0.contains(":") && !$0.contains("deepseek") && $0 != "openai-large" }
+                : []
+            let selected = AIFreeModelCatalog.canonicalModel(primary.resolvedModelID, base: AIFreeModelCatalog.classicBase)
+            let available = live.isEmpty ? AIFreeModelCatalog.pollinationsModels : live
+            let ordered = available.contains(selected) ? [selected] + available.filter { $0 != selected } : available
+            for model in ordered {
+                let ep = AIFreeModelCatalog.Endpoint(name: "Pollinations Classic", baseURL: AIFreeModelCatalog.classicBase, model: model, displayName: model)
+                let token = identity(base: ep.baseURL, format: .openAICompatible, key: "", model: ep.model)
                 guard seen.insert(token).inserted else { continue }
                 hops.append(Hop(
                     profileID: primary.id,
@@ -133,7 +141,7 @@ public enum AIFailoverRouter {
         func appendOpenRouter() {
             guard !openRouterKey.isEmpty else { return }
             for m in AIFreeModelCatalog.openRouterFreeModels {
-                let token = "openrouter|\(m.lowercased())"
+                let token = identity(base: AIFreeModelCatalog.openRouterBase, format: .openAICompatible, key: openRouterKey, model: m)
                 guard seen.insert(token).inserted else { continue }
                 hops.append(Hop(
                     profileID: primary.id,
@@ -150,7 +158,7 @@ public enum AIFailoverRouter {
         }
         if primary.presetID == "agent-free" { appendOpenRouter() }
 
-        if !(primary.requiresAPIKey && primaryKey.isEmpty) {
+        if primary.presetID != "agent-free", !(primary.requiresAPIKey && primaryKey.isEmpty) {
             for m in models(for: primary) {
                 push(primary, key: primaryKey, model: m)
             }
@@ -160,7 +168,7 @@ public enum AIFailoverRouter {
             appendPollinations()
         }
 
-        for profile in profiles where profile.id != primary.id {
+        for profile in profiles where profile.id != primary.id && primary.presetID != "agent-free" {
             if profile.format.isAgentHosted { continue }
             let key = keyFor(profile)
             if profile.requiresAPIKey && key.isEmpty { continue }
@@ -168,7 +176,19 @@ public enum AIFailoverRouter {
                 push(profile, key: key, model: m)
             }
         }
-                return Array(hops.prefix(16))
+                return Array(hops.prefix(primary.presetID == "agent-free" ? 4 : 16))
+    }
+
+    // Credentials participate in equality only; never publish this identity in logs or UI.
+    private static func identity(base: String, format: AIAPIFormat, key: String, model: String) -> String {
+        var parts = URLComponents(string: base.trimmingCharacters(in: .whitespacesAndNewlines))
+        parts?.scheme = parts?.scheme?.lowercased()
+        parts?.host = parts?.host?.lowercased()
+        parts?.fragment = nil
+        var endpoint = parts?.string ?? base
+        while endpoint.hasSuffix("/") { endpoint.removeLast() }
+        if endpoint.hasSuffix("/chat/completions") { endpoint = String(endpoint.dropLast("/chat/completions".count)) }
+        return "\(format)|\(endpoint)|\(key.trimmingCharacters(in: .whitespacesAndNewlines))|\(AIFreeModelCatalog.canonicalModel(model, base: base))"
     }
 
     public static func switchNote(from previous: String, to hop: Hop, error: Error? = nil) -> String {

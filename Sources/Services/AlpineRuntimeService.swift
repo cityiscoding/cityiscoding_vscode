@@ -236,7 +236,7 @@ public final class AlpineRuntimeService: ObservableObject {
             progress?(message)
             return false
         }
-        if state == .ready, vms.isPrimaryRunning, VMGuestSSH.shared.isConnected { return true }
+        if state == .ready, vms.isPrimaryRunning, vms.guestHooksReady, VMGuestSSH.shared.isConnected { return true }
         if let other = vms.runningMachine, other.id != vm.id {
             let message = "Máy ảo “\(other.name)” đang chạy. Tắt máy đó (Cài đặt › Máy ảo) để dùng terminal."
             state = .failed(message)
@@ -246,6 +246,7 @@ public final class AlpineRuntimeService: ObservableObject {
         state = .booting
         // The setup screen (or another caller) may be starting it right now: wait for that instead of racing it.
         while vms.startInFlight {
+            guard !Task.isCancelled else { return false }
             try? await Task.sleep(nanoseconds: 300_000_000)
         }
         if !vms.runState.isActive {
@@ -268,16 +269,20 @@ public final class AlpineRuntimeService: ObservableObject {
             progress?(message)
             return false
         }
+        guard !Task.isCancelled else { return false }
+        if !vms.guestHooksReady {
+            guard await VMGuestSetup.refreshGuestHooks(), !Task.isCancelled else {
+                if !Task.isCancelled { state = .failed("Không chuẩn bị được thư mục chia sẻ trong máy ảo.") }
+                return false
+            }
+        }
+        guard vms.isPrimaryRunning, VMGuestSSH.shared.isConnected, !Task.isCancelled else { return false }
         state = .ready
         if !vmPostBootDone {
             vmPostBootDone = true
             AlpinePersistenceService.shared.start()
             Task {
-                await VMGuestSetup.refreshGuestHooks()
-                // Proves iPhone ↔ Linux sharing works (token written in the guest, read on the iPhone).
-                await VirtualMachineService.shared.checkShares()
                 await self.refreshEnvironmentSummary(force: true)
-                // Packages first and on their own: a slow or stuck CLI check must not hold them back.
                 Task { @MainActor in await AlpineProvisioner.shared.runIfNeeded() }
                 await ClaudeCodeSSHService.vm.syncAfterConnect(ssh: VMGuestSSH.shared)
                 Task { @MainActor in
@@ -299,7 +304,7 @@ public final class AlpineRuntimeService: ObservableObject {
 
     /// Installs (first run) and boots the emulated kernel. Safe to call repeatedly.
     public func prepare(progress: ((String) -> Void)? = nil) async -> Bool {
-        if state == .ready, !usesVM || VirtualMachineService.shared.isPrimaryRunning { return true }
+        if state == .ready, !usesVM || (VirtualMachineService.shared.isPrimaryRunning && VirtualMachineService.shared.guestHooksReady && VMGuestSSH.shared.isConnected) { return true }
         if let task = prepareTask { return await task.value }
         let task = Task { @MainActor () -> Bool in
             defer { self.prepareTask = nil }

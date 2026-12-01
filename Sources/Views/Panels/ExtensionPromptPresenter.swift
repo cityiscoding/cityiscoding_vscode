@@ -371,8 +371,8 @@ struct ExtensionSettingsSheet: View {
                 if !fields.isEmpty {
                     Section {
                         Text(preferences.tr(
-                            "Lưu vào /opt/3012-ext/.state/settings.json (dùng chung cho mọi extension, giống settings.json của VS Code). Extension đang chạy nhận thay đổi sau khoảng 2 giây; khoá API nên nhập bằng lệnh của extension (được lưu vào secret storage).",
-                            "Saved to /opt/3012-ext/.state/settings.json (shared by all extensions, like VS Code's settings.json). A running extension picks the change up within ~2 s; API keys are better entered through the extension's own command (stored in its secret storage)."
+                            "Lưu vào settings.json dùng chung của các extension (giống VS Code). Extension đang chạy nhận thay đổi sau khoảng 2 giây; khoá API nên nhập bằng lệnh của extension (được lưu vào secret storage).",
+                            "Saved to the extensions' shared settings.json (like VS Code). A running extension picks the change up within ~2 s; API keys are better entered through the extension's own command (stored in its secret storage)."
                         ))
                         .font(.system(size: 11)).foregroundColor(.secondary)
                     }

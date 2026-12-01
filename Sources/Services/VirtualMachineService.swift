@@ -128,6 +128,7 @@ public final class VirtualMachineService: ObservableObject {
     private var console: UnixSocketStream?
     private var qmp: UnixSocketStream?
     private var qmpBuffer = ""
+    private var qmpRequests: [String: CheckedContinuation<Bool, Never>] = [:]
     private var startedProcessCount = false
     private var pendingResize: Int64?
     private var lastEmergencyEnter = Date.distantPast
@@ -1409,14 +1410,22 @@ public final class VirtualMachineService: ObservableObject {
             if qmp == nil, FileManager.default.fileExists(atPath: socketPath(kind: "q")) {
                 let stream = UnixSocketStream()
                 stream.onData = { [weak self] bytes in self?.qmpReceived(bytes) }
-                stream.onClose = { [weak self] in self?.qmp = nil }
+                stream.onClose = { [weak self, weak stream] in
+                    guard let self, self.qmp === stream else { return }
+                    self.qmp = nil
+                    self.finishQMPRequests()
+                }
                 if stream.connect(path: socketPath(kind: "q")) {
                     qmp = stream
-                    stream.send(Array("{\"execute\":\"qmp_capabilities\"}\n".utf8))
+                    qmpBuffer = ""
+                    guard await requestQMP("qmp_capabilities"), !Task.isCancelled, qmp === stream else { return }
                     if let size = pendingResize {
+                        guard await requestQMP("block_resize", arguments: ["device": "hd0", "size": size]),
+                              !Task.isCancelled, await requestQMP("cont") else {
+                            lastError = "QEMU không xác nhận mở rộng ổ đĩa / tiếp tục khởi động."
+                            return
+                        }
                         pendingResize = nil
-                        stream.send(Array("{\"execute\":\"block_resize\",\"arguments\":{\"device\":\"hd0\",\"size\":\(size)}}\n".utf8))
-                        stream.send(Array("{\"execute\":\"cont\"}\n".utf8))
                     }
                 }
             }
@@ -1435,6 +1444,7 @@ public final class VirtualMachineService: ObservableObject {
         // QEMU ended and the app is still here: whatever went wrong did not take the app with it.
         if jitStartUnproven { setJITStartPending(false) }
         console?.close()
+        finishQMPRequests()
         qmp?.close()
         console = nil
         qmp = nil
@@ -1526,11 +1536,14 @@ public final class VirtualMachineService: ObservableObject {
     /// Ends an install inside the running QEMU: takes the installer disc out and resets the machine, which then boots
     /// from its disk. Starting a second QEMU in the same process needs a new JIT region (on iOS 26 another trip to
     /// StikDebug) and runs on the first run's global state, which crashed the app. Returns false without QMP.
-    public func rebootFromDisk() -> Bool {
-        guard runState.isActive, let qmp else { return false }
-        qmp.send(Array("{\"execute\":\"eject\",\"arguments\":{\"id\":\"\(DesktopVMProfile.installerDeviceID)\",\"force\":true}}\n".utf8))
-        resetMachine()
-        return true
+    public func rebootFromDisk() async -> Bool {
+        guard !Task.isCancelled, runState.isActive else { return false }
+        guard await requestQMP("eject", arguments: ["id": DesktopVMProfile.installerDeviceID, "force": true]),
+              !Task.isCancelled else { return false }
+        VMGuestSSH.shared.vmStopped()
+        AlpineRuntimeService.shared.vmDidStop()
+        guestHooksReady = false
+        return await requestQMP("system_reset")
     }
     /// Unplugs the installer disc of a running desktop VM and boots from the disk from now on.
     public func ejectInstaller(_ vm: VirtualMachineConfig) {
@@ -1548,9 +1561,47 @@ public final class VirtualMachineService: ObservableObject {
         qmp?.send(Array("{\"execute\":\"\(command)\"}\n".utf8))
     }
 
+    /// QMP replies carry our ID; events and the greeting must never satisfy a command waiter.
+    private func requestQMP(_ command: String, arguments: [String: Any] = [:], timeout: TimeInterval = 15) async -> Bool {
+        guard !Task.isCancelled, let stream = qmp else { return false }
+        let id = UUID().uuidString
+        let payload: [String: Any] = ["execute": command, "arguments": arguments, "id": id]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return false }
+        return await withTaskCancellationHandler(operation: {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled, qmp === stream else { continuation.resume(returning: false); return }
+                qmpRequests[id] = continuation
+                stream.send(Array(data) + [10])
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                    self?.qmpRequests.removeValue(forKey: id)?.resume(returning: false)
+                }
+            }
+        }, onCancel: {
+            Task { @MainActor [weak self] in
+                self?.qmpRequests.removeValue(forKey: id)?.resume(returning: false)
+            }
+        })
+    }
+
+    private func finishQMPRequests() {
+        let pending = qmpRequests
+        qmpRequests.removeAll()
+        qmpBuffer = ""
+        for continuation in pending.values { continuation.resume(returning: false) }
+    }
+
     private func qmpReceived(_ bytes: [UInt8]) {
         qmpBuffer += String(decoding: bytes, as: UTF8.self)
-        if qmpBuffer.count > 8192 { qmpBuffer = String(qmpBuffer.suffix(4096)) }
+        while let newline = qmpBuffer.firstIndex(of: "\n") {
+            let line = String(qmpBuffer[..<newline])
+            qmpBuffer.removeSubrange(...newline)
+            guard let data = line.data(using: .utf8),
+                  let reply = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let id = reply["id"] as? String else { continue }
+            qmpRequests.removeValue(forKey: id)?.resume(returning: reply["return"] != nil && reply["error"] == nil)
+        }
+        if qmpBuffer.count > 1024 * 1024 { finishQMPRequests() }
     }
 
     // MARK: - Serial console

@@ -31,13 +31,22 @@ public enum AIFreeModelCatalog {
         AIModelInfo(id: "nvidia/llama-3.1-nemotron-ultra-253b-v1:free", displayName: "Nemotron Ultra (free)"),
         AIModelInfo(id: "moonshotai/kimi-k2:free", displayName: "Kimi K2 (free)"),
         AIModelInfo(id: "openai", displayName: "Pollinations · openai"),
-        AIModelInfo(id: "openai-fast", displayName: "Pollinations · openai-fast"),
-        AIModelInfo(id: "openai-large", displayName: "Pollinations · openai-large")
+        AIModelInfo(id: "openai-fast", displayName: "Pollinations · openai-fast")
+
     ]
 
-    public static let defaultModelID = "openai"
+    public static let defaultModelID = "openai-fast"
 
-    public static let pollinationsModels: [String] = ["openai", "openai-fast", "openai-large"]
+    public static let classicBase = "https://text.pollinations.ai/openai#"
+    public static let pollinationsModels: [String] = ["openai-fast"]
+
+    public static func isClassic(_ base: String) -> Bool {
+        URLComponents(string: base)?.host?.lowercased() == "text.pollinations.ai"
+    }
+
+    public static func canonicalModel(_ model: String, base: String) -> String {
+        isClassic(base) && model == "openai" ? "openai-fast" : model
+    }
 
     public static var openRouterFreeModels: [String] {
         seedModels.map(\.id).filter { $0.contains("/") || $0.hasSuffix(":free") }
@@ -46,9 +55,7 @@ public enum AIFreeModelCatalog {
     /// No-key OpenAI-compatible hops. Exact `#` URL so the client does not
     /// append `/chat/completions` twice.
     public static let noKeyEndpoints: [Endpoint] = [
-        Endpoint(name: "Pollinations", baseURL: "https://text.pollinations.ai/openai#", model: "openai", displayName: "Pollinations openai"),
-        Endpoint(name: "Pollinations", baseURL: "https://text.pollinations.ai/openai#", model: "openai-fast", displayName: "Pollinations openai-fast"),
-        Endpoint(name: "Pollinations", baseURL: "https://text.pollinations.ai/openai#", model: "openai-large", displayName: "Pollinations openai-large")
+        Endpoint(name: "Pollinations Classic", baseURL: classicBase, model: "openai-fast", displayName: "Pollinations Classic openai-fast")
     ]
 
     public static let openRouterBase = "https://openrouter.ai/api/v1"
@@ -56,7 +63,7 @@ public enum AIFreeModelCatalog {
     public static func isFreeSlug(_ id: String) -> Bool {
         let lower = id.lowercased()
         if lower.hasSuffix(":free") { return true }
-        if lower == "openai" || lower.hasPrefix("openai-") { return true }
+        if pollinationsModels.contains(lower) || lower == "openai" { return true }
         if lower.contains("deepseek-v4-flash") { return true }
         return false
     }
@@ -71,6 +78,6 @@ public enum AIFreeModelCatalog {
     }
 
     public static func filterOpenRouterFree(_ models: [AIModelInfo]) -> [AIModelInfo] {
-        models.filter { isFreeSlug($0.id) }
+        models.filter { $0.id.lowercased().hasSuffix(":free") }
     }
 }

@@ -271,10 +271,14 @@ public enum GuestScripts {
     private static let nodeSetup = #"""
     #!/bin/sh
     command -v npm >/dev/null 2>&1 || exit 0
-    [ -e /var/lib/3012/npm-config-v1 ] && exit 0
-    npm config set --location=global fetch-retries=5 fetch-retry-mintimeout=20000 \
-      fetch-retry-maxtimeout=180000 fetch-timeout=900000 audit=false fund=false update-notifier=false &&
-      mkdir -p /var/lib/3012 && touch /var/lib/3012/npm-config-v1
+    [ -e /var/lib/3012/npm-config-v2 ] && exit 0
+    # A single fetch is capped at 2 minutes (was 15) so one stalled download retries instead of freezing the install;
+    # progress bars are turned off because drawing them on an emulated CPU is itself slow, and prefer-offline reuses
+    # the cache. audit/fund/update-notifier network round-trips stay off.
+    npm config set --location=global fetch-retries=5 fetch-retry-mintimeout=10000 \
+      fetch-retry-maxtimeout=60000 fetch-timeout=120000 progress=false prefer-offline=true \
+      audit=false fund=false update-notifier=false &&
+      mkdir -p /var/lib/3012 && rm -f /var/lib/3012/npm-config-v1 && touch /var/lib/3012/npm-config-v2
     """#
 
     /// Compilers and headers native npm modules (node-gyp, canvas, sharp, bcrypt…) need; `chromium` adds a browser.

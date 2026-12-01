@@ -36,6 +36,7 @@ enum IDEHaptics {
 /// VS Code's command center: the project's name in a search-field capsule; a tap opens the command palette.
 struct IDECommandCenter: View {
     let title: String
+    var compact = false
     /// A dot after the name while a computer is paired.
     var dot: Color?
     let palette: IDEColorPalette
@@ -52,7 +53,7 @@ struct IDECommandCenter: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(Color(hex: palette.gutterForeground))
                 Text(title)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: compact ? 11.5 : 12.5, weight: .medium))
                     .foregroundColor(Color(hex: palette.foreground))
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -60,15 +61,16 @@ struct IDECommandCenter: View {
                     Circle().fill(dot).frame(width: 6, height: 6)
                 }
             }
-            .padding(.horizontal, 10)
-            .frame(maxWidth: 420)
-            .frame(maxWidth: .infinity)
-            .frame(height: 30)
+            .padding(.horizontal, compact ? 8 : 10)
+            .frame(maxWidth: compact ? 180 : 420, alignment: .leading)
+            .frame(height: compact ? 26 : 30)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color(hex: palette.currentLineBackground)))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(Color(hex: palette.foreground).opacity(0.10), lineWidth: 0.8))
             .contentShape(Rectangle())
         }
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
         .buttonStyle(IDEPressStyle())
         .accessibilityLabel(label)
     }
