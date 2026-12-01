@@ -2034,7 +2034,7 @@ public struct MainIDEWorkspaceView: View {
                 }
             } label: {
                 IDERunLabel(running: runner.isRunning, compact: isCompactPhone, tint: Color(hex: palette.accent))
-                        } primaryAction: {
+            } primaryAction: {
                 triggerSmartRun()
             }
             .onAppear { refreshRunPlans() }
