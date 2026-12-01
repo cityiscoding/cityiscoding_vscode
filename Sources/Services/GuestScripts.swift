@@ -771,6 +771,11 @@ public enum GuestScripts {
     sed -i -E 's/^CONFIG_CHECK_DIETPI_UPDATES=.*/CONFIG_CHECK_DIETPI_UPDATES=0/; s/^CONFIG_CHECK_APT_UPDATES=.*/CONFIG_CHECK_APT_UPDATES=0/; s/^CONFIG_SERIAL_CONSOLE_ENABLE=.*/CONFIG_SERIAL_CONSOLE_ENABLE=1/; s/^SURVEY_OPTED_IN=.*/SURVEY_OPTED_IN=0/' /boot/dietpi.txt
     systemctl disable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1
     say "[3/4] OpenSSH, git, sudo… (tải từ mạng / needs network)"
+    # DietPi recompresses every package list to xz and keeps no apt cache: on an emulated CPU the first
+    # `apt update` alone then took more than a quarter of an hour.
+    printf '%s\n' '#clear Acquire::IndexTargets::deb::Packages::KeepCompressedAs;' \
+      '#clear Acquire::IndexTargets::deb::Translations::KeepCompressedAs;' 'Acquire::GzipIndexes "false";' \
+      'Dir::Cache::pkgcache "pkgcache.bin";' > /etc/apt/apt.conf.d/99cityiscoding
     # No service may start while installing: port 22 still belongs to the server this script runs on.
     printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
     chmod 755 /usr/sbin/policy-rc.d
