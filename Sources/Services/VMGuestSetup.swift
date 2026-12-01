@@ -287,7 +287,8 @@ public final class VMGuestSetup: ObservableObject {
         let script = GuestScripts.dietpiFirstBoot(publicKey: ssh.publicKeyLine)
         let encoded = Data(script.utf8).base64EncodedString()
         let launch = """
-        if [ ! -e /root/cityiscoding-setup.pid ] || ! kill -0 "$(cat /root/cityiscoding-setup.pid)" 2>/dev/null; then
+        # A process number saved before a reboot may belong to something else: look at its command line.
+        if ! grep -qa cityiscoding-setup "/proc/$(cat /root/cityiscoding-setup.pid 2>/dev/null)/cmdline" 2>/dev/null; then
           printf %s '\(encoded)' | base64 -d > /root/cityiscoding-setup.sh
           nohup sh -c 'sh /root/cityiscoding-setup.sh; echo "cityiscoding-exit:$?"' > /root/cityiscoding-setup.log 2>&1 &
           echo $! > /root/cityiscoding-setup.pid
