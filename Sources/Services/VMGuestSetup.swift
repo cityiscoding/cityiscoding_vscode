@@ -290,7 +290,7 @@ public final class VMGuestSetup: ObservableObject {
         # A process number saved before a reboot may belong to something else: look at its command line.
         if ! grep -qa cityiscoding-setup "/proc/$(cat /root/cityiscoding-setup.pid 2>/dev/null)/cmdline" 2>/dev/null; then
           printf %s '\(encoded)' | base64 -d > /root/cityiscoding-setup.sh
-          nohup sh -c 'sh /root/cityiscoding-setup.sh; echo "cityiscoding-exit:$?"' > /root/cityiscoding-setup.log 2>&1 &
+          nohup sh -c 'sh /root/cityiscoding-setup.sh; echo "cityiscoding-exit:$?"' > /root/cityiscoding-setup.log 2>&1 </dev/null &
           echo $! > /root/cityiscoding-setup.pid
         fi
         echo cityiscoding-started

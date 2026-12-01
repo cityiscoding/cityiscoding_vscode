@@ -326,17 +326,21 @@ def dietpi(work, port, key):
     launch = dietpi_launch(key)
     vm = VM(work, disk, "qcow2", port)
     try:
-        deadline = time.time() + 60 * 60
+        deadline = time.time() + 45 * 60
         started = False
+        refused = ""
         last = ""
         while True:
             if time.time() > deadline or vm.process.poll() is not None:
-                raise Failed("DietPi first boot did not finish:\n" + (last or vm.tail()))
+                stage = "script running" if started else "script never started"
+                raise Failed(f"DietPi first boot did not finish ({stage}).\nlast: {last}\nlogin: {refused}\n{vm.tail(900)}")
             if not started:
                 code, output = ssh(work, port, launch, password="dietpi", timeout=120)
                 if "cityiscoding-started" in output:
                     started = True
-                    log("first-boot script started over the default login")
+                    annotate("notice", f"first-boot script started after {int(time.time() - START) // 60} minutes")
+                else:
+                    refused = f"exit {code}: {output[-300:]}"
             else:
                 code, output = ssh(work, port, "tail -c 4000 /root/cityiscoding-setup.log", password="dietpi", timeout=120)
                 if code != 0:
