@@ -45,6 +45,25 @@ class Failed(Exception):
     pass
 
 
+def download(url, target=None, attempts=3):
+    """GET `url` (into the file `target` when given). Every request names its client: dietpi.com answers 403 to
+    Python's default name. Retried, because a mirror that drops one request should not fail an hour-long test."""
+    request = urllib.request.Request(url, headers={"User-Agent": "guest-boot-test"})
+    for attempt in range(1, attempts + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=600) as response:
+                if target is None:
+                    return response.read()
+                with open(target, "wb") as file:
+                    shutil.copyfileobj(response, file)
+                return None
+        except OSError as error:
+            log(f"download {url} failed ({error}), attempt {attempt} of {attempts}")
+            if attempt == attempts:
+                raise Failed(f"cannot download {url}: {error}")
+            time.sleep(20 * attempt)
+
+
 # MARK: - Scripts from the Swift sources
 
 def swift_string(source, after, raw=False):
@@ -221,10 +240,10 @@ def verify(work, port):
 # MARK: - Netboot
 
 def netboot(work, port, key):
-    sums = urllib.request.urlopen(NETBOOT + "SHA256SUMS", timeout=60).read().decode()
+    sums = download(NETBOOT + "SHA256SUMS").decode()
     digest = next(line.split()[0] for line in sums.splitlines() if line.endswith("./netboot/mini.iso"))
     iso = f"{work}/mini.iso"
-    urllib.request.urlretrieve(NETBOOT + "netboot/mini.iso", iso)
+    download(NETBOOT + "netboot/mini.iso", iso)
     if hashlib.sha256(open(iso, "rb").read()).hexdigest() != digest:
         raise Failed("mini.iso checksum mismatch")
     os.makedirs(f"{work}/www", exist_ok=True)
@@ -300,10 +319,8 @@ def netboot(work, port, key):
 
 def dietpi(work, port, key):
     disk = f"{work}/disk.qcow2"
-    expected = urllib.request.urlopen(DIETPI + ".sha256", timeout=60).read().decode().split()[0]
-    request = urllib.request.Request(DIETPI, headers={"User-Agent": "guest-boot-test"})
-    with urllib.request.urlopen(request, timeout=600) as response, open(disk, "wb") as target:
-        shutil.copyfileobj(response, target)
+    expected = download(DIETPI + ".sha256").decode().split()[0]
+    download(DIETPI, disk)
     if hashlib.sha256(open(disk, "rb").read()).hexdigest() != expected:
         raise Failed("DietPi image checksum mismatch")
     launch = dietpi_launch(key)
@@ -358,6 +375,10 @@ def main():
     except Failed as failure:
         annotate("error", f"{arguments.guest}: {failure}")
         sys.exit(1)
+    except Exception as failure:
+        # Anything unforeseen is shown on the run page too, then reported with its traceback.
+        annotate("error", f"{arguments.guest}: {type(failure).__name__}: {failure}")
+        raise
     annotate("notice", f"{arguments.guest}: PASS after {int(time.time() - START) // 60} minutes")
 
 
