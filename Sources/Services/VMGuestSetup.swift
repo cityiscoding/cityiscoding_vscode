@@ -286,10 +286,16 @@ public final class VMGuestSetup: ObservableObject {
         // The script runs detached and logs to a file, so a dropped connection does not stop it.
         let script = GuestScripts.dietpiFirstBoot(publicKey: ssh.publicKeyLine)
         let encoded = Data(script.utf8).base64EncodedString()
+        // Dropbear closes the connection on a command longer than 9000 bytes: the script goes over in pieces.
+        let pieceLength = 4000
+        let upload = stride(from: 0, to: encoded.count, by: pieceLength).map { start -> String in
+            let piece = encoded.dropFirst(start).prefix(pieceLength)
+            return "printf %s '\(piece)' \(start == 0 ? ">" : ">>") /root/cityiscoding-setup.b64"
+        }
         let launch = """
         # A process number saved before a reboot may belong to something else: look at its command line.
         if ! grep -qa cityiscoding-setup "/proc/$(cat /root/cityiscoding-setup.pid 2>/dev/null)/cmdline" 2>/dev/null; then
-          printf %s '\(encoded)' | base64 -d > /root/cityiscoding-setup.sh
+          base64 -d /root/cityiscoding-setup.b64 > /root/cityiscoding-setup.sh
           nohup sh -c 'sh /root/cityiscoding-setup.sh; echo "cityiscoding-exit:$?"' > /root/cityiscoding-setup.log 2>&1 </dev/null &
           echo $! > /root/cityiscoding-setup.pid
         fi
@@ -302,7 +308,7 @@ public final class VMGuestSetup: ObservableObject {
             guard vms.runState.isActive else { fail(stopped("Máy ảo đã dừng khi đang cấu hình lần đầu.")); return }
             guard Date() < deadline else { fail("Cấu hình lần đầu chưa xong sau 90 phút (xem console)."); return }
             if !started {
-                let output = await ssh.runWithPassword(launch, user: "root", password: "dietpi", port: port)
+                let output = await ssh.runWithPassword(upload + [launch], user: "root", password: "dietpi", port: port)
                 if output?.contains("cityiscoding-started") == true {
                     started = true
                     phase = .installing
@@ -311,7 +317,7 @@ public final class VMGuestSetup: ObservableObject {
                     // The app's key already works: an earlier attempt had finished the switch to OpenSSH.
                     break
                 }
-            } else if let log = await ssh.runWithPassword("tail -c 4000 /root/cityiscoding-setup.log", user: "root",
+            } else if let log = await ssh.runWithPassword(["tail -c 4000 /root/cityiscoding-setup.log"], user: "root",
                                                           password: "dietpi", port: port) {
                 if log.contains(CloudSeed.readyMarker) { break }
                 if log.contains("cityiscoding-exit:") {

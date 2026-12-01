@@ -103,8 +103,18 @@ def dietpi_launch(key):
               + "\nA3012_APT_HEAL\nchmod 755 /usr/local/sbin/cityiscoding-apt-heal\n"
               + swift_string(source, "let dietpiFirstBootTail", raw=True))
     import base64
-    launch = swift_string(open(SETUP, encoding="utf-8").read(), "let launch = ")
-    return launch.replace("\\(encoded)", base64.b64encode(script.encode()).decode())
+    setup = open(SETUP, encoding="utf-8").read()
+    length = int(re.search(r"let pieceLength = (\d+)", setup).group(1))
+    encoded = base64.b64encode(script.encode()).decode()
+    # The same commands VMGuestSetup builds: the script in pieces, then the launcher.
+    commands = [f"printf %s '{encoded[i:i + length]}' {'>' if i == 0 else '>>'} /root/cityiscoding-setup.b64"
+                for i in range(0, len(encoded), length)]
+    commands.append(swift_string(setup, "let launch = "))
+    for command in commands:
+        # Dropbear's limit, counting the wrapper the app adds around each command.
+        if len(command.encode()) + 40 > 9000:
+            raise Failed(f"a DietPi command is {len(command.encode())} bytes: Dropbear takes at most 9000")
+    return commands
 
 
 # MARK: - VM
@@ -362,7 +372,10 @@ def dietpi(work, port, key):
                 raise Failed(f"DietPi first boot did not finish ({stage}).\nlast: {last}\nlogin: {refused}\n{vm.tail(900)}")
             if not started:
                 tried = time.time()
-                code, output = ssh(work, port, launch, password="dietpi", timeout=150)
+                for command in launch:
+                    code, output = ssh(work, port, command, password="dietpi", timeout=150)
+                    if code != 0:
+                        break
                 if "cityiscoding-started" in output:
                     # The app's SSH library allows a limited time for this step: keep an eye on it.
                     annotate("notice", f"password login and launch took {int(time.time() - tried)} s")
@@ -403,7 +416,7 @@ def fingerprint(guest):
         preseed = re.sub(r"(password(-again)? password) \S+", r"\1 X", preseed)
         parts = [preseed, late] + commands
     else:
-        parts = [dietpi_launch("KEY")]
+        parts = dietpi_launch("KEY")
     return hashlib.sha256("\0".join([str(revision)] + parts).encode()).hexdigest()[:20]
 
 
