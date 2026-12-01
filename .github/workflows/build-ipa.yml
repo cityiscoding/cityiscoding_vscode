@@ -111,6 +111,9 @@ jobs:
           mkdir -p VendorPackages
           git clone --depth 1 --branch 0.12.1 https://github.com/orlandos-nl/Citadel.git VendorPackages/Citadel
           rm -rf VendorPackages/Citadel/Package.resolved VendorPackages/Citadel/Examples VendorPackages/Citadel/Tests
+          # Citadel hard-codes 10 s for SSH handshake + login: too short for an emulated Linux (above all without JIT).
+          sed -i '' 's/loginTimeout: \.seconds(10)/loginTimeout: .seconds(45)/' VendorPackages/Citadel/Sources/Citadel/ClientSession.swift
+          grep -q 'loginTimeout: .seconds(45)' VendorPackages/Citadel/Sources/Citadel/ClientSession.swift
           cat << 'EOF' > VendorPackages/Citadel/Package.swift
           // swift-tools-version:5.9
           import PackageDescription

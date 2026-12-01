@@ -36,13 +36,51 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # An hour-long emulated install is not repeated for scripts that already passed: listed in
+      # Tools/ci/verified.txt, or recorded in the cache by an earlier successful run.
+      - name: Fingerprint the guest scripts
+        id: scripts
+        run: |
+          F=$(python3 Tools/ci/guest_boot_test.py ${{ matrix.guest }} --fingerprint)
+          echo "value=$F" >> "$GITHUB_OUTPUT"
+          if grep -q "^${{ matrix.guest }} $F\b" Tools/ci/verified.txt; then
+            echo "listed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Look for an earlier pass of these scripts
+        id: passed
+        if: steps.scripts.outputs.listed != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: guest-passed.txt
+          key: guest-passed-${{ matrix.guest }}-${{ steps.scripts.outputs.value }}
+          lookup-only: true
+
+      - name: Already verified, nothing to boot
+        if: steps.scripts.outputs.listed == 'true' || steps.passed.outputs.cache-hit == 'true'
+        run: echo "::notice::${{ matrix.guest }} skipped, scripts ${{ steps.scripts.outputs.value }} already passed"
+
       - name: Install QEMU and the AArch64 firmware
+        if: steps.scripts.outputs.listed != 'true' && steps.passed.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-utils qemu-efi-aarch64 ipxe-qemu sshpass
 
       - name: Boot, install and check ${{ matrix.guest }}
+        if: steps.scripts.outputs.listed != 'true' && steps.passed.outputs.cache-hit != 'true'
         run: python3 Tools/ci/guest_boot_test.py ${{ matrix.guest }} --work "$RUNNER_TEMP/guest"
+
+      - name: Note the pass
+        id: note
+        if: success() && steps.scripts.outputs.listed != 'true' && steps.passed.outputs.cache-hit != 'true'
+        run: date -u > guest-passed.txt
+
+      - name: Record the pass for later runs
+        if: steps.note.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: guest-passed.txt
+          key: guest-passed-${{ matrix.guest }}-${{ steps.scripts.outputs.value }}
 
       - name: Keep the serial console
         if: always()

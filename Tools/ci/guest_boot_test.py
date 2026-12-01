@@ -200,10 +200,13 @@ class VM:
 
 
 def ssh(work, port, command, password=None, timeout=300):
+    # ConnectTimeout covers the key exchange too, which is slow on an emulated CPU.
     options = ["-p", str(port), "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-               "-o", "ConnectTimeout=20", "-o", "LogLevel=ERROR"]
+               "-o", "ConnectTimeout=90", "-o", "LogLevel=ERROR"]
     if password:
-        argv = ["sshpass", "-p", password, "ssh"] + options + ["-o", "PubkeyAuthentication=no"]
+        # The key exchange the app uses (NIOSSH), not OpenSSH's much heavier post-quantum default.
+        argv = ["sshpass", "-p", password, "ssh"] + options + ["-o", "PubkeyAuthentication=no",
+                                                               "-o", "KexAlgorithms=curve25519-sha256"]
     else:
         argv = ["ssh", "-i", f"{work}/key", "-o", "BatchMode=yes"] + options
     try:
@@ -216,6 +219,25 @@ def ssh(work, port, command, password=None, timeout=300):
 CHECKS = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; command -v git curl sudo tmux socat rsync >/dev/null; "
           "passwd -S root | grep -q '^root L'; sshd -T | grep -q '^maxsessions 64'; sshd -T | grep -q '^passwordauthentication no'; "
           "grep -q '^documents /documents 9p' /etc/fstab; modprobe 9pnet_virtio; df -h / | tail -1; echo checks-ok")
+
+
+def why_no_login(port):
+    """What the SSH port answers, and where OpenSSH gets to: shown when the default login never works."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=60) as connection:
+            connection.settimeout(60)
+            banner = connection.recv(256).decode(errors="replace").strip() or "(closed without a banner)"
+    except OSError as error:
+        banner = f"({type(error).__name__}: {error})"
+    try:
+        result = subprocess.run(["sshpass", "-p", "dietpi", "ssh", "-vv", "-p", str(port), "-o", "StrictHostKeyChecking=no",
+                                 "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=90", "-o", "PubkeyAuthentication=no",
+                                 "-o", "KexAlgorithms=curve25519-sha256", "root@127.0.0.1", "true"],
+                                capture_output=True, text=True, timeout=150)
+        trace = f"exit {result.returncode}\n" + "\n".join(result.stderr.splitlines()[-12:])
+    except subprocess.TimeoutExpired:
+        trace = "ssh did not return within 150 s"
+    return f"port banner: {banner}\n{trace}"
 
 
 def wait_for_key_login(vm, work, port, minutes):
@@ -330,13 +352,20 @@ def dietpi(work, port, key):
         started = False
         refused = ""
         last = ""
+        # The image reboots once and is reachable within minutes: do not spend an hour on a login that never comes.
+        login_deadline = time.time() + 20 * 60
         while True:
+            if not started and time.time() > login_deadline:
+                raise Failed(f"the default login never worked.\nlast try: {refused}\n{why_no_login(port)}")
             if time.time() > deadline or vm.process.poll() is not None:
                 stage = "script running" if started else "script never started"
                 raise Failed(f"DietPi first boot did not finish ({stage}).\nlast: {last}\nlogin: {refused}\n{vm.tail(900)}")
             if not started:
-                code, output = ssh(work, port, launch, password="dietpi", timeout=120)
+                tried = time.time()
+                code, output = ssh(work, port, launch, password="dietpi", timeout=150)
                 if "cityiscoding-started" in output:
+                    # The app's SSH library allows a limited time for this step: keep an eye on it.
+                    annotate("notice", f"password login and launch took {int(time.time() - tried)} s")
                     started = True
                     annotate("notice", f"first-boot script started after {int(time.time() - START) // 60} minutes")
                 else:
@@ -365,11 +394,30 @@ def dietpi(work, port, key):
         vm.stop()
 
 
+def fingerprint(guest):
+    """A digest of what the app sends to this guest. A guest whose scripts already passed is not booted again.
+    Bump the number to force a new run after changing the test itself."""
+    revision = {"netboot": 1, "dietpi": 1}[guest]
+    if guest == "netboot":
+        _, preseed, late, commands = netboot_files("http://server", "KEY")
+        preseed = re.sub(r"(password(-again)? password) \S+", r"\1 X", preseed)
+        parts = [preseed, late] + commands
+    else:
+        parts = [dietpi_launch("KEY")]
+    return hashlib.sha256("\0".join([str(revision)] + parts).encode()).hexdigest()[:20]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("guest", choices=["netboot", "dietpi"])
-    parser.add_argument("--work", required=True)
+    parser.add_argument("--work")
+    parser.add_argument("--fingerprint", action="store_true", help="print the digest of the guest's scripts and exit")
     arguments = parser.parse_args()
+    if arguments.fingerprint:
+        print(fingerprint(arguments.guest))
+        return
+    if not arguments.work:
+        parser.error("--work is required")
     work = os.path.abspath(arguments.work)
     os.makedirs(work, exist_ok=True)
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", f"{work}/key"], check=True)
