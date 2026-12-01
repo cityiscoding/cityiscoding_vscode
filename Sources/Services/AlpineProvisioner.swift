@@ -159,9 +159,10 @@ public final class AlpineProvisioner: ObservableObject {
     private init() {
         let defaults = UserDefaults.standard
         autoProvision = (defaults.object(forKey: Keys.auto) as? Bool) ?? true
-        // "Cân bằng" by default: "Đầy đủ" pulled ~2 GB (Rust, Java, OCaml…) through an emulated CPU. Heavier
-        // toolchains are installed when chosen here or when an extension asks for them.
-        profile = AlpineProvisionProfile(rawValue: defaults.string(forKey: Keys.profile) ?? "") ?? .recommended
+        // "Tối thiểu" by default (base, Python, C/C++, Node): "Cân bằng" also pulled Go, Ruby, PHP, Lua/Perl and the
+        // linters through an emulated CPU right after the first boot, which kept a fresh VM busy and laggy for a long
+        // time. A profile the user chose is kept; more toolchains come when chosen here or when an extension asks.
+        profile = AlpineProvisionProfile(rawValue: defaults.string(forKey: Keys.profile) ?? "") ?? .minimal
         // Toolchains are installed as soon as any network is up (Wi-Fi or cellular); the user can still switch to
         // Wi-Fi only. Earlier builds defaulted to Wi-Fi only, which left a fresh VM without node/python on 4G/5G.
         if !defaults.bool(forKey: "3012.alpine.provision.anyNetworkMigrated") {

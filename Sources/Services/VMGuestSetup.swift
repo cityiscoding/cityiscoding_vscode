@@ -450,95 +450,135 @@ public final class VMGuestSetup: ObservableObject {
             return
         }
         guard !Task.isCancelled else { return }
-        guard await AlpineRuntimeService.shared.prepare(), !Task.isCancelled else {
-            if !Task.isCancelled { fail("Máy ảo đã kết nối nhưng thư mục chia sẻ chưa sẵn sàng.") }
+        let ready = await AlpineRuntimeService.shared.prepare()
+        guard !Task.isCancelled else { return }
+        guard ready else {
+            // prepare() now only fails when the machine is really unreachable; say what it reported.
+            if case .failed(let reason) = AlpineRuntimeService.shared.state, !reason.isEmpty {
+                fail("Máy ảo đã boot nhưng chưa dùng được: \(reason)")
+            } else {
+                fail("Máy ảo đã boot nhưng mất kết nối SSH: \(VMGuestSSH.shared.status)")
+            }
             return
         }
         stopListening()
         phase = .done
-        step = "Máy ảo sẵn sàng."
+        step = hooksNote.isEmpty ? "Máy ảo sẵn sàng." : "Máy ảo sẵn sàng (có cảnh báo, xem bên dưới)."
     }
 
     // MARK: - Guest scripts
 
-    /// Runs on the live ISO as root. Uses Alpine's own installer; only the answers come from Cityiscoding.
-    nonisolated static func installScript(publicKey: String) -> String {
-        """
-        #!/bin/sh
-        # Cityiscoding first-run install: Alpine from the ISO onto /dev/vda (sys mode, data on disk, no swap).
-        set -u
-        cat > /tmp/3012-answers <<'EOF'
-        KEYMAPOPTS="us us"
-        HOSTNAMEOPTS=cityiscoding-vm
-        DEVDOPTS=mdev
-        INTERFACESOPTS="auto lo
-        iface lo inet loopback
-
-        auto eth0
-        iface eth0 inet dhcp
-        "
-        DNSOPTS="-n 10.0.2.3"
-        TIMEZONEOPTS="UTC"
-        PROXYOPTS=none
-        APKREPOSOPTS="-1 -c"
-        USEROPTS=none
-        SSHDOPTS=openssh
-        NTPOPTS=none
-        DISKOPTS="-m sys -s 0 /dev/vda"
-        LBUOPTS=none
-        APKCACHEOPTS=none
-        EOF
-        echo "ROOTSSHKEY=\\"\(publicKey)\\"" >> /tmp/3012-answers
-        export ERASE_DISKS=/dev/vda
-        setup-alpine -e -f /tmp/3012-answers || exit 1
-
-        # Post-install on the new root filesystem.
-        ROOTDEV=$(blkid | grep '^/dev/vda' | grep 'TYPE="ext4"' | cut -d: -f1 | head -n 1)
-        ESPDEV=$(blkid | grep '^/dev/vda' | grep 'TYPE="vfat"' | cut -d: -f1 | head -n 1)
-        [ -n "$ROOTDEV" ] || { echo "Không tìm thấy phân vùng hệ thống"; exit 2; }
-        mkdir -p /tmp/r && mount "$ROOTDEV" /tmp/r || exit 3
-        mkdir -p /tmp/r/root/.ssh
-        grep -qF '\(publicKey)' /tmp/r/root/.ssh/authorized_keys 2>/dev/null || echo '\(publicKey)' >> /tmp/r/root/.ssh/authorized_keys
-        chmod 700 /tmp/r/root/.ssh; chmod 600 /tmp/r/root/.ssh/authorized_keys
-        grep -q '^ttyAMA0' /tmp/r/etc/inittab || echo 'ttyAMA0::respawn:/sbin/getty -L 0 ttyAMA0 vt100' >> /tmp/r/etc/inittab
-        grep -q '^ttyAMA0$' /tmp/r/etc/securetty 2>/dev/null || echo ttyAMA0 >> /tmp/r/etc/securetty
-        printf 'UseDNS no\\nAcceptEnv LANG LC_* A3012_*\\n' >> /tmp/r/etc/ssh/sshd_config
-        mkdir -p /tmp/r/documents /tmp/r/opt/3012-ext
-        for m in 9pnet_virtio 9p; do grep -qx "$m" /tmp/r/etc/modules || echo "$m" >> /tmp/r/etc/modules; done
-        grep -q ' /documents 9p ' /tmp/r/etc/fstab || cat >> /tmp/r/etc/fstab <<'EOF'
-        documents /documents 9p trans=virtio,version=9p2000.L,msize=262144,cache=mmap,nofail 0 0
-        ext3012 /opt/3012-ext 9p trans=virtio,version=9p2000.L,msize=262144,cache=mmap,nofail 0 0
-        EOF
-        umount /tmp/r
-        # UEFI fallback path, so the disk boots even if the firmware forgets its boot entry.
-        if [ -n "$ESPDEV" ]; then
-          mkdir -p /tmp/esp && mount "$ESPDEV" /tmp/esp && {
-            F=$(find /tmp/esp -iname 'grubaa64.efi' | head -n 1)
-            if [ -n "$F" ] && [ ! -e /tmp/esp/EFI/BOOT/BOOTAA64.EFI ]; then mkdir -p /tmp/esp/EFI/BOOT; cp "$F" /tmp/esp/EFI/BOOT/BOOTAA64.EFI; fi
-            umount /tmp/esp
-          }
-        fi
-        sync
-        echo "Cityiscoding: cài đặt xong"
-        exit 0
-        """
-    }
+    /// The Alpine install script lives in `GuestScripts.alpineInstall`, where CI generates and runs it too.
+    nonisolated static func installScript(publicKey: String) -> String { GuestScripts.alpineInstall(publicKey: publicKey) }
 
     /// Hooks refreshed over SSH after every boot (idempotent, see `GuestScripts.hooks`): shares mounted, starting
     /// folder for terminal tabs, package-command shims, swap and npm settings.
+    ///
+    /// Never fatal: a hooks problem becomes `hooksNote` (and `.VMs/hooks-last.log`) while the machine is still marked
+    /// ready, so the terminal opens. Returns false only when the VM stopped, was replaced, or the task was cancelled.
     @discardableResult
     public static func refreshGuestHooks() async -> Bool {
         let vms = VirtualMachineService.shared
         let id = vms.runningID
         let name = vms.primary?.name ?? "Alpine"
         guard !Task.isCancelled, vms.runState.isActive else { return false }
-        let result = await VMGuestSSH.shared.run(GuestScripts.hooks(vmName: name), timeout: 240)
-        guard result.code == 0, !Task.isCancelled, vms.runningID == id, vms.runState.isActive else { return false }
-        // The share check is advisory: a 9p hiccup shows a warning (via shareStatus) but must not make the terminal
-        // unusable — the hooks already ran, so the machine is ready and the user can still work in the disk folder.
+        let outcome = await runHooksDetached(GuestScripts.hooks(vmName: name))
+        guard !Task.isCancelled, vms.runningID == id, vms.runState.isActive else { return false }
+        shared.hooksNote = outcome.ok ? "" : outcome.note
+        saveHooksLog(outcome)
+        // The share check is advisory too: a 9p problem shows a warning (shareStatus) instead of blocking.
         await vms.checkShares(retry: false)
         guard !Task.isCancelled, vms.runningID == id, vms.runState.isActive else { return false }
         vms.markGuestHooksReady()
         return true
+    }
+
+    /// What the last hooks run reported when it did not end cleanly (empty when it did).
+    @Published public private(set) var hooksNote = ""
+
+    struct HooksOutcome {
+        var code: Int32?
+        var log: String
+        var ok: Bool
+        var note: String
+    }
+
+    /// The hooks run detached in the guest (`nohup`, log file, exit-code file) and are polled here. A slow first boot
+    /// on an emulated CPU used to hit the SSH command's time limit (code -1), which failed the whole setup; a dropped
+    /// connection no longer matters, and a run still going is joined instead of started a second time.
+    private static func runHooksDetached(_ script: String) async -> HooksOutcome {
+        let ssh = VMGuestSSH.shared
+        let dir = "/var/lib/3012/hooks"
+        let encoded = Data(script.utf8).base64EncodedString()
+        // Not named `launch`: Tools/ci/guest_boot_test.py reads DietPi's `let launch = ` from this file.
+        let hooksLaunch = """
+        D=\(dir); mkdir -p "$D" || { echo hooks-nodir; exit 1; }
+        P=$(cat "$D/pid" 2>/dev/null)
+        if [ -n "$P" ] && kill -0 "$P" 2>/dev/null && grep -qa cityiscoding-hooks "/proc/$P/cmdline" 2>/dev/null; then
+          echo hooks-joined
+        else
+          printf %s '\(encoded)' | base64 -d > "$D/hooks.sh" || { echo hooks-write-failed; exit 1; }
+          rm -f "$D/done"; : > "$D/log"
+          nohup sh -c 'sh \(dir)/hooks.sh > \(dir)/log 2>&1; echo $? > \(dir)/done' cityiscoding-hooks </dev/null >/dev/null 2>&1 &
+          echo $! > "$D/pid"
+          echo hooks-started
+        fi
+        """
+        var started = await ssh.run(hooksLaunch, timeout: 90)
+        if started.code == -1, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            started = await ssh.run(hooksLaunch, timeout: 120)
+        }
+        guard started.output.contains("hooks-started") || started.output.contains("hooks-joined") else {
+            let detail = started.output.trimmingCharacters(in: .whitespacesAndNewlines).suffix(300)
+            return HooksOutcome(code: nil, log: String(detail), ok: false,
+                                note: "Không khởi chạy được hooks trong máy ảo (mã \(started.code)): \(detail)")
+        }
+        let poll = """
+        D=\(dir); printf '__DONE:%s\\n' "$(cat "$D/done" 2>/dev/null)"
+        P=$(cat "$D/pid" 2>/dev/null); if [ -n "$P" ] && kill -0 "$P" 2>/dev/null; then echo __ALIVE; fi
+        echo __LOG; tail -c 64000 "$D/log" 2>/dev/null
+        """
+        // An emulated first boot without JIT can need many minutes (swap file, npm settings, first apt/apk calls).
+        let limit: TimeInterval = VirtualMachineService.shared.runningWithoutJIT ? 40 * 60 : 20 * 60
+        let deadline = Date().addingTimeInterval(limit)
+        var lastLog = ""
+        while Date() < deadline {
+            if Task.isCancelled || !VirtualMachineService.shared.runState.isActive {
+                return HooksOutcome(code: nil, log: lastLog, ok: false, note: "Máy ảo đã dừng khi đang chạy hooks.")
+            }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            let result = await ssh.run(poll, timeout: 45)
+            // A hiccup of the connection: the hooks keep running in the guest, just look again.
+            guard result.code != -1, let logRange = result.output.range(of: "__LOG") else { continue }
+            lastLog = String(result.output[logRange.upperBound...]).trimmingCharacters(in: .newlines)
+            let doneValue = result.output.components(separatedBy: "\n")
+                .first { $0.hasPrefix("__DONE:") }
+                .map { String($0.dropFirst("__DONE:".count)).trimmingCharacters(in: .whitespaces) } ?? ""
+            if let code = Int32(doneValue) {
+                let ok = code == 0 && lastLog.contains("hooks-ok")
+                return HooksOutcome(code: code, log: lastLog, ok: ok, note: ok ? "" : hooksNoteText(code: code, log: lastLog))
+            }
+            if !result.output.contains("__ALIVE") {
+                // Killed (out of memory, reboot) without writing its exit code.
+                return HooksOutcome(code: nil, log: lastLog, ok: false, note: hooksNoteText(code: nil, log: lastLog))
+            }
+        }
+        return HooksOutcome(code: nil, log: lastLog, ok: false,
+                            note: "Hooks vẫn đang chạy nền sau \(Int(limit / 60)) phút; terminal vẫn dùng được. Chi tiết: .VMs/hooks-last.log")
+    }
+
+    private static func hooksNoteText(code: Int32?, log: String) -> String {
+        let tail = log.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }.suffix(3).joined(separator: " · ")
+        let codeText = code.map { "mã \($0)" } ?? "không có mã thoát"
+        return "Hooks của máy ảo kết thúc bất thường (\(codeText))\(tail.isEmpty ? "" : ": " + String(tail.prefix(300))). Terminal vẫn dùng được; chi tiết: .VMs/hooks-last.log"
+    }
+
+    /// Evidence for the next report: the whole outcome lands next to qemu-last.log.
+    private static func saveHooksLog(_ outcome: HooksOutcome) {
+        let url = VirtualMachineService.shared.rootDirectory.appendingPathComponent("hooks-last.log")
+        let header = "date: \(ISO8601DateFormatter().string(from: Date()))\ncode: \(outcome.code.map(String.init) ?? "none")\nok: \(outcome.ok)\nnote: \(outcome.note)\n---\n"
+        try? (header + outcome.log + "\n").write(to: url, atomically: true, encoding: .utf8)
     }
 }

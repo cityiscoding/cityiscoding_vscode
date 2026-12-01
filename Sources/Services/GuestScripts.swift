@@ -4,6 +4,69 @@ import Foundation
 /// they can be extracted and tested against real Alpine / Debian userlands.
 public enum GuestScripts {
 
+    /// Runs on the live ISO as root. Uses Alpine's own installer; only the answers come from Cityiscoding.
+    public static func alpineInstall(publicKey: String) -> String {
+        """
+        #!/bin/sh
+        # Cityiscoding first-run install: Alpine from the ISO onto /dev/vda (sys mode, data on disk, no swap).
+        set -u
+        cat > /tmp/3012-answers <<'EOF'
+        KEYMAPOPTS="us us"
+        HOSTNAMEOPTS=cityiscoding-vm
+        DEVDOPTS=mdev
+        INTERFACESOPTS="auto lo
+        iface lo inet loopback
+
+        auto eth0
+        iface eth0 inet dhcp
+        "
+        DNSOPTS="-n 10.0.2.3"
+        TIMEZONEOPTS="UTC"
+        PROXYOPTS=none
+        APKREPOSOPTS="-1 -c"
+        USEROPTS=none
+        SSHDOPTS=openssh
+        NTPOPTS=none
+        DISKOPTS="-m sys -s 0 /dev/vda"
+        LBUOPTS=none
+        APKCACHEOPTS=none
+        EOF
+        echo "ROOTSSHKEY=\\"\(publicKey)\\"" >> /tmp/3012-answers
+        export ERASE_DISKS=/dev/vda
+        setup-alpine -e -f /tmp/3012-answers || exit 1
+
+        # Post-install on the new root filesystem.
+        ROOTDEV=$(blkid | grep '^/dev/vda' | grep 'TYPE="ext4"' | cut -d: -f1 | head -n 1)
+        ESPDEV=$(blkid | grep '^/dev/vda' | grep 'TYPE="vfat"' | cut -d: -f1 | head -n 1)
+        [ -n "$ROOTDEV" ] || { echo "Không tìm thấy phân vùng hệ thống"; exit 2; }
+        mkdir -p /tmp/r && mount "$ROOTDEV" /tmp/r || exit 3
+        mkdir -p /tmp/r/root/.ssh
+        grep -qF '\(publicKey)' /tmp/r/root/.ssh/authorized_keys 2>/dev/null || echo '\(publicKey)' >> /tmp/r/root/.ssh/authorized_keys
+        chmod 700 /tmp/r/root/.ssh; chmod 600 /tmp/r/root/.ssh/authorized_keys
+        grep -q '^ttyAMA0' /tmp/r/etc/inittab || echo 'ttyAMA0::respawn:/sbin/getty -L 0 ttyAMA0 vt100' >> /tmp/r/etc/inittab
+        grep -q '^ttyAMA0$' /tmp/r/etc/securetty 2>/dev/null || echo ttyAMA0 >> /tmp/r/etc/securetty
+        printf 'UseDNS no\\nAcceptEnv LANG LC_* A3012_*\\n' >> /tmp/r/etc/ssh/sshd_config
+        mkdir -p /tmp/r/documents /tmp/r/opt/3012-ext
+        for m in 9pnet_virtio 9p; do grep -qx "$m" /tmp/r/etc/modules || echo "$m" >> /tmp/r/etc/modules; done
+        grep -q ' /documents 9p ' /tmp/r/etc/fstab || cat >> /tmp/r/etc/fstab <<'EOF'
+        documents /documents 9p trans=virtio,version=9p2000.L,msize=262144,cache=mmap,nofail 0 0
+        ext3012 /opt/3012-ext 9p trans=virtio,version=9p2000.L,msize=262144,cache=mmap,nofail 0 0
+        EOF
+        umount /tmp/r
+        # UEFI fallback path, so the disk boots even if the firmware forgets its boot entry.
+        if [ -n "$ESPDEV" ]; then
+          mkdir -p /tmp/esp && mount "$ESPDEV" /tmp/esp && {
+            F=$(find /tmp/esp -iname 'grubaa64.efi' | head -n 1)
+            if [ -n "$F" ] && [ ! -e /tmp/esp/EFI/BOOT/BOOTAA64.EFI ]; then mkdir -p /tmp/esp/EFI/BOOT; cp "$F" /tmp/esp/EFI/BOOT/BOOTAA64.EFI; fi
+            umount /tmp/esp
+          }
+        fi
+        sync
+        echo "Cityiscoding: cài đặt xong"
+        exit 0
+        """
+    }
+
     /// Everything the app keeps up to date inside the VM; runs over SSH after every boot and is idempotent.
     /// `vmName` picks the system folders older builds had moved out of this VM's disk.
     public static func hooks(vmName: String) -> String {

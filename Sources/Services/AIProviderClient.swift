@@ -38,6 +38,13 @@ public enum AIClassicCooldown {
     private static let lock = NSLock()
     private static var until = Date.distantPast
 
+    /// Seconds left before Classic may be asked again (0 when free to go, or not a Classic address).
+    public static func remaining(base: String) -> TimeInterval {
+        guard AIFreeModelCatalog.isClassic(base) else { return 0 }
+        lock.lock(); defer { lock.unlock() }
+        return max(0, until.timeIntervalSinceNow)
+    }
+
     public static func error(base: String) -> Error? {
         guard AIFreeModelCatalog.isClassic(base) else { return nil }
         lock.lock(); defer { lock.unlock() }

@@ -692,6 +692,12 @@ struct VMDisplayScreen: View {
                     session.type("setup-apkrepos -c -1 && setup-desktop xfce && reboot\n")
                     note = preferences.tr("Chạy trong Alpine đã cài vào ổ đĩa (đăng nhập root trước).", "Run it in the installed Alpine (log in as root first).")
                 }
+                // Far lighter than a full desktop session under emulation: one small window manager and a terminal.
+                Button(preferences.tr("Alpine: giao diện siêu nhẹ IceWM (thử nghiệm)", "Alpine: ultra-light IceWM desktop (experimental)")) {
+                    session.type("setup-apkrepos -c -1 && setup-xorg-base && apk add icewm xterm font-dejavu && echo 'exec icewm-session' > ~/.xinitrc && echo 'Xong: go startx'\n")
+                    note = preferences.tr("Chạy trong Alpine đã cài (đăng nhập root trước), xong gõ startx. Nhẹ hơn XFCE nhiều.",
+                                          "Run it in the installed Alpine (log in as root first), then type startx. Much lighter than XFCE.")
+                }
                 Divider()
             }
             Button(preferences.tr("Vừa khít màn hình", "Fit to screen")) { handle.view?.resetZoom() }

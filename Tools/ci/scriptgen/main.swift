@@ -1,0 +1,41 @@
+// Prints the guest scripts exactly as the app builds them, so the CI boot test runs the real text instead of a copy.
+// Built with: swiftc Sources/Services/{GuestScripts,GuestToolScripts,LinuxDistroCatalog}.swift Tools/ci/scriptgen/main.swift
+import Foundation
+
+let args = Array(CommandLine.arguments.dropFirst())
+
+func argument(_ index: Int, _ name: String) -> String {
+    guard index < args.count else {
+        FileHandle.standardError.write("missing \(name)\n".data(using: .utf8)!)
+        exit(2)
+    }
+    return args[index]
+}
+
+switch args.first ?? "" {
+case "hooks":
+    print(GuestScripts.hooks(vmName: args.count > 1 ? args[1] : "Alpine"), terminator: "")
+case "alpine-install":
+    print(GuestScripts.alpineInstall(publicKey: argument(1, "public key")), terminator: "")
+case "cloud-user-data":
+    let family: LinuxDistro.Family = (args.count > 2 && args[2] == "alpine") ? .alpine : .debian
+    print(CloudSeed.userData(publicKey: argument(1, "public key"), family: family), terminator: "")
+case "cloud-meta-data":
+    print(CloudSeed.metaData(instanceID: argument(1, "instance id")), terminator: "")
+case "ready-marker":
+    print(CloudSeed.readyMarker, terminator: "")
+case "distro":
+    // The catalog entry as KEY=value lines, so CI downloads exactly what the app offers.
+    let distro = LinuxDistro.find(argument(1, "distro id"))
+    print("""
+    ID=\(distro.id)
+    FAMILY=\(distro.family == .alpine ? "alpine" : "debian")
+    BASE=\(distro.baseURL)
+    FILE=\(distro.fileName)
+    SUMS=\(distro.checksumFileName)
+    SELECTABLE=\(LinuxDistro.selectable.contains(distro) ? 1 : 0)
+    """)
+default:
+    FileHandle.standardError.write("usage: scriptgen hooks [vm] | alpine-install KEY | cloud-user-data KEY [alpine|debian] | cloud-meta-data ID | ready-marker\n".data(using: .utf8)!)
+    exit(2)
+}

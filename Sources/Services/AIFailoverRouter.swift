@@ -176,7 +176,19 @@ public enum AIFailoverRouter {
                 push(profile, key: key, model: m)
             }
         }
-                return Array(hops.prefix(primary.presetID == "agent-free" ? 4 : 16))
+        // Agent free has essentially one route (Pollinations Classic). Its usual refusal is "busy, retry after 10 s":
+        // one retry of that route right behind it, which the chat loop sends after waiting out the short cooldown.
+        if primary.presetID == "agent-free",
+           let first = hops.firstIndex(where: { AIFreeModelCatalog.isClassic($0.baseURL) }) {
+            hops.insert(hops[first], at: first + 1)
+        }
+        return Array(hops.prefix(primary.presetID == "agent-free" ? 4 : 16))
+    }
+
+    /// The same endpoint and model as the hop before it: a retry, not a switch to something else.
+    public static func isRetry(_ hop: Hop, after previous: Hop?) -> Bool {
+        guard let previous else { return false }
+        return previous.baseURL == hop.baseURL && previous.model == hop.model && previous.format == hop.format
     }
 
     // Credentials participate in equality only; never publish this identity in logs or UI.

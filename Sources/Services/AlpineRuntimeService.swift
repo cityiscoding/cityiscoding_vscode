@@ -271,12 +271,26 @@ public final class AlpineRuntimeService: ObservableObject {
         }
         guard !Task.isCancelled else { return false }
         if !vms.guestHooksReady {
+            progress?("Đang chuẩn bị máy ảo (thư mục chia sẻ, lệnh hỗ trợ)…")
+            // Only false when the machine stopped or was replaced: hooks problems are warnings (VMGuestSetup.hooksNote).
             guard await VMGuestSetup.refreshGuestHooks(), !Task.isCancelled else {
-                if !Task.isCancelled { state = .failed("Không chuẩn bị được thư mục chia sẻ trong máy ảo.") }
+                if !Task.isCancelled { state = .failed("Máy ảo đã dừng khi đang chuẩn bị.") }
                 return false
             }
         }
-        guard vms.isPrimaryRunning, VMGuestSSH.shared.isConnected, !Task.isCancelled else { return false }
+        guard !Task.isCancelled else { return false }
+        guard vms.isPrimaryRunning else {
+            state = .failed("Máy ảo đã dừng.")
+            return false
+        }
+        // sshd is reloaded by the hooks: a channel that dropped meanwhile is opened again rather than failing.
+        if !VMGuestSSH.shared.isConnected, await VMGuestSSH.shared.connect(timeout: 90) == nil {
+            let message = VMGuestSSH.shared.status
+            state = .failed(message)
+            progress?(message)
+            return false
+        }
+        guard !Task.isCancelled else { return false }
         state = .ready
         if !vmPostBootDone {
             vmPostBootDone = true

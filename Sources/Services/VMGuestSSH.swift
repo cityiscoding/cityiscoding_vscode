@@ -190,9 +190,17 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
                     try? await Task.sleep(nanoseconds: 500_000_000)
                 }
             }
-            guard !Task.isCancelled, VirtualMachineService.shared.guestHooksReady, VirtualMachineService.shared.runState.isActive else {
-                backend.fail("\r\n[Thư mục chia sẻ chưa sẵn sàng hoặc máy ảo đã dừng.]\r\n")
+            guard !Task.isCancelled, VirtualMachineService.shared.runState.isActive else {
+                backend.fail("\r\n[Máy ảo đã dừng.]\r\n")
                 return
+            }
+            // Shares not confirmed yet: still open the shell (it works on the VM disk) and say so, instead of failing.
+            if !VirtualMachineService.shared.guestHooksReady {
+                await backend.deliver(Array("\u{1B}[2m[Cityiscoding] Thư mục chia sẻ chưa sẵn sàng; file tạo lúc này nằm trên ổ đĩa máy ảo.\u{1B}[0m\r\n".utf8))
+            }
+            let note = VMGuestSetup.shared.hooksNote
+            if !note.isEmpty {
+                await backend.deliver(Array("\u{1B}[33m[Cityiscoding] \(note)\u{1B}[0m\r\n".utf8))
             }
             let request = SSHChannelRequestEvent.PseudoTerminalRequest(
                 wantReply: true, term: "xterm-256color",

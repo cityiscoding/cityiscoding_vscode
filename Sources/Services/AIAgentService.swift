@@ -1976,10 +1976,27 @@ public final class AIAgentService: ObservableObject {
         let startedAt = Date()
 
         hopLoop: for (index, hop) in hops.enumerated() {
-            if let error = AIClassicCooldown.error(base: hop.baseURL) { lastError = error; continue }
+            let retrying = AIFailoverRouter.isRetry(hop, after: index > 0 ? hops[index - 1] : nil)
+            let cooldown = AIClassicCooldown.remaining(base: hop.baseURL)
+            if cooldown > 0 {
+                // Classic's usual answer is "busy, retry after ~10 s": wait that out once for the retry hop instead
+                // of failing at once. Longer cooldowns are skipped as before.
+                guard retrying, cooldown <= 15 else {
+                    lastError = AIClassicCooldown.error(base: hop.baseURL)
+                    continue
+                }
+                updateMessage(messageID) {
+                    $0.text = accumulated + "\n_Pollinations đang bận, tự thử lại sau \(Int(ceil(cooldown))) giây…_\n"
+                    $0.isStreaming = true
+                }
+                try? await Task.sleep(nanoseconds: UInt64((cooldown + 0.5) * 1_000_000_000))
+                guard self.activeGenerationID == generationID, !Task.isCancelled else { return }
+            }
             guard self.activeGenerationID == generationID else { return }
             if index > 0 {
-                let note = AIFailoverRouter.switchNote(from: lastHopName, to: hop, error: lastError)
+                let note = retrying
+                    ? "\n_Thử lại \(hop.profileName) · \(hop.model)…_\n"
+                    : AIFailoverRouter.switchNote(from: lastHopName, to: hop, error: lastError)
                 accumulated += note
                 hopHistory = AIFailoverRouter.continueHistory(history, draft: draft)
                 updateMessage(messageID) {

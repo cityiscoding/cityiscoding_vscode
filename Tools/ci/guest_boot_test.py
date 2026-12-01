@@ -29,6 +29,22 @@ NETBOOT = "https://deb.debian.org/debian/dists/trixie/main/installer-arm64/curre
 DIETPI = "https://dietpi.com/downloads/images/DietPi_VM-UEFI-ARMv8-Trixie.qcow2"
 ANSI = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[()][0-9A-Za-z]|\x1b[=>]")
 START = time.time()
+# The 9p shares the app gives every terminal VM (VirtualMachineService.sharedFolders), same tags.
+SHARE_TAGS = ["documents", "ext3012", "home3012", "syshome3012", "www3012", "srv3012"]
+
+
+def gen(*arguments):
+    """A guest script exactly as the app builds it, printed by Tools/ci/scriptgen (compiled from the Swift sources)."""
+    binary = os.environ.get("SCRIPTGEN", "./scriptgen")
+    result = subprocess.run([binary, *arguments], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise Failed(f"scriptgen {' '.join(arguments[:1])} failed: {result.stderr.strip()}")
+    return result.stdout
+
+
+def distro_info(distro_id):
+    """The app's catalog entry (download location and checksum list) for `distro_id`."""
+    return dict(line.split("=", 1) for line in gen("distro", distro_id).splitlines() if "=" in line)
 
 
 def log(message):
@@ -120,7 +136,7 @@ def dietpi_launch(key):
 # MARK: - VM
 
 class VM:
-    def __init__(self, work, disk, disk_format, port, iso=None):
+    def __init__(self, work, disk, disk_format, port, iso=None, seed=None):
         code = "/usr/share/AAVMF/AAVMF_CODE.no-secboot.fd"
         if not os.path.exists(code):
             code = "/usr/share/AAVMF/AAVMF_CODE.fd"
@@ -136,6 +152,16 @@ class VM:
             args += ["-device", "virtio-scsi-pci,id=scsi0",
                      "-drive", f"if=none,id=cd0,file={iso},format=raw,media=cdrom,readonly=on",
                      "-device", "scsi-cd,bus=scsi0.0,drive=cd0,bootindex=0,id=installcd"]
+        if seed:
+            # The app's cloud-init seed: a read-only FAT view of a directory, labelled cidata.
+            args += ["-drive", f"if=none,id=seed,driver=vvfat,dir={seed},label=cidata,read-only=on",
+                     "-device", "virtio-blk-pci,drive=seed"]
+        # The app's shares (iPhone folders): the hooks mount them, and the test reads what the guest wrote.
+        for index, tag in enumerate(SHARE_TAGS):
+            folder = f"{work}/shares/{tag}"
+            os.makedirs(folder, exist_ok=True)
+            args += ["-fsdev", f"local,id=fs{index},path={folder},security_model=none",
+                     "-device", f"virtio-9p-pci,fsdev=fs{index},mount_tag={tag}"]
         args += ["-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:22",
                  "-device", "virtio-net-pci,netdev=net0,romfile=",
                  "-display", "none", "-monitor", "none",
@@ -209,7 +235,7 @@ class VM:
             self.process.wait()
 
 
-def ssh(work, port, command, password=None, timeout=300):
+def ssh(work, port, command, password=None, timeout=300, stdin=None):
     # ConnectTimeout covers the key exchange too, which is slow on an emulated CPU.
     options = ["-p", str(port), "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
                "-o", "ConnectTimeout=90", "-o", "LogLevel=ERROR"]
@@ -220,7 +246,8 @@ def ssh(work, port, command, password=None, timeout=300):
     else:
         argv = ["ssh", "-i", f"{work}/key", "-o", "BatchMode=yes"] + options
     try:
-        result = subprocess.run(argv + ["root@127.0.0.1", command], capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(argv + ["root@127.0.0.1", command], capture_output=True, text=True, timeout=timeout,
+                                input=stdin)
     except subprocess.TimeoutExpired:
         return 124, ""
     return result.returncode, (result.stdout + result.stderr).strip()
@@ -228,7 +255,12 @@ def ssh(work, port, command, password=None, timeout=300):
 
 CHECKS = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; command -v git curl sudo tmux socat rsync >/dev/null; "
           "passwd -S root | grep -q '^root L'; sshd -T | grep -q '^maxsessions 64'; sshd -T | grep -q '^passwordauthentication no'; "
-          "grep -q '^documents /documents 9p' /etc/fstab; modprobe 9pnet_virtio; df -h / | tail -1; echo checks-ok")
+          "grep -q '^documents /documents 9p' /etc/fstab; modprobe 9pnet_virtio; mountpoint -q /documents; mountpoint -q /root; "
+          "command -v apk >/dev/null; df -h / | tail -1; echo checks-ok")
+# Alpine as installed by the app: busybox passwd has no -S, and the toolchains come later (AlpineProvisioner).
+CHECKS_ALPINE = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; sshd -T | grep -q '^maxsessions 64'; "
+                 "grep -q '^documents /documents 9p' /etc/fstab; modprobe 9pnet_virtio; mountpoint -q /documents; "
+                 "mountpoint -q /root; command -v apt >/dev/null; df -h / | tail -1; echo checks-ok")
 
 
 def why_no_login(port):
@@ -262,11 +294,50 @@ def wait_for_key_login(vm, work, port, minutes):
     raise Failed("no key login:\n" + vm.tail())
 
 
-def verify(work, port):
-    code, output = ssh(work, port, CHECKS)
+def run_hooks(work, port, label):
+    """The hooks the app runs after every boot (GuestScripts.hooks), the real text, as root over SSH."""
+    script = gen("hooks", "CI")
+    # Like the app: the script is a file and runs with stdin closed (a command reading stdin must get end-of-file).
+    code, output = ssh(work, port, "mkdir -p /var/lib/3012/hooks && cat > /var/lib/3012/hooks/hooks.sh && echo uploaded",
+                       timeout=300, stdin=script)
+    if code != 0 or "uploaded" not in output:
+        raise Failed(f"cannot upload the hooks ({label}):\n{output[-500:]}")
+    began = time.time()
+    code, output = ssh(work, port, "sh /var/lib/3012/hooks/hooks.sh </dev/null 2>&1", timeout=40 * 60)
+    took = int(time.time() - began)
+    tail = "\n".join(output.splitlines()[-15:])
+    if code != 0 or "hooks-ok" not in output:
+        raise Failed(f"hooks ({label}) exit {code} after {took} s:\n{tail}")
+    annotate("notice", f"hooks ({label}) ok in {took} s")
+    return took
+
+
+def check_shares(work, port):
+    """The guest writes into /documents and /root; the files must appear in the host folders behind the shares."""
+    token = uuid.uuid4().hex
+    code, output = ssh(work, port, f"echo {token} > /documents/ci-token && echo {token} > /root/ci-token && "
+                                   "sync && echo shares-written", timeout=120)
+    if code != 0 or "shares-written" not in output:
+        raise Failed("cannot write into the shares:\n" + output)
+    for tag in ("documents", "home3012"):
+        path = f"{work}/shares/{tag}/ci-token"
+        if not os.path.exists(path) or open(path).read().strip() != token:
+            raise Failed(f"the guest's file did not reach the host through the {tag} share")
+    annotate("notice", "9p shares: guest → host round trip ok (documents, /root)")
+
+
+def verify(work, port, checks=CHECKS):
+    first = run_hooks(work, port, "first boot")
+    # /root is now the shared folder: the app's key must still log in (it is kept in /etc/ssh/authorized_keys).
+    code, _ = ssh(work, port, "true", timeout=120)
+    if code != 0:
+        raise Failed("key login fails after the hooks mounted the shared /root")
+    second = run_hooks(work, port, "second run, idempotent")
+    code, output = ssh(work, port, checks)
     if code != 0 or "checks-ok" not in output:
         raise Failed("the installed system fails a check:\n" + output)
-    annotate("notice", output)
+    check_shares(work, port)
+    annotate("notice", f"{output}\nhooks: {first} s first, {second} s again")
 
 
 # MARK: - Netboot
@@ -407,22 +478,144 @@ def dietpi(work, port, key):
         vm.stop()
 
 
+# MARK: - Alpine (the app's default-light system; the one that failed on a phone)
+
+ALPINE = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/aarch64/"
+
+
+def alpine_iso(work):
+    yaml = download(ALPINE + "latest-releases.yaml").decode()
+    entry = None
+    for block in re.split(r"\n-", "\n" + yaml):
+        if re.search(r"flavor:\s*alpine-virt\s*$", block, re.M):
+            file = re.search(r"file:\s*(\S+\.iso)", block)
+            sha = re.search(r"sha256:\s*([0-9a-f]{64})", block)
+            if file and sha:
+                entry = (file.group(1), sha.group(1))
+                break
+    if not entry:
+        raise Failed("alpine-virt not found in latest-releases.yaml")
+    iso = f"{work}/{entry[0]}"
+    download(ALPINE + entry[0], iso)
+    if hashlib.sha256(open(iso, "rb").read()).hexdigest() != entry[1]:
+        raise Failed("Alpine ISO checksum mismatch")
+    log(f"Alpine ISO {entry[0]}")
+    return iso
+
+
+def alpine(work, port, key):
+    iso = alpine_iso(work)
+    with open(f"{work}/disk.img", "wb") as disk:
+        disk.truncate(8 * 1024 ** 3)
+    vm = VM(work, f"{work}/disk.img", "raw", port, iso=iso)
+    try:
+        # The same conversation as VMGuestSetup.run: root on the console, the script as base64, setup-alpine.
+        if not vm.wait(["login:"], 25 * 60, 0):
+            raise Failed("no login prompt on the ISO:\n" + vm.tail())
+        mark = len(vm.text)
+        vm.send("root\n")
+        if not vm.wait(["# "], 120, mark):
+            raise Failed("root login on the ISO failed:\n" + vm.tail())
+        vm.send("stty -echo\n")
+        time.sleep(0.5)
+        script = gen("alpine-install", key)
+        import base64
+        encoded = base64.encodebytes(script.encode()).decode()  # 76-character lines, like the app
+        mark = len(vm.text)
+        vm.send("cat > /tmp/3012.b64 <<'3012EOF'\n")
+        for line in encoded.splitlines():
+            vm.send(line + "\n")
+            time.sleep(0.008)
+        vm.send("3012EOF\nbase64 -d /tmp/3012.b64 > /tmp/3012-install.sh && echo 3012-UP\"\"LOADED\n")
+        if not vm.wait(["3012-UPLOADED"], 90, mark):
+            raise Failed("the install script did not arrive over the console:\n" + vm.tail())
+        mark = len(vm.text)
+        vm.send("sh /tmp/3012-install.sh; echo 3012-DO\"\"NE-$?\n")
+        hit = vm.wait(["3012-DONE-0", "3012-DONE-"], 60 * 60, mark)
+        if hit != "3012-DONE-0":
+            raise Failed(f"setup-alpine did not finish cleanly ({hit}):\n" + vm.tail())
+        annotate("notice", f"Alpine installed after {int(time.time() - START) // 60} minutes")
+        # rebootFromDisk: take the disc out and reset inside the same QEMU.
+        vm.command("eject", id="installcd", force=True)
+        vm.command("system_reset")
+        time.sleep(4)
+        wait_for_key_login(vm, work, port, 20)
+        verify(work, port, CHECKS_ALPINE)
+    finally:
+        vm.stop()
+
+
+# MARK: - Cloud images (Debian 13, Ubuntu Minimal): cloud-init reads the app's seed on the first boot
+
+def cloud(work, port, key, distro_id):
+    info = distro_info(distro_id)
+    if not info.get("FILE"):
+        raise Failed(f"{distro_id}: no fixed file name in the catalog")
+    sums = download(info["BASE"] + info["SUMS"]).decode()
+    expected = next((line.split()[0].lower() for line in sums.splitlines()
+                     if line.split() and line.split()[-1].lstrip("*").lstrip("./") == info["FILE"]), None)
+    if not expected:
+        raise Failed(f"{info['FILE']} is not in {info['SUMS']}")
+    disk = f"{work}/disk.qcow2"
+    download(info["BASE"] + info["FILE"], disk)
+    digest = (hashlib.sha512 if len(expected) == 128 else hashlib.sha256)(open(disk, "rb").read()).hexdigest()
+    if digest != expected:
+        raise Failed(f"{info['FILE']} checksum mismatch")
+    subprocess.run(["qemu-img", "resize", disk, "8G"], check=True, capture_output=True)
+    seed = f"{work}/seed"
+    os.makedirs(seed, exist_ok=True)
+    open(f"{seed}/meta-data", "w").write(gen("cloud-meta-data", str(uuid.uuid4())))
+    open(f"{seed}/user-data", "w").write(gen("cloud-user-data", key, info.get("FAMILY", "debian")))
+    ready = gen("ready-marker")
+    vm = VM(work, disk, "qcow2", port, seed=seed)
+    try:
+        last = time.time()
+        deadline = time.time() + 90 * 60
+        while ready not in vm.clean(0):
+            if "3012-CLOUD-FAILED" in vm.clean(0):
+                raise Failed("the first-boot script reported a failure:\n" + vm.tail())
+            if vm.process.poll() is not None or time.time() > deadline:
+                raise Failed("the first boot did not finish:\n" + vm.tail())
+            if time.time() - last > 300:
+                last = time.time()
+                log("console: " + vm.tail(200).replace("\n", " | "))
+            time.sleep(2)
+        annotate("notice", f"{distro_id} configured after {int(time.time() - START) // 60} minutes")
+        wait_for_key_login(vm, work, port, 20)
+        verify(work, port)
+    finally:
+        vm.stop()
+
+
 def fingerprint(guest):
     """A digest of what the app sends to this guest. A guest whose scripts already passed is not booted again.
     Bump the number to force a new run after changing the test itself."""
-    revision = {"netboot": 1, "dietpi": 1}[guest]
+    # Revision 2: every guest now also runs the real hooks and checks the 9p shares, so earlier passes do not count.
+    revision = {"netboot": 2, "dietpi": 2, "alpine": 1, "debian13": 1, "ubuntu-minimal": 1}[guest]
     if guest == "netboot":
         _, preseed, late, commands = netboot_files("http://server", "KEY")
         preseed = re.sub(r"(password(-again)? password) \S+", r"\1 X", preseed)
         parts = [preseed, late] + commands
-    else:
+    elif guest == "dietpi":
         parts = dietpi_launch("KEY")
+    elif guest == "alpine":
+        parts = [gen("alpine-install", "KEY")]
+    else:
+        parts = [gen("distro", CLOUD_IDS[guest]), gen("cloud-user-data", "KEY", distro_info(CLOUD_IDS[guest]).get("FAMILY", "debian"))]
+    parts.append(gen("hooks", "CI"))
+    # The test itself is part of what passed.
+    parts.append(open(__file__, encoding="utf-8").read())
     return hashlib.sha256("\0".join([str(revision)] + parts).encode()).hexdigest()[:20]
+
+
+# Guest names of the matrix → catalog ids (LinuxDistroCatalog.swift).
+CLOUD_IDS = {"debian13": "debian-13", "ubuntu-minimal": "ubuntu-24.04-minimal"}
+GUESTS = ["alpine", "dietpi", "debian13", "ubuntu-minimal", "netboot"]
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("guest", choices=["netboot", "dietpi"])
+    parser.add_argument("guest", choices=GUESTS)
     parser.add_argument("--work")
     parser.add_argument("--fingerprint", action="store_true", help="print the digest of the guest's scripts and exit")
     arguments = parser.parse_args()
@@ -436,7 +629,10 @@ def main():
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", f"{work}/key"], check=True)
     key = open(f"{work}/key.pub").read().strip()
     try:
-        {"netboot": netboot, "dietpi": dietpi}[arguments.guest](work, 2222, key)
+        if arguments.guest in CLOUD_IDS:
+            cloud(work, 2222, key, CLOUD_IDS[arguments.guest])
+        else:
+            {"netboot": netboot, "dietpi": dietpi, "alpine": alpine}[arguments.guest](work, 2222, key)
     except Failed as failure:
         annotate("error", f"{arguments.guest}: {failure}")
         sys.exit(1)

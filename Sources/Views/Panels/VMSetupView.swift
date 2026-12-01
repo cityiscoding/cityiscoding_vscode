@@ -66,7 +66,7 @@ struct VMSetupView: View {
                         if reinstalling == nil { usageSection }
                         if usage == .terminal {
                             distroSection
-                            if distro.kind == .alpineInstaller { isoSection }
+                            if distro.kind == .alpineInstaller { isoSection } else { imageSection }
                         } else {
                             desktopSection
                         }
@@ -79,8 +79,18 @@ struct VMSetupView: View {
                 if setup.phase != .idle {
                     progressSection
                 }
-                if usage == .terminal, setup.phase != .idle || vms.runState.isActive {
+                // Every system shows its live console while it sets up or runs (it used to be terminal VMs only).
+                if setup.phase != .idle || vms.runState.isActive {
                     Section {
+                        if usage == .desktop, let running = vms.runningMachine, running.mode == .desktop {
+                            Button {
+                                displayMachine = running
+                            } label: {
+                                Label(preferences.tr("Mở màn hình máy ảo (trình cài đặt đồ hoạ ở đây)", "Open the VM screen (the graphical installer is here)"),
+                                      systemImage: "display")
+                                    .font(.system(size: 14, weight: .semibold))
+                            }
+                        }
                         Toggle(preferences.tr("Hiện console", "Show console"), isOn: $showConsole)
                         if showConsole {
                             VMConsoleView()
@@ -88,8 +98,11 @@ struct VMSetupView: View {
                                 .listRowInsets(EdgeInsets())
                         }
                     } footer: {
-                        Text(preferences.tr("Console serial của máy ảo. Bạn có thể gõ trực tiếp nếu trình cài đặt hỏi thêm.",
-                                            "The VM's serial console. You can type here if the installer asks something."))
+                        Text(usage == .desktop
+                             ? preferences.tr("Console serial: Linux in nhật ký khởi động ở đây; trình cài đặt đồ hoạ và Windows chỉ hiện trên màn hình máy ảo.",
+                                              "Serial console: Linux prints its boot log here; graphical installers and Windows only draw on the VM screen.")
+                             : preferences.tr("Console serial của máy ảo. Bạn có thể gõ trực tiếp nếu trình cài đặt hỏi thêm.",
+                                              "The VM's serial console. You can type here if the installer asks something."))
                     }
                 }
                 if !embedded, canSkip {
@@ -284,6 +297,43 @@ struct VMSetupView: View {
         }
     }
 
+    /// Download-ahead for every system that is not the Alpine ISO (DietPi, Debian / Ubuntu images, the netboot ISO):
+    /// the same verified download Install would do, so setup can start offline later.
+    private var imageSection: some View {
+        Section {
+            if distro.usesDiskImage, vms.cachedCloudImage(distro) != nil {
+                Label(preferences.tr("\(distro.shortName): đã tải sẵn, mã băm khớp", "\(distro.shortName): downloaded, checksum verified"),
+                      systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 13, weight: .semibold)).foregroundColor(.green)
+            } else {
+                Button {
+                    Task { await downloadSelectedImage() }
+                } label: {
+                    Label(preferences.tr("Tải trước \(distro.shortName) (\(distro.downloadMB) MB)", "Download \(distro.shortName) now (\(distro.downloadMB) MB)"),
+                          systemImage: "arrow.down.circle")
+                }
+                .disabled(downloading || isBusy)
+            }
+            if downloading || !downloadNote.isEmpty {
+                HStack {
+                    if downloading { ProgressView() }
+                    Text(downloadNote).font(.system(size: 12)).foregroundColor(.secondary)
+                }
+            }
+            if let source = URL(string: distro.baseURL), let host = source.host {
+                Link(destination: source) {
+                    Label(preferences.tr("Nguồn chính thức: \(host)", "Official source: \(host)"), systemImage: "link")
+                        .font(.system(size: 12))
+                }
+            }
+        } header: {
+            Text(preferences.tr("Tải về", "Download"))
+        } footer: {
+            Text(preferences.tr("Tải từ máy chủ chính thức, kiểm tra mã băm rồi giữ lại; Cài đặt sẽ dùng bản đã tải. Bỏ qua cũng được: Cài đặt tự tải.",
+                                "Downloaded from the official server, checksum-verified and kept; Install uses it. Optional: Install downloads it when missing."))
+        }
+    }
+
     @ViewBuilder
     private var downloadStatus: some View {
         if downloading || !downloadNote.isEmpty {
@@ -309,6 +359,21 @@ struct VMSetupView: View {
                 Label(preferences.tr("Chọn file ISO cài đặt (ARM64)…", "Choose an installer ISO (ARM64)…"), systemImage: "opticaldisc")
             }
             .disabled(downloading)
+            if desktopOS == .windows {
+                // Microsoft makes a fresh, expiring ISO link for every visit: open its official page, not a fixed file.
+                Link(destination: URL(string: "https://www.microsoft.com/software-download/windows11arm64")!) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label(preferences.tr("Tải Windows 11 ARM64 chính thức (microsoft.com)", "Get Windows 11 ARM64 from microsoft.com"),
+                              systemImage: "arrow.down.circle.fill")
+                        Text(preferences.tr("Mở Safari: chọn bản, ngôn ngữ, tải ISO (~5 GB) về Tệp, rồi bấm “Chọn file ISO” ở trên.",
+                                            "Opens Safari: pick the edition and language, save the ISO (~5 GB) to Files, then use “Choose an installer ISO” above."))
+                            .font(.system(size: 11)).foregroundColor(.secondary)
+                    }
+                }
+                Text(preferences.tr("Bản “Windows 10/11 Lite” trên mạng là bản x86 đã bị sửa đổi, không chính thức: engine của app chỉ chạy ARM64 nên không khởi động được, và file sửa đổi có thể chứa mã độc.",
+                                    "“Windows 10/11 Lite” builds found online are modified, unofficial x86 images: this app's engine only runs ARM64, so they cannot boot, and modified files may carry malware."))
+                    .font(.system(size: 11)).foregroundColor(.orange)
+            }
             if desktopOS == .linux {
                 Button {
                     Task { await downloadAlpineStandard() }
@@ -316,8 +381,8 @@ struct VMSetupView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Label(preferences.tr("Tải Alpine standard (~395 MB) — nhẹ nhất", "Download Alpine standard (~395 MB) — lightest"),
                               systemImage: "arrow.down.circle.fill")
-                        Text(preferences.tr("Cài xong, chọn menu ⌘ › “Cài giao diện XFCE”. XFCE chạy mượt nhất khi giả lập.",
-                                            "After installing, use ⌘ › “Install the XFCE desktop”. XFCE is the smoothest under emulation."))
+                        Text(preferences.tr("Cài xong, chọn menu ⌘ › “giao diện siêu nhẹ IceWM” (nhẹ nhất) hoặc “XFCE” (đầy đủ hơn).",
+                                            "After installing, use ⌘ › “ultra-light IceWM desktop” (lightest) or “XFCE” (fuller)."))
                             .font(.system(size: 11)).foregroundColor(.secondary)
                     }
                 }
@@ -519,6 +584,10 @@ struct VMSetupView: View {
                     if setup.phase.isWorking, !vms.busyMessage.isEmpty {
                         Text(vms.busyMessage).font(.system(size: 12)).foregroundColor(.secondary)
                     }
+                    if !setup.hooksNote.isEmpty {
+                        Text(setup.hooksNote).font(.system(size: 12)).foregroundColor(.orange)
+                            .textSelection(.enabled)
+                    }
                 }
             }
             if setup.phase.isWorking {
@@ -560,6 +629,23 @@ struct VMSetupView: View {
         defer { downloading = false }
         do {
             isoURL = try await vms.downloadAlpineISO { note in downloadNote = note }
+            downloadNote = preferences.tr("Đã tải và kiểm tra mã băm.", "Downloaded and verified.")
+        } catch {
+            downloadNote = error.localizedDescription
+        }
+    }
+
+    private func downloadSelectedImage() async {
+        guard !downloading else { return }
+        let chosen = distro
+        downloading = true
+        defer { downloading = false }
+        do {
+            if chosen.usesDiskImage {
+                _ = try await vms.downloadCloudImage(chosen) { note in downloadNote = note }
+            } else if chosen.kind == .netInstaller {
+                _ = try await vms.downloadDebianNetbootISO { note in downloadNote = note }
+            }
             downloadNote = preferences.tr("Đã tải và kiểm tra mã băm.", "Downloaded and verified.")
         } catch {
             downloadNote = error.localizedDescription
