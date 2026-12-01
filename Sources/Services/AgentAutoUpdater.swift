@@ -78,6 +78,96 @@ final class AgentAutoUpdater: ObservableObject {
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
             Task { @MainActor in await AgentAutoUpdater.shared.run() }
         }
+        mirrorServices()
+    }
+
+    // MARK: - Live state
+
+    private var subscriptions = Set<AnyCancellable>()
+
+    /// The CLI rows follow what each service knows right now; the daily check only adds "is there a newer release".
+    /// (They used to keep their own copy, still saying "not installed" a while after an install.)
+    private func mirrorServices() {
+        let changes: [(AnyPublisher<Void, Never>, Kind)] = [
+            (CursorCLIService.shared.$status.map { _ in () }.eraseToAnyPublisher(), .cursor),
+            (CopilotCLIService.shared.$status.map { _ in () }.eraseToAnyPublisher(), .copilot),
+            (CopilotCLIService.shared.$isInstalling.map { _ in () }.eraseToAnyPublisher(), .copilot),
+            (ClaudeCodeSSHService.vm.$status.map { _ in () }.eraseToAnyPublisher(), .claude),
+            (ClaudeCodeSSHService.vm.$isInstalling.map { _ in () }.eraseToAnyPublisher(), .claude)
+        ]
+        for (publisher, kind) in changes {
+            // `@Published` announces before the value is stored: read it on the next turn of the main queue.
+            publisher
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] in
+                    Task { @MainActor [weak self] in self?.apply(kind) }
+                }
+                .store(in: &subscriptions)
+        }
+    }
+
+    private func apply(_ kind: Kind) {
+        var version: String?
+        var installing = false
+        var missing = false
+        switch kind {
+        case .cursor:
+            if case .installed(let value) = CursorCLIService.shared.status { version = value }
+            missing = CursorCLIService.shared.status == .notInstalled
+        case .copilot:
+            let service = CopilotCLIService.shared
+            installing = service.isInstalling
+            if case .installed(let value) = service.status { version = value }
+            missing = service.status == .notInstalled
+        case .claude:
+            let service = ClaudeCodeSSHService.vm
+            installing = service.isInstalling
+            switch service.status {
+            case .ready(let value, _), .needsLogin(let value): version = String(value.prefix { $0 != " " })
+            case .notInstalled: missing = true
+            default: break
+            }
+        case .freeModels, .providerModels:
+            return
+        }
+        if installing {
+            set(kind, .updating, "Đang cài…")
+        } else if let version {
+            if let latest = available[kind], latest.compare(version, options: .numeric) == .orderedDescending {
+                set(kind, .waiting("Có bản \(latest)"), version)
+            } else {
+                set(kind, .upToDate, version)
+            }
+        } else if missing {
+            set(kind, .notInstalled, "Chưa cài")
+        }
+    }
+
+    /// Asks again about every CLI not known to be installed (it may have been installed from a terminal since), all
+    /// at once. Installed ones are left alone: starting each CLI takes long on an emulated CPU.
+    func refreshInstalled() async {
+        guard VirtualMachineService.shared.isPrimaryRunning, VMGuestSSH.shared.isConnected else { return }
+        let first = Task { @MainActor in
+            let cursor = CursorCLIService.shared
+            if !cursor.isInstalled, !cursor.busy { await cursor.refreshStatus() }
+        }
+        let second = Task { @MainActor in
+            let copilot = CopilotCLIService.shared
+            if case .installed = copilot.status { return }
+            if !copilot.isInstalling, !copilot.loggingIn { await copilot.refreshStatus() }
+        }
+        let third = Task { @MainActor in
+            let claude = ClaudeCodeSSHService.vm
+            switch claude.status {
+            case .ready, .needsLogin, .checking: return
+            default: break
+            }
+            if !claude.isInstalling, claude.loginPhase == .idle { await claude.refreshStatus(ssh: VMGuestSSH.shared) }
+        }
+        await first.value
+        await second.value
+        await third.value
+        for kind in [Kind.cursor, .copilot, .claude] { apply(kind) }
     }
 
     private static func checkedKey(_ kind: Kind) -> String { "3012.agents.checked." + kind.rawValue }
@@ -106,6 +196,8 @@ final class AgentAutoUpdater: ObservableObject {
         guard !running else { return }
         running = true
         defer { running = false }
+        // What is installed first: it is quick, while the model lists below can take minutes.
+        await refreshInstalled()
         if force || (enabled && due(.freeModels)) { await updateFreeModels() }
         // The provider lists keep their own switch and interval (model catalogue settings).
         if force || due(.providerModels), let agent {

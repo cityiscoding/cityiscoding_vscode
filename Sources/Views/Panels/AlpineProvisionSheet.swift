@@ -17,13 +17,7 @@ struct AlpineProvisionSheet: View {
                             .font(.system(size: 13, weight: .semibold))
                     }
                     if provisioner.isRunning {
-                        ProgressView(value: provisioner.progress)
-                        if !provisioner.currentItem.isEmpty {
-                            Text(provisioner.currentItem)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(.secondary)
-                                .lineLimit(2)
-                        }
+                        ProvisionProgressDetail(preferences: preferences)
                     }
                     Button {
                         Task { await provisioner.run(force: true) }
@@ -128,5 +122,81 @@ struct AlpineProvisionSheet: View {
         case .partial: Image(systemName: "checkmark.circle").foregroundColor(.orange)
         case .failed: Image(systemName: "xmark.circle.fill").foregroundColor(.red)
         }
+    }
+}
+
+/// Percentage, current package and elapsed time of the running install.
+struct ProvisionProgressDetail: View {
+    @ObservedObject var provisioner = AlpineProvisioner.shared
+    @ObservedObject private var node = AlpineNodeCompat.shared
+    @ObservedObject var preferences: EditorPreferences
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ProgressView(value: min(max(provisioner.progress, 0), 1))
+                .animation(.linear(duration: 0.3), value: provisioner.progress)
+            HStack(spacing: 6) {
+                Text(detail)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+                if let started = provisioner.startedAt {
+                    // The clock keeps moving through long steps that print nothing.
+                    TimelineView(.periodic(from: started, by: 1)) { context in
+                        Text("\(Int(provisioner.progress * 100))% · \(Self.clock(context.date.timeIntervalSince(started)))")
+                            .monospacedDigit()
+                    }
+                }
+            }
+            .font(.system(size: 11))
+            .foregroundColor(.secondary)
+        }
+    }
+
+    private var detail: String {
+        // Node.js is prepared before any package list exists.
+        if provisioner.currentItem.isEmpty { return node.detail.isEmpty ? preferences.tr("Đang chuẩn bị…", "Preparing…") : node.detail }
+        return provisioner.currentItem
+    }
+
+    static func clock(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds))
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
+
+/// The strip above the terminal while tools install; tapping it shows every group.
+struct ProvisionBanner: View {
+    @ObservedObject private var provisioner = AlpineProvisioner.shared
+    @ObservedObject var preferences: EditorPreferences
+    var open: () -> Void
+
+    var body: some View {
+        let palette = preferences.activePalette
+        Button(action: open) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Image(systemName: "shippingbox.fill")
+                        .foregroundColor(Color(hex: palette.accent))
+                    Text(provisioner.statusText)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(Color(hex: palette.foreground))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(Color(hex: palette.gutterForeground))
+                }
+                ProvisionProgressDetail(preferences: preferences)
+                Text(preferences.tr("Bạn vẫn dùng terminal được trong lúc cài.", "The terminal stays usable while this runs."))
+                    .font(.system(size: 10))
+                    .foregroundColor(Color(hex: palette.gutterForeground))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color(hex: palette.accent).opacity(0.10))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }

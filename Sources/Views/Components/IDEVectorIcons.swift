@@ -167,8 +167,8 @@ public struct IDEPillButton<LabelContent: View>: View {
     }
 }
 
-/// Cityiscoding brand mark (same drawing as the Home Screen icon, 1024-unit grid): a blue → violet "C" whose
-/// opening holds a terminal cursor, around a small skyline of code bars.
+/// Cityiscoding brand mark (same drawing as the Home Screen icon, 1024-unit grid): a "C" folded from five flat
+/// blue facets around a terminal prompt ">_". The geometry is also in Tools/make_icon.py.
 public struct IDECodeMarkVector: View {
     public var size: CGFloat = 22
     public var showTileBackground: Bool = true
@@ -178,46 +178,51 @@ public struct IDECodeMarkVector: View {
         self.showTileBackground = showTileBackground
     }
 
-    static let cTop = Color(red: 0x4F / 255, green: 0xA3 / 255, blue: 0xFF / 255)
-    static let cBottom = Color(red: 0x9C / 255, green: 0x6B / 255, blue: 0xFF / 255)
-    static let mint = Color(red: 0x38 / 255, green: 0xE1 / 255, blue: 0xC6 / 255)
-    static let ink = Color(red: 0xF3 / 255, green: 0xF6 / 255, blue: 0xFF / 255)
+    static let mint = Color(red: 0x4E / 255, green: 0xC9 / 255, blue: 0xB0 / 255)
+
+    private static let outer: [(CGFloat, CGFloat)] = [(806, 182), (430, 182), (192, 420), (192, 604), (430, 842), (806, 842)]
+    private static let inner: [(CGFloat, CGFloat)] = [(716, 340), (495, 340), (350, 485), (350, 539), (495, 684), (716, 684)]
+    private static let facets: [UInt32] = [0x29A9F2, 0x1E8FE0, 0x007ACC, 0x0A6AB6, 0x005A9E]
+
+    private static func color(_ hex: UInt32) -> Color {
+        Color(red: Double((hex >> 16) & 0xFF) / 255, green: Double((hex >> 8) & 0xFF) / 255, blue: Double(hex & 0xFF) / 255)
+    }
 
     public var body: some View {
         Canvas { context, canvasSize in
             let side = min(canvasSize.width, canvasSize.height)
             let u = side / 1024.0
-            let tileRect = CGRect(x: 0, y: 0, width: side, height: side)
-            let rect = { (x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat) in CGRect(x: x * u, y: y * u, width: w * u, height: h * u) }
+            let point = { (p: (CGFloat, CGFloat)) in CGPoint(x: p.0 * u, y: p.1 * u) }
 
             if showTileBackground {
-                let squircle = RoundedRectangle(cornerRadius: 228 * u, style: .continuous).path(in: tileRect)
+                let squircle = RoundedRectangle(cornerRadius: 228 * u, style: .continuous)
+                    .path(in: CGRect(x: 0, y: 0, width: side, height: side))
                 context.fill(squircle, with: .linearGradient(
-                    Gradient(colors: [Color(red: 0x0C / 255, green: 0x12 / 255, blue: 0x22 / 255),
-                                      Color(red: 0x1D / 255, green: 0x15 / 255, blue: 0x46 / 255)]),
+                    Gradient(colors: [Self.color(0x252526), Self.color(0x141414)]),
                     startPoint: .zero, endPoint: CGPoint(x: side, y: side)))
-                context.fill(squircle, with: .radialGradient(
-                    Gradient(colors: [Color(red: 0x3D / 255, green: 0x6B / 255, blue: 1).opacity(0.32), .clear]),
-                    center: CGPoint(x: side / 2, y: side / 2), startRadius: 0, endRadius: side * 0.42))
             }
 
-            // The "C": centreline radius 241, open on the right (50° … 310°), thicker when drawn tiny.
-            var arc = Path()
-            arc.addArc(center: CGPoint(x: 512 * u, y: 512 * u), radius: 241 * u,
-                       startAngle: .degrees(-50), endAngle: .degrees(50), clockwise: true)
-            context.stroke(arc, with: .linearGradient(Gradient(colors: [Self.cTop, Self.cBottom]),
-                                                      startPoint: CGPoint(x: 0, y: 212 * u), endPoint: CGPoint(x: 0, y: 812 * u)),
-                           style: StrokeStyle(lineWidth: (size < 28 ? 136 : 118) * u, lineCap: .round))
+            for index in 0..<Self.facets.count {
+                var facet = Path()
+                facet.move(to: point(Self.outer[index]))
+                facet.addLine(to: point(Self.outer[index + 1]))
+                facet.addLine(to: point(Self.inner[index + 1]))
+                facet.addLine(to: point(Self.inner[index]))
+                facet.closeSubpath()
+                let shade = Self.color(Self.facets[index])
+                context.fill(facet, with: .color(shade))
+                // Hides the hairline between neighbouring facets.
+                context.stroke(facet, with: .color(shade), lineWidth: 1.5 * u)
+            }
 
-            // Skyline of code bars + a lit window and the cursor.
-            for (x, h) in [(CGFloat(402), CGFloat(150)), (482, 262), (562, 196)] {
-                context.fill(RoundedRectangle(cornerRadius: 18 * u, style: .continuous).path(in: rect(x, 640 - h, 60, h)),
-                             with: .color(Self.ink))
-            }
-            if size >= 28 {
-                context.fill(RoundedRectangle(cornerRadius: 6 * u).path(in: rect(497, 412, 30, 24)), with: .color(Self.mint))
-            }
-            context.fill(RoundedRectangle(cornerRadius: 12 * u).path(in: rect(642, 604, 88, 30)), with: .color(Self.mint))
+            var chevron = Path()
+            chevron.move(to: point((472, 420)))
+            chevron.addLine(to: point((580, 512)))
+            chevron.addLine(to: point((472, 604)))
+            context.stroke(chevron, with: .color(.white),
+                           style: StrokeStyle(lineWidth: (size < 28 ? 72 : 58) * u, lineCap: .round, lineJoin: .round))
+            context.fill(RoundedRectangle(cornerRadius: 12 * u).path(
+                in: CGRect(x: 626 * u, y: 574 * u, width: 150 * u, height: (size < 28 ? 64 : 52) * u)), with: .color(Self.mint))
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
@@ -228,12 +233,12 @@ public struct IDECodeMarkVector: View {
 public struct BrandWordmarkView: View {
     public var height: CGFloat = 28
     public var inkColor: Color = .primary
-    public var accentColor: Color = Color(red: 0x6B / 255, green: 0x8C / 255, blue: 0xFF / 255)
+    public var accentColor: Color = Color(red: 0x37 / 255, green: 0x94 / 255, blue: 0xFF / 255)
 
     public init(
         height: CGFloat = 28,
         inkColor: Color = .primary,
-        accentColor: Color = Color(red: 0x6B / 255, green: 0x8C / 255, blue: 0xFF / 255)
+        accentColor: Color = Color(red: 0x37 / 255, green: 0x94 / 255, blue: 0xFF / 255)
     ) {
         self.height = height
         self.inkColor = inkColor

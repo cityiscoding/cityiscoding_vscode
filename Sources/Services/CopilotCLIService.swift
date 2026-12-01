@@ -58,7 +58,13 @@ public final class CopilotCLIService: ObservableObject {
     /// The CLI confirmed its own sign-in (the app does not read the CLI's credentials). The key is new: older builds
     /// stored `true` as soon as the CLI had merely created its config folder.
     @Published public private(set) var signedInByCLI: Bool = UserDefaults.standard.bool(forKey: CopilotCLIService.verifiedKey) {
-        didSet { UserDefaults.standard.set(signedInByCLI, forKey: Self.verifiedKey) }
+        didSet {
+            UserDefaults.standard.set(signedInByCLI, forKey: Self.verifiedKey)
+            // The account row above says so at once ("@name" from the CLI is kept).
+            if signedInByCLI, !AgentAccountService.shared.current(.copilot).info.hasPrefix("@") {
+                AgentAccountService.shared.note(.copilot, info: "đã đăng nhập")
+            }
+        }
     }
     nonisolated static var verifiedKey: String { "3012.copilot.cliVerified" + AgentAccountStorage.activeID(.copilot) }
     /// Bumped when a sign-in started in the app is verified (the chat then resends the waiting message).

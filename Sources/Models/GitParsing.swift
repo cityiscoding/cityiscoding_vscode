@@ -41,7 +41,53 @@ public struct GitRepoSnapshot: Equatable {
     public var webURL: URL? { githubSlug.flatMap { URL(string: "https://github.com/" + $0) } }
 }
 
+/// What a clone is doing right now, or why it failed.
+public struct CloneStatus: Equatable {
+    public var repo: String
+    public var stage: String
+    /// "1.20 MiB | 300.00 KiB/s" while downloading.
+    public var detail = ""
+    /// nil while the size of the work is not known yet.
+    public var fraction: Double?
+    public var error: String?
+
+    public init(repo: String, stage: String, detail: String = "", fraction: Double? = nil, error: String? = nil) {
+        self.repo = repo
+        self.stage = stage
+        self.detail = detail
+        self.fraction = fraction
+        self.error = error
+    }
+}
+
 public enum GitParsing {
+    /// The newest step of `git clone --progress` output (a running step ends its line with a carriage return),
+    /// as a share of the whole clone.
+    public static func cloneProgress(_ text: String) -> (stage: String, detail: String, fraction: Double)? {
+        let steps: [(marker: String, stage: String, from: Double, to: Double)] = [
+            ("Receiving objects:", "Đang tải dữ liệu từ GitHub", 0.05, 0.70),
+            ("Resolving deltas:", "Đang ghép dữ liệu", 0.70, 0.82),
+            ("Updating files:", "Đang tạo các tệp", 0.82, 0.90)
+        ]
+        for line in text.components(separatedBy: .newlines).reversed() {
+            if line.contains("Cityiscoding: verify") { return ("Đang kiểm tra bản chép", "", 0.96) }
+            if line.contains("Cityiscoding: copy") { return ("Đang chép sang thư mục dự án", "", 0.91) }
+            for step in steps {
+                guard let marker = line.range(of: step.marker) else { continue }
+                let rest = line[marker.upperBound...]
+                guard let percentSign = rest.firstIndex(of: "%"),
+                      let percent = Double(rest[..<percentSign].trimmingCharacters(in: .whitespaces)) else { continue }
+                var detail = ""
+                if let size = rest.range(of: "), ") {
+                    detail = String(rest[size.upperBound...]).replacingOccurrences(of: ", done.", with: "")
+                        .trimmingCharacters(in: .whitespaces)
+                }
+                return (step.stage, detail, step.from + (step.to - step.from) * min(max(percent, 0), 100) / 100)
+            }
+        }
+        return nil
+    }
+
     /// Sections of the status script, each introduced by `__NAME__` on its own line.
     public static func sections(_ output: String) -> [String: [String]] {
         var result: [String: [String]] = [:]

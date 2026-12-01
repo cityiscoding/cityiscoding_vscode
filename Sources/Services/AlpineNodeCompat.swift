@@ -222,8 +222,10 @@ public final class AlpineNodeCompat: ObservableObject {
         let result = await alpine.exec(script, cwd: "/", timeout: 1800, maxBytes: 16 * 1024) { [weak self] bytes in
             let text = String(decoding: bytes, as: UTF8.self)
             let lines = text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
-            if let line = lines.last(where: { $0.hasPrefix("(") || $0.hasPrefix("fetch") }) {
-                self?.detail = "Node.js: " + line
+            if let line = lines.last(where: { line in
+                ["(", "fetch", "Cityiscoding:", "Get:", "Setting up ", "Unpacking "].contains { line.hasPrefix($0) }
+            }) {
+                self?.detail = line.hasPrefix("Cityiscoding:") ? line : "Node.js: " + line
             }
         }
         return result.output

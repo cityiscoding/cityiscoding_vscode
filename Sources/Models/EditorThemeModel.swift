@@ -74,54 +74,54 @@ public struct IDEColorPalette: Codable, Identifiable, Equatable {
         self.tag = tag
     }
 
-    /// Cityiscoding's own look: VS Code's Dark Modern structure and Dark+ token hues, on a blue-slate base with
-    /// the brand's electric-blue accent (the default theme since the Cityiscoding rename).
+    /// The default look: VS Code's Dark Modern surfaces, borders and blue, with the Dark+ token colours.
     public static let cityiscodingDark = IDEColorPalette(
         id: "cityiscoding-dark",
         name: "Cityiscoding Dark",
         isDark: true,
-        editorBackground: "#15181F",
-        sidebarBackground: "#11141A",
-        headerBackground: "#0D1015",
-        foreground: "#D5DAE3",
-        gutterForeground: "#5B6478",
-        currentLineBackground: "#1D2230",
-        selectionBackground: "#29406B",
-        accent: "#4C9AFF",
-        comment: "#6A9A62",
-        keyword: "#C792EA",
-        string: "#E4A57E",
+        editorBackground: "#1F1F1F",
+        sidebarBackground: "#181818",
+        headerBackground: "#181818",
+        foreground: "#CCCCCC",
+        gutterForeground: "#868686",
+        currentLineBackground: "#2B2B2B",
+        selectionBackground: "#264F78",
+        accent: "#0078D4",
+        comment: "#6A9955",
+        keyword: "#C586C0",
+        string: "#CE9178",
         number: "#B5CEA8",
-        function: "#E5D99B",
+        function: "#DCDCAA",
         typeName: "#4EC9B0",
         variable: "#9CDCFE",
-        property: "#8FC7F2",
-        operatorToken: "#C8D0DC",
-        tag: "#5FA8F5"
+        property: "#9CDCFE",
+        operatorToken: "#D4D4D4",
+        tag: "#569CD6"
     )
 
+    /// VS Code's Light Modern with the Light+ token colours.
     public static let cityiscodingLight = IDEColorPalette(
         id: "cityiscoding-light",
         name: "Cityiscoding Light",
         isDark: false,
         editorBackground: "#FFFFFF",
-        sidebarBackground: "#F4F6FA",
-        headerBackground: "#ECEFF5",
-        foreground: "#1F2430",
-        gutterForeground: "#8A93A6",
-        currentLineBackground: "#F1F4FA",
-        selectionBackground: "#CFE0FF",
-        accent: "#1F6FEB",
-        comment: "#3F8F3A",
-        keyword: "#9B2FD1",
-        string: "#A8471B",
-        number: "#0B7F5E",
-        function: "#7A5A12",
-        typeName: "#1F7F99",
-        variable: "#0B3B8C",
+        sidebarBackground: "#F8F8F8",
+        headerBackground: "#F8F8F8",
+        foreground: "#3B3B3B",
+        gutterForeground: "#6E7681",
+        currentLineBackground: "#EEEEEE",
+        selectionBackground: "#ADD6FF",
+        accent: "#005FB8",
+        comment: "#008000",
+        keyword: "#AF00DB",
+        string: "#A31515",
+        number: "#098658",
+        function: "#795E26",
+        typeName: "#267F99",
+        variable: "#001080",
         property: "#0451A5",
-        operatorToken: "#1F2430",
-        tag: "#1F6FEB"
+        operatorToken: "#3B3B3B",
+        tag: "#800000"
     )
 
     public static let builtInThemes: [IDEColorPalette] = [
@@ -688,7 +688,7 @@ public final class EditorPreferences: ObservableObject {
 
     public static let appAccentPresets: [(name: String, hex: String)] = [
         ("Theo Theme", ""),
-        ("Cityiscoding Blue", "#4C9AFF"),
+        ("VS Code Blue", "#0078D4"),
         ("Cityiscoding Violet", "#9C6BFF"),
         ("Cityiscoding Mint", "#38E1C6"),
         ("iOS Blue", "#0A84FF"),

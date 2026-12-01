@@ -34,25 +34,27 @@ struct ClaudeSubscriptionQuickSection: View {
             } else {
                 loginFlow
             }
+            // The sheet and the observers sit on one row: on a Section they are copied to every row of it, the
+            // copies compete to present and tapping did nothing.
             Button {
                 showAdvanced = true
             } label: {
                 Label("Kiểu đăng nhập khác (Console API, gateway)…", systemImage: "slider.horizontal.3")
             }
+            .sheet(isPresented: $showAdvanced) { ClaudeVMLoginHost() }
+            .onChange(of: claude.loginURL) { url in
+                // Like the terminal flow: the sign-in page opens by itself.
+                guard let url, url != openedURL else { return }
+                openedURL = url
+                ClaudeLoginOpener.open(url) { inApp in openedInApp = inApp }
+            }
+            .onChange(of: claude.loginPhase) { phase in
+                if phase == .succeeded { note = "Đăng nhập thành công." }
+            }
         } header: {
             Text("Claude Code trong máy ảo (gói Pro / Max / Team)")
         } footer: {
             Text("Dùng Claude Code chính thức trong máy ảo terminal: CLI tự đăng nhập với Anthropic, Cityiscoding chỉ mở trang đăng nhập và chuyển mã bạn dán vào CLI. App không đọc hay lưu thông tin đăng nhập.")
-        }
-        .sheet(isPresented: $showAdvanced) { ClaudeVMLoginHost() }
-        .onChange(of: claude.loginURL) { url in
-            // Like the terminal flow: the sign-in page opens by itself.
-            guard let url, url != openedURL else { return }
-            openedURL = url
-            ClaudeLoginOpener.open(url) { inApp in openedInApp = inApp }
-        }
-        .onChange(of: claude.loginPhase) { phase in
-            if phase == .succeeded { note = "Đăng nhập thành công." }
         }
     }
 
@@ -77,6 +79,9 @@ struct ClaudeSubscriptionQuickSection: View {
             }
         case .starting:
             HStack { ProgressView(); Text("Claude Code đang tạo liên kết đăng nhập…").font(.footnote) }
+            Text("1. Khởi động Claude Code trong máy ảo (thường 1–3 phút)\n2. Trang đăng nhập tự mở trên trình duyệt\n3. Bấm Authorize; nếu trang đưa mã thì quay lại đây bấm Dán")
+                .font(.footnote)
+                .foregroundColor(.secondary)
             if !claude.loginMessage.isEmpty {
                 Text(claude.loginMessage).font(.system(size: 11, design: .monospaced)).foregroundColor(.secondary).lineLimit(3)
             }
@@ -443,6 +448,7 @@ struct AgentUpdateSection: View {
     var body: some View {
         Section {
             Toggle("Tự động cập nhật", isOn: $updater.enabled)
+                .task { await updater.refreshInstalled() }
             ForEach(AgentAutoUpdater.Kind.allCases) { kind in
                 row(kind, updater.items[kind] ?? AgentAutoUpdater.Item())
             }

@@ -128,7 +128,8 @@ public final class CodespacesService: ObservableObject {
     }
 
     /// A real `git clone` into a folder of the user's choosing under the projects folder.
-    public func clone(repository: String, folder: String, parent: URL, branch: String = "") async -> URL? {
+    public func clone(repository: String, folder: String, parent: URL, branch: String = "",
+                      progress: ((String, String, Double?) -> Void)? = nil) async -> URL? {
         guard let slug = GitHubCodespace.slug(repository) else {
             message = "Nhập repo dạng chủ/tên hoặc link GitHub."
             return nil
@@ -154,23 +155,51 @@ public final class CodespacesService: ObservableObject {
             let secret = Data(GitHubAccountService.shared.activeToken.utf8).base64EncodedString()
             let ref = branch.trimmingCharacters(in: .whitespaces)
             let branchArgument = ref.isEmpty ? "" : "--branch " + SSHWorkspaceService.shellQuote(ref)
-            let result = await VMGuestSSH.shared.run("""
+            // The clone happens on the VM's own disk and is copied to the shared folder afterwards: git reading back
+            // the pack it had just written on the 9p share failed with "pack … is corrupt". The last 50 commits
+            // are fetched (pull and push work; `git fetch --unshallow` gets the rest).
+            let script = """
             command -v git >/dev/null 2>&1 || apk --wait 300 add --no-cache git >/dev/null 2>&1
+            DEST=\(guest)
+            [ -e "$DEST" ] && { echo "Thư mục đích đã tồn tại trong máy ảo"; exit 17; }
             D=/var/lib/cityiscoding-git; umask 077; mkdir -p "$D"
             printf %s '\(secret)' | base64 -d > "$D/token"
             printf '#!/bin/sh\\ncase "$1" in Username*) echo x-access-token ;; *) cat /var/lib/cityiscoding-git/token ;; esac\\n' > "$D/askpass"
             chmod 700 "$D/askpass"; umask 022
             export GIT_TERMINAL_PROMPT=0
             [ -s "$D/token" ] && export GIT_ASKPASS="$D/askpass"
-            git -c credential.helper= clone \(branchArgument) https://github.com/\(slug).git \(guest) 2>&1
-            RC=$?; rm -f "$D/token"; exit $RC
-            """, timeout: 900)
-            if result.code == 0 {
+            W=$(mktemp -d /var/tmp/cityiscoding-clone.XXXXXX) || exit 1
+            trap 'rm -rf "$W"; rm -f "$D/token"' EXIT
+            git -c credential.helper= -c checkout.workers=0 clone --progress --depth 50 \(branchArgument) https://github.com/\(slug).git "$W/repo" 2>&1 || exit $?
+            # Every branch is fetched by the next `git fetch`, not only the cloned one.
+            git -C "$W/repo" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+            copy() {
+              echo "Cityiscoding: copy"
+              mkdir -p "$DEST" || return 1
+              ( cd "$W/repo" && tar -cf - . ) | ( cd "$DEST" && tar -xf - -o ) 2>&1 | tail -n 3
+              sync; ( echo 3 > /proc/sys/vm/drop_caches ) 2>/dev/null
+              echo "Cityiscoding: verify"
+              ( cd "$W/repo" && find . -type f ) | while IFS= read -r f; do cmp -s "$W/repo/$f" "$DEST/$f" || exit 1; done
+            }
+            copy || { rm -rf "$DEST"; copy; } || { rm -rf "$DEST"; echo "Chép sang thư mục dự án bị sai dữ liệu hai lần"; exit 9; }
+            git -C "$DEST" -c safe.directory='*' update-index -q --refresh >/dev/null 2>&1
+            exit 0
+            """
+            var tail = ""
+            let result = await AlpineRuntimeService.shared.exec(script, cwd: "/", timeout: 1800, maxBytes: 4096) { bytes in
+                tail = String((tail + String(decoding: bytes, as: UTF8.self)).suffix(4000))
+                if let step = GitParsing.cloneProgress(tail) { progress?(step.stage, step.detail, step.fraction) }
+            }
+            if result.exitCode == 0 {
                 cloned = destination
                 message = "Đã clone vào “\(target)” (git thật: commit / push trong tab Git)."
             } else {
-                let output = GitParsing.scrubbed(result.output)
-                message = "Clone lỗi. " + (GitParsing.explain(output) ?? String(output.suffix(300)))
+                // Progress lines are noise in an error message.
+                let output = GitParsing.scrubbed(tail).components(separatedBy: .newlines)
+                    .filter { !$0.isEmpty && !$0.contains("% (") && !$0.hasPrefix("Cityiscoding:") }
+                    .suffix(4).joined(separator: "\n")
+                message = result.timedOut ? "Clone quá 30 phút chưa xong." :
+                    "Clone lỗi. " + (GitParsing.explain(output) ?? String(output.suffix(300)))
             }
         }
         return cloned

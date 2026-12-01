@@ -2534,209 +2534,153 @@ public struct MainIDEWorkspaceView: View {
         .allowsHitTesting(false)
     }
 
+    /// VS Code's Welcome page in one column: what to start, then the projects.
     @ViewBuilder
     private func emptyEditorPlaceholder(palette: IDEColorPalette) -> some View {
         GeometryReader { placeholderGeo in
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 16) {
-                    IDECodeMarkVector(size: 76)
-                        .shadow(color: Color.black.opacity(0.28), radius: 12, x: 0, y: 6)
-
-                    VStack(spacing: 8) {
-                        BrandWordmarkView(
-                            height: 28,
-                            inkColor: Color(hex: palette.foreground)
-                        )
-
-                        Text("NATIVE CODE EDITOR & REMOTE WORKSTATION")
-                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                            .tracking(1.3)
-                            .foregroundColor(Color(hex: palette.gutterForeground))
-                    }
-
-                    Text(preferences.tr(
-                        "Thanh hoạt động: Tệp • Tìm • Git • Terminal • Mở rộng • Agent\nCmd+P: Command Palette   |   Ctrl+`: bật/tắt Terminal",
-                        "Activity bar: Files • Search • Git • Terminal • Extensions • Agent\nCmd+P: Command Palette   |   Ctrl+`: toggle Terminal"
-                    ))
-                    .font(.system(size: 12))
-                    .foregroundColor(Color(hex: palette.gutterForeground))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 24)
-
+                VStack(alignment: .leading, spacing: 20) {
                     HStack(spacing: 12) {
-                        Button {
-                            showLeftExplorer = true
-                        } label: {
-                            Label(preferences.tr("Mở Sidebar", "Open Sidebar", zh: "打开侧边栏", ja: "サイドバー", ko: "사이드바 열기", ru: "Открыть панель", es: "Abrir barra"), systemImage: "sidebar.left")
-                                .font(.system(size: 13, weight: .semibold))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(Color(hex: palette.currentLineBackground))
-                                .foregroundColor(Color(hex: palette.foreground))
-                                .cornerRadius(8)
-                        }
-
-                        Button {
-                            showCommandPalette = true
-                        } label: {
-                            Label("Command Palette", systemImage: "command")
-                                .font(.system(size: 13, weight: .semibold))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(Color(hex: palette.accent))
-                                .foregroundColor(.white)
-                                .cornerRadius(8)
+                        IDECodeMarkVector(size: 52)
+                        VStack(alignment: .leading, spacing: 2) {
+                            BrandWordmarkView(height: 22, inkColor: Color(hex: palette.foreground))
+                            Text(preferences.tr("Soạn mã và máy trạm từ xa", "Code editor and remote workstation"))
+                                .font(.system(size: 12))
+                                .foregroundColor(Color(hex: palette.gutterForeground))
                         }
                     }
 
-                    VStack(spacing: 9) {
-                        Button {
-                            presentWorkspaceDocumentPicker(.singleFile)
-                        } label: {
-                            Label(preferences.tr("Mở File lẻ (File)", "Open Standalone File (File)"), systemImage: "arrow.up.doc")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(Color(hex: palette.accent).opacity(0.18))
-                                .foregroundColor(Color(hex: palette.accent))
-                                .cornerRadius(7)
-                        }
-
-                        HStack(spacing: 10) {
-                            Button {
-                                showOpenFolderHubSheet = true
-                            } label: {
-                                Label(preferences.tr("Mở Thư mục (Folder)", "Open Folder (Folder)"), systemImage: "folder")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(Color(hex: palette.currentLineBackground))
-                                    .foregroundColor(Color(hex: palette.foreground))
-                                    .cornerRadius(7)
-                            }
-
-                            Button {
-                                presentWorkspaceDocumentPicker(.zip)
-                            } label: {
-                                Label(preferences.tr("Nhập & Giải nén .zip", "Import & Extract .zip"), systemImage: "doc.zipper")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(Color(hex: palette.currentLineBackground))
-                                    .foregroundColor(Color(hex: palette.foreground))
-                                    .cornerRadius(7)
-                            }
-                        }
-
-                        HStack(spacing: 10) {
-                            Button {
-                                showPCSyncSheet = true
-                            } label: {
-                                Label(preferences.tr("Đồng bộ PC (Wi-Fi / 4G)", "PC Sync (Wi-Fi / 4G)"), systemImage: "desktopcomputer")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(Color.green.opacity(0.16))
-                                    .foregroundColor(.green)
-                                    .cornerRadius(7)
-                            }
-
-                            Button {
-                                showPowerToolsSheet = true
-                            } label: {
-                                Label(preferences.tr("Công cụ Dev", "Dev Tools"), systemImage: "wrench.and.screwdriver")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(Color(hex: palette.currentLineBackground))
-                                    .foregroundColor(Color(hex: palette.accent))
-                                    .cornerRadius(7)
-                            }
-                        }
-
-                        Button {
-                            githubSheetInitialTab = githubAuth.isSignedIn ? 1 : 0
-                            showGitHubSheet = true
-                        } label: {
-                            Label(
-                                githubAuth.activeAccount.map { acc in
-                                    preferences.tr("GitHub: @\(acc.login) (Kho Repo)", "GitHub: @\(acc.login) (Repos)")
-                                } ?? preferences.tr("Kết nối GitHub & Clone Private Repo", "Connect GitHub & Clone Private Repos"),
-                                systemImage: "arrow.triangle.branch"
-                            )
-                            .font(.system(size: 12, weight: .semibold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .background(Color.purple.opacity(0.18))
-                            .foregroundColor(.purple)
-                            .cornerRadius(7)
-                        }
-                    }
-
-                    if workspace.canReopenClosedTab {
-                        Button {
-                            workspace.reopenLastClosedTab()
-                        } label: {
-                            Label(preferences.tr("Mở lại Tab vừa đóng (Cmd+Shift+T)", "Reopen Last Closed Tab (Cmd+Shift+T)"), systemImage: "arrow.uturn.left.circle")
-                                .font(.system(size: 12, weight: .semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(Color(hex: palette.currentLineBackground))
-                                .foregroundColor(Color(hex: palette.foreground))
-                                .cornerRadius(7)
-                        }
-                    }
-
-                    HStack(spacing: 10) {
-                        Menu {
-                            ForEach(AppLanguage.allCases) { lang in
-                                Button {
-                                    preferences.appLanguage = lang
-                                } label: {
-                                    if preferences.appLanguage == lang {
-                                        Label("\(lang.shortBadge) — \(lang.displayName(in: preferences.appLanguage))", systemImage: "checkmark")
-                                    } else {
-                                        Text("\(lang.shortBadge) — \(lang.displayName(in: preferences.appLanguage))")
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "globe")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text("\(preferences.appLanguage.shortBadge) • \(preferences.appLanguage.displayName(in: preferences.appLanguage))")
-                                    .font(.system(size: 11, weight: .semibold))
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color(hex: palette.currentLineBackground))
-                            .foregroundColor(Color(hex: palette.foreground))
-                            .cornerRadius(7)
-                        }
-
-                        Button {
-                            showSettingsSheet = true
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: "slider.horizontal.3")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text(preferences.tr("Cài đặt & Thông tin", "Settings & Info", zh: "设置与信息", ja: "設定と情報", ko: "설정 및 정보", ru: "Настройки", es: "Ajustes"))
-                                    .font(.system(size: 11, weight: .semibold))
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color(hex: palette.currentLineBackground))
-                            .foregroundColor(Color(hex: palette.accent))
-                            .cornerRadius(7)
-                        }
-                    }
-                    .padding(.top, 4)
+                    welcomeStartSection(palette: palette)
+                    welcomeProjectsSection(palette: palette)
+                    welcomeMoreSection(palette: palette)
                 }
+                .frame(maxWidth: 520, alignment: .leading)
+                .padding(.horizontal, 20)
                 .padding(.vertical, 20)
-                .frame(minWidth: placeholderGeo.size.width, minHeight: placeholderGeo.size.height)
+                .frame(minWidth: placeholderGeo.size.width, minHeight: placeholderGeo.size.height, alignment: .top)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear { workspace.refreshAvailableWorkspaces() }
+    }
+
+    private func welcomeStartSection(palette: IDEColorPalette) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            welcomeHeading(preferences.tr("Bắt đầu", "Start"), palette: palette)
+            welcomeRow("arrow.triangle.branch",
+                       preferences.tr("Clone kho GitHub", "Clone a GitHub repository"),
+                       githubAuth.activeAccount.map { "@" + $0.login } ?? preferences.tr("Kết nối tài khoản", "Connect an account"),
+                       palette: palette) {
+                githubSheetInitialTab = githubAuth.isSignedIn ? 1 : 0
+                showGitHubSheet = true
+            }
+            welcomeRow("folder", preferences.tr("Mở thư mục", "Open folder"),
+                       preferences.tr("Dự án trên máy", "A project on this device"), palette: palette) {
+                showOpenFolderHubSheet = true
+            }
+            welcomeRow("doc", preferences.tr("Mở tệp", "Open file"),
+                       preferences.tr("Sửa một tệp lẻ", "Edit a single file"), palette: palette) {
+                presentWorkspaceDocumentPicker(.singleFile)
+            }
+            welcomeRow("doc.zipper", preferences.tr("Nhập tệp .zip", "Import a .zip"),
+                       preferences.tr("Giải nén thành dự án", "Unpack into a project"), palette: palette) {
+                presentWorkspaceDocumentPicker(.zip)
+            }
+            welcomeRow("terminal", preferences.tr("Mở Terminal Linux", "Open the Linux terminal"),
+                       preferences.tr("Cài máy ảo lần đầu", "Sets up the VM first"), palette: palette) {
+                bottomTab = .terminal
+                withAnimation(.easeOut(duration: 0.18)) { showBottomPanel = true }
+            }
+            welcomeRow("desktopcomputer", preferences.tr("Đồng bộ với máy tính", "Sync with a computer"),
+                       "Wi-Fi / 4G", palette: palette) {
+                showPCSyncSheet = true
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func welcomeProjectsSection(palette: IDEColorPalette) -> some View {
+        if !workspace.availableWorkspaces.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                welcomeHeading(preferences.tr("Dự án", "Projects"), palette: palette)
+                ForEach(Array(workspace.availableWorkspaces.prefix(6)), id: \.self) { url in
+                    welcomeRow("folder.fill", url.lastPathComponent, "", palette: palette) {
+                        workspace.switchWorkspaceFolder(to: url)
+                        liveServer.updateRootDirectory(url)
+                        showLeftExplorer = true
+                    }
+                }
+            }
+        }
+    }
+
+    private func welcomeMoreSection(palette: IDEColorPalette) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            welcomeHeading(preferences.tr("Khác", "More"), palette: palette)
+            welcomeRow("command", "Command Palette", "⌘P", palette: palette) { showCommandPalette = true }
+            welcomeRow("wrench.and.screwdriver", preferences.tr("Công cụ Dev", "Dev tools"), "", palette: palette) {
+                showPowerToolsSheet = true
+            }
+            if workspace.canReopenClosedTab {
+                welcomeRow("arrow.uturn.left", preferences.tr("Mở lại tab vừa đóng", "Reopen closed tab"), "⇧⌘T", palette: palette) {
+                    workspace.reopenLastClosedTab()
+                }
+            }
+            welcomeRow("gearshape", preferences.tr("Cài đặt & Thông tin", "Settings & Info", zh: "设置与信息", ja: "設定と情報", ko: "설정 및 정보", ru: "Настройки", es: "Ajustes"), "", palette: palette) {
+                showSettingsSheet = true
+            }
+            Menu {
+                ForEach(AppLanguage.allCases) { lang in
+                    Button {
+                        preferences.appLanguage = lang
+                    } label: {
+                        if preferences.appLanguage == lang {
+                            Label("\(lang.shortBadge) — \(lang.displayName(in: preferences.appLanguage))", systemImage: "checkmark")
+                        } else {
+                            Text("\(lang.shortBadge) — \(lang.displayName(in: preferences.appLanguage))")
+                        }
+                    }
+                }
+            } label: {
+                welcomeRowLabel("globe", preferences.appLanguage.displayName(in: preferences.appLanguage), "", palette: palette)
+            }
+        }
+    }
+
+    private func welcomeHeading(_ title: String, palette: IDEColorPalette) -> some View {
+        Text(title)
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundColor(Color(hex: palette.foreground))
+            .padding(.bottom, 4)
+    }
+
+    private func welcomeRow(_ icon: String, _ title: String, _ detail: String, palette: IDEColorPalette,
+                            action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            welcomeRowLabel(icon, title, detail, palette: palette)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func welcomeRowLabel(_ icon: String, _ title: String, _ detail: String, palette: IDEColorPalette) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 14))
+                .foregroundColor(Color(hex: palette.accent))
+                .frame(width: 22)
+            Text(title)
+                .font(.system(size: 14))
+                .foregroundColor(Color(hex: palette.accent))
+                .lineLimit(1)
+                .layoutPriority(1)
+            Spacer(minLength: 6)
+            Text(detail)
+                .font(.system(size: 11.5))
+                .foregroundColor(Color(hex: palette.gutterForeground))
+                .lineLimit(1)
+        }
+        .frame(minHeight: 36)
+        .contentShape(Rectangle())
     }
 
     // MARK: - Actions & Intelligence Wiring

@@ -297,12 +297,10 @@ if [ "$(command -v claude)" = /usr/local/sbin/claude ] && [ -x /usr/local/sbin/c
   echo "Cityiscoding: chưa có Claude Code trên máy ảo, đang cài (gói chính thức)…" >> "$D/login.out"
   /usr/local/sbin/cityiscoding-claude-install >> "$D/login.out" 2>&1 || { echo "exit:1" > "$D/login.done"; exit 0; }
 fi
-T=""; command -v timeout >/dev/null 2>&1 && T="timeout 240"
-S0=$(date +%s)
-V=$($T claude --version 2>&1 | head -n 1)
-echo "Cityiscoding: claude --version → ${V:-không phản hồi} ($(( $(date +%s) - S0 )) s)${CLAUDE_CONFIG_DIR:+, cấu hình: $CLAUDE_CONFIG_DIR}" >> "$D/login.out"
-[ -n "$V" ] || { echo "exit:124" > "$D/login.done"; exit 0; }
-echo "Cityiscoding: đang khởi động Claude Code (máy ảo giả lập CPU, lần đầu có thể mất 30–90 giây)…" >> "$D/login.out"
+# Only the sign-in matters here: no update check or telemetry on an emulated CPU. (A separate `claude --version`
+# used to run first, which meant starting the CLI twice.)
+export DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+echo "Cityiscoding: đang khởi động Claude Code (máy ảo giả lập CPU, thường mất 1–3 phút)…" >> "$D/login.out"
 # Only addresses printed after this line can be the sign-in page.
 echo "__CC_CLI_START__" >> "$D/login.out"
 [ -p "$D/login.fifo" ] || mkfifo "$D/login.fifo" || exit 1
@@ -597,7 +595,13 @@ exit 0
         loginMessage = ""
         var script = shellPrelude
         script += Scripts.write(Scripts.login, name: "login.sh")
+        // Starting over is safe: a login left from an earlier attempt is stopped first (checked by its command line,
+        // a process number from before a reboot may belong to something else now).
         script += """
+            P=$(cat "$D/login.pid" 2>/dev/null)
+            if [ -n "$P" ] && grep -qa 'login\\.sh' "/proc/$P/cmdline" 2>/dev/null; then
+              kill -TERM -- "-$P" 2>/dev/null; kill -TERM "$P" 2>/dev/null; sleep 1
+            fi
             : > "$D/login.out"
             : > "$D/login.done"
             S=""; command -v setsid >/dev/null 2>&1 && S=setsid
@@ -605,11 +609,18 @@ exit 0
             echo $! > "$D/login.pid"
             echo started
             """
-        let output = await ssh.executeCommandOnVPS(script)
+        var output = await ssh.executeCommandOnVPS(script)
+        for attempt in 1...3 where !output.contains("started") && output.contains("[SSH]") {
+            loginMessage = "Máy ảo đang bận, thử lại lần \(attempt)…"
+            try? await Task.sleep(nanoseconds: UInt64(attempt) * 2_000_000_000)
+            guard loginPhase == .starting else { return }
+            output = await ssh.executeCommandOnVPS(script)
+        }
         guard output.contains("started") else {
-            loginPhase = .failed("Không khởi động được đăng nhập trên máy chủ: \(output.prefix(200))")
+            loginPhase = .failed("Máy ảo chưa nhận lệnh đăng nhập. Đợi vài giây rồi bấm lại.\nChi tiết: \(output.prefix(200))")
             return
         }
+        loginMessage = ""
         loginTask = Task { await self.pollLogin(ssh: ssh) }
     }
 

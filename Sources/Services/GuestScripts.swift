@@ -577,6 +577,16 @@ public enum GuestScripts {
     """#
 
     private static let hooksSystem = #"""
+    # Debian / Ubuntu installs on an emulated CPU: no fsync per unpacked file, no translations or documentation
+    # (copyright files stay), no index diffs.
+    if command -v dpkg >/dev/null 2>&1 && [ -d /etc/apt/apt.conf.d ]; then
+      mkdir -p /etc/dpkg/dpkg.cfg.d
+      printf '%s\n' force-unsafe-io 'path-exclude=/usr/share/doc/*' 'path-include=/usr/share/doc/*/copyright' \
+        'path-exclude=/usr/share/man/*' 'path-exclude=/usr/share/locale/*' 'path-include=/usr/share/locale/locale.alias' \
+        > /etc/dpkg/dpkg.cfg.d/90-cityiscoding
+      printf '%s\n' 'Acquire::Languages "none";' 'Acquire::PDiffs "false";' 'Acquire::Retries "3";' \
+        > /etc/apt/apt.conf.d/90-cityiscoding
+    fi
     # Base tools terminal tabs rely on (one background transaction).
     need=
     for t in tmux sudo; do command -v "$t" >/dev/null 2>&1 || need="$need $t"; done
@@ -609,6 +619,14 @@ public enum GuestScripts {
     ( /usr/local/sbin/cityiscoding-node-setup </dev/null >/dev/null 2>&1 & )
     if ! grep -rqs 'A3012_' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; then
       printf 'AcceptEnv LANG LC_* A3012_*\n' >> /etc/ssh/sshd_config
+      reload_sshd
+    fi
+    # The app sends terminals, agents and status checks over one connection: sshd's default of 10 sessions per
+    # connection refused some of them ("NIOSSHError").
+    if ! grep -q '^MaxSessions 64' /etc/ssh/sshd_config; then
+      sed -i -E '/^(MaxSessions|MaxStartups)[[:space:]]/d' /etc/ssh/sshd_config
+      sed -i '1i MaxSessions 64' /etc/ssh/sshd_config
+      sed -i '1i MaxStartups 30:30:100' /etc/ssh/sshd_config
       reload_sshd
     fi
     # System folders → iPhone, one way, every 10 minutes at the lowest priority.

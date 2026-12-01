@@ -91,22 +91,19 @@ public enum GuestToolScripts {
     DIR=/opt/cityiscoding-node
     major() { printf '%s' "$1" | sed -E 's/^[^0-9]*([0-9]+:)?v?([0-9]+).*/\2/'; }
     [ -x "$DIR/bin/node" ] && exit 0
-    if command -v node >/dev/null 2>&1; then
+    # A recent enough Node that is already there (with npm) is left alone.
+    if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
       have=$(major "$(node --version 2>/dev/null)")
       [ "${have:-0}" -ge $NEED ] 2>/dev/null && exit 0
     fi
-    cand=$(LC_ALL=C apt-cache policy nodejs 2>/dev/null | sed -n 's/^ *Candidate: *//p')
-    if [ -z "$cand" ] || [ "$cand" = "(none)" ]; then
-      /usr/local/sbin/cityiscoding-apt-heal >/dev/null 2>&1
-      cand=$(LC_ALL=C apt-cache policy nodejs 2>/dev/null | sed -n 's/^ *Candidate: *//p')
-    fi
-    # Unknown (no network yet): decide on a later run. New enough: the distribution's package is used.
-    case "$cand" in ""|"(none)") exit 0 ;; esac
-    [ "$(major "$cand")" -ge $NEED ] 2>/dev/null && exit 0
     [ "$(uname -m)" = aarch64 ] || exit 0
-    command -v curl >/dev/null 2>&1 || apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends curl ca-certificates || exit 1
-    command -v xz >/dev/null 2>&1 || apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends xz-utils || exit 1
-    echo "Cityiscoding: distro chỉ có Node $cand, cài Node.js 22 LTS chính thức / installing official Node.js 22 LTS"
+    # The official build is one download with npm inside. The distribution's `npm` pulls hundreds of small node-*
+    # packages, which take very long to unpack on an emulated CPU (and Debian 11's Node is too old anyway).
+    if ! command -v curl >/dev/null 2>&1 || ! command -v xz >/dev/null 2>&1; then
+      /usr/local/sbin/cityiscoding-apt-heal || exit 1
+      apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends curl ca-certificates xz-utils || exit 1
+    fi
+    echo "Cityiscoding: cài Node.js 22 LTS chính thức / installing official Node.js 22 LTS"
     BASE=https://nodejs.org/dist/latest-v22.x
     T=$(mktemp -d /var/tmp/cityiscoding-node.XXXXXX) || exit 1
     trap 'rm -rf "$T"' EXIT

@@ -144,6 +144,10 @@ public final class AlpineProvisioner: ObservableObject {
     @Published public private(set) var isRunning = false
     @Published public private(set) var unavailablePackages: [String] = []
     @Published public private(set) var lastCheck: Date?
+    /// When the running install began, for the elapsed time shown next to it.
+    @Published public private(set) var startedAt: Date?
+    /// The package-level state of the running transaction.
+    @Published public private(set) var packages = PackageProgress()
 
     private let monitor = NWPathMonitor()
     private var hasNetwork = true
@@ -255,7 +259,12 @@ public final class AlpineProvisioner: ObservableObject {
         }
 
         isRunning = true
-        defer { isRunning = false }
+        startedAt = Date()
+        packages = PackageProgress()
+        defer {
+            isRunning = false
+            startedAt = nil
+        }
         phase = .checking
         progress = 0
         currentItem = ""
@@ -311,18 +320,24 @@ public final class AlpineProvisioner: ObservableObject {
         let firstWave = combined.filter { Self.firstWave.contains($0) }
         let secondWave = combined.filter { !Self.firstWave.contains($0) }
         var all = InstallOutcome()
-        for (index, wave) in [firstWave, secondWave].enumerated() where !wave.isEmpty {
-            phase = .installing(index == 0 ? "Đang cài công cụ chính (git, node, python…): \(wave.count) gói…"
-                                           : "Đang cài thêm \(wave.count) gói (\(pending.count) nhóm)…")
-            progress = index == 0 ? 0.05 : 0.4
-            let outcome = await install(wave, alpine: alpine, groupIndex: index, groupCount: 2)
+        let waves = [firstWave, secondWave].filter { !$0.isEmpty }
+        for (index, wave) in waves.enumerated() {
+            let isFirst = wave == firstWave
+            let step = waves.count > 1 ? "Bước \(index + 1)/\(waves.count) · " : ""
+            phase = .installing(step + (isFirst ? "Công cụ chính (git, python, trình biên dịch…)" : "Công cụ bổ sung"))
+            progress = Double(index) / Double(waves.count)
+            let outcome = await install(wave, alpine: alpine, groupIndex: index, groupCount: waves.count)
             all.unavailable += outcome.unavailable
             if let error = outcome.error {
                 all.error = error
                 all.networkProblem = outcome.networkProblem
                 break
             }
-            if index == 0 { await alpine.refreshEnvironmentSummary(force: true) }
+            // Groups whose packages all went in with this step are done now, not at the very end.
+            for group in pending where (missing[group.id] ?? []).allSatisfy({ firstWave.contains($0) }) {
+                groupStates[group.id] = .ok
+            }
+            if isFirst { await alpine.refreshEnvironmentSummary(force: true) }
         }
         if all.error == nil {
             newlyUnavailable += all.unavailable
@@ -483,11 +498,14 @@ public final class AlpineProvisioner: ObservableObject {
             var tail = ""
             let slow = AlpineRuntimeService.shared.usesVM && VirtualMachineService.shared.runningWithoutJIT
             let command = (slow ? "nice -n 19 " : "") + "apk --wait 300 add --no-cache --no-progress " + remaining.joined(separator: " ")
+            packages = PackageProgress()
+            parsing = PackageProgress()
             let result = await alpine.exec(command, cwd: "/", timeout: 3 * 3600, maxBytes: 4096) { [weak self] bytes in
                 let text = String(decoding: bytes, as: UTF8.self)
                 tail = String((tail + text).suffix(8000))
                 self?.consume(text, groupIndex: groupIndex, groupCount: groupCount)
             }
+            flushLog()
             if result.exitCode == 0 { return outcome }
 
             let missing = Self.parseUnavailable(in: tail).filter { remaining.contains($0) }
@@ -536,22 +554,30 @@ public final class AlpineProvisioner: ObservableObject {
 
     // MARK: - Progress / log parsing
 
+    /// Parser state between two publications.
+    private var parsing = PackageProgress()
+    private var pendingLog: [String] = []
+    private var lastPublish = Date.distantPast
+
+    /// Output arrives many times a second and the whole terminal view observes this object: publish at most four
+    /// times a second so typing stays smooth.
     private func consume(_ text: String, groupIndex: Int, groupCount: Int) {
-        var lastStep: (Int, Int)?
-        // "\r\n" is a single Character in Swift, so split with Foundation's newline set.
-        for rawLine in text.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty else { continue }
-            if let step = Self.stepNumbers(in: line) { lastStep = step }
-            if Self.isProgressLine(line) {
-                appendLog(line)
-                currentItem = line
-            }
-        }
-        if let (done, total) = lastStep, total > 0 {
-            let within = Double(done) / Double(total)
+        pendingLog += parsing.consume(text).filter(Self.isProgressLine)
+        guard Date().timeIntervalSince(lastPublish) >= 0.25 else { return }
+        lastPublish = Date()
+        flushLog()
+        packages = parsing
+        currentItem = parsing.summary
+        if let within = parsing.fraction {
             progress = (Double(groupIndex) + within) / Double(max(groupCount, 1))
         }
+    }
+
+    private func flushLog() {
+        guard !pendingLog.isEmpty else { return }
+        log.append(contentsOf: pendingLog)
+        pendingLog = []
+        if log.count > 200 { log.removeFirst(log.count - 200) }
     }
 
     /// apk and apt lines worth showing while packages install.
@@ -562,15 +588,6 @@ public final class AlpineProvisioner: ObservableObject {
     private func appendLog(_ line: String) {
         log.append(line)
         if log.count > 200 { log.removeFirst(log.count - 200) }
-    }
-
-    /// "(12/87) Installing foo" -> (12, 87)
-    nonisolated static func stepNumbers(in line: String) -> (Int, Int)? {
-        guard line.hasPrefix("("), let close = line.firstIndex(of: ")") else { return nil }
-        let inner = line[line.index(after: line.startIndex)..<close]
-        let parts = inner.split(separator: "/")
-        guard parts.count == 2, let a = Int(parts[0]), let b = Int(parts[1]) else { return nil }
-        return (a, b)
     }
 
     /// "  foo (no such package):" lines of an apk error.

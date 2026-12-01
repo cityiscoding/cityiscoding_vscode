@@ -228,8 +228,8 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
     /// Cityiscoding's 16 ANSI colours (VS Code terminal hues, tuned to the brand blue / violet / mint).
     static func ansiPalette(dark: Bool) -> [SwiftTerm.Color] {
         let hexes = dark
-            ? ["#1B1F2A", "#F05A67", "#3DD68C", "#E5C76B", "#4C9AFF", "#B07CFF", "#38C7E1", "#D5DAE3",
-               "#5B6478", "#FF7A85", "#5EEAA8", "#F5D98A", "#7AB6FF", "#C9A2FF", "#6EE7F0", "#FFFFFF"]
+            ? ["#000000", "#CD3131", "#0DBC79", "#E5E510", "#2472C8", "#BC3FBC", "#11A8CD", "#E5E5E5",
+               "#666666", "#F14C4C", "#23D18B", "#F5F543", "#3B8EEA", "#D670D6", "#29B8DB", "#FFFFFF"]
             : ["#1F2430", "#C62D3A", "#1B8A4F", "#9A6B00", "#1F6FEB", "#8A3FD1", "#0E7F9B", "#5B6478",
                "#8A93A6", "#E0434F", "#23A35F", "#B88300", "#3D8BFF", "#A35BEA", "#1497B8", "#1F2430"]
         return hexes.map { hex in
@@ -727,13 +727,6 @@ struct TerminalTabsHost<SSHView: View>: View {
                         .padding(6)
                         .foregroundColor(Color(hex: palette.accent))
                     }
-                    if provisioner.isRunning {
-                        ProgressView().scaleEffect(0.7)
-                        Text(provisioner.statusText)
-                            .font(.system(size: 10.5))
-                            .foregroundColor(Color(hex: palette.gutterForeground))
-                            .lineLimit(1)
-                    }
                     if !provisioner.isRunning, alpine.state == .ready, case .failed(let reason) = provisioner.phase {
                         Button { showProvisionSheet = true } label: {
                             Label(preferences.tr("Cài gói lỗi: ", "Package install failed: ") + reason, systemImage: "exclamationmark.triangle")
@@ -759,6 +752,9 @@ struct TerminalTabsHost<SSHView: View>: View {
                 .padding(.vertical, 4)
             }
             .background(Color(hex: palette.headerBackground))
+            if provisioner.isRunning {
+                ProvisionBanner(preferences: preferences) { showProvisionSheet = true }
+            }
             if alpine.usesVM, let problem = shareProblem {
                 HStack(spacing: 8) {
                     Image(systemName: "folder.badge.questionmark").foregroundColor(.orange)

@@ -70,6 +70,8 @@ public final class GitService: ObservableObject {
     @Published public var currentBranch: String = "main"
     @Published public var remoteOriginURL: String = ""
     @Published public var statusBanner: String = ""
+    /// The running clone (stage, percent) or the last failed one; nil otherwise.
+    @Published public var cloneStatus: CloneStatus?
     @Published public private(set) var isBusy: Bool = false
     @Published public var aheadCount: Int = 0
     @Published public var behindCount: Int = 0
@@ -478,6 +480,25 @@ public final class GitService: ObservableObject {
         into parentDocumentsURL: URL,
         branchOverride: String? = nil
     ) async -> URL? {
+        guard !isBusy else { return nil }
+        let name = parseGitHubOwnerRepo(repoInput).map { "\($0.0)/\($0.1)" } ?? repoInput
+        cloneStatus = CloneStatus(repo: name, stage: L10n.tr("Đang kết nối GitHub…", "Connecting to GitHub…"))
+        let cloned = await performClone(repoInput: repoInput, into: parentDocumentsURL, branchOverride: branchOverride)
+        cloneStatus = cloned != nil ? nil : CloneStatus(repo: name, stage: "", error: statusBanner)
+        return cloned
+    }
+
+    private var lastCloneUpdate = Date.distantPast
+
+    /// Many views observe this service: redraw for a new stage at once, otherwise at most four times a second.
+    private func showCloneProgress(_ status: CloneStatus) {
+        guard status != cloneStatus,
+              status.stage != cloneStatus?.stage || Date().timeIntervalSince(lastCloneUpdate) >= 0.25 else { return }
+        lastCloneUpdate = Date()
+        cloneStatus = status
+    }
+
+    private func performClone(repoInput: String, into parentDocumentsURL: URL, branchOverride: String?) async -> URL? {
         guard let (owner, repo) = parseGitHubOwnerRepo(repoInput) else {
             statusBanner = L10n.tr("Nhập dạng owner/repo hoặc https://github.com/owner/repo", "Enter owner/repo or https://github.com/owner/repo")
             return nil
@@ -493,6 +514,7 @@ public final class GitService: ObservableObject {
 
         // With the VM running this is a real `git clone` (history, commit, push). The archive download below makes
         // a folder without `.git` and is only the fallback.
+        var gitFailure = ""
         if VMGuestSSH.shared.isConnected {
             var name = repo
             var number = 2
@@ -501,12 +523,18 @@ public final class GitService: ObservableObject {
                 number += 1
             }
             if let cloned = await CodespacesService.shared.clone(repository: "\(owner)/\(repo)", folder: name,
-                                                                 parent: parentDocumentsURL, branch: branchOverride ?? "") {
+                                                                 parent: parentDocumentsURL, branch: branchOverride ?? "",
+                                                                 progress: { [weak self] stage, detail, fraction in
+                self?.showCloneProgress(CloneStatus(repo: "\(owner)/\(repo)", stage: stage, detail: detail, fraction: fraction))
+            }) {
                 statusBanner = CodespacesService.shared.message
                 return cloned
             }
-            statusBanner = L10n.tr("git clone không được (\(CodespacesService.shared.message)). Đang tải bản .zip (không có .git)…",
+            gitFailure = CodespacesService.shared.message
+            statusBanner = L10n.tr("git clone không được (\(gitFailure)). Đang tải bản .zip (không có .git)…",
                                    "git clone failed; downloading an archive without .git…")
+            cloneStatus = CloneStatus(repo: "\(owner)/\(repo)",
+                                      stage: L10n.tr("git clone lỗi, đang tải bản .zip (không có lịch sử)…", "git clone failed, downloading a .zip (no history)…"))
         }
 
         do {
@@ -566,7 +594,7 @@ public final class GitService: ObservableObject {
             let extractTemp = fm.temporaryDirectory.appendingPathComponent("gh_clone_\(UUID().uuidString)", isDirectory: true)
             try fm.createDirectory(at: extractTemp, withIntermediateDirectories: true)
             defer { try? fm.removeItem(at: extractTemp) }
-            try fm.unzipItem(at: tempZipURL, to: extractTemp)
+            let flattenedLinks = try SafeUnzip.extract(tempZipURL, to: extractTemp)
 
             let innerItems = (try? fm.contentsOfDirectory(at: extractTemp, includingPropertiesForKeys: [.isDirectoryKey])) ?? []
             let extractedRoot = innerItems.first(where: { item in
@@ -610,13 +638,22 @@ public final class GitService: ObservableObject {
             ]
             saveLocalRepoMeta(workspaceRoot: destination)
             await refreshStatus(workspaceRoot: destination, sshService: nil)
-            statusBanner = L10n.tr(
+            var done = L10n.tr(
                 "Đã clone \(owner)/\(repo) (\(targetBranch)) vào \(destination.lastPathComponent).",
                 "Cloned \(owner)/\(repo) (\(targetBranch)) to \(destination.lastPathComponent)."
             )
+            if flattenedLinks > 0 {
+                done += L10n.tr(" \(flattenedLinks) symlink trỏ ra ngoài được giữ dưới dạng tệp.",
+                                " \(flattenedLinks) links pointing outside were kept as files.")
+            }
+            if !gitFailure.isEmpty {
+                done += L10n.tr(" Đây là bản .zip, không có .git vì: \(gitFailure)", " This is a .zip copy without .git: \(gitFailure)")
+            }
+            statusBanner = done
             return destination
         } catch {
-            statusBanner = L10n.tr("Lỗi clone GitHub: \(error.localizedDescription)", "GitHub clone error: \(error.localizedDescription)")
+            let reason = gitFailure.isEmpty ? error.localizedDescription : gitFailure + " · .zip: " + error.localizedDescription
+            statusBanner = L10n.tr("Lỗi clone GitHub: \(reason)", "GitHub clone error: \(reason)")
             return nil
         }
     }
@@ -1382,7 +1419,9 @@ public final class GitService: ObservableObject {
     }
 
     private static let ignoredWorkspaceEntries: Set<String> = [
-        ".git", ".3012", ".3012meta", ".ExternalMirror",
+        ".git", ".3012", ".3012meta", ".ExternalMirror", ".3012-claude", ".cityiscoding",
+        // Shell and tool state of the Linux home, never part of a project.
+        ".node_repl_history", ".bash_history", ".ash_history", ".python_history", ".lesshst", ".viminfo", ".wget-hsts",
         ".3012git.json", ".3012baseline.json", ".3012deleted.json",
         ".DS_Store", "__MACOSX", "node_modules", ".build", "DerivedData", "packages"
     ]

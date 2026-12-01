@@ -1365,7 +1365,12 @@ public struct LeftExplorerDrawer: View {
                 .background(Color(hex: palette.currentLineBackground))
                 .cornerRadius(7)
 
-                if !gitService.statusBanner.isEmpty {
+                if let clone = gitService.cloneStatus {
+                    CloneStatusCard(status: clone) {
+                        gitService.cloneStatus = nil
+                        gitService.statusBanner = ""
+                    }
+                } else if !gitService.statusBanner.isEmpty {
                     Text(gitService.statusBanner)
                         .font(.system(size: 11))
                         .foregroundColor(Color(hex: palette.accent))
@@ -1375,7 +1380,9 @@ public struct LeftExplorerDrawer: View {
                         .cornerRadius(6)
                 }
 
-                if VMGitService.isRepository(workspace.rootURL) && !sshService.isConnected {
+                if isHomeFolderOpen && !sshService.isConnected && !VMGitService.isRepository(workspace.rootURL) {
+                    homeProjectsCard(palette: palette)
+                } else if VMGitService.isRepository(workspace.rootURL) && !sshService.isConnected {
                     GitRealPanel(root: workspace.rootURL, palette: palette,
                                  saveEditors: { workspace.saveAllTabs() },
                                  reloadEditors: { workspace.reloadOpenTabsFromDisk(); workspace.reloadTree() },
@@ -1438,6 +1445,70 @@ public struct LeftExplorerDrawer: View {
             }
             .padding(10)
         }
+    }
+
+    /// The open folder is the Linux home (~), which holds every project and the shell's own files: listing those as
+    /// "changes" to commit only confused. Offer the projects instead.
+    private var isHomeFolderOpen: Bool {
+        WorkspaceManager.canonicalPath(workspace.rootURL) == WorkspaceManager.canonicalPath(workspace.documentsDirectory)
+    }
+
+    /// Repositories first. The list is the one the workspace keeps, so drawing does not scan the disk.
+    private func homeProjects() -> [(url: URL, isRepository: Bool)] {
+        let projects = workspace.availableWorkspaces.map { (url: $0, isRepository: VMGitService.isRepository($0)) }
+        return projects.filter(\.isRepository) + projects.filter { !$0.isRepository }
+    }
+
+    @ViewBuilder
+    private func homeProjectsCard(palette: IDEColorPalette) -> some View {
+        let projects = homeProjects()
+        VStack(alignment: .leading, spacing: 8) {
+            Text(preferences.tr("Chọn dự án để dùng Git", "Pick a project to use Git"))
+                .font(.system(size: 13, weight: .bold))
+                .foregroundColor(Color(hex: palette.foreground))
+            Text(projects.isEmpty
+                 ? preferences.tr("Bạn đang mở thư mục gốc ~ và chưa có dự án nào. Clone một repo ở bên dưới.",
+                                  "The home folder ~ is open and has no project yet. Clone a repository below.")
+                 : preferences.tr("Bạn đang mở thư mục gốc ~, nơi chứa mọi dự án. Chạm một dự án để mở.",
+                                  "The home folder ~ is open; it holds every project. Tap one to open it."))
+                .font(.system(size: 11))
+                .foregroundColor(Color(hex: palette.gutterForeground))
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(projects, id: \.url) { project in
+                Button {
+                    workspace.switchWorkspaceFolder(to: project.url)
+                    liveServer.updateRootDirectory(project.url)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: project.isRepository ? "arrow.triangle.branch" : "folder")
+                            .foregroundColor(Color(hex: project.isRepository ? palette.accent : palette.gutterForeground))
+                            .frame(width: 18)
+                        Text(project.url.lastPathComponent)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(Color(hex: palette.foreground))
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        if project.isRepository {
+                            Text("git").font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundColor(Color(hex: palette.accent))
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10))
+                            .foregroundColor(Color(hex: palette.gutterForeground))
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(minHeight: 36)
+                    .background(Color(hex: palette.editorBackground))
+                    .cornerRadius(6)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(8)
+        .background(Color(hex: palette.currentLineBackground))
+        .cornerRadius(8)
+        .onAppear { workspace.refreshAvailableWorkspaces() }
     }
 
     // MARK: - 4. Remote SSH, SFTP & Port Tunneling Section (Phase 3)

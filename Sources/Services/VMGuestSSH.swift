@@ -250,22 +250,37 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
 
     /// Output (stdout+stderr) and exit code of `script` run by /bin/sh in the guest.
     public func run(_ script: String, timeout: TimeInterval, maxBytes: Int = 4 * 1024 * 1024) async -> (code: Int32, output: String) {
-        guard let client = await connect(timeout: 30) else { return (-1, status) }
+        var attempt = 1
+        while true {
+            let result = await runOnce(script, timeout: timeout, maxBytes: maxBytes)
+            // A refused channel means the command never started (terminals, watchers and agents share one
+            // connection and sshd limits its sessions), so asking again is safe. Other failures are not repeated:
+            // the command may already have run.
+            guard result.refused, attempt < 5, !Task.isCancelled else { return (result.code, result.output) }
+            try? await Task.sleep(nanoseconds: UInt64(attempt) * 800_000_000)
+            attempt += 1
+        }
+    }
+
+    private func runOnce(_ script: String, timeout: TimeInterval, maxBytes: Int) async -> (code: Int32, output: String, refused: Bool) {
+        guard let client = await connect(timeout: 30) else { return (-1, status, false) }
         let marker = "__3012_EXIT:"
         // Nothing can type into this channel: a command that asks a question must get end-of-file, not wait forever.
         let wrapped = "(\n\(script)\n) </dev/null 2>&1; printf '\\n\(marker)%d__' $?"
-        let work = Task { () -> (Int32, String) in
+        let work = Task { () -> (Int32, String, Bool) in
             do {
                 let buffer = try await client.executeCommand(wrapped, maxResponseSize: maxBytes, mergeStreams: true, inShell: false)
                 let raw = String(buffer: buffer)
-                guard let range = raw.range(of: marker, options: .backwards) else { return (0, raw) }
+                guard let range = raw.range(of: marker, options: .backwards) else { return (0, raw, false) }
                 let body = String(raw[..<range.lowerBound]).trimmingCharacters(in: CharacterSet(charactersIn: "\n"))
                 let code = Int32(raw[range.upperBound...].prefix { $0.isNumber || $0 == "-" }) ?? 0
-                return (code, body)
+                return (code, body, false)
             } catch let failed as SSHClient.CommandFailed {
-                return (Int32(failed.exitCode), "")
+                return (Int32(failed.exitCode), "", false)
             } catch {
-                return (-1, "[SSH] \(error.localizedDescription)")
+                // `localizedDescription` of an NIOSSHError is only "error 1": its description names the cause.
+                let detail = String(describing: error)
+                return (-1, "[SSH] \(detail.prefix(240))", detail.contains("channelSetupRejected"))
             }
         }
         let timer = Task {

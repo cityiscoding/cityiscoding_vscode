@@ -538,10 +538,16 @@ public struct GitHubAccountAndReposSheet: View {
                     }
                 }
 
-                if !gitService.statusBanner.isEmpty {
+                if let clone = gitService.cloneStatus {
+                    CloneStatusCard(status: clone) {
+                        gitService.cloneStatus = nil
+                        gitService.statusBanner = ""
+                    }
+                } else if !gitService.statusBanner.isEmpty {
                     Text(gitService.statusBanner)
                         .font(.system(size: 11.5))
                         .foregroundColor(.secondary)
+                        .lineLimit(4)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
