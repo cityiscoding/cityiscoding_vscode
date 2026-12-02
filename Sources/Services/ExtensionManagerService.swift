@@ -445,6 +445,7 @@ public final class ExtensionManagerService: ObservableObject {
         interactive: Bool = true,
         serve: Bool = false
     ) async {
+        AppDiagnosticLog.shared.record("extensions", "host start requested")
         let alpine = AlpineRuntimeService.shared
         guard alpine.isAvailable else {
             message = "Cần terminal Alpine để chạy mã extension (bản build này không kèm rootfs)."
@@ -846,6 +847,7 @@ public final class ExtensionManagerService: ObservableObject {
     }
 
     private func stopSession(_ session: ExtensionHostSession) {
+        AppDiagnosticLog.shared.record("extensions", "host stop requested")
         guard !session.ended, !session.stopRequested else { return }
         session.stopRequested = true
         session.send(["type": "stop"])

@@ -80,7 +80,7 @@ public struct LinuxDistro: Identifiable, Equatable {
         baseURL: "https://cloud.debian.org/images/cloud/bullseye/latest/", fileName: "debian-11-generic-arm64.qcow2",
         checksumFileName: "SHA512SUMS", downloadMB: 317, minDiskGB: 8, minMemoryMB: 768,
         viSummary: "Debian nhẹ nhất, cho script yêu cầu Debian 11. Đã hết hỗ trợ bảo mật (LTS) từ 8/2026 (app lấy gói từ archive.debian.org); Node của distro quá cũ nên app cài Node.js 22 chính thức.",
-        enSummary: "The lightest Debian, for scripts that require Debian 11. Long-term support ended in August 2026 (packages come from archive.debian.org); its Node is too old, so the app installs the official Node.js 22.")
+        enSummary: "Debian, for scripts that require Debian 11. Long-term support ended in August 2026 (packages come from archive.debian.org); its Node is too old, so the app installs the official Node.js 22.")
 
     public static let debian12 = LinuxDistro(
         id: "debian-12", name: "Debian 12 (bookworm)", family: .debian, kind: .cloudImage,
@@ -109,7 +109,7 @@ public struct LinuxDistro: Identifiable, Equatable {
         baseURL: "https://cloud-images.ubuntu.com/minimal/releases/noble/release/", fileName: "ubuntu-24.04-minimal-cloudimg-arm64.img",
         checksumFileName: "SHA256SUMS", downloadMB: 200, minDiskGB: 8, minMemoryMB: 768,
         viSummary: "Bản có apt nhẹ nhất: Ubuntu tối giản, chỉ terminal (sudo, apt, glibc, không giao diện). Đã kiểm chứng tự động: cài, thư mục chia sẻ, đăng nhập lại.",
-        enSummary: "The lightest apt system: minimal Ubuntu, terminal only (sudo, apt, glibc, no desktop). Verified by CI: install, shared folders, re-login.")
+        enSummary: "Minimal Ubuntu, terminal only (native sudo, apt, glibc, no desktop).")
 
     public static let ubuntu2204 = LinuxDistro(
         id: "ubuntu-22.04", name: "Ubuntu 22.04 LTS", family: .ubuntu, kind: .cloudImage,

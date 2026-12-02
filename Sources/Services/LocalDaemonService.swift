@@ -336,6 +336,7 @@ public final class LocalDaemonService: ObservableObject {
     // MARK: - Job Lifecycle Management
     @discardableResult
     public func startJob(fileURL: URL, workspaceRoot: URL) -> LocalDaemonJob {
+        AppDiagnosticLog.shared.record("daemon", "job start requested")
         let pid = nextPID
         nextPID += 1
 
@@ -379,6 +380,7 @@ public final class LocalDaemonService: ObservableObject {
 
     @discardableResult
     public func startInlineCommand(name: String, jsCode: String, workspaceRoot: URL) -> LocalDaemonJob {
+        AppDiagnosticLog.shared.record("daemon", "inline job start requested")
         let pid = nextPID
         nextPID += 1
 
@@ -406,6 +408,7 @@ public final class LocalDaemonService: ObservableObject {
     }
 
     public func stopJob(pid: Int) {
+        AppDiagnosticLog.shared.record("daemon", "job stop requested")
         if let handle = runtimes[pid] {
             handle.teardown()
             runtimes.removeValue(forKey: pid)

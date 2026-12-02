@@ -39,6 +39,7 @@ struct VMSetupView: View {
     @State private var preparing = false
     @State private var showConsole = true
     @State private var displayMachine: VirtualMachineConfig?
+    @State private var confirmSwitch = false
 
     private var engineReady: Bool { vms.engineSupports(.aarch64) }
     private var distro: LinuxDistro { LinuxDistro.find(distroID) }
@@ -136,6 +137,12 @@ struct VMSetupView: View {
             }
             .onDisappear {
                 if embedded { setup.externalSetupVisible = false }
+            }
+            .alert(isPresented: $confirmSwitch) {
+                Alert(title: Text(preferences.tr("Chuyển máy ảo?", "Switch VM?")),
+                      message: Text(preferences.tr("Máy đang chạy sẽ được lưu và tắt. Sau đó đóng hẳn ứng dụng rồi mở lại để tiếp tục cài đặt.", "The running VM will be flushed and stopped. Then close the app completely and reopen it to continue setup.")),
+                      primaryButton: .destructive(Text(preferences.tr("Tiếp tục", "Continue"))) { Task { await startInstall() } },
+                      secondaryButton: .cancel())
             }
             .onChange(of: distroID) { _ in applyMinimums() }
             .onChange(of: usage) { value in
@@ -272,7 +279,7 @@ struct VMSetupView: View {
             Text(preferences.tr("1. Bản Linux", "1. Linux"))
         } footer: {
             Text(preferences.tr("Tất cả là bản ARM64 chính thức, kiểm tra mã băm rồi tự cài và tự cấu hình qua mạng. Ubuntu Mini ISO và TurnKey Core không có ở đây vì chỉ phát hành cho máy x86 (amd64). Trên Debian, lệnh apk cũng chạy được.",
-                                "All are official ARM64 builds, checksum-verified, installed and configured automatically. Ubuntu Mini ISO and TurnKey Core are missing because they are published for x86 (amd64) only. On Debian the apk command works too."))
+                                "Official ARM64 builds are verified and installed automatically. Alpine uses apk, not native apt; Debian provides apt and is recommended for a light desktop."))
         }
     }
 
@@ -370,8 +377,8 @@ struct VMSetupView: View {
                             .font(.system(size: 11)).foregroundColor(.secondary)
                     }
                 }
-                Text(preferences.tr("Bản “Windows 10/11 Lite” trên mạng là bản x86 đã bị sửa đổi, không chính thức: engine của app chỉ chạy ARM64 nên không khởi động được, và file sửa đổi có thể chứa mã độc.",
-                                    "“Windows 10/11 Lite” builds found online are modified, unofficial x86 images: this app's engine only runs ARM64, so they cannot boot, and modified files may carry malware."))
+                Text(preferences.tr("Windows 11 yêu cầu tối thiểu 4 GiB RAM và 64 GB ổ đĩa; không đảm bảo chạy được trên iPhone. Các bản Windows Lite không chính thức có thể là x86 hoặc ARM64; chưa xác minh tương thích và có thể chứa mã độc. Engine chỉ chạy ARM64.",
+                                    "Windows 11 requires at least 4 GiB RAM and 64 GB storage; operation on iPhone is not guaranteed. Unofficial Windows Lite images may be x86 or ARM64; compatibility is unverified and modified images may contain malware. The engine runs ARM64 only."))
                     .font(.system(size: 11)).foregroundColor(.orange)
             }
             if desktopOS == .linux {
@@ -547,7 +554,7 @@ struct VMSetupView: View {
     private var startSection: some View {
         Section {
             Button {
-                Task { await startInstall() }
+                if vms.runState.isActive { confirmSwitch = true } else { Task { await startInstall() } }
             } label: {
                 HStack {
                     if preparing { ProgressView() }
@@ -580,6 +587,12 @@ struct VMSetupView: View {
                     ProgressView()
                 }
                 VStack(alignment: .leading, spacing: 4) {
+                    if setup.phase.isWorking, let started = setup.startedAt {
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            Text(preferences.tr("Đã chờ \(Int(context.date.timeIntervalSince(started))) giây · Hoạt động cuối cách đây \(Int(context.date.timeIntervalSince(setup.lastActivityAt ?? started))) giây", "Elapsed: \(Int(context.date.timeIntervalSince(started)))s · Last activity: \(Int(context.date.timeIntervalSince(setup.lastActivityAt ?? started)))s ago"))
+                                .font(.system(size: 12)).foregroundColor(.secondary)
+                        }
+                    }
                     Text(setup.step).font(.system(size: 13))
                     if setup.phase.isWorking, !vms.busyMessage.isEmpty {
                         Text(vms.busyMessage).font(.system(size: 12)).foregroundColor(.secondary)
@@ -682,7 +695,7 @@ struct VMSetupView: View {
         await vms.flushGuest()
         await vms.stop()
         let stopped = await vms.waitForExit(timeout: 60)
-        if QEMUEngine.shared.requiresRelaunch || !stopped {
+        if !stopped {
             vms.lastError = preferences.tr("Không tắt gọn được máy ảo đang chạy. Hãy đóng hẳn Cityiscoding rồi mở lại.",
                                            "The running VM did not stop cleanly. Close Cityiscoding completely and reopen it.")
             return false
@@ -698,6 +711,10 @@ struct VMSetupView: View {
         if QEMUEngine.shared.requiresRelaunch {
             vms.lastError = preferences.tr("QEMU đã dừng đột ngột trong phiên này. Hãy đóng hẳn Cityiscoding rồi mở lại để cài tiếp.",
                                            "QEMU stopped abruptly in this session. Close Cityiscoding completely and reopen it to continue.")
+            return
+        }
+        if let existing = reinstalling ?? (purpose == .firstRun ? existingPrimary : nil), vms.runState.isActive, vms.runningID == existing.id {
+            vms.lastError = preferences.tr("Không thể cài lại ổ đĩa đang chạy. Hãy tắt máy, đóng hẳn ứng dụng và mở lại rồi cài lại.", "Cannot reinstall a running disk. Stop the VM, close the app completely and reopen it before reinstalling.")
             return
         }
         if usage == .desktop {
@@ -728,7 +745,6 @@ struct VMSetupView: View {
             return
         }
         downloading = false
-        guard await stopRunningMachine() else { return }
         let target: VirtualMachineConfig?
         if let existing = reinstalling ?? (purpose == .firstRun ? existingPrimary : nil), existing.mode == .terminal {
             // The same machine again (reinstall, or a failed first attempt): fresh disk, no duplicate.
@@ -745,13 +761,19 @@ struct VMSetupView: View {
                                       distro: chosen.id, cloudImage: image)
         }
         guard let vm = target else { return }
+        if vms.runState.isActive {
+            guard VMOpenRequest(target: vm.id, action: .install).save() else { vms.lastError = "Could not save the VM request."; return }
+            AlpineTerminalManager.shared.closeForMachineSwitch()
+            guard await stopRunningMachine() else { return }
+            vms.lastError = preferences.tr("Đóng hẳn ứng dụng rồi mở lại để tiếp tục cài đặt.", "Close the app completely and reopen it to continue installation.")
+            return
+        }
         AlpineTerminalManager.shared.closeForMachineSwitch()
         vms.primaryID = vm.id
         setup.install(vm)
     }
 
     private func startDesktop() async {
-        guard await stopRunningMachine() else { return }
         let target: VirtualMachineConfig?
         if let existing = reinstalling {
             target = await vms.prepareForReinstall(existing, memoryMB: memoryMB, cpuCount: cpuCount, diskSizeGB: diskGB, iso: isoURL)
@@ -762,6 +784,13 @@ struct VMSetupView: View {
                                       mode: .desktop, desktopOS: desktopOS)
         }
         guard let vm = target else { return }
+        if vms.runState.isActive {
+            guard VMOpenRequest(target: vm.id, action: .desktop).save() else { vms.lastError = "Could not save the VM request."; return }
+            AlpineTerminalManager.shared.closeForMachineSwitch()
+            guard await stopRunningMachine() else { return }
+            vms.lastError = preferences.tr("Đóng hẳn ứng dụng rồi mở lại để tiếp tục cài đặt.", "Close the app completely and reopen it to continue installation.")
+            return
+        }
         do {
             try await vms.start(vm, bootInstaller: true)
             displayMachine = vm
@@ -829,6 +858,7 @@ struct VMSetupGate: ViewModifier {
 
     private var presented: Bool {
         guard !skipped, !setup.externalSetupVisible, vms.engineStatus.isAvailable else { return false }
+        if VMOpenRequest.load()?.action == .desktop || vms.runningMachine?.mode == .desktop { return false }
         // Someone who only set up graphical VMs is not forced to install a terminal VM.
         if vms.primary == nil, vms.machines.contains(where: { $0.mode == .desktop }) { return false }
         return !vms.primaryInstalled || (setup.phase != .idle && setup.phase != .done)

@@ -14,6 +14,11 @@ on:
       - 'Sources/Services/GuestToolScripts.swift'
       - 'Sources/Services/VMGuestSetup.swift'
       - 'Sources/Services/LinuxDistroCatalog.swift'
+      - 'Sources/Services/VirtualMachineService.swift'
+      - 'Sources/Services/QMPClient.swift'
+      - 'Sources/Services/QEMUEngine.swift'
+      - 'Sources/Services/RFBClient.swift'
+      - 'Sources/Services/AppDiagnosticLog.swift'
       - 'Sources/Models/AgentAccounts.swift'
       - 'Tools/ci/**'
       - '.github/workflows/linux-guests.yml'
@@ -27,6 +32,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  regressions:
+    name: Control, log and display regressions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Swift when unavailable
+        run: |
+          if ! command -v swiftc >/dev/null 2>&1; then
+            V=6.1.2
+            curl -fsSL --retry 3 "https://download.swift.org/swift-$V-release/ubuntu2404/swift-$V-RELEASE/swift-$V-RELEASE-ubuntu24.04.tar.gz" -o "$RUNNER_TEMP/swift.tar.gz"
+            mkdir "$RUNNER_TEMP/swift-toolchain"
+            tar xzf "$RUNNER_TEMP/swift.tar.gz" -C "$RUNNER_TEMP/swift-toolchain"
+            echo "$RUNNER_TEMP/swift-toolchain/swift-$V-RELEASE-ubuntu24.04/usr/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Check QMP request ownership and framing
+        run: |
+          swiftc -swift-version 5 -parse-as-library Sources/Services/QMPClient.swift Tools/ci/qmp-regression/main.swift -o "$RUNNER_TEMP/qmp-test"
+          "$RUNNER_TEMP/qmp-test"
+      - name: Check log persistence, capture and privacy
+        run: |
+          swiftc -swift-version 5 -D DIAGNOSTIC_TESTING Sources/Services/AppDiagnosticLog.swift Tools/ci/log-regression/main.swift -o "$RUNNER_TEMP/log-test"
+          DIAGNOSTIC_TEST_DIRECTORY=$(mktemp -d) "$RUNNER_TEMP/log-test" >/dev/null 2>/dev/null
+      - name: Check RFB frame bounds and disconnects
+        run: python3 -I Tools/ci/rfb-regression/test.py
+      - name: Check actual QMP installer devices without a guest boot
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm
+          python3 -I Tools/ci/qmp_device_smoke.py
+
   boot:
     name: Boot ${{ matrix.guest }}
     runs-on: ubuntu-24.04

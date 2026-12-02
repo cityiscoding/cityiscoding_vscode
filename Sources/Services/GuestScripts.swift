@@ -935,6 +935,23 @@ public enum GuestScripts {
     #!/bin/sh
     # cityiscoding first boot
     say() { echo "Cityiscoding: $*" > /dev/ttyAMA0 2>/dev/null; echo "Cityiscoding: $*"; }
+    # cloud-init runcmd runs once even when it fails. Keep a disk-backed retry for the next boot.
+    cat > /etc/systemd/system/cityiscoding-firstboot-retry.service <<'EOF'
+    [Unit]
+    Description=Retry Cityiscoding first boot
+    After=network-online.target cloud-final.service
+    Wants=network-online.target
+    ConditionPathExists=!/etc/cloud/cloud-init.disabled
+    [Service]
+    Type=oneshot
+    ExecStart=/usr/local/sbin/cityiscoding-firstboot
+    StandardOutput=journal+console
+    StandardError=journal+console
+    [Install]
+    WantedBy=multi-user.target
+    EOF
+    systemctl daemon-reload
+    systemctl enable cityiscoding-firstboot-retry.service || { say "3012-CLOUD-FAILED: cannot enable retry"; exit 1; }
     export DEBIAN_FRONTEND=noninteractive
     say "[1/4] SSH…"
     mkdir -p /etc/ssh/sshd_config.d /etc/ssh/authorized_keys
@@ -969,10 +986,17 @@ public enum GuestScripts {
     """#
 
     private static let cloudFirstBootTail = #"""
-    /usr/local/sbin/cityiscoding-apt-heal || say "apt update lỗi / apt update failed"
+    failed() {
+      say "3012-CLOUD-FAILED: $*"
+      exit 1
+    }
+    /usr/local/sbin/cityiscoding-apt-heal || failed "apt update failed; check network and repositories"
     apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends sudo git curl ca-certificates tmux socat rsync procps psmisc nano less unzip ||
-      say "apt lỗi, bộ công cụ sẽ được cài lại sau / apt failed, tools will be retried later"
-    touch /etc/cloud/cloud-init.disabled
+      failed "apt install failed; check package errors and network"
+    command -v apt-get >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1 && dpkg-query -W -f='${Status}' sudo | grep -q 'install ok installed' ||
+      failed "native apt/sudo validation failed"
+    touch /etc/cloud/cloud-init.disabled || failed "cannot disable cloud-init"
+    systemctl disable cityiscoding-firstboot-retry.service >/dev/null 2>&1 || true
     sync
     echo "3012-CLOUD-READY" > /dev/ttyAMA0 2>/dev/null || echo "3012-CLOUD-READY" > /dev/console
     """#

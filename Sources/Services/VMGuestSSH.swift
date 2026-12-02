@@ -83,6 +83,10 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
             var lastError = ""
             repeat {
                 if Task.isCancelled || self.connectGeneration != generation { return nil }
+                if let failure = VirtualMachineService.shared.startupFailure {
+                    self.status = failure
+                    return nil
+                }
                 guard VirtualMachineService.shared.runState.isActive else {
                     self.status = "Máy ảo chưa chạy."
                     return nil
@@ -129,7 +133,9 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
     /// most 9000 bytes per command. Returns the last command's output, nil when any step cannot be done.
     func runWithPassword(_ scripts: [String], user: String, password: String, port: Int) async -> String? {
         let work = Task { () -> String? in
-            guard let client = try? await SSHClient.connect(
+            let client: SSHClient
+            do {
+                client = try await SSHClient.connect(
                 host: "127.0.0.1",
                 port: port,
                 authenticationMethod: .passwordBased(username: user, password: password),
@@ -137,12 +143,24 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
                 reconnect: .never,
                 algorithms: .all,
                 connectTimeout: .seconds(15)
-            ) else { return nil }
+                )
+            } catch {
+                let detail = error.localizedDescription.lowercased()
+                if detail.contains("auth") || detail.contains("permission") {
+                    self.status = "SSH từ chối mật khẩu: kiểm tra thông tin đăng nhập hoặc trạng thái first boot."
+                } else if detail.contains("timed out") || detail.contains("timeout") {
+                    self.status = "SSH hết thời gian chờ: máy ảo có thể đang boot hoặc mạng chưa sẵn sàng."
+                } else {
+                    self.status = "Không kết nối được SSH bằng mật khẩu: kiểm tra cổng SSH và trạng thái máy ảo."
+                }
+                return nil
+            }
             var output: String?
             for script in scripts {
                 guard let buffer = try? await client.executeCommand("(\n\(script)\n) </dev/null 2>&1; true",
                                                                     maxResponseSize: 256 * 1024, mergeStreams: true,
                                                                     inShell: false) else {
+                    self.status = "SSH đã kết nối nhưng lệnh cấu hình thất bại hoặc mất kết nối."
                     output = nil
                     break
                 }

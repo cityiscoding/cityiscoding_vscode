@@ -221,6 +221,7 @@ public final class AlpineProvisioner: ObservableObject {
 
     /// Re-checks right now (also used by the "Install now" button).
     public func run(force: Bool) async {
+        AppDiagnosticLog.shared.record("provisioning", "provisioning requested")
         guard !isRunning else { return }
         let alpine = AlpineRuntimeService.shared
         guard alpine.state == .ready else { return }

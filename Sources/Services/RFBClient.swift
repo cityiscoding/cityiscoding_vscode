@@ -60,6 +60,7 @@ public final class RFBClient: @unchecked Sendable {
             }
             let wasClosed = self.isClosed
             self.close()
+            self.releaseSocket()
             if !wasClosed { self.onDisconnect?(lastError) }
         }
         thread.name = "3012.rfb"
@@ -67,10 +68,21 @@ public final class RFBClient: @unchecked Sendable {
     }
 
     public func close() {
-        writeLock.lock(); defer { writeLock.unlock() }
+        writeLock.lock()
         closed = true
+        if fd >= 0 { shutdown(fd, Int32(SHUT_RDWR)) }
+        writeLock.unlock()
+    }
+
+    // The reader owns the descriptor until it has stopped reading, preventing fd reuse races.
+    private func releaseSocket() {
+        lock.lock()
+        pixels = []
+        screenWidth = 0
+        screenHeight = 0
+        lock.unlock()
+        writeLock.lock(); defer { writeLock.unlock() }
         if fd >= 0 {
-            shutdown(fd, Int32(SHUT_RDWR))
             #if canImport(Darwin)
             _ = Darwin.close(fd)
             #else
@@ -96,7 +108,14 @@ public final class RFBClient: @unchecked Sendable {
         var address = sockaddr_un()
         address.sun_family = sa_family_t(AF_UNIX)
         let capacity = MemoryLayout.size(ofValue: address.sun_path)
-        guard path.utf8.count < capacity else { _ = shutdown(s, Int32(SHUT_RDWR)); return false }
+        guard path.utf8.count < capacity else {
+            #if canImport(Darwin)
+            _ = Darwin.close(s)
+            #else
+            _ = Glibc.close(s)
+            #endif
+            return false
+        }
         withUnsafeMutableBytes(of: &address.sun_path) { buffer in
             for (i, byte) in path.utf8.enumerated() { buffer[i] = byte }
         }
@@ -143,8 +162,10 @@ public final class RFBClient: @unchecked Sendable {
         let width = Int(try readUInt16())
         let height = Int(try readUInt16())
         _ = try read(16)
-        _ = try read(Int(try readUInt32()))
-        resize(width, height)
+        let nameLength = Int(try readUInt32())
+        guard nameLength <= 1024 * 1024 else { throw RFBError(message: "Tên màn hình quá dài.") }
+        _ = try read(nameLength)
+        try resize(width, height)
         // 32 bpp, depth 24, little endian, true colour, max 255, shifts R=16 G=8 B=0.
         write([0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
         var encodings: [UInt8] = [2, 0, 0, 3]
@@ -163,7 +184,9 @@ public final class RFBClient: @unchecked Sendable {
             case 2: break // bell
             case 3:
                 _ = try read(3)
-                _ = try read(Int(try readUInt32()))
+                let length = Int(try readUInt32())
+                guard length <= 1024 * 1024 else { throw RFBError(message: "Dữ liệu clipboard quá dài.") }
+                _ = try read(length)
             default:
                 throw RFBError(message: "Thông điệp màn hình không hỗ trợ (\(message)).")
             }
@@ -180,13 +203,16 @@ public final class RFBClient: @unchecked Sendable {
             let encoding = Int32(bitPattern: try readUInt32())
             switch encoding {
             case 0:
+                try validateRect(x: x, y: y, w: w, h: h)
                 let data = try read(w * h * 4)
                 blit(data, x: x, y: y, w: w, h: h)
             case 1:
                 let sx = Int(try readUInt16()), sy = Int(try readUInt16())
+                try validateRect(x: x, y: y, w: w, h: h)
+                try validateRect(x: sx, y: sy, w: w, h: h)
                 copy(fromX: sx, fromY: sy, x: x, y: y, w: w, h: h)
             case -223:
-                resize(w, h)
+                try resize(w, h)
                 resized = true
             default:
                 throw RFBError(message: "Kiểu mã hoá không hỗ trợ (\(encoding)).")
@@ -196,11 +222,23 @@ public final class RFBClient: @unchecked Sendable {
         requestUpdate(incremental: !resized)
     }
 
-    private func resize(_ width: Int, _ height: Int) {
+    private func validateRect(x: Int, y: Int, w: Int, h: Int) throws {
+        let current = size
+        guard w > 0, h > 0, x <= current.width, y <= current.height,
+              w <= current.width - x, h <= current.height - y else {
+            throw RFBError(message: "Hình chữ nhật màn hình không hợp lệ.")
+        }
+    }
+
+    private func resize(_ width: Int, _ height: Int) throws {
+        guard width > 0, height > 0, width <= 4096, height <= 4096,
+              width <= (16 * 1024 * 1024 / 4) / height else {
+            throw RFBError(message: "Kích thước màn hình không hợp lệ.")
+        }
         lock.lock(); defer { lock.unlock() }
-        screenWidth = max(0, min(width, 8192))
-        screenHeight = max(0, min(height, 8192))
-        pixels = [UInt8](repeating: 0, count: screenWidth * screenHeight * 4)
+        screenWidth = width
+        screenHeight = height
+        pixels = [UInt8](repeating: 0, count: width * height * 4)
     }
 
     private func blit(_ data: [UInt8], x: Int, y: Int, w: Int, h: Int) {

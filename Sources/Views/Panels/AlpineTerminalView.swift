@@ -18,6 +18,8 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
     /// Links this tab printed (for the LINK key) and browser-open requests from the guest's xdg-open shim.
     private var linkHarvester = TerminalLinkHarvester()
     private var started = false
+    private var startTask: Task<Void, Never>?
+    private var generation = 0
     /// Last folder the shell reported (OSC 7 from the prompt); saved so the tab re-opens in the same place.
     public private(set) var lastKnownCwd: String = "/root"
     /// Output of the previous run, replayed (dimmed) when the tab is restored after the app was closed.
@@ -54,7 +56,9 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
 
     @MainActor
     public func start(cwd: String) {
-        guard !started else { return }
+        guard !started, !closing else { return }
+        generation += 1
+        let currentGeneration = generation
         started = true
         lastKnownCwd = cwd
         let tv = terminalView
@@ -67,11 +71,12 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
         let inVM = AlpineRuntimeService.shared.usesVM
         let system = inVM ? VirtualMachineService.shared.terminalDistro.name : "Alpine Linux"
         tv.feed(text: "\u{001B}[1;36m" + system + "\u{001B}[0m " + (inVM ? "(máy ảo QEMU, ổ đĩa riêng)" : "on Cityiscoding") + "\r\n")
-        Task { @MainActor in
+        startTask = Task { @MainActor in
             let service = AlpineRuntimeService.shared
             let ok = await service.prepare { [weak tv] message in
                 tv?.feed(text: message + "\r\n")
             }
+            guard !Task.isCancelled, !self.closing, self.generation == currentGeneration else { return }
             guard ok else {
                 var detail = "Alpine chưa sẵn sàng."
                 if case .failed(let reason) = service.state { detail = reason }
@@ -130,9 +135,12 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
 
     /// Types a command line once the shell is up (used to open interactive CLI screens, e.g. `claude "/agents"`).
     public func typeWhenReady(_ line: String, attempts: Int = 120) {
+        guard !closing else { return }
+        let currentGeneration = generation
         if let process, isRunning {
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 700_000_000)
+                guard !self.closing, self.generation == currentGeneration, self.process === process else { return }
                 process.write(Array((line + "\r").utf8))
             }
             return
@@ -140,6 +148,7 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
         guard attempts > 0 else { return }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !self.closing, self.generation == currentGeneration else { return }
             self.typeWhenReady(line, attempts: attempts - 1)
         }
     }
@@ -151,8 +160,10 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
             return
         }
         process.write([0x03])
+        let currentGeneration = generation
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !self.closing, self.generation == currentGeneration, self.process === process else { return }
             process.write(Array(("clear\r" + line + "\r").utf8))
         }
     }
@@ -172,6 +183,8 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
     @MainActor
     public func terminate() {
         closing = true
+        generation += 1
+        startTask?.cancel()
         if AlpineRuntimeService.shared.usesVM {
             let name = persistentName
             Task { _ = await VMGuestSSH.shared.run("tmux kill-session -t \(name) 2>/dev/null; true", timeout: 20) }
@@ -183,6 +196,8 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
     /// Drops the tab's shell without killing its tmux session (the app is switching to another VM).
     public func detach() {
         closing = true
+        generation += 1
+        startTask?.cancel()
         process?.hangup()
     }
 

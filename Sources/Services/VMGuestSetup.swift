@@ -29,8 +29,43 @@ public final class VMGuestSetup: ObservableObject {
         }
     }
 
-    @Published public private(set) var phase: Phase = .idle
-    @Published public private(set) var step = ""
+    @Published public private(set) var phase: Phase = .idle {
+        didSet {
+            if phase != oldValue {
+                let label: String
+                switch phase {
+                case .idle: label = "idle"
+                case .booting: label = "booting"
+                case .loggingIn: label = "loggingIn"
+                case .installing: label = "installing"
+                case .rebooting: label = "rebooting"
+                case .waitingForSSH: label = "waitingForSSH"
+                case .done: label = "done"
+                case .needsRelaunch: label = "needsRelaunch"
+                case .failed: label = "failed"
+                }
+                AppDiagnosticLog.shared.record("setup", "Phase: \(label)")
+            }
+        }
+    }
+    @Published public private(set) var step = "" {
+        didSet {
+            if step != oldValue {
+                lastActivityAt = Date()
+                let safeStage: String
+                if step.contains("SSH…") || step.contains("SSH key") { safeStage = "configure SSH" }
+                else if step.contains("dịch vụ nền") { safeStage = "disable background services" }
+                else if step.contains("chia sẻ") { safeStage = "configure shared folders" }
+                else if step.contains("sudo, git, tmux") { safeStage = "install native apt packages" }
+                else if step.contains("Bước "), let stage = step.split(separator: "·").first {
+                    safeStage = String(stage.prefix(100))
+                } else { safeStage = "phase activity" }
+                AppDiagnosticLog.shared.record("setup", "Stage: \(safeStage)")
+            }
+        }
+    }
+    @Published public private(set) var startedAt: Date?
+    @Published public private(set) var lastActivityAt: Date?
     /// The setup screen is already open from the machine list, so the launch gate must not cover it.
     @Published public var externalSetupVisible = false
 
@@ -54,6 +89,7 @@ public final class VMGuestSetup: ObservableObject {
         listener = VirtualMachineService.shared.addConsoleListener { [weak self] bytes in
             guard let self else { return }
             let text = ClaudeCodeSSHService.stripANSI(String(decoding: bytes, as: UTF8.self))
+            if !text.isEmpty { self.lastActivityAt = Date() }
             self.transcript += text
             if self.transcript.utf8.count > 64 * 1024 {
                 let kept = String(self.transcript.suffix(48 * 1024))
@@ -81,6 +117,7 @@ public final class VMGuestSetup: ObservableObject {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             if Task.isCancelled { return nil }
+            if VirtualMachineService.shared.startupFailure != nil { return nil }
             if !VirtualMachineService.shared.runState.isActive { return nil }
             let fresh = text(since: start)
             if let hit = needles.first(where: { fresh.contains($0) }) { return hit }
@@ -98,6 +135,7 @@ public final class VMGuestSetup: ObservableObject {
         let encoded = Data(content.utf8).base64EncodedString(options: [.lineLength76Characters, .endLineWithLineFeed])
         type("cat > /tmp/3012.b64 <<'3012EOF'\n")
         for chunk in encoded.split(separator: "\n") {
+            if Task.isCancelled { return false }
             type(String(chunk) + "\n")
             try? await Task.sleep(nanoseconds: 8_000_000)
         }
@@ -108,23 +146,32 @@ public final class VMGuestSetup: ObservableObject {
     // MARK: - Install
 
     public func cancel() {
+        guard phase.isWorking else { return }
         task?.cancel()
-        task = nil
         stopListening()
         phase = .idle
-        Task { await VirtualMachineService.shared.stop(force: true) }
+        let previous = task
+        task = Task {
+            await previous?.value
+            await VirtualMachineService.shared.stop(force: true)
+            self.task = nil
+        }
     }
 
     /// Installs the system of `vm` (which has the ISO attached) onto its disk, then boots the disk.
     public func install(_ vm: VirtualMachineConfig) {
-        guard !phase.isWorking else { return }
-        task = Task { await self.run(vm) }
+        guard !phase.isWorking, task == nil else { return }
+        startedAt = Date()
+        lastActivityAt = startedAt
+        task = Task { await self.run(vm); if !Task.isCancelled { self.task = nil } }
     }
 
     /// Boots an already installed VM from its disk and waits for SSH (also used after an app restart).
     public func finishFromDisk(_ vm: VirtualMachineConfig) {
-        guard !phase.isWorking else { return }
-        task = Task { await self.bootInstalled(vm) }
+        guard !phase.isWorking, task == nil else { return }
+        startedAt = Date()
+        lastActivityAt = startedAt
+        task = Task { await self.bootInstalled(vm); if !Task.isCancelled { self.task = nil } }
     }
 
     /// `message` plus QEMU's own reason when it stopped with an error.
@@ -134,8 +181,10 @@ public final class VMGuestSetup: ObservableObject {
     }
 
     private func fail(_ message: String) {
-        phase = .failed(message)
-        step = message
+        guard !Task.isCancelled else { return }
+        let detail = VirtualMachineService.shared.startupFailure ?? message
+        phase = .failed(detail)
+        step = detail
         stopListening()
     }
 
@@ -241,6 +290,10 @@ public final class VMGuestSetup: ObservableObject {
         while true {
             if Task.isCancelled { return }
             let output = text(since: mark)
+            if output.contains(CloudSeed.failedMarker) {
+                fail("\(name): cấu hình lần đầu thất bại (apt/sudo); kiểm tra console và mạng. Ổ đĩa được giữ lại.")
+                return
+            }
             if output.contains(CloudSeed.readyMarker) { break }
             // Emergency mode can also cancel cloud-init before it configured anything: one reset then retries.
             if output.contains("emergency mode") && emergencySince == nil { emergencySince = Date() }
@@ -255,6 +308,7 @@ public final class VMGuestSetup: ObservableObject {
                 phase = index >= 3 ? .installing : .loggingIn
                 step = "\(name): " + stage.1
             }
+            if let error = vms.startupFailure { fail(error); return }
             guard vms.runState.isActive else { fail(stopped("Máy ảo đã dừng khi đang cấu hình lần đầu.")); return }
             guard Date() < deadline else { fail("Cấu hình lần đầu chưa xong sau 90 phút (xem console)."); return }
             try? await Task.sleep(nanoseconds: 500_000_000)
@@ -303,6 +357,7 @@ public final class VMGuestSetup: ObservableObject {
         var started = false
         while true {
             if Task.isCancelled { return }
+            if let error = vms.startupFailure { fail(error); return }
             guard vms.runState.isActive else { fail(stopped("Máy ảo đã dừng khi đang cấu hình lần đầu.")); return }
             guard Date() < deadline else { fail("Cấu hình lần đầu chưa xong sau 90 phút (xem console)."); return }
             if !started {
@@ -314,6 +369,8 @@ public final class VMGuestSetup: ObservableObject {
                 } else if await ssh.connect(timeout: 5) != nil {
                     // The app's key already works: an earlier attempt had finished the switch to OpenSSH.
                     break
+                } else {
+                    step = "\(name): \(ssh.status)"
                 }
             } else if let log = await ssh.runWithPassword(["tail -c 4000 /root/cityiscoding-setup.log"], user: "root",
                                                           password: "dietpi", port: port) {
@@ -387,6 +444,7 @@ public final class VMGuestSetup: ObservableObject {
             var current = 0
             while true {
                 if Task.isCancelled { return }
+                if let error = vms.startupFailure { fail(error); return }
                 let output = text(since: installMark)
                 if output.contains(GuestScripts.netinstDoneMarker) { break }
                 for (index, stage) in stages.enumerated() where index >= current && output.contains(stage.0) { current = index + 1 }
@@ -445,7 +503,15 @@ public final class VMGuestSetup: ObservableObject {
                 return
             }
         }
-        guard await VMGuestSSH.shared.connect(timeout: 15 * 60) != nil else {
+        let deadline = Date().addingTimeInterval(15 * 60)
+        var connected = false
+        while !Task.isCancelled && Date() < deadline {
+            if let error = vms.startupFailure { fail(error); return }
+            if await VMGuestSSH.shared.connect(timeout: 5) != nil { connected = true; break }
+            if !vms.runState.isActive { break }
+        }
+        if let error = vms.startupFailure { fail(error); return }
+        guard connected else {
             fail("Máy ảo đã boot từ ổ đĩa nhưng chưa SSH được: \(VMGuestSSH.shared.status)")
             return
         }

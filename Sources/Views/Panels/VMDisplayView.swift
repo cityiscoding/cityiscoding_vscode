@@ -1,6 +1,22 @@
 import SwiftUI
 import UIKit
 
+// Coalesce on the reader thread before scheduling work on the main actor.
+private final class FrameGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending = false
+    func claim() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !pending else { return false }
+        pending = true
+        return true
+    }
+    func reset() {
+        lock.lock(); defer { lock.unlock() }
+        pending = false
+    }
+}
+
 // MARK: - Session
 
 /// The VNC connection to the running desktop VM, plus the pointer / modifier state shared by the screen and toolbar.
@@ -22,7 +38,7 @@ final class VMDisplaySession: ObservableObject {
     private var connectedFor: UUID?
     /// Set by the screen view; called on the main thread when the framebuffer changed.
     var onFrame: (() -> Void)?
-    private var framePending = false
+    private var frameGate: FrameGate?
 
     func connect(to vm: VirtualMachineConfig) {
         if connectedFor == vm.id, client != nil { return }
@@ -31,38 +47,50 @@ final class VMDisplaySession: ObservableObject {
         self.client = client
         connectedFor = vm.id
         status = "Đang kết nối màn hình…"
-        client.onUpdate = { [weak self] in
-            Task { @MainActor [weak self] in self?.frameArrived() }
-        }
+        let gate = FrameGate()
+        frameGate = gate
         let token = ObjectIdentifier(client)
+        client.onUpdate = { [weak self] in
+            guard gate.claim() else { return }
+            Task { @MainActor [weak self] in self?.frameArrived(token, gate) }
+        }
         client.onDisconnect = { [weak self] message in
             Task { @MainActor [weak self] in self?.connectionEnded(token, message) }
         }
         client.connect(unixPath: VirtualMachineService.shared.socketPath(kind: "v"), attempts: 300)
     }
 
-    private func frameArrived() {
-        guard !framePending else { return }
-        framePending = true
+    private func frameArrived(_ token: ObjectIdentifier, _ gate: FrameGate) {
+        guard let client, ObjectIdentifier(client) == token, frameGate === gate else {
+            gate.reset()
+            return
+        }
         if !status.isEmpty { status = "" }
-        onFrame?()
+        guard let onFrame else { gate.reset(); return }
+        onFrame()
     }
 
     private func connectionEnded(_ token: ObjectIdentifier, _ message: String) {
         guard let current = client, ObjectIdentifier(current) == token else { return }
+        AppDiagnosticLog.shared.record("display", message, level: "error")
         client = nil
         connectedFor = nil
+        frameGate?.reset()
+        frameGate = nil
         status = message
+        onFrame?()
     }
 
-    func frameConsumed() { framePending = false }
+    func frameConsumed() { frameGate?.reset() }
 
     func disconnect() {
         client?.close()
         client = nil
         connectedFor = nil
-        framePending = false
+        frameGate?.reset()
+        frameGate = nil
         heldModifiers = []
+        onFrame?()
     }
 
     func toggleModifier(_ key: UInt32) {
@@ -159,7 +187,12 @@ final class VMScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     private func drawFrame() {
         frameScheduled = false
         session.frameConsumed()
-        guard let client = session.client else { return }
+        guard let client = session.client else {
+            screenLayer.contents = nil
+            guestSize = .zero
+            cursorLayer.isHidden = true
+            return
+        }
         let shot = client.snapshot()
         guard shot.width > 0, shot.height > 0, shot.data.count >= shot.width * shot.height * 4,
               let provider = CGDataProvider(data: shot.data as CFData),
@@ -713,8 +746,11 @@ struct VMDisplayScreen: View {
             Button(preferences.tr("Khởi động lại (reset)", "Reset")) { vms.resetMachine() }
             if current.hasInstaller && !current.installed {
                 Button(preferences.tr("Đã cài xong: rút đĩa cài đặt", "Installed: eject the installer")) {
-                    vms.ejectInstaller(current)
-                    note = preferences.tr("Đã rút đĩa cài, lần sau boot từ ổ đĩa.", "Installer ejected, next boot uses the disk.")
+                    Task {
+                        if await vms.ejectInstaller(current) {
+                            note = preferences.tr("Đã rút đĩa cài, lần sau boot từ ổ đĩa.", "Installer ejected, next boot uses the disk.")
+                        } else { note = vms.lastError }
+                    }
                 }
             }
             Button(preferences.tr("Tắt cưỡng bức", "Force off")) { Task { await vms.stop(force: true) } }

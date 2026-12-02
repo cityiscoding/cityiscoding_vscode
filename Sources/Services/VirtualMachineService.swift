@@ -1,6 +1,7 @@
 import Foundation
 import UIKit
 import CryptoKit
+import os
 
 /// QEMU virtual machines, UTM-style (docs/qemu-plan.md).
 ///
@@ -127,8 +128,10 @@ public final class VirtualMachineService: ObservableObject {
     private var consoleListeners: [UUID: ([UInt8]) -> Void] = [:]
     private var console: UnixSocketStream?
     private var qmp: UnixSocketStream?
-    private var qmpBuffer = ""
-    private var qmpRequests: [String: CheckedContinuation<Bool, Never>] = [:]
+    private var qmpClient: QMPClient?
+    private var socketTask: Task<Void, Never>?
+    private var connectionGeneration = UUID()
+    @Published public private(set) var startupFailure: String?
     private var startedProcessCount = false
     private var pendingResize: Int64?
     private var lastEmergencyEnter = Date.distantPast
@@ -607,12 +610,17 @@ public final class VirtualMachineService: ObservableObject {
     /// Guest RAM that leaves room for iOS and the app itself (QEMU allocates guest RAM lazily).
     public static var recommendedMemoryMB: Int {
         let gb = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+        let physicalDefault: Int
         switch gb {
-        case 7.5...: return 2048
-        case 5.5...: return 1536
-        case 3.5...: return 1024
-        default: return 768
+        case 7.5...: physicalDefault = 2048
+        case 5.5...: physicalDefault = 1536
+        case 3.5...: physicalDefault = 1024
+        default: physicalDefault = 768
         }
+        let available = Int(os_proc_available_memory() / 1_048_576)
+        guard available > 0 else { return physicalDefault }
+        let budget = max(512, ((available - translationCacheMB - 384) / 256) * 256)
+        return min(physicalDefault, budget)
     }
 
     public static var maximumMemoryMB: Int {
@@ -1301,7 +1309,7 @@ public final class VirtualMachineService: ObservableObject {
             throw failure(2, "Bản build này không kèm engine QEMU cho \(vm.architecture.title).")
         }
         if QEMUEngine.shared.requiresRelaunch {
-            throw failure(4, "QEMU đã dừng đột ngột trong phiên này. Hãy đóng hẳn Cityiscoding (vuốt khỏi đa nhiệm) rồi mở lại.")
+            throw failure(4, "QEMU đã kết thúc trong phiên này. Hãy đóng hẳn Cityiscoding (vuốt khỏi đa nhiệm) rồi mở lại.")
         }
         let fm = FileManager.default
         guard fm.fileExists(atPath: diskURL(for: vm).path) else {
@@ -1313,9 +1321,10 @@ public final class VirtualMachineService: ObservableObject {
         startInFlight = true
         defer { startInFlight = false }
         lastError = ""
+        startupFailure = nil
         lastExitDetail = ""
         // Everything QEMU would reject with exit() (which costs an app restart) is checked and fixed first.
-        let vm = preflight(vm)
+        let vm = try preflight(vm)
         let jit = JITStatusService.shared
         var interpreter = plannedInterpreter(for: vm.architecture)
         if !interpreter {
@@ -1390,66 +1399,100 @@ public final class VirtualMachineService: ObservableObject {
             runningID = nil
             throw error
         }
+        AppDiagnosticLog.shared.record("vm", "Engine started; mode=\(vm.mode.rawValue), RAM=\(vm.memoryMB) MiB, interpreter=\(interpreter)")
         if !startedProcessCount {
             startedProcessCount = true
             AlpineRuntimeService.shared.processStarted()
         }
-        Task { await self.attachSockets() }
+        connectionGeneration = UUID()
+        let generation = connectionGeneration
+        socketTask = Task { await self.attachSockets(generation: generation) }
     }
 
-    private func attachSockets() async {
-        // QEMU creates the sockets during qemu_init; give it a moment (TCG start-up can be slow on older devices).
-        for _ in 0..<150 {
-            guard runState.isActive else { return }
+    private func attachSockets(generation: UUID) async {
+        let deadline = Date().addingTimeInterval(60)
+        while Date() < deadline {
+            guard !Task.isCancelled, generation == connectionGeneration, runState.isActive else { return }
             if console == nil, FileManager.default.fileExists(atPath: socketPath(kind: "s")) {
                 let stream = UnixSocketStream()
-                stream.onData = { [weak self] bytes in self?.consoleReceived(bytes) }
-                stream.onClose = { [weak self] in self?.console = nil }
+                stream.onData = { [weak self] bytes in
+                    guard self?.connectionGeneration == generation else { return }
+                    self?.consoleReceived(bytes)
+                }
+                stream.onClose = { [weak self, weak stream] in
+                    guard let self, self.connectionGeneration == generation, self.console === stream else { return }
+                    self.console = nil
+                }
                 if stream.connect(path: socketPath(kind: "s")) { console = stream }
             }
             if qmp == nil, FileManager.default.fileExists(atPath: socketPath(kind: "q")) {
                 let stream = UnixSocketStream()
-                stream.onData = { [weak self] bytes in self?.qmpReceived(bytes) }
-                stream.onClose = { [weak self, weak stream] in
-                    guard let self, self.qmp === stream else { return }
-                    self.qmp = nil
-                    self.finishQMPRequests()
+                let client = QMPClient { [weak stream] in stream?.send($0) }
+                stream.onData = { [weak self, weak client] bytes in
+                    guard self?.connectionGeneration == generation else { return }
+                    client?.receive(bytes)
                 }
+                stream.onClose = { [weak self, weak stream, weak client] in
+                    client?.close()
+                    guard let self, self.connectionGeneration == generation, self.qmp === stream else { return }
+                    self.qmp = nil
+                    self.qmpClient = nil
+                    if self.runState == .running { self.controlFailure("Mất kết nối điều khiển QEMU.") }
+                }
+                client.onFailure = { [weak self] reason in self?.controlFailure(reason) }
                 if stream.connect(path: socketPath(kind: "q")) {
                     qmp = stream
-                    qmpBuffer = ""
-                    guard await requestQMP("qmp_capabilities"), !Task.isCancelled, qmp === stream else { return }
-                    if let size = pendingResize {
-                        guard await requestQMP("block_resize", arguments: ["device": "hd0", "size": size]),
-                              !Task.isCancelled, await requestQMP("cont") else {
-                            lastError = "QEMU không xác nhận mở rộng ổ đĩa / tiếp tục khởi động."
-                            return
+                    qmpClient = client
+                    do {
+                        try await client.waitForGreeting()
+                        try await client.request("qmp_capabilities")
+                        if let size = pendingResize {
+                            try await client.request("block_resize", arguments: ["device": "hd0", "size": size])
+                            try await client.request("cont")
+                            pendingResize = nil
                         }
-                        pendingResize = nil
+                        let reply = try await client.request("query-status")
+                        guard let status = reply["return"] as? [String: Any], status["running"] as? Bool == true else {
+                            throw QMPClient.Failure.protocolError("CPU máy ảo chưa chạy")
+                        }
+                        guard generation == connectionGeneration, !Task.isCancelled else { return }
+                        runState = .running
+                        AppDiagnosticLog.shared.record("qmp", "Greeting, capabilities and running status confirmed")
+                    } catch {
+                        if !Task.isCancelled, generation == connectionGeneration { controlFailure(error.localizedDescription) }
+                        return
                     }
                 }
             }
-            if console != nil && qmp != nil {
-                if runState == .starting { runState = .running }
-                return
-            }
-            try? await Task.sleep(nanoseconds: 200_000_000)
+            if console != nil && qmp != nil { return }
+            do { try await Task.sleep(nanoseconds: 200_000_000) } catch { return }
         }
-        if console == nil, runState.isActive {
-            lastError = "Không kết nối được console serial của máy ảo."
+        if generation == connectionGeneration, runState.isActive {
+            controlFailure(qmp == nil ? "Không kết nối được QMP sau 60 giây; máy ảo có thể vẫn đang tạm dừng." : "Không kết nối được console serial sau 60 giây.")
         }
+    }
+
+    private func controlFailure(_ reason: String) {
+        startupFailure = reason
+        lastError = reason + " Xem Cityiscoding/Debug.txt."
+        AppDiagnosticLog.shared.record("qmp", reason, level: "error")
     }
 
     private func engineDidExit(_ report: QEMUEngine.ExitReport) {
         // QEMU ended and the app is still here: whatever went wrong did not take the app with it.
         if jitStartUnproven { setJITStartPending(false) }
+        socketTask?.cancel()
+        socketTask = nil
+        connectionGeneration = UUID()
         console?.close()
-        finishQMPRequests()
+        qmpClient?.close()
+        qmpClient = nil
         qmp?.close()
         console = nil
         qmp = nil
         bridgedPorts.removeAll()
         let wasStopping = runState == .stopping
+        AppDiagnosticLog.shared.record("vm", "Engine exited status=\(report.status), exitCall=\(report.viaExit), requested=\(wasStopping)")
         let output = QEMUStderrCapture.shared.runOutput()
         appendLastLog(output + "\n[exit: status \(report.status), via exit(): \(report.viaExit)]\n")
         if report.initFailed || (report.viaExit && !wasStopping) || (!wasStopping && report.status != 0) {
@@ -1495,8 +1538,11 @@ public final class VirtualMachineService: ObservableObject {
             sendQMP("system_powerdown")
             if await waitForExit(timeout: 45) { return }
         }
-        sendQMP("quit")
-        _ = await waitForExit(timeout: 10)
+        _ = await requestQMP("quit")
+        if !(await waitForExit(timeout: 10)) {
+            lastError = "QEMU chưa dừng sau lệnh thoát. Không khởi động VM khác; đóng hẳn app rồi mở lại."
+            AppDiagnosticLog.shared.record("vm", "Stop timed out; engine ownership retained", level: "error")
+        }
     }
 
     /// Ports already forwarded with `hostfwd_add` in this QEMU run.
@@ -1538,22 +1584,44 @@ public final class VirtualMachineService: ObservableObject {
     /// StikDebug) and runs on the first run's global state, which crashed the app. Returns false without QMP.
     public func rebootFromDisk() async -> Bool {
         guard !Task.isCancelled, runState.isActive else { return false }
-        guard await requestQMP("eject", arguments: ["id": DesktopVMProfile.installerDeviceID, "force": true]),
-              !Task.isCancelled else { return false }
+        guard await ejectRunningInstaller(), !Task.isCancelled else { return false }
         VMGuestSSH.shared.vmStopped()
         AlpineRuntimeService.shared.vmDidStop()
         guestHooksReady = false
         return await requestQMP("system_reset")
     }
-    /// Unplugs the installer disc of a running desktop VM and boots from the disk from now on.
-    public func ejectInstaller(_ vm: VirtualMachineConfig) {
-        if runningID == vm.id {
-            qmp?.send(Array("{\"execute\":\"device_del\",\"arguments\":{\"id\":\"\(DesktopVMProfile.installerDeviceID)\"}}\n".utf8))
+    /// Resolve the actual block backend: usb-storage exposes a child SCSI device, not its parent QOM id.
+    private func ejectRunningInstaller() async -> Bool {
+        guard let client = qmpClient else { controlFailure("QMP chưa sẵn sàng để rút đĩa cài."); return false }
+        do {
+            let reply = try await client.request("query-block")
+            guard let blocks = reply["return"] as? [[String: Any]],
+                  let installer = blocks.first(where: { $0["device"] as? String == "cd0" }),
+                  installer["removable"] as? Bool == true else {
+                throw QMPClient.Failure.protocolError("Không tìm thấy backend cd0 có thể rút")
+            }
+            // 'device' is the backend name reported by query-block for both scsi-cd and usb-storage.
+            try await client.request("eject", arguments: ["device": "cd0", "force": true])
+            let verify = try await client.request("query-block")
+            guard let after = verify["return"] as? [[String: Any]],
+                  let empty = after.first(where: { $0["device"] as? String == "cd0" }), empty["inserted"] == nil else {
+                throw QMPClient.Failure.protocolError("Đĩa cài vẫn còn sau lệnh eject")
+            }
+            return true
+        } catch {
+            if !Task.isCancelled { controlFailure(error.localizedDescription) }
+            return false
         }
+    }
+
+    /// The saved installed flag changes only after QEMU confirms that the installer is out.
+    @discardableResult
+    public func ejectInstaller(_ vm: VirtualMachineConfig) async -> Bool {
+        guard runningID == vm.id, await ejectRunningInstaller() else { return false }
         var updated = machines.first { $0.id == vm.id } ?? vm
         updated.installed = true
         self.update(updated)
-        reload()
+        return true
     }
     public func pressPowerButton() { sendQMP("system_powerdown") }
 
@@ -1561,47 +1629,19 @@ public final class VirtualMachineService: ObservableObject {
         qmp?.send(Array("{\"execute\":\"\(command)\"}\n".utf8))
     }
 
-    /// QMP replies carry our ID; events and the greeting must never satisfy a command waiter.
+    /// Returns false with the precise control failure retained for the setup screen.
     private func requestQMP(_ command: String, arguments: [String: Any] = [:], timeout: TimeInterval = 15) async -> Bool {
-        guard !Task.isCancelled, let stream = qmp else { return false }
-        let id = UUID().uuidString
-        let payload: [String: Any] = ["execute": command, "arguments": arguments, "id": id]
-        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return false }
-        return await withTaskCancellationHandler(operation: {
-            await withCheckedContinuation { continuation in
-                guard !Task.isCancelled, qmp === stream else { continuation.resume(returning: false); return }
-                qmpRequests[id] = continuation
-                stream.send(Array(data) + [10])
-                Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                    self?.qmpRequests.removeValue(forKey: id)?.resume(returning: false)
-                }
-            }
-        }, onCancel: {
-            Task { @MainActor [weak self] in
-                self?.qmpRequests.removeValue(forKey: id)?.resume(returning: false)
-            }
-        })
-    }
-
-    private func finishQMPRequests() {
-        let pending = qmpRequests
-        qmpRequests.removeAll()
-        qmpBuffer = ""
-        for continuation in pending.values { continuation.resume(returning: false) }
-    }
-
-    private func qmpReceived(_ bytes: [UInt8]) {
-        qmpBuffer += String(decoding: bytes, as: UTF8.self)
-        while let newline = qmpBuffer.firstIndex(of: "\n") {
-            let line = String(qmpBuffer[..<newline])
-            qmpBuffer.removeSubrange(...newline)
-            guard let data = line.data(using: .utf8),
-                  let reply = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let id = reply["id"] as? String else { continue }
-            qmpRequests.removeValue(forKey: id)?.resume(returning: reply["return"] != nil && reply["error"] == nil)
+        guard let client = qmpClient else {
+            if !Task.isCancelled { controlFailure("Kênh điều khiển QEMU chưa sẵn sàng (\(command)).") }
+            return false
         }
-        if qmpBuffer.count > 1024 * 1024 { finishQMPRequests() }
+        do {
+            try await client.request(command, arguments: arguments, timeout: timeout)
+            return true
+        } catch {
+            if !Task.isCancelled, command != "quit" || runState.isActive { controlFailure(error.localizedDescription) }
+            return false
+        }
     }
 
     // MARK: - Serial console
@@ -1628,19 +1668,23 @@ public final class VirtualMachineService: ObservableObject {
 
     /// Fixes what would make `qemu_init` call exit(): a host SSH port already taken, an EFI variable store whose size
     /// does not match the firmware, guest RAM above what this device can map. Returns the (saved) corrected config.
-    private func preflight(_ original: VirtualMachineConfig) -> VirtualMachineConfig {
+    private func preflight(_ original: VirtualMachineConfig) throws -> VirtualMachineConfig {
         var vm = original
         var changed = false
+        let availableMB = Int(os_proc_available_memory() / 1_048_576)
+        let reserveMB = Self.translationCacheMB + (vm.mode == .desktop ? 384 : 256)
+        AppDiagnosticLog.shared.record("memory", "Available=\(availableMB) MiB, guest=\(vm.memoryMB) MiB, reserve=\(reserveMB) MiB")
+        let minimum = vm.mode == .terminal ? vm.linuxDistro.minMemoryMB : 512
+        guard vm.memoryMB >= minimum, vm.memoryMB <= Self.maximumMemoryMB,
+              availableMB == 0 || vm.memoryMB + reserveMB <= availableMB else {
+            throw NSError(domain: "VM", code: 8, userInfo: [NSLocalizedDescriptionKey:
+                "Không đủ ngân sách bộ nhớ: VM cần \(vm.memoryMB) MB RAM và khoảng \(reserveMB) MB cho engine/màn hình; app còn \(availableMB) MB. Giảm RAM trong cấu hình (không dưới \(minimum) MB) hoặc đóng ứng dụng khác."])
+        }
         if !Self.portIsFree(vm.sshPort) {
             if let port = (22022...22122).first(where: { $0 != vm.sshPort && Self.portIsFree($0) }) {
                 vm.sshPort = port
                 changed = true
             }
-        }
-        let limit = Self.maximumMemoryMB
-        if vm.memoryMB > limit {
-            vm.memoryMB = limit
-            changed = true
         }
         if let code = firmware(for: vm)?.code {
             let vars = efiVarsURL(for: vm)
@@ -1812,6 +1856,7 @@ final class UnixSocketStream {
     private var fd: Int32 = -1
     private var source: DispatchSourceRead?
     private let queue = DispatchQueue(label: "3012.vm.socket")
+    private let lock = NSLock()
 
     func connect(path: String) -> Bool {
         let sock = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -1840,7 +1885,9 @@ final class UnixSocketStream {
             Darwin.close(sock)
             return false
         }
+        lock.lock()
         fd = sock
+        lock.unlock()
         let source = DispatchSource.makeReadSource(fileDescriptor: sock, queue: queue)
         source.setEventHandler { [weak self] in
             guard let self else { return }
@@ -1854,6 +1901,9 @@ final class UnixSocketStream {
             }
         }
         source.setCancelHandler { [weak self] in
+            self?.lock.lock()
+            if self?.fd == sock { self?.fd = -1 }
+            self?.lock.unlock()
             Darwin.close(sock)
             DispatchQueue.main.async { self?.onClose?() }
         }
@@ -1863,11 +1913,13 @@ final class UnixSocketStream {
     }
 
     func send(_ bytes: [UInt8]) {
-        let sock = fd
+        lock.lock(); let sock = fd; lock.unlock()
         guard sock >= 0, !bytes.isEmpty else { return }
-        queue.async {
+        queue.async { [self] in
             var offset = 0
             while offset < bytes.count {
+                lock.lock(); let active = fd == sock; lock.unlock()
+                guard active else { return }
                 let n = bytes[offset...].withUnsafeBufferPointer { write(sock, $0.baseAddress, $0.count) }
                 if n <= 0 {
                     if errno == EINTR || errno == EAGAIN { continue }
@@ -1879,8 +1931,13 @@ final class UnixSocketStream {
     }
 
     func close() {
+        lock.lock()
+        let sock = fd
+        fd = -1
+        lock.unlock()
+        // shutdown wakes a blocked read/write; the queue's cancel handler alone owns close().
+        if sock >= 0 { shutdown(sock, SHUT_RDWR) }
         source?.cancel()
         source = nil
-        fd = -1
     }
 }

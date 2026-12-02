@@ -13,6 +13,8 @@ public enum MarkdownDisplayMode: String, CaseIterable, Identifiable {
 @main
 struct CityiscodingApp: App {
     init() {
+        AppDiagnosticLog.shared.start()
+        AppDiagnosticLog.shared.record("app", "launch")
         AlpineStorageBootstrap.migrateIfNeeded()
         FilePickerFix.install()
         Task { @MainActor in
@@ -20,7 +22,7 @@ struct CityiscodingApp: App {
             JITStatusService.shared.start()
             AppPiPService.shared.start()
             let vms = VirtualMachineService.shared
-            if let vm = vms.primary, vm.installed {
+            if VMOpenRequest.load() == nil, let vm = vms.primary, vm.installed {
                 let interpreter = vms.plannedInterpreter(for: vm.architecture)
                 // Preload only the engine the start will certainly use: one process can hold just one of them, and
                 // the JIT engine is not certain until JIT is on (on iOS 26 not until StikDebug attaches).
@@ -107,6 +109,8 @@ public struct MainIDEWorkspaceView: View {
     @State private var bottomTab: BottomPanelTab = .terminal
     @State private var bottomDetent: BottomPanelDetent = .half
     @State private var showSettingsSheet: Bool = false
+    @State private var didInitialVMOpen = false
+    @State private var startupDesktop: VirtualMachineConfig?
     @State private var showCommandPalette: Bool = false
     @State private var showSymbolOutlineSheet: Bool = false
     @State private var showLanguagePickerSheet: Bool = false
@@ -449,8 +453,9 @@ public struct MainIDEWorkspaceView: View {
                 }
             }
             pcSyncService.autoConnectIfConfigured()
-            Task { @MainActor in
-                _ = await AlpineRuntimeService.shared.prepare()
+            if !didInitialVMOpen {
+                didInitialVMOpen = true
+                Task { @MainActor in await openInitialVM() }
             }
             Task { @MainActor () -> Void in
                 await gitService.refreshStatus(workspaceRoot: workspace.rootURL, sshService: sshService)
@@ -462,6 +467,32 @@ public struct MainIDEWorkspaceView: View {
             intelligence.reindexWorkspaceFiles(workspace.flattenFiles(in: workspace.fileTree))
             refreshIntelligenceForActiveTab()
         }
+        .fullScreenCover(item: $startupDesktop) { vm in
+            VMDisplayScreen(machine: vm, preferences: preferences) { startupDesktop = nil }
+        }
+        .onReceive(VMGuestSetup.shared.$phase) { phase in
+            guard phase == .done else { return }
+            let vms = VirtualMachineService.shared
+            guard let vm = vms.primary, vm.installed, vms.runningID == vm.id else { return }
+            if let request = VMOpenRequest.load() {
+                guard request.action == .install, request.target == vm.id else { return }
+                VMOpenRequest.clear()
+            }
+            NotificationCenter.default.post(name: .vmTerminalReady, object: nil)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .vmTerminalReady)) { _ in
+            showSettingsSheet = false
+            bottomTab = .terminal
+            withAnimation { showBottomPanel = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
+            AppDiagnosticLog.shared.record("app", "terminate")
+            AppDiagnosticLog.shared.endSession()
+            AppDiagnosticLog.shared.flush()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            AppDiagnosticLog.shared.record("app", "memory warning", level: "warning")
+        }
         .onChange(of: sshService.isConnected) { connected in
             // Claude Code runs on the SSH host: read its status (and install it when missing) as soon as we connect.
             if connected {
@@ -471,10 +502,12 @@ public struct MainIDEWorkspaceView: View {
             }
         }
         .onChange(of: scenePhase) { newPhase in
+            AppDiagnosticLog.shared.record("app", "scene phase: \(String(describing: newPhase))")
             switch newPhase {
             case .active:
                 pcSyncService.autoConnectIfConfigured()
             case .inactive, .background:
+                AppDiagnosticLog.shared.flush()
                 flushPendingSaveSideEffects()
                 if preferences.enableAutoSave {
                     workspace.saveAllTabs()
@@ -796,6 +829,54 @@ public struct MainIDEWorkspaceView: View {
                 goToLineInput = ""
             }
         )
+    }
+
+    @MainActor
+    private func openInitialVM() async {
+        let vms = VirtualMachineService.shared
+        let runtime = AlpineRuntimeService.shared
+        if let request = VMOpenRequest.load() {
+            if let vm = vms.machines.first(where: { $0.id == request.target }),
+               (request.action == .desktop ? vm.mode == .desktop : vm.mode == .terminal) {
+                switch request.action {
+                case .terminal, .install:
+                    vms.primaryID = vm.id
+                    if !vm.installed { VMGuestSetup.shared.install(vm) }
+                    else {
+                        bottomTab = .terminal
+                        showBottomPanel = true
+                        if await runtime.prepare(), vms.primaryID == vm.id,
+                           vms.runningID == vm.id, VMOpenRequest.load() == request {
+                            VMOpenRequest.clear()
+                            NotificationCenter.default.post(name: .vmTerminalReady, object: nil)
+                        }
+                    }
+                case .desktop:
+                    do {
+                        try await vms.start(vm, bootInstaller: !vm.installed)
+                        guard VMOpenRequest.load() == request, vms.runningID == vm.id else { return }
+                        VMOpenRequest.clear()
+                        startupDesktop = vm
+                    } catch { vms.lastError = error.localizedDescription }
+                }
+                return
+            }
+            VMOpenRequest.clear()
+            vms.lastError = "Pending VM request was invalid or its target no longer exists."
+        }
+        if !runtime.usesVM {
+            if await runtime.prepare(), VMOpenRequest.load() == nil {
+                NotificationCenter.default.post(name: .vmTerminalReady, object: nil)
+            }
+            return
+        }
+        guard let vm = vms.primary, vm.installed else { return }
+        bottomTab = .terminal
+        showBottomPanel = true
+        if await runtime.prepare(), vms.primaryID == vm.id, vms.runningID == vm.id,
+           VMOpenRequest.load() == nil {
+            NotificationCenter.default.post(name: .vmTerminalReady, object: nil)
+        }
     }
 
     // MARK: - Central Editor + Floating Live Autocomplete + Markdown/Mermaid View

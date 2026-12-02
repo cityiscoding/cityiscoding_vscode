@@ -31,12 +31,19 @@ public enum GuestToolScripts {
       fi
     fi
     [ "${1:-}" = --sources-only ] && exit 0
-    LOG=$(mktemp) || exit 1
-    trap 'rm -f "$LOG"' EXIT
+    TMPDIR_3012=$(mktemp -d) || exit 1
+    LOG=$TMPDIR_3012/update.log
+    trap 'rm -rf "$TMPDIR_3012"' EXIT
     update() {
-      LC_ALL=C apt-get -o DPkg::Lock::Timeout=900 -o Acquire::Retries=3 update > "$LOG" 2>&1
+      # tee streams progress while retaining the apt exit status (POSIX sh has no pipefail).
+      FIFO=$TMPDIR_3012/update.fifo
+      mkfifo "$FIFO" || return 1
+      tee "$LOG" < "$FIFO" &
+      reader=$!
+      LC_ALL=C apt-get -o DPkg::Lock::Timeout=900 -o Acquire::Retries=3 update > "$FIFO" 2>&1
       rc=$?
-      cat "$LOG"
+      wait "$reader"
+      rm -f "$FIFO"
       return $rc
     }
     # "E: The repository '<uri> <suite> Release' no longer has a Release file." (only printed for a real 404)

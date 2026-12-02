@@ -75,10 +75,13 @@ final class QEMUEngine {
     fileprivate static var qemuThread: pthread_t?
     fileprivate static var finishedThroughExit = false
 
-    /// QEMU keeps global state that only a fresh load resets. After a clean stop the framework is unloaded (like
-    /// UTM) so the next start runs its constructors again; after an `exit()` some QEMU threads may still be alive,
-    /// so the image cannot be unloaded and a new start needs an app restart.
-    private(set) var requiresRelaunch = false
+    // QEMU and its dependencies keep process-global state even after qemu_cleanup. Never unload a started image.
+    private var relaunchNeeded = false
+    private var hasStarted = false
+    var requiresRelaunch: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return relaunchNeeded
+    }
 
     var isRunning: Bool {
         lock.lock(); defer { lock.unlock() }
@@ -99,8 +102,8 @@ final class QEMUEngine {
     private var loadedBinary: String?
 
     private func load(_ binary: String) throws {
-        // Another engine was only preloaded (never started): drop it if dyld lets it go.
-        if let loadedBinary, loadedBinary != binary, handle != nil, current != nil || !unloadImage() {
+        // Even a preloaded image may register callbacks in shared dependencies. Do not dlclose it to change engines.
+        if let loadedBinary, loadedBinary != binary {
             throw EngineError.load("Engine QEMU khác (JIT / không JIT) đã nạp trong phiên này. Hãy đóng hẳn Cityiscoding rồi mở lại để đổi chế độ CPU.")
         }
         if handle == nil {
@@ -147,8 +150,8 @@ final class QEMUEngine {
         guard let binary = Self.frameworkBinary(arch: arch, interpreter: interpreter) else { throw EngineError.missing(arch) }
         lock.lock()
         defer { lock.unlock() }
-        guard !requiresRelaunch else {
-            throw EngineError.load("QEMU vừa dừng đột ngột trong phiên này; hãy đóng hẳn Cityiscoding rồi mở lại để chạy máy ảo.")
+        guard !relaunchNeeded else {
+            throw EngineError.load("QEMU đã kết thúc trong phiên này; hãy đóng hẳn Cityiscoding rồi mở lại để chạy máy ảo.")
         }
         try load(binary)
     }
@@ -159,8 +162,8 @@ final class QEMUEngine {
         lock.lock()
         defer { lock.unlock() }
         guard current == nil else { throw EngineError.alreadyRunning }
-        guard !requiresRelaunch else {
-            throw EngineError.load("QEMU vừa dừng đột ngột trong phiên này; hãy đóng hẳn Cityiscoding rồi mở lại để chạy máy ảo.")
+        guard !relaunchNeeded else {
+            throw EngineError.load("QEMU đã kết thúc trong phiên này; hãy đóng hẳn Cityiscoding rồi mở lại để chạy máy ảo.")
         }
         guard let binary = Self.frameworkBinary(arch: arch, interpreter: interpreter) else { throw EngineError.missing(arch) }
         try load(binary)
@@ -205,6 +208,7 @@ final class QEMUEngine {
         }
         pthread_detach(thread)
         current = run
+        hasStarted = true
     }
 
     private func runQEMU(_ run: Run) -> Int32 {
@@ -225,42 +229,17 @@ final class QEMUEngine {
     fileprivate func finish(_ run: Run?, status: Int32, viaExit: Bool) {
         lock.lock()
         let finished = run ?? current
-        if finished === current { current = nil }
+        if finished === current {
+            current = nil
+            relaunchNeeded = hasStarted
+        }
         Self.qemuThread = nil
         lock.unlock()
         guard let finished else { return }
         let report = ExitReport(status: status, viaExit: viaExit, initFailed: finished.initFailed)
-        DispatchQueue.main.async { [weak self] in
-            self?.unloadAfterRun(viaExit: viaExit)
+        DispatchQueue.main.async {
             finished.completion(report)
         }
-    }
-
-    private func unloadAfterRun(viaExit: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
-        guard current == nil else { return }
-        if viaExit {
-            requiresRelaunch = true
-            return
-        }
-        // QEMU can only start again from a freshly loaded image. dyld keeps some images loaded after `dlclose`
-        // (thread-local variables); starting QEMU on its old global state crashes the app, so ask for a relaunch.
-        if !unloadImage() { requiresRelaunch = true }
-    }
-
-    /// `dlclose` and check that the image really left the process. Call with `lock` held.
-    private func unloadImage() -> Bool {
-        guard let h = handle, let binary = loadedBinary else { return true }
-        dlclose(h)
-        if let still = dlopen(binary, RTLD_NOLOAD | RTLD_NOW) {
-            dlclose(still)
-            handle = dlopen(binary, RTLD_LOCAL | RTLD_NOW)
-            return false
-        }
-        handle = nil
-        loadedBinary = nil
-        return true
     }
 
     fileprivate func finishFromExit() {
@@ -276,86 +255,14 @@ private func qemuAtExitHandler() {
     pthread_exit(nil)
 }
 
-/// Captures this process's stderr (fd 2) through a pipe, the way UTM's QEMU logging does: QEMU prints the reason for
-/// every fatal error (bad option, memory, TCG buffer, firmware size…) on stderr right before it calls exit(), and
-/// without this the app only knew "QEMU stopped". Everything is still forwarded to the original stderr.
+/// Compatibility facade: the application owns stdout/stderr redirection exactly once, from launch.
 final class QEMUStderrCapture: @unchecked Sendable {
     static let shared = QEMUStderrCapture()
-
-    private let queue = DispatchQueue(label: "3012.qemu.stderr")
-    private var installed = false
-    private var readFD: Int32 = -1
-    private var originalFD: Int32 = -1
-    private var source: DispatchSourceRead?
-    private var runText = Data()
-    private var pending = Data()
-    /// Called on the main thread with each complete line QEMU printed during the current run.
-    var onLine: ((String) -> Void)?
-
-    func install() {
-        queue.sync {
-            guard !installed else { return }
-            var fds: [Int32] = [-1, -1]
-            guard pipe(&fds) == 0 else { return }
-            let original = dup(STDERR_FILENO)
-            guard original >= 0, dup2(fds[1], STDERR_FILENO) >= 0 else {
-                close(fds[0]); close(fds[1])
-                if original >= 0 { close(original) }
-                return
-            }
-            close(fds[1])
-            setvbuf(stderr, nil, _IONBF, 0)
-            let flags = fcntl(fds[0], F_GETFL)
-            _ = fcntl(fds[0], F_SETFL, flags | O_NONBLOCK)
-            readFD = fds[0]
-            originalFD = original
-            installed = true
-            let src = DispatchSource.makeReadSource(fileDescriptor: fds[0], queue: queue)
-            src.setEventHandler { [weak self] in self?.readAvailable() }
-            src.resume()
-            source = src
-        }
+    var onLine: ((String) -> Void)? {
+        get { ProcessDiagnosticCapture.shared.onStderrLine }
+        set { ProcessDiagnosticCapture.shared.onStderrLine = newValue }
     }
-
-    /// Starts a new run: earlier output is no longer reported.
-    func beginRun() {
-        queue.sync {
-            readAvailable()
-            runText.removeAll()
-            pending.removeAll()
-        }
-    }
-
-    /// Everything QEMU printed during the current run (after reading what is still in the pipe).
-    func runOutput() -> String {
-        queue.sync {
-            readAvailable()
-            return String(decoding: runText, as: UTF8.self)
-        }
-    }
-
-    /// On `queue`.
-    private func readAvailable() {
-        guard readFD >= 0 else { return }
-        var buffer = [UInt8](repeating: 0, count: 8192)
-        while true {
-            let n = read(readFD, &buffer, buffer.count)
-            guard n > 0 else { break }
-            if originalFD >= 0 { _ = buffer.withUnsafeBufferPointer { write(originalFD, $0.baseAddress, n) } }
-            let chunk = Data(buffer[0..<n])
-            runText.append(chunk)
-            if runText.count > 64 * 1024 { runText.removeFirst(runText.count - 48 * 1024) }
-            pending.append(chunk)
-            var lines: [String] = []
-            while let newline = pending.firstIndex(of: 0x0A) {
-                let line = String(decoding: pending[pending.startIndex..<newline], as: UTF8.self)
-                pending.removeSubrange(pending.startIndex...newline)
-                if !line.trimmingCharacters(in: .whitespaces).isEmpty { lines.append(line) }
-            }
-            if pending.count > 4096 { pending.removeAll() }
-            if !lines.isEmpty, let handler = onLine {
-                DispatchQueue.main.async { lines.forEach(handler) }
-            }
-        }
-    }
+    func install() { ProcessDiagnosticCapture.shared.install() }
+    func beginRun() { ProcessDiagnosticCapture.shared.beginStderrRun() }
+    func runOutput() -> String { ProcessDiagnosticCapture.shared.stderrRunOutput() }
 }

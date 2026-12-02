@@ -69,6 +69,7 @@ struct VirtualMachinesSheet: View {
                       secondaryButton: .cancel())
             }
             .onAppear { service.reload() }
+            .onReceive(NotificationCenter.default.publisher(for: .vmTerminalReady)) { _ in showAdd = false; dismiss() }
         }
     }
 
@@ -129,6 +130,8 @@ private struct VirtualMachineDetail: View {
     @State private var confirmDelete = false
     @State private var working = ""
     @State private var copied = false
+    @State private var pendingSwitch: VMOpenRequest?
+    @State private var confirmSwitch = false
 
     private var machine: VirtualMachineConfig? { service.machines.first { $0.id == machineID } }
 
@@ -148,6 +151,16 @@ private struct VirtualMachineDetail: View {
         }
         .navigationTitle(machine?.name ?? "")
         .onAppear { load() }
+        .onReceive(NotificationCenter.default.publisher(for: .vmTerminalReady)) { _ in showReinstall = false }
+        .confirmationDialog(preferences.tr("Chuyển máy ảo?", "Switch VM?"), isPresented: $confirmSwitch, titleVisibility: .visible) {
+            Button(preferences.tr("Tiếp tục", "Continue"), role: .destructive) {
+                guard let request = pendingSwitch else { return }
+                Task { await deferSwitch(request) }
+            }
+            Button(preferences.tr("Huỷ", "Cancel"), role: .cancel) {}
+        } message: {
+            Text(preferences.tr("Máy hiện tại sẽ được lưu và tắt. Bạn phải đóng hẳn ứng dụng rồi mở lại để chạy máy đã chọn.", "The current VM will be flushed and stopped. Close the app completely and reopen it to start the selected VM."))
+        }
         .sheet(isPresented: $showReinstall) {
             if let vm = machine {
                 VMSetupView(preferences: preferences, purpose: .reinstall(vm), embedded: true, onSkip: { showReinstall = false })
@@ -304,18 +317,25 @@ private struct VirtualMachineDetail: View {
         }
     }
 
-    private func stopOtherMachine(_ vm: VirtualMachineConfig) async -> Bool {
-        guard service.runState.isActive, service.runningID != vm.id else { return true }
-        working = preferences.tr("Đang tắt máy ảo đang chạy…", "Shutting down the running VM…")
+    private func deferSwitch(_ request: VMOpenRequest) async {
+        guard request.save() else {
+            service.lastError = preferences.tr("Không lưu được yêu cầu chuyển máy.", "Could not save the VM switch request.")
+            return
+        }
+        AlpineTerminalManager.shared.closeForMachineSwitch()
         await service.flushGuest()
         await service.stop()
         let stopped = await service.waitForExit(timeout: 60)
-        working = ""
-        if !stopped || QEMUEngine.shared.requiresRelaunch {
-            service.lastError = preferences.tr("Không tắt gọn được. Đóng hẳn Cityiscoding rồi mở lại.", "It did not stop cleanly. Close Cityiscoding and reopen it.")
-            return false
-        }
-        return true
+        service.lastError = stopped
+            ? preferences.tr("Đã tắt máy. Đóng hẳn ứng dụng và mở lại để tiếp tục.", "VM stopped. Close the app completely and reopen it to continue.")
+            : preferences.tr("Máy chưa tắt gọn. Đóng hẳn ứng dụng và mở lại để tiếp tục.", "VM did not stop cleanly. Close the app completely and reopen it to continue.")
+    }
+
+    private func stopOtherMachine(_ vm: VirtualMachineConfig) async -> Bool {
+        guard service.runState.isActive, service.runningID != vm.id else { return true }
+        pendingSwitch = VMOpenRequest(target: vm.id, action: vm.mode == .desktop ? .desktop : (vm.installed ? .terminal : .install))
+        confirmSwitch = true
+        return false
     }
 
     private func useAsTerminal(_ vm: VirtualMachineConfig) async {
@@ -328,6 +348,7 @@ private struct VirtualMachineDetail: View {
         working = preferences.tr("Đang khởi động \(vm.name)…", "Starting \(vm.name)…")
         let ok = await AlpineRuntimeService.shared.prepare()
         working = ok ? preferences.tr("\(vm.name) đã sẵn sàng.", "\(vm.name) is ready.") : ""
+        if ok { VMOpenRequest.clear(); NotificationCenter.default.post(name: .vmTerminalReady, object: nil) }
         if !ok, case .failed(let reason) = AlpineRuntimeService.shared.state { service.lastError = reason }
     }
 
@@ -342,6 +363,7 @@ private struct VirtualMachineDetail: View {
                 return
             }
         }
+        VMOpenRequest.clear()
         showDisplay = true
     }
 

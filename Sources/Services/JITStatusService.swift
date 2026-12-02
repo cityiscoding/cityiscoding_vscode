@@ -175,6 +175,9 @@ public final class JITStatusService: ObservableObject {
         }
         if let url { UIApplication.shared.open(url) }
         DispatchQueue.main.asyncAfter(deadline: .now() + (url == nil ? 0.3 : 1.5)) {
+            AppDiagnosticLog.shared.record("app", "intentional JIT relaunch")
+            AppDiagnosticLog.shared.endSession()
+            AppDiagnosticLog.shared.flush()
             UserDefaults.standard.synchronize()
             // `_exit`, not `exit`: the loaded QEMU libraries register exit handlers that are not safe to run from
             // here, which showed up as a crash on the way out.

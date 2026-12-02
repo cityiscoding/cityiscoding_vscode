@@ -401,6 +401,7 @@ public final class PCSyncService: NSObject, ObservableObject {
     }
 
     public func connectWithQuickPIN(_ rawPin: String) async {
+        AppDiagnosticLog.shared.record("sync", "pairing requested")
         let pin = rawPin.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !pin.isEmpty else {
             statusMessage = "Nhập mã PIN 6 số hiển thị trên VS Code."
@@ -417,6 +418,7 @@ public final class PCSyncService: NSObject, ObservableObject {
 
     // MARK: - Connect (Wi-Fi LAN <5ms -> Permanent Key E2EE Relay -> Legacy Tunnel)
     public func connectAuto() async {
+        AppDiagnosticLog.shared.record("sync", "connection requested")
         shouldStayConnected = true
         reconnectTask?.cancel()
         disconnectInternal(keepDesired: true)
@@ -474,6 +476,7 @@ public final class PCSyncService: NSObject, ObservableObject {
     }
 
     public func disconnect() {
+        AppDiagnosticLog.shared.record("sync", "disconnect requested")
         shouldStayConnected = false
         reconnectTask?.cancel()
         disconnectInternal(keepDesired: false)

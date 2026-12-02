@@ -336,7 +336,7 @@ enum LinuxStorageLayout {
 
     /// Top-level projects of the very old layout (folders directly in Documents) move into the workspace.
     static let projectSkip: Set<String> = ["Alpine", "Linux", "VMs", "Inbox", "_RemoteVPS", "Extensions", "Skills",
-                                           "root", "home", "var", "www", "srv", "etc", "opt", "usr"]
+                                           "root", "home", "var", "www", "srv", "etc", "opt", "usr", "Debug.txt", "Debug.previous.txt"]
 
     @discardableResult
     static func migrateProjects(from documents: URL, to workspace: URL, fileManager fm: FileManager = .default) -> Bool {

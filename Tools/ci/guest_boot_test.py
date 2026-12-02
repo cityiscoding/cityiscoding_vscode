@@ -259,11 +259,11 @@ PENALTY_CHECK = ("if sshd -T 2>/dev/null | grep -qi '^persourcepenalties'; then 
 CHECKS = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; command -v git curl sudo tmux socat rsync >/dev/null; "
           "passwd -S root | grep -q '^root L'; sshd -T | grep -q '^maxsessions 64'; sshd -T | grep -q '^passwordauthentication no'; "
           "grep -q '^documents /documents 9p' /etc/fstab; modprobe 9pnet_virtio; mountpoint -q /documents; mountpoint -q /root; "
-          "command -v apk >/dev/null; " + PENALTY_CHECK + "df -h / | tail -1; echo checks-ok")
+          "command -v apk >/dev/null; command -v apt-get >/dev/null; apt-get --version >/dev/null; sudo -n true; " + PENALTY_CHECK + "df -h / | tail -1; echo checks-ok")
 # Alpine as installed by the app: busybox passwd has no -S, and the toolchains come later (AlpineProvisioner).
 CHECKS_ALPINE = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; sshd -T | grep -q '^maxsessions 64'; "
                  "grep -q '^documents /documents 9p' /etc/fstab; modprobe 9pnet_virtio; mountpoint -q /documents; "
-                 "mountpoint -q /root; command -v apt >/dev/null; " + PENALTY_CHECK + "df -h / | tail -1; echo checks-ok")
+                 "mountpoint -q /root; command -v apt >/dev/null; apk --version >/dev/null; sudo -n true; " + PENALTY_CHECK + "df -h / | tail -1; echo checks-ok")
 
 
 def why_no_login(port):
@@ -379,6 +379,14 @@ def verify(work, port, checks=CHECKS):
         code, _ = ssh(work, port, "true", timeout=120)
         if code != 0:
             raise Failed(f"fresh connection {attempt} of 5 refused after the hooks\n" + why_no_key_login(work, port))
+    # Exercise a real small package installation on native apt guests in disposable CI VMs.
+    code, output = ssh(work, port, "if [ -f /etc/alpine-release ]; then echo alpine-skip; else "
+                       "apt-get -o DPkg::Lock::Timeout=900 update && "
+                       "apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends sl && "
+                       "dpkg-query -W -f='${Status}' sl | grep -q 'install ok installed' && "
+                       "sudo -n true && echo apt-install-ok; fi", timeout=900)
+    if code != 0 or not ("apt-install-ok" in output or "alpine-skip" in output):
+        raise Failed("native apt install/sudo check failed:\n" + output[-2000:])
     second = run_hooks(work, port, "second run, idempotent")
     code, output = ssh(work, port, checks)
     if code != 0 or "checks-ok" not in output:
@@ -630,8 +638,50 @@ def cloud(work, port, key, distro_id):
         annotate("notice", f"{distro_id} configured after {int(time.time() - START) // 60} minutes")
         wait_for_key_login(vm, work, port, 20)
         verify(work, port)
+        # Restart QEMU as a new process with the same disk, not merely a guest reset.
+        vm.stop()
+        vm = VM(work, disk, "qcow2", port)
+        wait_for_key_login(vm, work, port, 20)
+        verify(work, port)
     finally:
         vm.stop()
+
+
+def upstream_identity(guest):
+    """Include the upstream checksum manifest; unavailable or invalid manifests must never hit a pass cache."""
+    if guest == "dietpi":
+        url = DIETPI + ".sha256"
+    elif guest == "alpine":
+        url = ALPINE + "latest-releases.yaml"
+    elif guest == "netboot":
+        url = NETBOOT + "SHA256SUMS"
+    else:
+        info = distro_info(CLOUD_IDS[guest])
+        url = info["BASE"] + info["SUMS"]
+    request = urllib.request.Request(url, headers={"User-Agent": "guest-boot-test"})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            manifest = response.read(4 * 1024 * 1024 + 1)
+    except OSError as error:
+        raise Failed(f"cannot retrieve image identity from {url}: {error}") from error
+    if len(manifest) > 4 * 1024 * 1024:
+        raise Failed("image checksum manifest is too large")
+    text = manifest.decode("utf-8")
+    if guest == "alpine":
+        valid = any(re.search(r"flavor:\s*alpine-virt\s*$", block, re.M) and
+                    re.search(r"sha256:\s*[0-9a-f]{64}\b", block, re.I)
+                    for block in re.split(r"\n-", "\n" + text))
+    elif guest == "dietpi":
+        valid = bool(re.match(r"\s*[0-9a-f]{64}\b", text, re.I))
+    else:
+        filename = "netboot/mini.iso" if guest == "netboot" else distro_info(CLOUD_IDS[guest])["FILE"]
+        valid = any(len(fields := line.split()) >= 2 and
+                    re.fullmatch(r"[0-9a-fA-F]{64}|[0-9a-fA-F]{128}", fields[0]) and
+                    fields[-1].lstrip("*").lstrip("./") == filename
+                    for line in text.splitlines())
+    if not valid:
+        raise Failed(f"image checksum missing or invalid in {url}")
+    return url + "\n" + hashlib.sha256(manifest).hexdigest()
 
 
 def fingerprint(guest):
@@ -650,6 +700,15 @@ def fingerprint(guest):
     else:
         parts = [gen("distro", CLOUD_IDS[guest]), gen("cloud-user-data", "KEY", distro_info(CLOUD_IDS[guest]).get("FAMILY", "debian"))]
     parts.append(gen("hooks", "CI"))
+    parts.append(upstream_identity(guest))
+    # Cover host-side boot logic and helper-image configuration, not just generated text.
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+    for path in ("Sources/Services/VMGuestSetup.swift", "Sources/Services/VMGuestSSH.swift",
+                 "Sources/Services/AlpineRuntimeService.swift", "Sources/Services/VirtualMachineService.swift",
+                 "Sources/Services/QMPClient.swift", "Sources/Services/QEMUEngine.swift", ".github/workflows/linux-guests.yml",
+                 "Tools/ci/scriptgen/main.swift"):
+        with open(os.path.join(root, path), encoding="utf-8") as source:
+            parts.append(source.read())
     # The test itself is part of what passed.
     parts.append(open(__file__, encoding="utf-8").read())
     return hashlib.sha256("\0".join([str(revision)] + parts).encode()).hexdigest()[:20]
