@@ -268,9 +268,10 @@ enum AgentCommandRunner {
         case "skills":
             let library = AgentSkillLibrary.shared.skills
             let text = library.isEmpty
-                ? tr("Chưa có SKILL.md. Dùng /autoskills, /learn, hoặc thêm thư mục .claude/skills/<tên>/SKILL.md, Tệp › Cityiscoding › root › .cityiscoding › skills.", "No SKILL.md yet. Use /autoskills, /learn, or add .claude/skills/<name>/SKILL.md or Files › Cityiscoding › root › .cityiscoding › skills.")
+                ? tr("Chưa có SKILL.md. Dùng /find-skills, /autoskills, /learn, hoặc thêm thư mục .claude/skills/<tên>/SKILL.md, Tệp › Cityiscoding › root › .cityiscoding › skills.", "No SKILL.md yet. Use /find-skills, /autoskills, /learn, or add .claude/skills/<name>/SKILL.md or Files › Cityiscoding › root › .cityiscoding › skills.")
                 : library.map { "/\($0.name) (\($0.source)) — \($0.description.prefix(90))" }.joined(separator: "\n")
-            ctx.note(text + "\n" + tr("Tự dùng skill phù hợp: ", "Auto-use matching skills: ") + (AgentSkillLibrary.shared.autoUse ? "on" : "off"))
+            ctx.note(text + "\n" + tr("Tự dùng skill phù hợp: ", "Auto-use matching skills: ") + (AgentSkillLibrary.shared.autoUse ? "on" : "off")
+                     + "\n" + tr("Thêm skill: /find-skills <từ khoá>, /add-skill owner/repo@skill, /autoskills, /learn", "Add skills: /find-skills <keywords>, /add-skill owner/repo@skill, /autoskills, /learn"))
             return .handled
         case "learn":
             let global = args.contains("--global")
@@ -284,6 +285,47 @@ enum AgentCommandRunner {
             let output = await AgentSkillLibrary.shared.runAutoskills(projectGuestPath: AlpineRuntimeService.shared.guestPath(for: root))
             await AgentSkillLibrary.shared.reload(projectRoot: root, force: true)
             ctx.note(String(output.suffix(1500)) + "\n" + tr("Skill hiện có: \(AgentSkillLibrary.shared.skills.count)", "Skills now: \(AgentSkillLibrary.shared.skills.count)"))
+            return .handled
+        case "find-skills":
+            guard !args.isEmpty else {
+                ctx.note(tr("Dùng: /find-skills <từ khoá>, ví dụ /find-skills swiftui performance", "Usage: /find-skills <keywords>, e.g. /find-skills swiftui performance"))
+                return .handled
+            }
+            ctx.note(tr("Đang tìm \"\(args)\" trên skills.sh…", "Searching skills.sh for \"\(args)\"…"))
+            do {
+                let hits = try await AgentSkillLibrary.shared.findSkills(args)
+                guard !hits.isEmpty else {
+                    ctx.note(tr("Không có skill nào cho \"\(args)\". Thử từ khoá khác, hoặc /learn sau khi làm xong để tự tạo skill.",
+                                "No skill for \"\(args)\". Try other keywords, or /learn after the task to write your own."))
+                    return .handled
+                }
+                let lines = hits.prefix(10).map { hit in
+                    // find-skills: be careful with skills few people use.
+                    let caution = hit.installs < 100 ? tr(" · ít người dùng", " · few installs") : ""
+                    return "/add-skill \(hit.spec)  — \(SkillRegistry.installsLabel(hit.installs)) installs\(caution)\n  \(hit.url)"
+                }
+                ctx.note(tr("Skill trên skills.sh (nhiều lượt cài, nguồn uy tín thì nên dùng hơn):\n", "Skills on skills.sh (prefer many installs and known sources):\n")
+                         + lines.joined(separator: "\n"))
+            } catch {
+                ctx.note(tr("Không tìm được trên skills.sh: ", "skills.sh search failed: ") + error.localizedDescription)
+            }
+            return .handled
+        case "add-skill":
+            let global = args.contains("--global")
+            let raw = args.replacingOccurrences(of: "--global", with: "").trimmingCharacters(in: .whitespaces)
+            guard let spec = SkillRegistry.parseSpec(raw) else {
+                ctx.note(tr("Dùng: /add-skill owner/repo@skill [--global] (tìm bằng /find-skills)", "Usage: /add-skill owner/repo@skill [--global] (find one with /find-skills)"))
+                return .handled
+            }
+            ctx.note(tr("Đang tải skill \(spec.skill) từ github.com/\(spec.owner)/\(spec.repo)…", "Downloading skill \(spec.skill) from github.com/\(spec.owner)/\(spec.repo)…"))
+            do {
+                let skill = try await AgentSkillLibrary.shared.installSkill(spec, projectRoot: root, global: global)
+                let place = global ? tr("thư mục skill chung", "the global skill folder") : ".claude/skills"
+                ctx.note(tr("Đã cài /\(skill?.name ?? spec.skill) vào \(place). Model tự dùng khi yêu cầu khớp, hoặc gõ /\(skill?.name ?? spec.skill).",
+                            "Installed /\(skill?.name ?? spec.skill) into \(place). Models use it when a request matches, or type /\(skill?.name ?? spec.skill)."))
+            } catch {
+                ctx.note(tr("Cài skill lỗi: ", "Skill install failed: ") + error.localizedDescription)
+            }
             return .handled
         case "map":
             let map = ProjectMapService.shared

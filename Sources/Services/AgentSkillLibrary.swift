@@ -135,8 +135,58 @@ public final class AgentSkillLibrary: ObservableObject {
             }
             return result
         }.value
-        skills = found
+        // A find-skills installed from skills.sh replaces the built-in one.
+        skills = found + (found.contains { $0.name == Self.findSkillsBuiltIn.name } ? [] : [Self.findSkillsBuiltIn])
         tokenCache = [:]
+    }
+
+    // MARK: - find-skills (skills.sh)
+
+    /// Built-in find-skills, so every model knows it can extend itself with `/find-skills` and `/add-skill`.
+    static let findSkillsBuiltIn = LibrarySkill(
+        id: "builtin:find-skills", name: "find-skills",
+        description: "Discover and install agent skills when the user asks \"how do I do X\", \"is there a skill for X\", \"find a skill for X\", or wants the agent to get better at a domain.",
+        body: """
+        # Find skills (built in)
+        Adapted for Cityiscoding from vercel-labs/skills `find-skills` (MIT License, Copyright (c) 2026 Vercel, Inc.).
+
+        ## When to use
+        The user asks "how do I do X", "is there a skill for X", "find a skill for X", wants the agent to get better at a
+        domain (a framework, testing, deployment, design, docs…), or the task needs specialised know-how that no skill in
+        the library covers.
+
+        ## Steps
+        1. Check the skill library index first: when a listed skill fits, follow it.
+        2. Otherwise choose 1–3 specific keywords ("swiftui performance", "playwright e2e", "changelog") and ask the user
+           to run `/find-skills <keywords>`: it searches skills.sh with the same ranking as `npx skills find` (in the
+           terminal VM, `npx skills find <keywords>` lists the same skills).
+        3. Recommend only well-used skills from reputable sources: prefer 1K+ installs, be careful under 100, and put
+           official sources (vercel-labs, anthropics, microsoft, the framework's own organisation) first.
+        4. Present each one with its name, what it does, installs, source, the install line `/add-skill owner/repo@skill`
+           (`--global` installs it for every project) and its page https://skills.sh/owner/repo/skill.
+        5. Once installed it lives in .claude/skills and is picked automatically for matching requests.
+        6. When nothing fits, say so and do the task directly; afterwards `/learn` can save the approach as a skill.
+        """,
+        source: "built-in", path: URL(fileURLWithPath: "/cityiscoding/built-in/find-skills/SKILL.md"),
+        modelInvocable: true, isCommand: false)
+
+    /// `/find-skills`: skills.sh search, best match first.
+    public func findSkills(_ query: String) async throws -> [SkillRegistry.Hit] {
+        note = "Đang tìm skill trên skills.sh…"
+        defer { note = "" }
+        return try await SkillRegistry.find(query)
+    }
+
+    /// `/add-skill`: copies the skill from GitHub into the project's `.claude/skills` (or the global folder, which every
+    /// project and the VM's Claude Code read) and reloads the library, so every model can use it right away.
+    public func installSkill(_ spec: SkillRegistry.Spec, projectRoot: URL, global: Bool) async throws -> LibrarySkill? {
+        let base = global ? Self.globalSkillsFolder : projectRoot.appendingPathComponent(".claude/skills", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        note = "Đang cài \(spec.owner)/\(spec.repo)@\(spec.skill)…"
+        defer { note = "" }
+        let folder = try await SkillRegistry.install(spec, into: base)
+        await reload(projectRoot: projectRoot, force: true)
+        return skills.first { $0.path.deletingLastPathComponent().standardizedFileURL == folder.standardizedFileURL }
     }
 
     nonisolated static func scan(folder: URL, source: String, commands: Bool) -> [LibrarySkill] {
@@ -153,7 +203,8 @@ public final class AgentSkillLibrary: ObservableObject {
                 files.append((url, name))
             }
         } else {
-            for dir in (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [] {
+            // Hidden folders are an install in progress or the previous copy of a skill (/add-skill).
+            for dir in (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])) ?? [] {
                 let file = dir.appendingPathComponent("SKILL.md")
                 if fm.fileExists(atPath: file.path) { files.append((file, dir.lastPathComponent)) }
             }
@@ -224,7 +275,11 @@ public final class AgentSkillLibrary: ObservableObject {
     /// Prompt section: a one-line index of every skill + the full text of the ones that match (or were typed).
     public func promptSection(for prompt: String, explicit: [LibrarySkill]) -> String {
         guard !skills.isEmpty else { return "" }
-        let picked = (explicit + relevant(for: prompt)).reduce(into: [LibrarySkill]()) { list, skill in
+        // BM25 scores stay low while the library is small, so a request that talks about skills also gets find-skills.
+        let lowered = prompt.lowercased()
+        let asksForSkills = autoUse && (lowered.contains("skill") || lowered.contains("kỹ năng") || lowered.contains("kĩ năng"))
+        let finder = asksForSkills ? skills.filter { $0.name == Self.findSkillsBuiltIn.name } : []
+        let picked = (explicit + relevant(for: prompt) + finder).reduce(into: [LibrarySkill]()) { list, skill in
             if !list.contains(where: { $0.id == skill.id }) { list.append(skill) }
         }
         var parts: [String] = []
