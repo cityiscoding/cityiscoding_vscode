@@ -60,5 +60,14 @@
 - [x] skills regression passes offline and `--live` (search "swiftui", install vercel-labs/skills@find-skills).
 - [x] local boot alpine-tiny: PASS after 34 min (configured 22 min, hooks, 9p, restart, toolchain job ok twice) →
       alpineTiny selectable + in the CI matrix.
-- [ ] local boot ubuntu-minimal (running: configured after 25 min, hooks ok).
-- [ ] Xcode build: CI only (no Swift/iOS SDK here).
+- [x] local boot ubuntu-minimal: PASS after 57 min (toolchain job ok 446 s, after restart 54 s).
+- [x] Pushed to `main` (fast-forward 0f7e348..9447d59). CI on 9447d59: "Build Cityiscoding Unsigned IPA" success
+      (release v6.0.0-b147); "Linux guests" success — regressions incl. toolchain + skills, real boots of alpine,
+      alpine-tiny, dietpi, debian13, ubuntu-minimal (each runs check_toolchain).
+
+## Open
+- Repo-level skills for Claude Code (find-skills, swiftui-pro, bash-defensive-patterns) need the user to run
+  `npx skills add …` themselves (permission classifier denied it for the agent).
+- The `origin` remote URL embeds a GitHub token: user should revoke it and use a credential helper.
+- OpenWrt (no Node.js), Void (1.17 GB aarch64 ISO, no unattended install), MLL / Tiny Core / SliTaz (x86-only engine)
+  not added — evidence above.
