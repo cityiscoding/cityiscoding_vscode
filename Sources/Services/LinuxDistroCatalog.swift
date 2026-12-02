@@ -50,14 +50,25 @@ public struct LinuxDistro: Identifiable, Equatable {
         viSummary: "Nhẹ và nhanh nhất. apk, sudo, lệnh apt tương thích. Thư viện cần glibc có thể không chạy.",
         enSummary: "Lightest and fastest. apk, sudo and an apt-compatible command. Some glibc-only binaries will not run.")
 
-    /// The official Alpine cloud image: a ready disk, so there is no installer to wait for.
+    /// The official Alpine cloud image: a ready disk, so there is no installer to wait for. The 3.24 images are named
+    /// `generic_alpine-<version>-aarch64-uefi-cloudinit-r<n>.qcow2` (the older pattern here matched nothing any more).
     public static let alpineCloud = LinuxDistro(
         id: "alpine-cloud", name: "Alpine (ảnh đĩa sẵn)", family: .alpine, kind: .cloudImage,
         baseURL: "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/cloud/", fileName: "",
-        checksumFileName: "", downloadMB: 184, minDiskGB: 4, minMemoryMB: 512,
+        checksumFileName: "", downloadMB: 228, minDiskGB: 4, minMemoryMB: 512,
         viSummary: "Alpine chính thức đã cài sẵn trên ổ đĩa: tải xong là chạy, không qua trình cài đặt.",
         enSummary: "Official Alpine already installed on a disk image: boots right after the download, no installer.",
-        filePattern: "alpine-[0-9]+\\.[0-9]+\\.[0-9]+-aarch64-cloudinit-r[0-9]+\\.qcow2")
+        filePattern: "generic_alpine-[0-9]+\\.[0-9]+\\.[0-9]+-aarch64-uefi-cloudinit-r[0-9]+\\.qcow2")
+
+    /// Alpine's "tiny" cloud image: configured by tiny-cloud (a few shell scripts) instead of cloud-init (Python), so
+    /// the first boot is short and nothing heavy stays installed. Same Alpine and apk as the installer gives.
+    public static let alpineTiny = LinuxDistro(
+        id: "alpine-tiny", name: "Alpine Tiny (ảnh đĩa sẵn)", family: .alpine, kind: .cloudImage,
+        baseURL: "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/cloud/", fileName: "",
+        checksumFileName: "", downloadMB: 161, minDiskGB: 4, minMemoryMB: 512,
+        viSummary: "Alpine chính thức dựng sẵn, cấu hình bằng tiny-cloud (không cần Python/cloud-init): không qua trình cài đặt. apk, musl; thư viện cần glibc có thể không chạy.",
+        enSummary: "Official ready-made Alpine configured by tiny-cloud (no Python / cloud-init): no installer. apk, musl; some glibc-only binaries will not run.",
+        filePattern: "generic_alpine-[0-9]+\\.[0-9]+\\.[0-9]+-aarch64-uefi-tiny-r[0-9]+\\.qcow2")
 
     /// DietPi's official ARM64 virtual machine image (the x86_64 builds cannot run: the engine is aarch64).
     public static let dietpi = LinuxDistro(
@@ -121,7 +132,7 @@ public struct LinuxDistro: Identifiable, Equatable {
     /// What the setup screen offers: only light systems that the CI boot test (Tools/ci/guest_boot_test.py) installs,
     /// runs the app's hooks on and checks the shared folders of. The hour-long network installer (`debianNetboot`)
     /// and the end-of-life `debian11` stay in `all` so machines made by earlier builds keep working.
-    public static let selectable: [LinuxDistro] = [dietpi, ubuntuMinimal, alpine, debian13]
+    public static let selectable: [LinuxDistro] = [dietpi, ubuntuMinimal, alpine, alpineTiny, debian13]
     /// Every system a VM on disk may be: machines made by earlier builds keep working.
     /// (Listed explicitly: 17f7f05 took netboot / Debian 11 out of `selectable`, which silently dropped them from here too,
     /// so an existing "Debian 13 Netboot" VM was looked up as Alpine.)
@@ -177,6 +188,8 @@ public enum CloudSeed {
             .map { $0.isEmpty ? "" : "    " + $0 }.joined(separator: "\n")
         // The early script only concerns systemd.
         let bootcommands = family == .alpine ? "" : "bootcmd:\n  - |\n" + early + "\n"
+        // Alpine's tiny-cloud runs each runcmd entry with `sh -c "<entry>"`, so it needs the command as a string (an
+        // argv list ran nothing there); cloud-init accepts both forms.
         return """
         #cloud-config
         \(bootcommands)disable_root: false
@@ -193,7 +206,7 @@ public enum CloudSeed {
             content: |
         \(script)
         runcmd:
-          - [ /usr/local/sbin/cityiscoding-firstboot ]
+          - \(family == .alpine ? "/usr/local/sbin/cityiscoding-firstboot" : "[ /usr/local/sbin/cityiscoding-firstboot ]")
 
         """
     }

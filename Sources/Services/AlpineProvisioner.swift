@@ -1,48 +1,6 @@
 import Foundation
 import Network
 
-/// How much of the toolchain is kept installed in Alpine.
-public enum AlpineProvisionProfile: String, CaseIterable, Identifiable {
-    case minimal
-    case recommended
-    case full
-
-    public var id: String { rawValue }
-
-    public var rank: Int {
-        switch self {
-        case .minimal: return 0
-        case .recommended: return 1
-        case .full: return 2
-        }
-    }
-
-    public var viTitle: String {
-        switch self {
-        case .minimal: return "Gọn"
-        case .recommended: return "Cân bằng"
-        case .full: return "Đầy đủ"
-        }
-    }
-
-    public var enTitle: String {
-        switch self {
-        case .minimal: return "Lean"
-        case .recommended: return "Balanced"
-        case .full: return "Full"
-        }
-    }
-}
-
-/// A set of Alpine packages that give an AI coding agent one capability (a language, a build tool...).
-public struct AlpineToolGroup: Identifiable, Hashable {
-    public let id: String
-    public let viTitle: String
-    public let enTitle: String
-    public let packages: [String]
-    public let minProfile: AlpineProvisionProfile
-}
-
 /// Keeps the Alpine toolchain complete: after Alpine boots it checks which packages the coding agents rely on are
 /// missing and installs only those (nothing is touched when everything is already there).
 @MainActor
@@ -66,62 +24,13 @@ public final class AlpineProvisioner: ObservableObject {
         case failed(String)
     }
 
-    /// Ordered so the most useful tools arrive first; heavy toolchains come last.
-    public static let allGroups: [AlpineToolGroup] = [
-        AlpineToolGroup(id: "base", viTitle: "Công cụ nền (git, curl, ripgrep, jq, vim…)", enTitle: "Base tools (git, curl, ripgrep, jq, vim…)",
-                        packages: ["bash", "coreutils", "findutils", "grep", "sed", "gawk", "diffutils", "patch", "less", "tar", "gzip",
-                                   "bzip2", "xz", "zip", "unzip", "curl", "wget", "ca-certificates", "openssl", "git", "openssh-client",
-                                   "rsync", "jq", "ripgrep", "fd", "tree", "file", "nano", "vim", "sqlite", "make", "bind-tools", "tzdata",
-                                   "tmux", "socat", "util-linux-misc"],
-                        minProfile: .minimal),
-        AlpineToolGroup(id: "python", viTitle: "Python 3 + pip + pytest", enTitle: "Python 3 + pip + pytest",
-                        packages: ["python3", "py3-pip", "python3-dev", "py3-setuptools", "py3-wheel", "py3-virtualenv",
-                                   "libffi-dev", "openssl-dev", "py3-pytest", "py3-requests", "py3-yaml"],
-                        minProfile: .minimal),
-        AlpineToolGroup(id: "cpp", viTitle: "C / C++ (gcc, clang, cmake, gdb)", enTitle: "C / C++ (gcc, clang, cmake, gdb)",
-                        packages: ["build-base", "linux-headers", "pkgconf", "cmake", "samurai", "autoconf", "automake", "libtool",
-                                   "bison", "flex", "gdb", "clang", "lld"],
-                        minProfile: .minimal),
-        // The `node` binary itself is handled by AlpineNodeCompat (Alpine 3.19's build crashes with SIGILL in iSH);
-        // only the tools that sit on top of it are listed here.
-        AlpineToolGroup(id: "node", viTitle: "Node.js + npm + yarn", enTitle: "Node.js + npm + yarn",
-                        // nodejs-dev: headers for native modules, so node-gyp does not download them each time.
-                        packages: ["npm", "yarn", "nodejs-dev"],
-                        minProfile: .minimal),
-        AlpineToolGroup(id: "go", viTitle: "Go", enTitle: "Go",
-                        packages: ["go"],
-                        minProfile: .recommended),
-        AlpineToolGroup(id: "ruby", viTitle: "Ruby + Bundler", enTitle: "Ruby + Bundler",
-                        packages: ["ruby", "ruby-dev", "ruby-bundler"],
-                        minProfile: .recommended),
-        AlpineToolGroup(id: "php", viTitle: "PHP 8", enTitle: "PHP 8",
-                        packages: ["php83", "php83-phar", "php83-mbstring", "php83-openssl", "php83-curl", "php83-tokenizer",
-                                   "php83-xml", "php83-dom", "php83-iconv", "php83-ctype"],
-                        minProfile: .recommended),
-        AlpineToolGroup(id: "scripting", viTitle: "Lua + Perl", enTitle: "Lua + Perl",
-                        packages: ["lua5.4", "perl"],
-                        minProfile: .recommended),
-        AlpineToolGroup(id: "devtools", viTitle: "Linter / formatter (shellcheck, shfmt, clang-format, ruff…)", enTitle: "Linters / formatters (shellcheck, shfmt, clang-format, ruff…)",
-                        packages: ["shellcheck", "shfmt", "clang-extra-tools", "cppcheck", "ctags", "editorconfig", "ruff",
-                                   "py3-flake8", "py3-mypy", "typescript"],
-                        minProfile: .recommended),
-        AlpineToolGroup(id: "rust", viTitle: "Rust + Cargo", enTitle: "Rust + Cargo",
-                        packages: ["rust", "cargo"],
-                        minProfile: .full),
-        AlpineToolGroup(id: "java", viTitle: "Java (OpenJDK 17) + Maven", enTitle: "Java (OpenJDK 17) + Maven",
-                        packages: ["openjdk17-jdk", "maven"],
-                        minProfile: .full),
-        AlpineToolGroup(id: "more", viTitle: "Ngôn ngữ khác (OCaml, Elixir, Nim)", enTitle: "More languages (OCaml, Elixir, Nim)",
-                        packages: ["ocaml", "elixir", "nim"],
-                        minProfile: .full)
-    ]
-
     private enum Keys {
         static let auto = "3012.alpine.provision.auto"
         static let profile = "3012.alpine.provision.profile"
         static let wifiOnly = "3012.alpine.provision.wifiOnly"
         // v2: a broken apt (Debian 11) had every package recorded as "does not exist" and never asked for again.
-        static let unavailable = "3012.alpine.provision.unavailable.v2"
+        // v3: Debian / Ubuntu now use their own package names; the v2 lists hold Alpine names from the apk shim.
+        static let unavailable = "3012.alpine.provision.unavailable.v3"
         static let lastOK = "3012.alpine.provision.lastOK.v2"
         static let lastProfile = "3012.alpine.provision.lastOKProfile"
     }
@@ -173,8 +82,15 @@ public final class AlpineProvisioner: ObservableObject {
         startNetworkMonitor()
     }
 
+    /// The groups of the chosen profile, with the package names of the system in use.
     public var activeGroups: [AlpineToolGroup] {
-        Self.allGroups.filter { $0.minProfile.rank <= profile.rank }
+        ToolchainCatalog.groups(for: system, profile: profile)
+    }
+
+    /// Debian and Ubuntu VMs install with apt under their own package names; iSH and Alpine VMs with apk.
+    private var system: ToolchainSystem {
+        guard AlpineRuntimeService.shared.usesVM else { return .alpine }
+        return ToolchainSystem(family: VirtualMachineService.shared.terminalDistro.family)
     }
 
     public var statusText: String {
@@ -281,7 +197,7 @@ public final class AlpineProvisioner: ObservableObject {
         }
 
         let missing = await missingByGroup(alpine: alpine, nodeReady: nodeReady)
-        let groups = systemGroups
+        let groups = activeGroups
         let pending = groups.filter { !(missing[$0.id] ?? []).isEmpty }
         for group in groups {
             groupStates[group.id] = (missing[group.id] ?? []).isEmpty ? .ok : .pending
@@ -312,15 +228,17 @@ public final class AlpineProvisioner: ObservableObject {
         var anyFailure: String?
         var newlyUnavailable: [String] = []
 
-        // One apk transaction for everything missing: one index download and one dependency solve instead of one
-        // per group (each `--no-cache` call fetched the indexes again). Falls back to per-group installs on errors.
+        // One transaction for everything missing: one index download and one dependency solve instead of one per
+        // group (each `--no-cache` call fetched the indexes again). Falls back to per-group installs on errors.
         var combined: [String] = []
         for group in pending { for package in missing[group.id] ?? [] where !combined.contains(package) { combined.append(package) } }
         for group in pending { groupStates[group.id] = .installing }
-        // Wave 1: what a terminal needs right away (git, node, python, a compiler, tmux); wave 2: everything else.
-        // Each wave is one apk transaction; the lock is released in between, so a login or another apk can run.
-        let firstWave = combined.filter { Self.firstWave.contains($0) }
-        let secondWave = combined.filter { !Self.firstWave.contains($0) }
+        // Wave 1: what a terminal needs right away (the "Gọn" groups: base tools, python, a compiler, node); wave 2:
+        // everything else. Each wave is one transaction; the lock is released in between, so a login or another
+        // apk / apt can run.
+        let essential = Set(pending.filter { $0.minProfile == .minimal }.flatMap { missing[$0.id] ?? [] })
+        let firstWave = combined.filter { essential.contains($0) }
+        let secondWave = combined.filter { !essential.contains($0) }
         var all = InstallOutcome()
         let waves = [firstWave, secondWave].filter { !$0.isEmpty }
         for (index, wave) in waves.enumerated() {
@@ -400,36 +318,11 @@ public final class AlpineProvisioner: ObservableObject {
 
     // MARK: - Steps
 
-    /// Debian / Ubuntu extras of the base group: what an agent reaches for and a cloud image may not have.
-    nonisolated static let aptExtras = ["sudo", "procps", "psmisc", "lsof", "iproute2", "iputils-ping"]
-
-    private var usesApt: Bool { VirtualMachineService.shared.terminalDistro.family != .alpine && AlpineRuntimeService.shared.usesVM }
-
-    /// The groups of the chosen profile, with the packages this system's package manager needs.
-    private var systemGroups: [AlpineToolGroup] {
-        guard usesApt else { return activeGroups }
-        return activeGroups.map { group in
-            guard group.id == "base" else { return group }
-            return AlpineToolGroup(id: group.id, viTitle: group.viTitle, enTitle: group.enTitle,
-                                   packages: group.packages + Self.aptExtras, minProfile: group.minProfile)
-        }
-    }
-
-    /// Installed first, in their own transaction.
-    static let firstWave: Set<String> = [
-        "sudo",
-        "bash", "curl", "ca-certificates", "git", "openssh-client", "ripgrep", "jq", "make", "tmux", "socat",
-        "util-linux-misc", "python3", "py3-pip", "npm", "build-base", "nano", "less", "tar", "unzip",
-    ]
-
-    /// Packages that pull in `nodejs` as a dependency.
-    private static let nodeDependentPackages: Set<String> = ["npm", "yarn", "nodejs-dev", "typescript"]
-
     private func missingByGroup(alpine: AlpineRuntimeService, nodeReady: Bool) async -> [String: [String]] {
         let release = await alpineRelease(alpine: alpine)
         let skip = Set(loadUnavailable(release: release))
         unavailablePackages = Array(skip).sorted()
-        let groups = systemGroups
+        let groups = activeGroups
         let wanted = Array(Set(groups.flatMap { $0.packages })).filter { !skip.contains($0) }.sorted()
         let installed = await installedSet(of: wanted, alpine: alpine)
         var result: [String: [String]] = [:]
@@ -439,7 +332,7 @@ public final class AlpineProvisioner: ObservableObject {
         if !nodeReady {
             // Installing these would drag Alpine's crashing `nodejs` back in; wait until Node itself runs.
             result["node"] = []
-            result["devtools"] = (result["devtools"] ?? []).filter { !Self.nodeDependentPackages.contains($0) }
+            result["devtools"] = (result["devtools"] ?? []).filter { !ToolchainCatalog.nodeDependentPackages.contains($0) }
         }
         return result
     }
@@ -469,15 +362,19 @@ public final class AlpineProvisioner: ObservableObject {
         }
     }
 
+    /// Which of `packages` are installed, asked of the system's own package database.
     private func installedSet(of packages: [String], alpine: AlpineRuntimeService) async -> Set<String> {
         var found = Set<String>()
         var index = 0
         let chunk = 60
+        let apt = system.usesApt
         while index < packages.count {
-            let slice = Array(packages[index..<min(index + chunk, packages.count)])
+            let slice = Array(packages[index..<min(index + chunk, packages.count)]).joined(separator: " ")
             index += chunk
-            let r = await alpine.exec("apk info -e " + slice.joined(separator: " ") + " 2>/dev/null; true",
-                                      cwd: "/", timeout: 90, maxBytes: 16 * 1024)
+            let query = apt
+                ? "dpkg-query -W -f='${Package} ${db:Status-Status}\\n' \(slice) 2>/dev/null | awk '$2 == \"installed\" { print $1 }'; true"
+                : "apk info -e \(slice) 2>/dev/null; true"
+            let r = await alpine.exec(query, cwd: "/", timeout: 90, maxBytes: 16 * 1024)
             for line in r.output.split(separator: "\n") {
                 let name = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !name.isEmpty { found.insert(name) }
@@ -492,46 +389,124 @@ public final class AlpineProvisioner: ObservableObject {
         var networkProblem = false
     }
 
+    /// One transaction for `packages`, run as a job inside the guest (`ToolchainJob`): in the VM it is detached from
+    /// the SSH connection, so a dropped connection or the app going to the background no longer kills apt halfway
+    /// (the cause of "apk add lỗi (mã 255)"), and only the package manager's own error lines decide whether the
+    /// mirrors were unreachable (progress lines such as "Setting up bind9-dnsutils" read as "network lost" before).
     private func install(_ packages: [String], alpine: AlpineRuntimeService, groupIndex: Int, groupCount: Int) async -> InstallOutcome {
-        var remaining = packages
-        var outcome = InstallOutcome()
-        for _ in 0..<6 {
-            if remaining.isEmpty { break }
-            var tail = ""
-            let slow = AlpineRuntimeService.shared.usesVM && VirtualMachineService.shared.runningWithoutJIT
-            let command = (slow ? "nice -n 19 " : "") + "apk --wait 300 add --no-cache --no-progress " + remaining.joined(separator: " ")
-            packageProgress = PackageProgress()
-            parsing = PackageProgress()
-            let result = await alpine.exec(command, cwd: "/", timeout: 3 * 3600, maxBytes: 4096) { [weak self] bytes in
-                let text = String(decoding: bytes, as: UTF8.self)
-                tail = String((tail + text).suffix(8000))
-                self?.consume(text, groupIndex: groupIndex, groupCount: groupCount)
-            }
-            flushLog()
-            if result.exitCode == 0 { return outcome }
-
-            let missing = Self.parseUnavailable(in: tail).filter { remaining.contains($0) }
-            if !missing.isEmpty {
-                outcome.unavailable += missing
-                remaining.removeAll { missing.contains($0) }
-                continue
-            }
-            let lowered = tail.lowercased()
-            if lowered.contains("apt update failed") {
-                outcome.error = "apt update lỗi: " + (Self.firstErrorLine(in: tail) ?? "xem nhật ký cài đặt")
-                outcome.networkProblem = true
-            } else if lowered.contains("network error") || lowered.contains("temporary error") || lowered.contains("could not resolve")
-                || lowered.contains("dns") || lowered.contains("operation timed out") {
-                outcome.error = "Mất kết nối mạng khi cài gói"
-                outcome.networkProblem = true
-            } else if result.timedOut {
-                outcome.error = "Cài gói quá lâu (quá giờ cho phép)"
-            } else {
-                outcome.error = Self.firstErrorLine(in: tail) ?? "apk add lỗi (mã \(result.exitCode))"
-            }
-            return outcome
+        let slow = alpine.usesVM && VirtualMachineService.shared.runningWithoutJIT
+        let job = ToolchainJob.script(system: system, packages: packages, lowPriority: slow)
+        packageProgress = PackageProgress()
+        parsing = PackageProgress()
+        let result: ToolchainJob.Outcome
+        if alpine.usesVM {
+            result = await runDetached(job, groupIndex: groupIndex, groupCount: groupCount)
+        } else {
+            result = await runAttached(job, alpine: alpine, groupIndex: groupIndex, groupCount: groupCount)
+        }
+        flushLog()
+        var outcome = InstallOutcome(unavailable: result.unavailable.filter { packages.contains($0) })
+        switch result.status {
+        case .ok:
+            break
+        case .network:
+            outcome.networkProblem = true
+            outcome.error = "Không tải được gói từ kho phần mềm: " + (result.error.isEmpty ? "xem log" : result.error)
+        case .failed:
+            outcome.error = result.error.isEmpty ? "Cài gói lỗi (mã \(result.exitCode.map(String.init) ?? "?"))" : result.error
         }
         return outcome
+    }
+
+    private static func jobFailure(_ message: String) -> ToolchainJob.Outcome {
+        ToolchainJob.Outcome(status: .failed, unavailable: [], error: message, exitCode: nil)
+    }
+
+    /// iSH runs inside the app, with no connection to lose: the job runs attached and its result follows its log.
+    private func runAttached(_ job: String, alpine: AlpineRuntimeService, groupIndex: Int, groupCount: Int) async -> ToolchainJob.Outcome {
+        let dir = ToolchainJob.directory
+        let command = "mkdir -p \(dir) && printf %s '\(Data(job.utf8).base64EncodedString())' | base64 -d > \(dir)/job.sh && "
+            + "rm -f \(dir)/result && sh \(dir)/job.sh; echo \"__TC_RC:$?\"; echo __RESULT; cat \(dir)/result 2>/dev/null"
+        var tail = ""
+        let result = await alpine.exec(command, cwd: "/", timeout: 3 * 3600, maxBytes: 4096) { [weak self] bytes in
+            let text = String(decoding: bytes, as: UTF8.self)
+            tail = String((tail + text).suffix(8000))
+            self?.consume(text, groupIndex: groupIndex, groupCount: groupCount)
+        }
+        if result.timedOut { return Self.jobFailure("Cài gói quá lâu (quá giờ cho phép)") }
+        guard let marker = tail.range(of: "__RESULT\n", options: .backwards) else {
+            return Self.jobFailure("Cài gói lỗi (mã \(result.exitCode)): " + ToolchainJob.lastLine(of: tail))
+        }
+        return ToolchainJob.parseResult(String(tail[marker.upperBound...]), exitCode: Int(result.exitCode),
+                                        logTail: String(tail[..<marker.lowerBound]))
+    }
+
+    /// Starts the job detached in the VM and follows it. A job still running from before (the app was closed while it
+    /// worked) is waited for first instead of being started twice.
+    private func runDetached(_ job: String, groupIndex: Int, groupCount: Int) async -> ToolchainJob.Outcome {
+        let ssh = VMGuestSSH.shared
+        let launch = ToolchainJob.launchScript(job: job)
+        for _ in 0..<2 {
+            var started = await ssh.run(launch, timeout: 90)
+            if started.code == -1, !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                started = await ssh.run(launch, timeout: 120)
+            }
+            let joined = started.output.contains("tc-joined")
+            guard joined || started.output.contains("tc-started") else {
+                let detail = ToolchainJob.lastLine(of: started.output)
+                return Self.jobFailure("Không khởi chạy được lệnh cài gói trong máy ảo (mã \(started.code))" + (detail.isEmpty ? "" : ": " + detail))
+            }
+            if joined { appendLog("Cityiscoding: đợi lần cài trước trong máy ảo xong / waiting for the earlier install") }
+            let outcome = await follow(ssh: ssh, groupIndex: groupIndex, groupCount: groupCount)
+            if !joined || outcome.exitCode == nil { return outcome }
+        }
+        return Self.jobFailure("Máy ảo vẫn đang chạy một lần cài gói khác; thử lại sau.")
+    }
+
+    /// Polls the detached job until it writes its exit code. Time the app spends suspended is not counted, and a
+    /// connection that cannot be reached only pauses the polling: the install itself keeps running in the guest.
+    private func follow(ssh: VMGuestSSH, groupIndex: Int, groupCount: Int) async -> ToolchainJob.Outcome {
+        let vms = VirtualMachineService.shared
+        var offset = 0
+        var tail = ""
+        var active: TimeInterval = 0
+        var unreachable: TimeInterval = 0
+        var last = Date()
+        while active < 3 * 3600 {
+            if Task.isCancelled { return Self.jobFailure("Đã huỷ") }
+            guard vms.runState.isActive else {
+                return Self.jobFailure("Máy ảo đã dừng khi đang cài gói; bật lại máy ảo để cài tiếp.")
+            }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            let now = Date()
+            let step = min(now.timeIntervalSince(last), 10)
+            last = now
+            active += step
+            let answer = await ssh.run(ToolchainJob.pollScript(offset: offset), timeout: 45)
+            guard answer.code == 0, let poll = ToolchainJob.parsePoll(answer.output) else {
+                unreachable += step
+                if unreachable >= 15 * 60 {
+                    return Self.jobFailure("Mất kết nối SSH tới máy ảo hơn 15 phút; việc cài có thể vẫn đang chạy trong máy ảo.")
+                }
+                if unreachable >= 6 { currentItem = "Đang kết nối lại máy ảo — việc cài vẫn tiếp tục trong máy ảo…" }
+                continue
+            }
+            unreachable = 0
+            offset = poll.next
+            if !poll.log.isEmpty {
+                tail = String((tail + poll.log).suffix(8000))
+                consume(poll.log, groupIndex: groupIndex, groupCount: groupCount)
+            }
+            if let code = poll.exitCode {
+                return ToolchainJob.parseResult(poll.result, exitCode: code, logTail: tail)
+            }
+            if !poll.alive {
+                return Self.jobFailure("Tiến trình cài gói trong máy ảo bị dừng đột ngột (thiếu RAM hoặc máy ảo khởi động lại): "
+                                       + ToolchainJob.lastLine(of: tail))
+            }
+        }
+        return Self.jobFailure("Cài gói quá lâu (quá 3 giờ)")
     }
 
     private func postSetup(alpine: AlpineRuntimeService) async {
@@ -590,24 +565,6 @@ public final class AlpineProvisioner: ObservableObject {
     private func appendLog(_ line: String) {
         log.append(line)
         if log.count > 200 { log.removeFirst(log.count - 200) }
-    }
-
-    /// "  foo (no such package):" lines of an apk error.
-    nonisolated static func parseUnavailable(in text: String) -> [String] {
-        var result: [String] = []
-        for line in text.components(separatedBy: .newlines) {
-            guard let range = line.range(of: " (no such package)") else { continue }
-            let name = line[line.startIndex..<range.lowerBound].trimmingCharacters(in: .whitespaces)
-            if !name.isEmpty { result.append(name) }
-        }
-        return result
-    }
-
-    nonisolated static func firstErrorLine(in text: String) -> String? {
-        text.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { $0.hasPrefix("E:") || $0.hasPrefix("ERROR") }
-            .map { String($0.prefix(160)) }
     }
 
     // MARK: - Remembered "no such package" names (per Alpine release)

@@ -360,6 +360,43 @@ def why_no_key_login(work, port):
     return f"client exit {client.returncode}:\n{trace}\n--- guest (over the open connection):\n{server[-3500:]}"
 
 
+def check_toolchain(work, port):
+    """The app's toolchain install job (ToolchainJob), the real text: started detached by one SSH session that ends at
+    once, then followed with fresh connections only, the way the app keeps following it after a dropped connection.
+    A name the system does not have must be reported and skipped, not fail the install."""
+    code, os_id = ssh(work, port, ". /etc/os-release; echo \"$ID\"", timeout=120)
+    system = {"alpine": "alpine", "ubuntu": "ubuntu"}.get(os_id.strip().splitlines()[-1] if os_id.strip() else "", "debian")
+    ghost = "cityiscoding-no-such-package"
+    code, output = ssh(work, port, gen("toolchain-launch", system, "jq", "tree", ghost), timeout=180)
+    if "tc-started" not in output:
+        raise Failed(f"toolchain job did not start ({system}, exit {code}):\n{output[-800:]}")
+    began = time.time()
+    offset, log_text, done, result = 0, "", None, ""
+    while time.time() - began < 30 * 60:
+        time.sleep(3)
+        code, output = ssh(work, port, gen("toolchain-poll", str(offset)), timeout=120)
+        if code != 0 or "__RESULT\n" not in output or "__NEXT:" not in output:
+            continue  # a dropped poll is only retried, like the app does
+        offset = int(re.search(r"__NEXT:(\d+)", output).group(1))
+        result, _, chunk = output.partition("__RESULT\n")[2].partition("__LOG\n")
+        log_text += chunk
+        finished = re.search(r"^__DONE:(\d+)$", output, re.M)
+        if finished:
+            done = int(finished.group(1))
+            break
+        if "__ALIVE" not in output:
+            raise Failed(f"toolchain job died without an exit code ({system}):\n{log_text[-1500:]}")
+    if done is None:
+        raise Failed(f"toolchain job still running after 30 minutes ({system}):\n{log_text[-1500:]}")
+    fields = dict(line.split("=", 1) for line in result.splitlines() if "=" in line)
+    if done != 0 or fields.get("status") != "ok" or ghost not in fields.get("unavailable", "").split():
+        raise Failed(f"toolchain job result ({system}, exit {done}): {fields}\n{log_text[-1500:]}")
+    code, output = ssh(work, port, "command -v jq && command -v tree && echo toolchain-tools-ok", timeout=120)
+    if "toolchain-tools-ok" not in output:
+        raise Failed(f"toolchain job reported ok but the tools are missing ({system}):\n{output}")
+    annotate("notice", f"toolchain job ({system}) ok in {int(time.time() - began)} s, skipped {ghost}")
+
+
 def verify(work, port, checks=CHECKS):
     open_master(work, port)
     first = run_hooks(work, port, "first boot")
@@ -387,6 +424,7 @@ def verify(work, port, checks=CHECKS):
                        "sudo -n true && echo apt-install-ok; fi", timeout=900)
     if code != 0 or not ("apt-install-ok" in output or "alpine-skip" in output):
         raise Failed("native apt install/sudo check failed:\n" + output[-2000:])
+    check_toolchain(work, port)
     second = run_hooks(work, port, "second run, idempotent")
     code, output = ssh(work, port, checks)
     if code != 0 or "checks-ok" not in output:
@@ -602,15 +640,34 @@ def alpine(work, port, key):
 
 # MARK: - Cloud images (Debian 13, Ubuntu Minimal): cloud-init reads the app's seed on the first boot
 
+def pattern_image(info):
+    """Like VirtualMachineService.downloadCloudImage for a catalog entry with a file pattern (Alpine's cloud images):
+    the newest matching file of the index page, checked against `<file>.sha512` (the bare digest)."""
+    index = download(info["BASE"]).decode(errors="replace")
+    names = re.findall('href="(' + info["PATTERN"] + ')"', index)
+    if not names:
+        raise Failed(f"no file matching {info['PATTERN']} at {info['BASE']}")
+    key = lambda name: [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", name)]
+    name = max(names, key=key)
+    digest = download(info["BASE"] + name + ".sha512").decode().split()[0].lower()
+    if not re.fullmatch(r"[0-9a-f]{128}", digest):
+        raise Failed(f"invalid digest in {name}.sha512")
+    return name, digest
+
+
 def cloud(work, port, key, distro_id):
     info = distro_info(distro_id)
-    if not info.get("FILE"):
-        raise Failed(f"{distro_id}: no fixed file name in the catalog")
-    sums = download(info["BASE"] + info["SUMS"]).decode()
-    expected = next((line.split()[0].lower() for line in sums.splitlines()
-                     if line.split() and line.split()[-1].lstrip("*").lstrip("./") == info["FILE"]), None)
-    if not expected:
-        raise Failed(f"{info['FILE']} is not in {info['SUMS']}")
+    if info.get("PATTERN"):
+        info["FILE"], expected = pattern_image(info)
+        log(f"{distro_id}: {info['FILE']}")
+    else:
+        if not info.get("FILE"):
+            raise Failed(f"{distro_id}: no fixed file name in the catalog")
+        sums = download(info["BASE"] + info["SUMS"]).decode()
+        expected = next((line.split()[0].lower() for line in sums.splitlines()
+                         if line.split() and line.split()[-1].lstrip("*").lstrip("./") == info["FILE"]), None)
+        if not expected:
+            raise Failed(f"{info['FILE']} is not in {info['SUMS']}")
     disk = f"{work}/disk.qcow2"
     download(info["BASE"] + info["FILE"], disk)
     digest = (hashlib.sha512 if len(expected) == 128 else hashlib.sha256)(open(disk, "rb").read()).hexdigest()
@@ -636,13 +693,14 @@ def cloud(work, port, key, distro_id):
                 log("console: " + vm.tail(200).replace("\n", " | "))
             time.sleep(2)
         annotate("notice", f"{distro_id} configured after {int(time.time() - START) // 60} minutes")
+        checks = CHECKS_ALPINE if info.get("FAMILY") == "alpine" else CHECKS
         wait_for_key_login(vm, work, port, 20)
-        verify(work, port)
+        verify(work, port, checks)
         # Restart QEMU as a new process with the same disk, not merely a guest reset.
         vm.stop()
         vm = VM(work, disk, "qcow2", port)
         wait_for_key_login(vm, work, port, 20)
-        verify(work, port)
+        verify(work, port, checks)
     finally:
         vm.stop()
 
@@ -657,6 +715,9 @@ def upstream_identity(guest):
         url = NETBOOT + "SHA256SUMS"
     else:
         info = distro_info(CLOUD_IDS[guest])
+        if info.get("PATTERN"):
+            name, digest = pattern_image(info)
+            return info["BASE"] + name + "\n" + digest
         url = info["BASE"] + info["SUMS"]
     request = urllib.request.Request(url, headers={"User-Agent": "guest-boot-test"})
     try:
@@ -688,7 +749,7 @@ def fingerprint(guest):
     """A digest of what the app sends to this guest. A guest whose scripts already passed is not booted again.
     Bump the number to force a new run after changing the test itself."""
     # Revision 2: every guest now also runs the real hooks and checks the 9p shares, so earlier passes do not count.
-    revision = {"netboot": 2, "dietpi": 2, "alpine": 1, "debian13": 1, "ubuntu-minimal": 1}[guest]
+    revision = {"netboot": 2, "dietpi": 2, "alpine": 1, "debian13": 1, "ubuntu-minimal": 1, "alpine-tiny": 1}[guest]
     if guest == "netboot":
         _, preseed, late, commands = netboot_files("http://server", "KEY")
         preseed = re.sub(r"(password(-again)? password) \S+", r"\1 X", preseed)
@@ -700,6 +761,7 @@ def fingerprint(guest):
     else:
         parts = [gen("distro", CLOUD_IDS[guest]), gen("cloud-user-data", "KEY", distro_info(CLOUD_IDS[guest]).get("FAMILY", "debian"))]
     parts.append(gen("hooks", "CI"))
+    parts += [gen("toolchain-launch", system, "jq") for system in ("alpine", "debian", "ubuntu")]
     parts.append(upstream_identity(guest))
     # Cover host-side boot logic and helper-image configuration, not just generated text.
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
@@ -715,8 +777,8 @@ def fingerprint(guest):
 
 
 # Guest names of the matrix → catalog ids (LinuxDistroCatalog.swift).
-CLOUD_IDS = {"debian13": "debian-13", "ubuntu-minimal": "ubuntu-24.04-minimal"}
-GUESTS = ["alpine", "dietpi", "debian13", "ubuntu-minimal", "netboot"]
+CLOUD_IDS = {"debian13": "debian-13", "ubuntu-minimal": "ubuntu-24.04-minimal", "alpine-tiny": "alpine-tiny"}
+GUESTS = ["alpine", "dietpi", "debian13", "ubuntu-minimal", "alpine-tiny", "netboot"]
 
 
 def main():

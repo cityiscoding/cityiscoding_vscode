@@ -1,5 +1,5 @@
 // Prints the guest scripts exactly as the app builds them, so the CI boot test runs the real text instead of a copy.
-// Built with: swiftc Sources/Services/{GuestScripts,GuestToolScripts,LinuxDistroCatalog}.swift Tools/ci/scriptgen/main.swift
+// Built with: swiftc Sources/Services/{GuestScripts,GuestToolScripts,LinuxDistroCatalog,ToolchainCatalog}.swift Tools/ci/scriptgen/main.swift
 import Foundation
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -24,6 +24,13 @@ case "cloud-meta-data":
     print(CloudSeed.metaData(instanceID: argument(1, "instance id")), terminator: "")
 case "ready-marker":
     print(CloudSeed.readyMarker, terminator: "")
+case "toolchain-launch":
+    // The detached install job the app starts for these packages (AlpineProvisioner → ToolchainJob).
+    let system = ToolchainSystem(rawValue: argument(1, "system")) ?? .alpine
+    let job = ToolchainJob.script(system: system, packages: Array(args.dropFirst(2)), lowPriority: false)
+    print(ToolchainJob.launchScript(job: job), terminator: "")
+case "toolchain-poll":
+    print(ToolchainJob.pollScript(offset: Int(argument(1, "offset")) ?? 0), terminator: "")
 case "distro":
     // The catalog entry as KEY=value lines, so CI downloads exactly what the app offers.
     let distro = LinuxDistro.find(argument(1, "distro id"))
@@ -33,9 +40,10 @@ case "distro":
     BASE=\(distro.baseURL)
     FILE=\(distro.fileName)
     SUMS=\(distro.checksumFileName)
+    PATTERN=\(distro.filePattern ?? "")
     SELECTABLE=\(LinuxDistro.selectable.contains(distro) ? 1 : 0)
     """)
 default:
-    FileHandle.standardError.write("usage: scriptgen hooks [vm] | alpine-install KEY | cloud-user-data KEY [alpine|debian] | cloud-meta-data ID | ready-marker\n".data(using: .utf8)!)
+    FileHandle.standardError.write("usage: scriptgen hooks [vm] | alpine-install KEY | cloud-user-data KEY [alpine|debian] | cloud-meta-data ID | ready-marker | toolchain-launch SYSTEM PKG... | toolchain-poll OFFSET\n".data(using: .utf8)!)
     exit(2)
 }

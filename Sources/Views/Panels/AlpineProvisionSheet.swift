@@ -66,7 +66,7 @@ struct AlpineProvisionSheet: View {
                                     Text(reason).font(.system(size: 11)).foregroundColor(.red)
                                 }
                                 if case .partial(let skipped) = provisioner.groupStates[group.id] ?? .pending {
-                                    Text(preferences.tr("Không có trên bản Alpine này: ", "Not on this Alpine release: ") + skipped.joined(separator: ", "))
+                                    Text(preferences.tr("Không có trên hệ thống này: ", "Not available on this system: ") + skipped.joined(separator: ", "))
                                         .font(.system(size: 11)).foregroundColor(.orange)
                                 }
                             }
@@ -85,7 +85,7 @@ struct AlpineProvisionSheet: View {
                         }
                         .disabled(provisioner.isRunning || alpine.state != .ready)
                     } header: {
-                        Text(preferences.tr("Gói không có trên bản Alpine này (đã bỏ qua)", "Packages missing on this Alpine release (skipped)"))
+                        Text(preferences.tr("Gói không có trên hệ thống này (đã bỏ qua)", "Packages missing on this system (skipped)"))
                     }
                 }
 
