@@ -114,6 +114,30 @@ Checks: Linux harnesses for the edited functions (identifier cache, batched log 
 - Installs: apt sources trimmed (Ubuntu main+universe, no backports; marker apt-sources-v1), man-db auto-update off,
   NEEDRESTART_SUSPEND; apk index kept (update at most every 6 h, no --no-cache); Node.js tarball in parallel on apt.
 
+- CI 24e9a66→8aae02c→e38e9d4→95164de: OpenWrt/Void install + hooks + toolchain pass; fixes: 9p module by name or
+  modules.d, kernel test per name, xbps "ERROR: Package 'x' not found", checks print a label per step;
+  last failure was the test only: OpenSSH prints `MaxSessions 64` (mixed case) from `sshd -T` → grep -qi.
+## Request 6 (2026-12-03): graphify builds itself when agents (Claude Code, Cursor…) change code; smarter auto/find skill
+- User interrupted the manual /graphify run (docs chunk); temp files removed. Repo: Claude Code already has a
+  PostToolUse hook (.claude/hooks/graphify-update.sh). Cursor hooks NOT added: cursor.com/docs/* redirected to
+  docs.grok.com (2026-12-03), schema unverified.
+- App: GraphContext.swift (graph.json → nodes matching the request + direct links with file/line; vmScript installs
+  uv (static musl, GitHub, sha256 checked) + `uv tool install --python-preference system graphifyy`, compilers only if
+  no wheel, then `graphify update .` — verified locally: update builds from scratch and prunes deleted files without
+  --force). ProjectMapService: noteEdited from editor saves, API agent edits, Cursor/Copilot edits, Claude Code run end
+  → `graphify update` 12 s after edits settle, only while the VM is connected, 6 h back-off after a failure; first
+  build automatic; graph section replaces the GRAPH_REPORT excerpt. Claude Code (VM) gets it via --append-system-prompt.
+- Skills: ProjectStack.swift (manifests → tags); BM25 + 0.6 × stack score (prompt must match a little); one
+  stack-skill excerpt for requests that share no words (Vietnamese); suggestions from skills.sh (name must contain the
+  tag, ≥1K installs, not named after another tag); curated official skills auto-installed into
+  .cityiscoding/auto-skills (gitignored, toggle). Shared-context cap was 2000 chars for every section → skills 12K,
+  map 6K. SkillRegistry.install now finds a skill by its SKILL.md `name:` (vercel-react-best-practices lives in
+  skills/react-best-practices).
+- Checks: Linux typecheck with stubs (ProjectMapService, AgentSkillLibrary, GraphContext, ProjectStack, SkillRegistry);
+  harness: stack, ranking, graph query on this repo (7.8 MB, 6037 nodes, 0.67 s load, ~6 ms query), live curated install
+  (~45 s); skills regression extended (mutants fail); scriptgen graphify parses in dash/busybox. Guest test runs graphify
+  in every boot job as a reported (non-failing) check.
+
 ## Open
 - Repo-level skills for Claude Code (find-skills, swiftui-pro, bash-defensive-patterns) need the user to run
   `npx skills add …` themselves (permission classifier denied it for the agent).

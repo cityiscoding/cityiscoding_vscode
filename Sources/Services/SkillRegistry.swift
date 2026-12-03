@@ -182,6 +182,34 @@ public enum SkillRegistry {
         return nil
     }
 
+    /// SKILL.md files whose `name:` may be `skill` when no folder is named so, most likely first: folders whose name
+    /// is part of the skill's name, then the shortest paths; at most 12 (each costs one download).
+    static func nameCandidates(_ skill: String, in tree: [TreeEntry]) -> [String] {
+        let wanted = skill.lowercased()
+        let manifests = tree.map(\.path).filter { $0 == "SKILL.md" || $0.hasSuffix("/SKILL.md") }
+        func partOfName(_ path: String) -> Bool {
+            let folder = ((path as NSString).deletingLastPathComponent as NSString).lastPathComponent.lowercased()
+            return !folder.isEmpty && wanted.contains(folder)
+        }
+        return manifests.sorted { a, b in
+            partOfName(a) != partOfName(b) ? partOfName(a) : (a.count != b.count ? a.count < b.count : a < b)
+        }.prefix(12).map { $0 }
+    }
+
+    /// `name:` of a SKILL.md front matter.
+    static func frontMatterName(_ text: String) -> String? {
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false)
+        guard lines.first == "---" else { return nil }
+        for line in lines.dropFirst() {
+            if line == "---" { break }
+            guard line.hasPrefix("name:") else { continue }
+            var value = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            if value.count >= 2, let q = value.first, q == "\"" || q == "'", value.last == q { value = String(value.dropFirst().dropLast()) }
+            return value
+        }
+        return nil
+    }
+
     /// What one skill folder may hold when installed (instructions, scripts, references; not a whole repository).
     static let maxFiles = 80
     static let maxBytes = 4 * 1024 * 1024
@@ -198,7 +226,22 @@ public enum SkillRegistry {
         let ref = branch.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? branch
         let treeURL = URL(string: "\(api)/git/trees/\(ref)?recursive=1")!
         guard let tree = parseTree(try await fetch(treeURL)) else { throw Failure.badResponse(treeURL.absoluteString) }
-        guard let folder = skillFolder(spec.skill, in: tree, repo: spec.repo) else {
+        func raw(_ path: String) -> URL {
+            URL(string: "https://raw.githubusercontent.com/\(spec.owner)/\(spec.repo)/\(ref)/" +
+                (path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path))!
+        }
+        var found = skillFolder(spec.skill, in: tree, repo: spec.repo)
+        // skills.sh names a skill by its SKILL.md `name:`, which can differ from its folder
+        // (vercel-labs/agent-skills: skills/react-best-practices is "vercel-react-best-practices").
+        if found == nil {
+            for path in nameCandidates(spec.skill, in: tree) {
+                guard let text = String(data: try await fetch(raw(path)), encoding: .utf8),
+                      frontMatterName(text)?.lowercased() == spec.skill.lowercased() else { continue }
+                found = (path as NSString).deletingLastPathComponent
+                break
+            }
+        }
+        guard let folder = found else {
             throw Failure.notFound("skill \"\(spec.skill)\" trong \(spec.owner)/\(spec.repo)")
         }
         let prefix = folder.isEmpty ? "" : folder + "/"
@@ -216,9 +259,7 @@ public enum SkillRegistry {
         do {
             for entry in files {
                 let relative = String(entry.path.dropFirst(prefix.count))
-                let raw = "https://raw.githubusercontent.com/\(spec.owner)/\(spec.repo)/\(ref)/" +
-                    (entry.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? entry.path)
-                let data = try await fetch(URL(string: raw)!)
+                let data = try await fetch(raw(entry.path))
                 let file = staging.appendingPathComponent(relative)
                 try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try data.write(to: file)

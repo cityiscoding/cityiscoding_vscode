@@ -310,21 +310,67 @@ struct CopilotCLISection: View {
 struct AgentKnowledgeSection: View {
     @ObservedObject private var skills = AgentSkillLibrary.shared
     @ObservedObject private var map = ProjectMapService.shared
+    @State private var installing: String?
+    @State private var message = ""
 
     var body: some View {
         Section {
             Toggle("Tự chọn skill phù hợp cho mọi model", isOn: $skills.autoUse)
-            Text("\(skills.skills.count) skill · /skills xem, /learn rút skill từ phiên chat, /autoskills cài skill theo stack dự án.")
+            Toggle("Tự cài skill chính thức cho stack dự án", isOn: $skills.autoInstall)
+            Text("\(skills.skills.count) skill" + (skills.stack.isEmpty ? "" : " · stack: " + skills.stack.joined(separator: ", "))
+                 + (skills.note.isEmpty ? "" : " · " + skills.note) + " · /skills, /find-skills, /learn.")
                 .font(.footnote)
                 .foregroundColor(.secondary)
-            Toggle("Tự cập nhật đồ thị graphify sau khi sửa", isOn: $map.autoGraphify)
+            ForEach(skills.suggestions, id: \.id) { hit in
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(hit.skill)
+                            .font(.system(size: 14, weight: .medium))
+                        Text("\(hit.source) · \(hit.installs) lượt cài · gợi ý cho stack")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    if installing == hit.id {
+                        ProgressView()
+                    } else {
+                        Button("Cài") { install(hit) }
+                            .buttonStyle(.bordered)
+                            .disabled(installing != nil)
+                    }
+                }
+            }
+            if !message.isEmpty {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            }
+            Toggle("Tự dựng & cập nhật đồ thị graphify (máy ảo)", isOn: $map.autoGraphify)
             Text("Bản đồ dự án: \(map.fileCount) file" + (map.building ? " · đang quét…" : "") + (map.note.isEmpty ? "" : " · " + map.note) + " · /map, /graphify.")
                 .font(.footnote)
                 .foregroundColor(.secondary)
         } header: {
             Text("Skill & bản đồ dự án")
         } footer: {
-            Text("Mỗi yêu cầu chỉ gửi mục lục skill + tối đa 3 skill khớp nhất, và các file liên quan nhất trong bản đồ dự án, nên tiết kiệm token hơn gửi cả cây thư mục. Skill dùng chung đặt ở Tệp › Cityiscoding › root › .cityiscoding › skills.")
+            Text("Mỗi yêu cầu chỉ gửi mục lục skill, tối đa 3 skill khớp nhất (ưu tiên skill hợp stack dự án) và các file, symbol liên quan nhất kèm dòng trong đồ thị graphify, nên tiết kiệm token hơn gửi cả cây thư mục. Khi máy ảo đang chạy, đồ thị tự dựng lần đầu và tự cập nhật sau mỗi lần agent (Claude Code, Cursor, Copilot, model API) hoặc editor sửa code. Skill tự cài nằm ở .cityiscoding/auto-skills (git bỏ qua); skill dùng chung ở Tệp › Cityiscoding › root › .cityiscoding › skills.")
+        }
+    }
+
+    private func install(_ hit: SkillRegistry.Hit) {
+        guard let root = skills.projectRoot else {
+            message = "Mở một dự án trước."
+            return
+        }
+        installing = hit.id
+        message = ""
+        Task {
+            do {
+                try await skills.installSuggestion(hit, projectRoot: root)
+                message = "Đã cài \(hit.skill) vào .claude/skills."
+            } catch {
+                message = error.localizedDescription
+            }
+            installing = nil
         }
     }
 }

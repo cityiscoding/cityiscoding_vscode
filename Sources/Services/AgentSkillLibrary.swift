@@ -80,8 +80,10 @@ public struct LibrarySkill: Identifiable, Hashable {
 
 /// Skills every model can use (AutoSkill-style): found in the project and the user's skill folders, the relevant ones
 /// are picked for each request by BM25 and only those are put into the prompt (an index of names costs a few tokens,
-/// full instructions only for the top matches). `/learn` writes a new skill from a finished conversation;
-/// `/autoskills` installs a curated set for the project's stack (`npx autoskills`) in the terminal VM.
+/// full instructions only for the top matches). The project's stack is detected from its manifests (`ProjectStack`):
+/// it raises the skills about that stack, the curated official skill of each technology is installed into
+/// `.cityiscoding/auto-skills` (`autoInstall`), and other well-used skills.sh matches become suggestions.
+/// `/learn` writes a new skill from a finished conversation; `/autoskills` runs `npx autoskills` in the terminal VM.
 @MainActor
 public final class AgentSkillLibrary: ObservableObject {
     public static let shared = AgentSkillLibrary()
@@ -91,7 +93,22 @@ public final class AgentSkillLibrary: ObservableObject {
     @Published public var autoUse: Bool = UserDefaults.standard.object(forKey: "3012.skills.autoUse") as? Bool ?? true {
         didSet { UserDefaults.standard.set(autoUse, forKey: "3012.skills.autoUse") }
     }
+    /// Installs the curated skill of each detected technology (`ProjectStack.curated`) without asking.
+    @Published public var autoInstall: Bool = UserDefaults.standard.object(forKey: "3012.skills.autoInstall") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(autoInstall, forKey: "3012.skills.autoInstall") }
+    }
+    /// The open project's technologies, frameworks first (`ProjectStack.detect`).
+    @Published public private(set) var stack: [String] = []
+    /// Well-used skills.sh skills for the stack that are not installed.
+    @Published public private(set) var suggestions: [SkillRegistry.Hit] = []
+    private var stackRoot: URL?
+    private var stackAt = Date.distantPast
+    /// Project + stack → when skills.sh was searched and what it suggested (searched again after a day).
+    private var lookups: [String: (at: Date, hits: [SkillRegistry.Hit])] = [:]
+    private var lookingUp = false
     private var loadedRoot: URL?
+    /// The project the library was last loaded for.
+    public var projectRoot: URL? { loadedRoot }
     private var loadedAt = Date.distantPast
     private var tokenCache: [String: [String]] = [:]
 
@@ -103,11 +120,17 @@ public final class AgentSkillLibrary: ObservableObject {
             .appendingPathComponent(".cityiscoding/skills", isDirectory: true)
     }
 
+    /// Skills installed for the detected stack: app-managed, ignored by git, read by every agent through the prompt.
+    nonisolated static func autoSkillsFolder(projectRoot: URL) -> URL {
+        projectRoot.appendingPathComponent(".cityiscoding/auto-skills", isDirectory: true)
+    }
+
     nonisolated static func folders(projectRoot: URL, vmHome: URL?) -> [(URL, String, Bool)] {
         var list: [(URL, String, Bool)] = [
             (projectRoot.appendingPathComponent(".claude/skills"), "project", false),
             (projectRoot.appendingPathComponent(".cityiscoding/skills"), "project", false),
             (projectRoot.appendingPathComponent(".agents/skills"), "project", false),
+            (autoSkillsFolder(projectRoot: projectRoot), "auto (stack)", false),
             (projectRoot.appendingPathComponent(".claude/commands"), "project command", true),
             (globalSkillsFolder, "global", false)
         ]
@@ -138,7 +161,78 @@ public final class AgentSkillLibrary: ObservableObject {
         // A find-skills installed from skills.sh replaces the built-in one.
         skills = found + (found.contains { $0.name == Self.findSkillsBuiltIn.name } ? [] : [Self.findSkillsBuiltIn])
         tokenCache = [:]
+        if stackRoot != projectRoot || Date().timeIntervalSince(stackAt) > 600 {
+            stackRoot = projectRoot
+            stackAt = Date()
+            stack = await Task.detached(priority: .utility) { ProjectStack.detect(root: projectRoot) }.value
+            suggestions = lookups[Self.lookupKey(projectRoot, stack)]?.hits ?? []
+            Task { await self.lookUpStackSkills(projectRoot: projectRoot) }
+        }
     }
+
+    // MARK: - Skills for the detected stack
+
+    nonisolated static func lookupKey(_ root: URL, _ stack: [String]) -> String {
+        root.standardizedFileURL.path + "|" + stack.joined(separator: ",")
+    }
+
+    /// An installed skill named after the technology (`swiftui-pro` covers swiftui).
+    func covers(_ tag: String) -> Bool {
+        let words = (ProjectStack.searchQueries[tag] ?? tag).split(separator: " ").map(String.init)
+        return skills.contains { skill in skill.source != "built-in" && words.allSatisfy { skill.name.contains($0) } }
+    }
+
+    /// Once a day per project and stack: installs the curated skill of each technology no installed skill covers
+    /// (`autoInstall`), and keeps up to 6 other skills.sh skills named after the stack, with 1K+ installs, as suggestions.
+    func lookUpStackSkills(projectRoot: URL) async {
+        let key = Self.lookupKey(projectRoot, stack)
+        guard autoUse, !lookingUp, !stack.isEmpty, Date().timeIntervalSince(lookups[key]?.at ?? .distantPast) > 86_400 else { return }
+        lookingUp = true
+        defer { lookingUp = false }
+        lookups[key] = (Date(), lookups[key]?.hits ?? [])
+        var hits: [SkillRegistry.Hit] = []
+        var installed: Set<String> = []
+        for tag in stack.prefix(5) {
+            guard let query = ProjectStack.searchQueries[tag], !covers(tag) else { continue }
+            // Next.js and React share Vercel's skill: install it once.
+            if let curated = ProjectStack.curated[tag], installed.contains(curated) { continue }
+            if autoInstall, let spec = ProjectStack.curated[tag].flatMap(SkillRegistry.parseSpec),
+               !skills.contains(where: { $0.name == spec.skill }) {
+                let folder = Self.autoSkillsFolder(projectRoot: projectRoot)
+                try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                try? "*\n".write(to: folder.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+                note = "Đang cài skill \(spec.skill) cho \(tag)…"
+                if (try? await SkillRegistry.install(spec, into: folder)) != nil {
+                    installed.insert(ProjectStack.curated[tag] ?? "")
+                    continue
+                }
+            }
+            guard let found = try? await SkillRegistry.find(query) else { continue }
+            let words = query.split(separator: " ").map(String.init)
+            // A skill named after another technology this project does not use (react-native, expo) is left out.
+            let others = ProjectStack.searchQueries.filter { !stack.contains($0.key) }.values.map { $0.split(separator: " ").map(String.init) }
+            hits += found.filter { hit in
+                let name = hit.skill.lowercased()
+                return hit.installs >= 1000 && words.allSatisfy { name.contains($0) } && !skills.contains { $0.name == name }
+                    && !hits.contains { $0.id == hit.id } && !others.contains { other in other.allSatisfy { name.contains($0) } }
+            }.prefix(2)
+        }
+        note = ""
+        lookups[key] = (Date(), Array(hits.prefix(6)))
+        if stackRoot == projectRoot { suggestions = Array(hits.prefix(6)) }
+        if !installed.isEmpty { await reload(projectRoot: projectRoot, force: true) }
+    }
+
+    /// Installs a suggestion into the project's `.claude/skills` (the UI's one-tap install).
+    public func installSuggestion(_ hit: SkillRegistry.Hit, projectRoot: URL) async throws {
+        guard let spec = SkillRegistry.parseSpec(hit.spec) else { throw SkillRegistry.Failure.badSpec(hit.spec) }
+        _ = try await installSkill(spec, projectRoot: projectRoot, global: false)
+        suggestions.removeAll { $0.id == hit.id }
+        lookups[Self.lookupKey(projectRoot, stack)]?.hits.removeAll { $0.id == hit.id }
+    }
+
+    /// First words of `promptSection`: the system prompt gives this section more room than other shared context.
+    public nonisolated static let sectionTitle = "Skill library"
 
     // MARK: - find-skills (skills.sh)
 
@@ -255,11 +349,22 @@ public final class AgentSkillLibrary: ObservableObject {
         return skills.first { $0.name == name.lowercased() }
     }
 
-    /// Top matches for a request (only skills the model may pick itself).
+    /// Top matches for a request (only skills the model may pick itself). A skill about the project's stack ranks
+    /// higher, but only when the request itself matches it a little.
     public func relevant(for prompt: String, limit: Int = 2) -> [LibrarySkill] {
+        ranked(prompt).filter { $0.prompt > 0 && $0.prompt + 0.6 * $0.stack >= 2.2 }.prefix(limit).map { $0.skill }
+    }
+
+    /// The skill most about the project's stack among those the request did not pick (a request in Vietnamese
+    /// rarely shares words with an English skill, the stack does).
+    public func stackSkill(for prompt: String, excluding picked: [LibrarySkill]) -> LibrarySkill? {
+        ranked(prompt).filter { $0.stack >= 2.2 && !picked.contains($0.skill) }.max { $0.stack < $1.stack }?.skill
+    }
+
+    /// BM25 of each skill for the request and for the stack words, best combined score first.
+    private func ranked(_ prompt: String) -> [(skill: LibrarySkill, prompt: Double, stack: Double)] {
         let candidates = skills.filter { $0.modelInvocable && !$0.isCommand }
         guard autoUse, !candidates.isEmpty else { return [] }
-        let query = AgentTextRanker.tokens(prompt)
         let docs = candidates.map { skill -> [String] in
             if let cached = tokenCache[skill.id] { return cached }
             let text = [String](repeating: AgentTextRanker.splitIdentifiers(skill.name), count: 3).joined(separator: " ")
@@ -268,8 +373,11 @@ public final class AgentSkillLibrary: ObservableObject {
             tokenCache[skill.id] = tokens
             return tokens
         }
-        let scores = AgentTextRanker.bm25(query: query, documents: docs)
-        return zip(candidates, scores).filter { $0.1 >= 2.2 }.sorted { $0.1 > $1.1 }.prefix(limit).map { $0.0 }
+        let scores = AgentTextRanker.bm25(query: AgentTextRanker.tokens(prompt), documents: docs)
+        let stackWords = AgentTextRanker.tokens(stack.joined(separator: " ").replacingOccurrences(of: "-", with: " "))
+        let stackScores = stackWords.isEmpty ? scores.map { _ in 0 } : AgentTextRanker.bm25(query: stackWords, documents: docs)
+        return candidates.indices.map { (candidates[$0], scores[$0], stackScores[$0]) }
+            .sorted { $0.1 + 0.6 * $0.2 > $1.1 + 0.6 * $1.2 }
     }
 
     /// Prompt section: a one-line index of every skill + the full text of the ones that match (or were typed).
@@ -284,11 +392,20 @@ public final class AgentSkillLibrary: ObservableObject {
         }
         var parts: [String] = []
         let index = skills.prefix(40).map { "- /\($0.name): \($0.description.prefix(110))" }.joined(separator: "\n")
-        parts.append("Skill library (SKILL.md, \(skills.count)). Follow a skill's steps instead of improvising when it fits the task; the user can call one with /name:\n" + index)
+        let stackLine = stack.isEmpty ? "" : "Project stack (detected from its manifests): \(stack.joined(separator: ", ")).\n"
+        parts.append(Self.sectionTitle + " (SKILL.md, \(skills.count)). \(stackLine)Follow a skill's steps instead of improvising when it fits the task; the user can call one with /name:\n" + index)
         for skill in picked.prefix(3) {
             var body = skill.body
             if body.count > 5000 { body = String(body.prefix(5000)) + "\n…" }
             parts.append("=== Skill /\(skill.name) (\(skill.source), \(skill.path.lastPathComponent)) ===\n\(body)")
+        }
+        if let extra = stackSkill(for: prompt, excluding: picked) {
+            parts.append("=== Skill /\(extra.name) — about this project's stack (excerpt; follow it for code in that stack) ===\n"
+                         + String(extra.body.prefix(1500)) + (extra.body.count > 1500 ? "\n…" : ""))
+        }
+        if !suggestions.isEmpty {
+            parts.append("Not installed, on skills.sh for this stack (when one would clearly help, suggest `/add-skill <spec>` to the user):\n"
+                         + suggestions.prefix(4).map { "- \($0.spec) (\($0.installs) installs)" }.joined(separator: "\n"))
         }
         return parts.joined(separator: "\n\n")
     }

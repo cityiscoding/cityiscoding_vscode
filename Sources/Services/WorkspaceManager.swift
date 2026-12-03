@@ -687,6 +687,7 @@ public final class WorkspaceManager: ObservableObject {
         }
         onFileSavedOrChanged?()
         onAnyTabSavedWithURL?(openTabs[idx].fileURL, openTabs[idx].content)
+        ProjectMapService.shared.noteEdited()
     }
 
     public func saveAllTabs() {
@@ -701,6 +702,7 @@ public final class WorkspaceManager: ObservableObject {
         if didSaveAny {
             recomputeAllFileStatuses()
             onFileSavedOrChanged?()
+            ProjectMapService.shared.noteEdited()
         }
     }
 

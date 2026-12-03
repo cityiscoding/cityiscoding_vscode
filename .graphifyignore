@@ -1,0 +1,4 @@
+# Third-party agent skills (general guidance, not this project) and the app icon rendered at every size
+# (no knowledge, and each image would need its own vision pass).
+.claude/skills/
+Sources/Resources/Assets.xcassets/AppIcon.appiconset/

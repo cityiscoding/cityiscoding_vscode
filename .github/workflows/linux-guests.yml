@@ -65,10 +65,10 @@ jobs:
             Sources/Services/LinuxDistroCatalog.swift Sources/Services/ToolchainCatalog.swift Sources/Models/AgentAccounts.swift \
             Tools/ci/toolchain-regression/main.swift -o "$RUNNER_TEMP/toolchain-test"
           "$RUNNER_TEMP/toolchain-test"
-      - name: Check skill search and install (/find-skills, /add-skill)
+      - name: Check skill search and install, stack detection and the code graph context
         run: |
-          swiftc -swift-version 5 -parse-as-library Sources/Services/SkillRegistry.swift Tools/ci/skills-regression/main.swift \
-            -o "$RUNNER_TEMP/skills-test"
+          swiftc -swift-version 5 -parse-as-library Sources/Services/SkillRegistry.swift Sources/Services/ProjectStack.swift \
+            Sources/Services/GraphContext.swift Tools/ci/skills-regression/main.swift -o "$RUNNER_TEMP/skills-test"
           "$RUNNER_TEMP/skills-test"
       - name: Check actual QMP installer devices without a guest boot
         run: |
@@ -106,9 +106,10 @@ jobs:
           swiftc --version
           swiftc -swift-version 5 Sources/Services/GuestScripts.swift Sources/Services/GuestToolScripts.swift \
             Sources/Services/LinuxDistroCatalog.swift Sources/Services/ToolchainCatalog.swift Sources/Models/AgentAccounts.swift \
-            Tools/ci/scriptgen/main.swift -o "$RUNNER_TEMP/scriptgen"
+            Sources/Services/GraphContext.swift Tools/ci/scriptgen/main.swift -o "$RUNNER_TEMP/scriptgen"
           echo "SCRIPTGEN=$RUNNER_TEMP/scriptgen" >> "$GITHUB_ENV"
           "$RUNNER_TEMP/scriptgen" hooks CI | sh -n && echo "hooks parse"
+          "$RUNNER_TEMP/scriptgen" graphify "/root/it's a project" | sh -n && echo "graphify script parses"
 
       # An hour-long emulated install is not repeated for scripts that already passed: listed in
       # Tools/ci/verified.txt, or recorded in the cache by an earlier successful run.

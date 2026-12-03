@@ -438,6 +438,7 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
         You are \(agent)'s coding agent running headless with full permission inside the user's project at \(directory) — the Linux VM of the Cityiscoding iOS editor; the files are shared live with the editor on the iPhone.
         Do the WHOLE task yourself with your own tools: read the files you need, edit/write files directly, run shell commands to build / test / run, fix whatever fails, and keep going until the task is completely done. Never stop to ask for permission, never say you are in Ask mode, and never just print code for the user to paste — apply it.
         Shell commands run in a Debian glibc chroot of the VM (no GUI, Docker or sudo prompts). Reply in the user's language and finish with a short summary of what you changed and how you verified it.
+        Save tokens: start from the Project map / Code graph and Skill library sections below — open the files and lines they name instead of listing or grepping the whole tree, and follow a skill that matches the task.
         Ignore every mention below of <file_edit>, <file_patch>, <run_command>, <read_file> or other XML tool tags: they are not processed in this mode.
         """
         guard let range = system.range(of: "\n\nActive file:") else { return rules + "\n\n" + system }

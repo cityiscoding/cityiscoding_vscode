@@ -270,7 +270,12 @@ enum AgentCommandRunner {
             let text = library.isEmpty
                 ? tr("Chưa có SKILL.md. Dùng /find-skills, /autoskills, /learn, hoặc thêm thư mục .claude/skills/<tên>/SKILL.md, Tệp › Cityiscoding › root › .cityiscoding › skills.", "No SKILL.md yet. Use /find-skills, /autoskills, /learn, or add .claude/skills/<name>/SKILL.md or Files › Cityiscoding › root › .cityiscoding › skills.")
                 : library.map { "/\($0.name) (\($0.source)) — \($0.description.prefix(90))" }.joined(separator: "\n")
-            ctx.note(text + "\n" + tr("Tự dùng skill phù hợp: ", "Auto-use matching skills: ") + (AgentSkillLibrary.shared.autoUse ? "on" : "off")
+            let shared = AgentSkillLibrary.shared
+            let stack = shared.stack.isEmpty ? "" : "\n" + tr("Stack dự án: ", "Project stack: ") + shared.stack.joined(separator: ", ")
+            let suggested = shared.suggestions.isEmpty ? "" : "\n" + tr("Gợi ý cho stack: ", "Suggested for the stack: ")
+                + shared.suggestions.map { "/add-skill \($0.spec) (\($0.installs))" }.joined(separator: ", ")
+            ctx.note(text + stack + suggested + "\n" + tr("Tự dùng skill phù hợp: ", "Auto-use matching skills: ") + (shared.autoUse ? "on" : "off")
+                     + " · " + tr("tự cài skill chính thức cho stack: ", "auto-install official stack skills: ") + (shared.autoInstall ? "on" : "off")
                      + "\n" + tr("Thêm skill: /find-skills <từ khoá>, /add-skill owner/repo@skill, /autoskills, /learn", "Add skills: /find-skills <keywords>, /add-skill owner/repo@skill, /autoskills, /learn"))
             return .handled
         case "learn":
@@ -335,7 +340,7 @@ enum AgentCommandRunner {
             return .handled
         case "graphify":
             ctx.note(tr("Đang chạy graphify trong máy ảo (lần đầu cài graphifyy)…", "Running graphify in the VM (installs graphifyy the first time)…"))
-            let output = await ProjectMapService.shared.runGraphify(update: false)
+            let output = await ProjectMapService.shared.runGraphify()
             ctx.note(String(output.suffix(1500)))
             return .handled
         case "status":

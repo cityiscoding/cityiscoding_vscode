@@ -2538,7 +2538,11 @@ public final class AIAgentService: ObservableObject {
         append("Active skills:", ctx.activeSkillInstructions, cap: 2000)
         if let terminal = terminalPromptSection() { append("Terminal:", terminal, cap: 2500) }
         append("Referenced @files:", ctx.mentionedFilesBlock, cap: 3000)
-        for section in ctx.extraSections { append("Shared context:", section, cap: 2000) }
+        for section in ctx.extraSections {
+            // Matched skills (up to 3 × 5 KB) and the project map + code graph need more room than a memory note.
+            let cap = section.hasPrefix(AgentSkillLibrary.sectionTitle) ? 12_000 : section.hasPrefix(ProjectMapService.sectionTitle) ? 6_000 : 2000
+            append("Shared context:", section, cap: cap)
+        }
         append("Workspace files:", ctx.workspaceTree, cap: 2000)
         append("Git diff:", ctx.gitDiffSummary, cap: 2000)
         return sections.joined(separator: "\n\n")
@@ -2671,6 +2675,8 @@ public final class AIAgentService: ObservableObject {
             externalEdits[messageID, default: []].append(edit.id)
         }
         streamRevision &+= 1
+        // Cursor / Copilot wrote the file in the VM: the project map and graphify's graph follow.
+        ProjectMapService.shared.noteEdited()
     }
 
     public func acceptHunk(messageID: UUID, editID: UUID, hunkID: Int, applyHandler: (String, String) -> Void) {

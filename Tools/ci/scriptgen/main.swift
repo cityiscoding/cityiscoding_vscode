@@ -1,5 +1,5 @@
 // Prints the guest scripts exactly as the app builds them, so the CI boot test runs the real text instead of a copy.
-// Built with: swiftc Sources/Services/{GuestScripts,GuestToolScripts,LinuxDistroCatalog,ToolchainCatalog}.swift Tools/ci/scriptgen/main.swift
+// Built with: swiftc Sources/Services/{GuestScripts,GuestToolScripts,LinuxDistroCatalog,ToolchainCatalog,GraphContext}.swift Tools/ci/scriptgen/main.swift
 import Foundation
 
 let args = Array(CommandLine.arguments.dropFirst())
@@ -32,6 +32,9 @@ case "toolchain-launch":
     let system = ToolchainSystem(rawValue: argument(1, "system")) ?? .alpine
     let job = ToolchainJob.script(system: system, packages: Array(args.dropFirst(2)), lowPriority: false)
     print(ToolchainJob.launchScript(job: job), terminator: "")
+case "graphify":
+    // graphify PATH: install graphify if needed and build / update the graph of the project at PATH (ProjectMapService).
+    print(GraphContext.vmScript(guestPath: argument(1, "guest path")), terminator: "")
 case "toolchain-poll":
     print(ToolchainJob.pollScript(offset: Int(argument(1, "offset")) ?? 0), terminator: "")
 case "distro":

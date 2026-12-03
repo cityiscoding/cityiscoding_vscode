@@ -1,5 +1,6 @@
-// Checks SkillRegistry (/find-skills, /add-skill) against canned skills.sh and GitHub answers.
-// Built with: swiftc -parse-as-library Sources/Services/SkillRegistry.swift Tools/ci/skills-regression/main.swift
+// Checks SkillRegistry (/find-skills, /add-skill) against canned skills.sh and GitHub answers, the stack detection
+// (ProjectStack) and the code graph context (GraphContext).
+// Built with: swiftc -parse-as-library Sources/Services/{SkillRegistry,ProjectStack,GraphContext}.swift Tools/ci/skills-regression/main.swift
 // `skills-test --live` also searches skills.sh and installs vercel-labs/skills@find-skills from GitHub.
 import Foundation
 
@@ -125,6 +126,70 @@ struct SkillsRegression {
             _ = try await SkillRegistry.install(SkillRegistry.parseSpec("vercel-labs/skills@nope")!, into: destination, fetch: github)
             check(false, "a missing skill must fail")
         } catch SkillRegistry.Failure.notFound {}
+
+        // MARK: A skill whose folder is not named like it: skills.sh uses the `name:` of its SKILL.md
+        var fetched: [String] = []
+        let vercel: SkillRegistry.Fetch = { url in
+            let text = url.absoluteString
+            if text == "https://api.github.com/repos/vercel-labs/agent-skills" { return json(["default_branch": "main"]) }
+            if text.contains("/git/trees/") {
+                return json(["tree": [["path": "skills/react-native-skills/SKILL.md", "type": "blob", "size": 9],
+                                      ["path": "skills/react-best-practices/SKILL.md", "type": "blob", "size": 9],
+                                      ["path": "skills/react-best-practices/rules/a.md", "type": "blob", "size": 9]]])
+            }
+            fetched.append(text.components(separatedBy: "/main/").last ?? text)
+            if text.hasSuffix("react-best-practices/SKILL.md") { return Data("---\nname: \"vercel-react-best-practices\"\n---\nbody\n".utf8) }
+            if text.hasSuffix("react-native-skills/SKILL.md") { return Data("---\nname: vercel-react-native-skills\n---\n".utf8) }
+            return Data("rule\n".utf8)
+        }
+        let renamed = try await SkillRegistry.install(SkillRegistry.parseSpec("vercel-labs/agent-skills@vercel-react-best-practices")!,
+                                                      into: destination, fetch: vercel)
+        check(renamed.lastPathComponent == "vercel-react-best-practices"
+              && FileManager.default.fileExists(atPath: renamed.appendingPathComponent("rules/a.md").path), "installed by its SKILL.md name")
+        check(fetched.first == "skills/react-best-practices/SKILL.md", "the folder named inside the skill name is read first: \(fetched)")
+        check(SkillRegistry.frontMatterName("---\nname: 'x-y'\n---\n") == "x-y" && SkillRegistry.frontMatterName("name: x") == nil,
+              "front matter name")
+
+        // MARK: The project's stack, from its manifests
+        check(ProjectStack.detect(files: ["package.json": #"{"dependencies":{"next":"15","react":"19"},"devDependencies":{"tailwindcss":"4","typescript":"5"}}"#])
+              == ["nextjs", "react", "tailwind", "typescript"], "Next.js stack, frameworks first, no javascript next to typescript")
+        check(ProjectStack.detect(files: ["requirements.txt": "fastapi==0.110\nflasky==1\n"]) == ["fastapi", "python"], "whole words only")
+        check(ProjectStack.detect(files: ["project.yml": "targets:\n  A:\n    platform: iOS\n", "s/0.swift": "import SwiftUI\n"])
+              == ["swiftui", "ios", "xcodegen", "swift"], "XcodeGen + SwiftUI")
+        for (tag, spec) in ProjectStack.curated {
+            check(SkillRegistry.parseSpec(spec) != nil && ProjectStack.searchQueries[tag] != nil, "curated \(tag) is a valid spec of a searched tag")
+        }
+        let mono = work.appendingPathComponent("mono")
+        for (path, text) in [("apps/web/package.json", #"{"dependencies":{"vue":"3"}}"#),
+                             ("node_modules/react/package.json", #"{"dependencies":{"react":"19"}}"#)] {
+            let url = mono.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try text.write(to: url, atomically: true, encoding: .utf8)
+        }
+        check(ProjectStack.detect(root: mono) == ["vue", "javascript"], "monorepo app found, node_modules skipped: \(ProjectStack.detect(root: mono))")
+
+        // MARK: Code graph context from graphify's graph.json
+        let graphJSON = json(["nodes": [
+            ["id": "e", "label": "Engine", "source_file": "Sources/Engine.swift", "source_location": "L1"],
+            ["id": "s", "label": ".start()", "source_file": "Sources/Engine.swift", "source_location": "L2"],
+            ["id": "h", "label": ".run()", "source_file": "Sources/Helper.swift", "source_location": "L2"],
+            ["id": "str", "label": "String"]],
+            "links": [["source": "e", "target": "s", "relation": "method"], ["source": "s", "target": "h", "relation": "calls"],
+                      ["source": "s", "target": "str", "relation": "references"]]])
+        let graph = GraphContext.load(graphJSON)!
+        let answer = GraphContext.query(graph, prompt: "sửa lỗi khi engine start")
+        check(answer.hasPrefix("• .start() [Sources/Engine.swift L2]") && answer.contains("--calls--> .run() [Sources/Helper.swift L2]")
+              && answer.contains("<--method-- Engine") && !answer.contains("String"), "graph answer: \(answer)")
+        check(GraphContext.query(graph, prompt: "của và cho").isEmpty, "stop words alone match nothing")
+        check(GraphContext.load(Data("{}".utf8)) == nil, "not a graph")
+        let script = GraphContext.vmScript(guestPath: "/root/it's")
+        check(script.contains("cd '/root/it'\\''s'"), "project path quoted")
+        let sh = Process()
+        sh.executableURL = URL(fileURLWithPath: "/bin/sh")
+        sh.arguments = ["-n", "-c", script]
+        try sh.run()
+        sh.waitUntilExit()
+        check(sh.terminationStatus == 0, "graphify VM script parses")
 
         if CommandLine.arguments.contains("--live") {
             let live = try await SkillRegistry.find("swiftui")

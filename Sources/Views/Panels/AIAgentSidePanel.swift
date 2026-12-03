@@ -1830,9 +1830,16 @@ public struct AIAgentSidePanel: View {
                 parts.append("Trước đó trong Cityiscoding (model khác) đã làm:\n" + [digest, log].filter { !$0.isEmpty }.joined(separator: "\n"))
             }
         }
-        // Skills Claude Code cannot see itself (Cityiscoding's global library) that match the request.
-        for skill in skillLibrary.relevant(for: text) where !skill.path.path.contains("/.claude/") {
+        // Skills Claude Code cannot see itself (Cityiscoding's global library, the stack's auto skills) that match.
+        let picked = skillLibrary.relevant(for: text)
+        for skill in picked where !skill.path.path.contains("/.claude/") {
             parts.append("Skill /\(skill.name) (\(skill.source)) phù hợp yêu cầu này, hãy làm theo:\n" + String(skill.body.prefix(4000)))
+        }
+        if let extra = skillLibrary.stackSkill(for: text, excluding: picked), !extra.path.path.contains("/.claude/") {
+            parts.append("Skill /\(extra.name) dành cho stack của dự án (trích): làm theo khi sửa code thuộc stack này:\n" + String(extra.body.prefix(1500)))
+        }
+        if claude.messages.isEmpty, !skillLibrary.stack.isEmpty {
+            parts.append("Stack dự án (Cityiscoding tự nhận diện từ manifest): " + skillLibrary.stack.joined(separator: ", "))
         }
         for other in AgentMemoryStore.mentionedSessions(in: text, sessions: aiService.sessions, excluding: nil) {
             parts.append("Phiên @chat:\(AgentMemoryStore.slug(other.title)):\n" + AgentMemoryStore.sessionDigest(other))
@@ -1865,7 +1872,9 @@ public struct AIAgentSidePanel: View {
                 // Claude Code reads CLAUDE.md and .claude/ itself (not Cityiscoding's global copy over SSH).
                 rules.applied.removeAll { $0.rule.readByClaude && $0.rule.scope == .project }
                 rules.available.removeAll { $0.readByClaude && $0.scope == .project }
-                let block = AgentRules.render(rules, bytes: 24_000)
+                // The VM's Claude Code runs graphify itself: give it the graph's nodes for this request and the commands.
+                let graph = claudeVMActive ? ProjectMapService.shared.graphSection(for: text) : ""
+                let block = [AgentRules.render(rules, bytes: 24_000), graph].filter { !$0.isEmpty }.joined(separator: "\n\n")
                 let note = rules.labels.isEmpty ? "" : "📋 " + preferences.tr("Kèm theo: ", "Attached: ") + rules.labels.joined(separator: ", ")
                 await claude.send(prompt, display: text, rules: block, rulesNote: note, ssh: ssh)
             }

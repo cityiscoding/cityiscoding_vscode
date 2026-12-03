@@ -7,8 +7,10 @@ import Foundation
 /// Large projects stay responsive: the scan runs off the main thread, skips dependency/build folders, caps the file
 /// count and size, has a time budget per pass and is incremental (only files whose size/date changed are re-read).
 /// It refreshes before an agent request (at most every 20 s) and after agent edits. The map is also written to
-/// `.cityiscoding/PROJECT_MAP.md` for CLI agents (Claude Code, Copilot CLI). When graphify (`graphifyy`) was run in
-/// the terminal VM, its `graphify-out/GRAPH_REPORT.md` is used as well and updated in the background after edits.
+/// `.cityiscoding/PROJECT_MAP.md` for CLI agents (Claude Code, Copilot CLI).
+/// With the terminal VM running, graphify keeps `graphify-out/graph.json` current without the user: it is installed
+/// and built the first time, and `graphify update` (AST only, no LLM) runs once edits by any agent or the editor have
+/// settled. Each request then gets the graph's nodes that match it, with file and line (`GraphContext`).
 @MainActor
 public final class ProjectMapService: ObservableObject {
     public static let shared = ProjectMapService()
@@ -31,6 +33,13 @@ public final class ProjectMapService: ObservableObject {
     private var entries: [String: Entry] = [:]
     private var lastCheck = Date.distantPast
     private var graphifyWork: Task<Void, Never>?
+    private var graphifyRunning = false
+    /// Last failed automatic graphify run: automatic runs wait 6 h after it (the /graphify command does not).
+    private var graphifyFailedAt = Date.distantPast
+    private var graph: GraphContext.Graph?
+    private var graphStamp: Date?
+    /// Device time the last successful run started: files older than that are in the graph even if the VM clock differs.
+    private var graphRunStartedAt = Date.distantPast
 
     nonisolated static let maxFiles = 6000
     nonisolated static let skippedFolders: Set<String> = [
@@ -55,12 +64,16 @@ public final class ProjectMapService: ObservableObject {
         if root != newRoot {
             root = newRoot
             entries = [:]
+            graph = nil
+            graphStamp = nil
+            graphRunStartedAt = .distantPast
             if let url = cacheURL, let data = try? Data(contentsOf: url),
                let cached = try? JSONDecoder().decode([String: Entry].self, from: data) {
                 entries = cached
             }
             lastCheck = .distantPast
         }
+        await refreshGraph()
         guard !building, force || Date().timeIntervalSince(lastCheck) > 20 else { return }
         lastCheck = Date()
         building = true
@@ -79,18 +92,68 @@ public final class ProjectMapService: ObservableObject {
             if let url = cacheURL, let data = try? JSONEncoder().encode(entries) { try? data.write(to: url, options: .atomic) }
             writeMarkdown()
         }
+        // No graph yet, or the code changed outside an agent turn (the user's terminal, git pull…).
+        if graphIsStale, graphifyWork == nil { scheduleGraphify(after: 5) }
     }
 
-    /// Marks the map stale after edits (agent or editor) and refreshes graphify's graph in the background.
+    /// Marks the map stale after edits (any agent, the editor) and updates graphify's graph once the edits settle.
     public func noteEdited() {
         lastCheck = .distantPast
-        guard autoGraphify, let root, FileManager.default.fileExists(atPath: root.appendingPathComponent("graphify-out").path) else { return }
+        scheduleGraphify(after: 12)
+    }
+
+    private func scheduleGraphify(after seconds: UInt64) {
+        guard autoGraphify, root != nil else { return }
         graphifyWork?.cancel()
         graphifyWork = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 90_000_000_000)
-            guard !Task.isCancelled, VMGuestSSH.shared.isConnected else { return }
-            _ = await self.runGraphify(update: true)
+            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            await self.updateGraphIfStale()
+            if !Task.isCancelled { self.graphifyWork = nil }
         }
+    }
+
+    /// Source files graphify reads as code (its AST pass); notes and config edits do not make the graph stale.
+    nonisolated static let graphIgnoredExtensions: Set<String> = ["md", "json", "yml", "yaml", "toml", "html", "htm", "css", "scss", "sql"]
+
+    /// No graph, or a code file newer than graph.json.
+    private var graphIsStale: Bool {
+        guard autoGraphify, !entries.isEmpty else { return false }
+        let built = max(graphStamp?.timeIntervalSince1970 ?? 0, graphRunStartedAt.timeIntervalSince1970)
+        return entries.contains { path, entry in
+            entry.mtime > built && !Self.graphIgnoredExtensions.contains((path as NSString).pathExtension.lowercased())
+        }
+    }
+
+    /// Runs `graphify update` in the VM when the graph is stale; only while the VM is already running (never boots it).
+    private func updateGraphIfStale() async {
+        guard autoGraphify, let root, VMGuestSSH.shared.isConnected,
+              Date().timeIntervalSince(graphifyFailedAt) > 6 * 3600 else { return }
+        // Edits made while a run is going: look again when it is done.
+        if graphifyRunning { scheduleGraphify(after: 30); return }
+        await ensureFresh(root: root, force: true)
+        await refreshGraph()
+        guard graphIsStale, self.root == root else { return }
+        _ = await runGraphify(automatic: true)
+    }
+
+    /// Reloads graph.json when it changed on disk (parsed off the main thread).
+    private func refreshGraph() async {
+        guard let root else { return }
+        let url = root.appendingPathComponent("graphify-out/graph.json")
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        guard let stamp = attributes?[.modificationDate] as? Date, let size = attributes?[.size] as? Int, size < 80_000_000 else {
+            graph = nil
+            graphStamp = nil
+            return
+        }
+        guard stamp != graphStamp else { return }
+        let loaded = await Task.detached(priority: .utility) {
+            (try? Data(contentsOf: url, options: .mappedIfSafe)).flatMap { GraphContext.load($0) }
+        }.value
+        guard self.root == root else { return }
+        graph = loaded
+        graphStamp = stamp
     }
 
     // MARK: - Scanning (off the main thread)
@@ -218,25 +281,29 @@ public final class ProjectMapService: ObservableObject {
         return out.joined(separator: "\n")
     }
 
-    /// graphify's report (communities, god nodes, surprising links), when the user ran graphify for this project.
-    public func graphifyReport(maxChars: Int = 2200) -> String {
-        guard let root else { return "" }
-        let url = root.appendingPathComponent("graphify-out/GRAPH_REPORT.md")
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return "" }
-        defer { try? handle.close() }
-        let text = String(decoding: handle.readData(ofLength: maxChars * 2), as: UTF8.self)
-        return String(text.prefix(maxChars))
-    }
+    /// First words of `promptSection`: the system prompt gives this section more room than other shared context.
+    public nonisolated static let sectionTitle = "Project map"
 
     /// Everything the agent gets about the project's structure for one request.
     public func promptSection(for prompt: String) -> String {
         guard !entries.isEmpty else { return "" }
-        var parts = ["Project map (Cityiscoding, \(entries.count) source files, auto-updated; full map: .cityiscoding/PROJECT_MAP.md). Use it to go straight to the right files:\n" + overview()]
+        var parts = [Self.sectionTitle + " (Cityiscoding, \(entries.count) source files, auto-updated; full map: .cityiscoding/PROJECT_MAP.md). Use it to go straight to the right files:\n" + overview()]
         let related = relevant(for: prompt)
         if !related.isEmpty { parts.append("Files most related to this request (path: symbols):\n" + related) }
-        let graph = graphifyReport()
-        if !graph.isEmpty { parts.append("graphify knowledge-graph report (graphify-out/GRAPH_REPORT.md, excerpt):\n" + graph) }
+        let graphPart = graphSection(for: prompt)
+        if !graphPart.isEmpty { parts.append(graphPart) }
         return parts.joined(separator: "\n\n")
+    }
+
+    /// graphify's nodes for the request with their direct links (file + line), and how a CLI agent queries the graph.
+    public func graphSection(for prompt: String) -> String {
+        guard let graph else { return "" }
+        let age = graphStamp.map { max(0, Int(Date().timeIntervalSince($0) / 60)) } ?? 0
+        let stale = graphIsStale ? ", being updated" : ""
+        var text = "Code graph: graphify-out/graph.json (\(graph.nodeCount) nodes, built \(age) min ago\(stale); Cityiscoding rebuilds it after every edit). In the VM shell `graphify query \"<question>\"`, `graphify explain \"<symbol>\"` and `graphify path \"A\" \"B\"` answer where/what-calls questions in far fewer tokens than grep or reading whole files."
+        let hits = GraphContext.query(graph, prompt: prompt)
+        if !hits.isEmpty { text += "\nGraph nodes matching this request and their direct links [file line] — open those lines first:\n" + hits }
+        return text
     }
 
     /// `.cityiscoding/PROJECT_MAP.md` (+ a .gitignore for the generated files) for CLI agents and the user.
@@ -258,26 +325,31 @@ public final class ProjectMapService: ObservableObject {
 
     // MARK: - graphify in the terminal VM
 
-    /// Installs graphify (`graphifyy`, Python ≥ 3.11) if needed and builds / updates the graph of the project.
-    public func runGraphify(update: Bool) async -> String {
+    /// Installs graphify if needed (uv + `graphifyy`) and builds / updates the project's graph (`GraphContext.vmScript`).
+    /// `automatic`: started by an edit, so it only uses a VM that is already connected.
+    public func runGraphify(automatic: Bool = false) async -> String {
         guard let root else { return "Chưa mở dự án." }
-        guard await AlpineRuntimeService.shared.prepare(), VMGuestSSH.shared.isConnected else { return "Máy ảo terminal chưa sẵn sàng." }
-        note = "graphify đang chạy…"
-        let guest = SSHWorkspaceService.shellQuote(AlpineRuntimeService.shared.guestPath(for: root))
-        let result = await VMGuestSSH.shared.run("""
-        export PATH="$HOME/.local/bin:$PATH"
-        if ! command -v graphify >/dev/null 2>&1; then
-          apk --wait 600 add --no-cache python3 py3-pip >/dev/null 2>&1
-          pip install --break-system-packages --quiet graphifyy 2>&1 | tail -n 5
-        fi
-        cd \(guest) || exit 2
-        if [ -f graphify-out/graph.json ] && [ "\(update ? 1 : 0)" = 1 ]; then
-          nice -n 15 graphify update . 2>&1 | tail -n 15
-        else
-          nice -n 10 graphify extract . --code-only 2>&1 | tail -n 25
-        fi
-        """, timeout: 30 * 60)
-        note = result.code == 0 ? "graphify xong." : "graphify lỗi (mã \(result.code))."
+        guard !graphifyRunning else { return "graphify đang chạy." }
+        if automatic {
+            guard VMGuestSSH.shared.isConnected else { return "" }
+        } else {
+            guard await AlpineRuntimeService.shared.prepare(), VMGuestSSH.shared.isConnected else { return "Máy ảo terminal chưa sẵn sàng." }
+        }
+        graphifyRunning = true
+        defer { graphifyRunning = false }
+        note = "graphify đang cập nhật đồ thị…"
+        let started = Date()
+        let script = GraphContext.vmScript(guestPath: AlpineRuntimeService.shared.guestPath(for: root))
+        let result = await VMGuestSSH.shared.run(script, timeout: 40 * 60)
+        if result.code == 0 {
+            note = "graphify: đồ thị đã cập nhật."
+            graphifyFailedAt = .distantPast
+            graphRunStartedAt = started
+        } else {
+            note = "graphify lỗi (mã \(result.code))."
+            graphifyFailedAt = Date()
+        }
+        await refreshGraph()
         return ClaudeCodeSSHService.stripANSI(result.output)
     }
 }

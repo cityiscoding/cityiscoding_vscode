@@ -971,6 +971,8 @@ exit 0
         if trimmedNote.hasPrefix("Cityiscoding:") { append(.system, trimmedNote) }
         isRunning = false
         currentRunID = nil
+        // Claude Code edits the project in its own session: the project map and graphify's graph follow.
+        ProjectMapService.shared.noteEdited()
         if !changedRemoteFiles.isEmpty {
             runNote = "Claude đã sửa \(changedRemoteFiles.count) file trên máy chủ."
         }
