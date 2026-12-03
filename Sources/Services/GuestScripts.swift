@@ -159,8 +159,15 @@ public enum GuestScripts {
     enter
     # Package scripts try to start services, which needs OpenWrt's procd; only the installed files matter here.
     chroot "$R" /bin/sh -c 'apk update && apk add openssh-server openssh-sftp-server openssh-keygen kmod-fs-9p kmod-9pvirtio       coreutils coreutils-nohup coreutils-base64 coreutils-stat mount-utils procps-ng-pkill procps-ng-ps bash tmux sudo       ca-certificates curl git git-http rsync socat less findutils grep sed tar gzip' > "$T/apk.log" 2>&1
-    for f in /usr/sbin/sshd /usr/bin/nohup /usr/bin/base64 /usr/bin/tmux /usr/bin/git; do
-      [ -x "$R$f" ] || { tail -n 20 "$T/apk.log"; leave; die "missing $f after apk add"; }
+    # coreutils-* and mount-utils put the program in /usr/libexec/<name>-<package>; /usr/bin/<name> is an
+    # "alternatives" link their install scripts make, which does not happen in a chroot. Link what is missing.
+    for c in nohup base64 stat mountpoint pkill; do
+      chroot "$R" /bin/sh -c "command -v $c" >/dev/null 2>&1 && continue
+      f=$(ls "$R"/usr/libexec/"$c"-* 2>/dev/null | head -n 1)
+      [ -n "$f" ] && ln -sf "/usr/libexec/${f##*/}" "$R/usr/bin/$c"
+    done
+    for c in sshd nohup base64 tmux git bash; do
+      chroot "$R" /bin/sh -c "command -v $c" >/dev/null 2>&1 || { tail -n 20 "$T/apk.log"; leave; die "missing $c after apk add"; }
     done
     ls "$R"/lib/modules/*/9p.ko >/dev/null 2>&1 || { tail -n 20 "$T/apk.log"; leave; die "9p module missing"; }
     leave
@@ -222,7 +229,9 @@ public enum GuestScripts {
       grub-mkconfig -o /boot/grub/grub.cfg && xbps-reconfigure -fa' >> "$T/xbps.log" 2>&1 ||
       { tail -n 20 "$T/xbps.log"; leave; die "GRUB / reconfigure failed"; }
     [ -e "$R/boot/efi/EFI/BOOT/BOOTAA64.EFI" ] || { leave; die "no EFI/BOOT/BOOTAA64.EFI"; }
-    ls "$R"/boot/vmlinuz-* >/dev/null 2>&1 || { leave; die "no kernel installed"; }
+    # aarch64 kernels are vmlinux-<version> (or Image) rather than vmlinuz.
+    ls "$R"/boot/vmlinu[xz]-* "$R"/boot/Image* >/dev/null 2>&1 || { ls -la "$R/boot"; leave; die "no kernel installed"; }
+    grep -q '^[[:space:]]*linux' "$R/boot/grub/grub.cfg" 2>/dev/null || { leave; die "GRUB found no kernel"; }
     leave
     root_key
     echo cityiscoding-vm > "$R/etc/hostname"
