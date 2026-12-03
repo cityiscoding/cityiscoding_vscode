@@ -514,7 +514,7 @@ public final class AlpineTerminalManager: ObservableObject {
         persistSessions()
     }
 
-    /// UTM-style "resume": re-opens the tabs of the previous run in the same folders with their previous output on
+    /// "Resume": re-opens the tabs of the previous run in the same folders with their previous output on
     /// screen. Processes cannot survive the app being closed (they live in RAM), so fresh shells are started.
     @discardableResult
     public func restoreSavedSessions(fallbackCwd: String) -> Bool {

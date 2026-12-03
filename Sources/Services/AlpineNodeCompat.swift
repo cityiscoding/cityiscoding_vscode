@@ -122,6 +122,10 @@ public final class AlpineNodeCompat: ObservableObject {
         state = .checking
         detail = ""
         guard await alpine.prepare() else { return fail("Không khởi động được Alpine.") }
+        let family = VirtualMachineService.shared.terminalDistro.family
+        if alpine.usesVM, family == .openwrt {
+            return fail("OpenWrt không có gói Node.js: extension và agent cần Node không chạy trên máy ảo này.")
+        }
 
         // Debian 11 only ships Node 12: put the official Node.js 22 in place before testing what is there.
         if alpine.usesVM, allowInstall, VirtualMachineService.shared.terminalDistro.family != .alpine {
@@ -156,7 +160,15 @@ public final class AlpineNodeCompat: ObservableObject {
                 return fail("Node.js lỗi trên Alpine \(release) (\(first.shortReason)).")
             }
             detail = "Đang cài Node.js…"
-            _ = await runApk(alpine.usesVM ? "apk add --no-cache --no-progress nodejs npm 2>&1" : "apk add --no-cache --no-progress nodejs 2>&1", alpine: alpine)
+            let install: String
+            if !alpine.usesVM {
+                install = "apk add --no-cache --no-progress nodejs 2>&1"
+            } else if family == .void {
+                install = "xbps-install -Sy nodejs 2>&1"
+            } else {
+                install = "apk add --no-cache --no-progress nodejs npm 2>&1"
+            }
+            _ = await runApk(install, alpine: alpine)
             let again = await probe(alpine)
             if case .ok(let version) = again {
                 markReady(version: version, fingerprint: await installedFingerprint(alpine))

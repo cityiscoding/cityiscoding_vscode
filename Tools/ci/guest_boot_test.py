@@ -260,6 +260,16 @@ CHECKS = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; command -v git curl
           "passwd -S root | grep -q '^root L'; sshd -T | grep -q '^maxsessions 64'; sshd -T | grep -q '^passwordauthentication no'; "
           "grep -q '^documents /documents 9p' /etc/fstab; modprobe 9pnet_virtio; mountpoint -q /documents; mountpoint -q /root; "
           "command -v apk >/dev/null; command -v apt-get >/dev/null; apt-get --version >/dev/null; sudo -n true; " + PENALTY_CHECK + "df -h / | tail -1; echo checks-ok")
+# OpenWrt / Void written from the Alpine ISO (GuestScripts.helperInstall): the hooks mount the shares at every boot (no
+# fstab lines), so /proc/mounts is checked; their own package managers instead of apt.
+_SHARES_MOUNTED = ("awk '$2==\"/documents\" && $3==\"9p\" {f=1} END {exit !f}' /proc/mounts; "
+                   "awk '$2==\"/root\" && $3==\"9p\" {f=1} END {exit !f}' /proc/mounts; ")
+CHECKS_OPENWRT = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; sshd -T | grep -q '^maxsessions 64'; " + _SHARES_MOUNTED +
+                  "command -v git tmux bash nohup base64 sudo >/dev/null; apk --version >/dev/null; sudo -n true; " +
+                  "df -h / | tail -1; echo checks-ok")
+CHECKS_VOID = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; sshd -T | grep -q '^maxsessions 64'; " + _SHARES_MOUNTED +
+               "command -v git tmux bash sudo >/dev/null; xbps-query --version >/dev/null; sudo -n true; ldd --version | head -n 1; " +
+               "df -h / | tail -1; echo checks-ok")
 # Alpine as installed by the app: busybox passwd has no -S, and the toolchains come later (AlpineProvisioner).
 CHECKS_ALPINE = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; sshd -T | grep -q '^maxsessions 64'; "
                  "grep -q '^documents /documents 9p' /etc/fstab; modprobe 9pnet_virtio; mountpoint -q /documents; "
@@ -365,7 +375,8 @@ def check_toolchain(work, port):
     once, then followed with fresh connections only, the way the app keeps following it after a dropped connection.
     A name the system does not have must be reported and skipped, not fail the install."""
     code, os_id = ssh(work, port, ". /etc/os-release; echo \"$ID\"", timeout=120)
-    system = {"alpine": "alpine", "ubuntu": "ubuntu"}.get(os_id.strip().splitlines()[-1] if os_id.strip() else "", "debian")
+    system = {"alpine": "alpine", "ubuntu": "ubuntu", "openwrt": "openwrt", "void": "void"}.get(
+        os_id.strip().splitlines()[-1] if os_id.strip() else "", "debian")
     ghost = "cityiscoding-no-such-package"
     code, output = ssh(work, port, gen("toolchain-launch", system, "jq", "tree", ghost), timeout=180)
     if "tc-started" not in output:
@@ -417,7 +428,7 @@ def verify(work, port, checks=CHECKS):
         if code != 0:
             raise Failed(f"fresh connection {attempt} of 5 refused after the hooks\n" + why_no_key_login(work, port))
     # Exercise a real small package installation on native apt guests in disposable CI VMs.
-    code, output = ssh(work, port, "if [ -f /etc/alpine-release ]; then echo alpine-skip; else "
+    code, output = ssh(work, port, "if ! command -v apt-get >/dev/null 2>&1; then echo alpine-skip; else "
                        "apt-get -o DPkg::Lock::Timeout=900 update && "
                        "apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends sl && "
                        "dpkg-query -W -f='${Status}' sl | grep -q 'install ok installed' && "
@@ -596,7 +607,8 @@ def alpine_iso(work):
     return iso
 
 
-def alpine(work, port, key):
+def alpine(work, port, key, script=None, checks=CHECKS_ALPINE, label="Alpine"):
+    """The app's Alpine-ISO install: setup-alpine, or (`script`) another system written from the live ISO."""
     iso = alpine_iso(work)
     with open(f"{work}/disk.img", "wb") as disk:
         disk.truncate(8 * 1024 ** 3)
@@ -611,7 +623,7 @@ def alpine(work, port, key):
             raise Failed("root login on the ISO failed:\n" + vm.tail())
         vm.send("stty -echo\n")
         time.sleep(0.5)
-        script = gen("alpine-install", key)
+        script = script or gen("alpine-install", key)
         import base64
         encoded = base64.encodebytes(script.encode()).decode()  # 76-character lines, like the app
         mark = len(vm.text)
@@ -626,16 +638,24 @@ def alpine(work, port, key):
         vm.send("sh /tmp/3012-install.sh; echo 3012-DO\"\"NE-$?\n")
         hit = vm.wait(["3012-DONE-0", "3012-DONE-"], 60 * 60, mark)
         if hit != "3012-DONE-0":
-            raise Failed(f"setup-alpine did not finish cleanly ({hit}):\n" + vm.tail())
-        annotate("notice", f"Alpine installed after {int(time.time() - START) // 60} minutes")
+            raise Failed(f"{label} install did not finish cleanly ({hit}):\n" + vm.tail())
+        annotate("notice", f"{label} installed after {int(time.time() - START) // 60} minutes")
         # rebootFromDisk: take the disc out and reset inside the same QEMU.
         vm.command("eject", id="installcd", force=True)
         vm.command("system_reset")
         time.sleep(4)
         wait_for_key_login(vm, work, port, 20)
-        verify(work, port, CHECKS_ALPINE)
+        verify(work, port, checks)
     finally:
         vm.stop()
+
+
+HELPER_IDS = {"openwrt": "openwrt-armsr", "void": "void-glibc"}
+
+
+def helper(work, port, key, guest):
+    checks = {"openwrt": CHECKS_OPENWRT, "void": CHECKS_VOID}[guest]
+    alpine(work, port, key, script=gen("helper-install", HELPER_IDS[guest], key), checks=checks, label=guest)
 
 
 # MARK: - Cloud images (Debian 13, Ubuntu Minimal): cloud-init reads the app's seed on the first boot
@@ -709,7 +729,7 @@ def upstream_identity(guest):
     """Include the upstream checksum manifest; unavailable or invalid manifests must never hit a pass cache."""
     if guest == "dietpi":
         url = DIETPI + ".sha256"
-    elif guest == "alpine":
+    elif guest in ("alpine", "openwrt", "void"):
         url = ALPINE + "latest-releases.yaml"
     elif guest == "netboot":
         url = NETBOOT + "SHA256SUMS"
@@ -728,7 +748,7 @@ def upstream_identity(guest):
     if len(manifest) > 4 * 1024 * 1024:
         raise Failed("image checksum manifest is too large")
     text = manifest.decode("utf-8")
-    if guest == "alpine":
+    if guest in ("alpine", "openwrt", "void"):
         valid = any(re.search(r"flavor:\s*alpine-virt\s*$", block, re.M) and
                     re.search(r"sha256:\s*[0-9a-f]{64}\b", block, re.I)
                     for block in re.split(r"\n-", "\n" + text))
@@ -749,7 +769,8 @@ def fingerprint(guest):
     """A digest of what the app sends to this guest. A guest whose scripts already passed is not booted again.
     Bump the number to force a new run after changing the test itself."""
     # Revision 2: every guest now also runs the real hooks and checks the 9p shares, so earlier passes do not count.
-    revision = {"netboot": 2, "dietpi": 2, "alpine": 1, "debian13": 1, "ubuntu-minimal": 1, "alpine-tiny": 1}[guest]
+    revision = {"netboot": 2, "dietpi": 2, "alpine": 1, "debian13": 1, "ubuntu-minimal": 1, "alpine-tiny": 1,
+                "openwrt": 1, "void": 1}[guest]
     if guest == "netboot":
         _, preseed, late, commands = netboot_files("http://server", "KEY")
         preseed = re.sub(r"(password(-again)? password) \S+", r"\1 X", preseed)
@@ -758,6 +779,8 @@ def fingerprint(guest):
         parts = dietpi_launch("KEY")
     elif guest == "alpine":
         parts = [gen("alpine-install", "KEY")]
+    elif guest in HELPER_IDS:
+        parts = [gen("helper-install", HELPER_IDS[guest], "KEY")]
     else:
         parts = [gen("distro", CLOUD_IDS[guest]), gen("cloud-user-data", "KEY", distro_info(CLOUD_IDS[guest]).get("FAMILY", "debian"))]
     parts.append(gen("hooks", "CI"))
@@ -778,7 +801,7 @@ def fingerprint(guest):
 
 # Guest names of the matrix → catalog ids (LinuxDistroCatalog.swift).
 CLOUD_IDS = {"debian13": "debian-13", "ubuntu-minimal": "ubuntu-24.04-minimal", "alpine-tiny": "alpine-tiny"}
-GUESTS = ["alpine", "dietpi", "debian13", "ubuntu-minimal", "alpine-tiny", "netboot"]
+GUESTS = ["alpine", "dietpi", "debian13", "ubuntu-minimal", "alpine-tiny", "openwrt", "void", "netboot"]
 
 
 def main():
@@ -799,6 +822,8 @@ def main():
     try:
         if arguments.guest in CLOUD_IDS:
             cloud(work, 2222, key, CLOUD_IDS[arguments.guest])
+        elif arguments.guest in HELPER_IDS:
+            helper(work, 2222, key, arguments.guest)
         else:
             {"netboot": netboot, "dietpi": dietpi, "alpine": alpine}[arguments.guest](work, 2222, key)
     except Failed as failure:

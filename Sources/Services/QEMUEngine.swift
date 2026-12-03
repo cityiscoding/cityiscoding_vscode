@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-/// Runs one QEMU system emulator in-process, the way UTM does on iOS (no fork/exec on iOS):
+/// Runs one QEMU system emulator in-process (no fork/exec on iOS):
 /// `dlopen` the embedded `qemu-<arch>-softmmu.framework`, call `qemu_init(argc, argv, envp)`, then
 /// `qemu_main_loop()` and `qemu_cleanup()` on a dedicated thread with a large stack.
 ///
@@ -36,7 +36,7 @@ final class QEMUEngine {
         let initFailed: Bool
     }
 
-    // QEMU ≥ 8 (UTM 5 ships QEMU 10): `void qemu_init(int, char **)` (exits on any error, never returns one),
+    // QEMU ≥ 8 (the bundled engine is QEMU 10): `void qemu_init(int, char **)` (exits on any error, never returns one),
     // `int qemu_main_loop(void)`, `void qemu_cleanup(int status)`. The extra envp argument is ignored by the callee.
     // `qemu_init` returns nothing: reading its "result" (x0) would be garbage, so it is not checked.
     fileprivate typealias InitFn = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Void
@@ -88,8 +88,8 @@ final class QEMUEngine {
         return current != nil
     }
 
-    /// `<app>/Frameworks/qemu-<arch>-softmmu.framework/qemu-<arch>-softmmu` (UTM's JIT/TCG build), or with
-    /// `interpreter` `qemu-tci-<arch>.framework/qemu-tci-<arch>` (UTM SE's threaded interpreter, runs without JIT;
+    /// `<app>/Frameworks/qemu-<arch>-softmmu.framework/qemu-<arch>-softmmu` (the JIT/TCG build), or with
+    /// `interpreter` `qemu-tci-<arch>.framework/qemu-tci-<arch>` (the threaded TCI interpreter build, runs without JIT;
     /// same QEMU version and the same dependency frameworks), when this build embeds it.
     static func frameworkBinary(arch: String, interpreter: Bool = false) -> String? {
         guard let frameworks = Bundle.main.privateFrameworksPath else { return nil }
@@ -123,7 +123,7 @@ final class QEMUEngine {
     }
 
     /// Whether the embedded emulator was built with virtio-9p (shared folders). An unknown `-fsdev` option would make
-    /// `qemu_init` call exit(), which costs an app restart, so this is checked first. UTM's build keeps the 9p
+    /// `qemu_init` call exit(), which costs an app restart, so this is checked first. The bundled build keeps the 9p
     /// functions local (not exported), so `dlsym` cannot see them: the QOM type name `virtio-9p-pci` and the `local`
     /// fs driver are looked up in the binary itself instead (read once, cached).
     func supportsVirtFS(arch: String, interpreter: Bool = false) -> Bool {

@@ -17,6 +17,9 @@ case "hooks":
     print(GuestScripts.hooks(vmName: args.count > 1 ? args[1] : "Alpine"), terminator: "")
 case "alpine-install":
     print(GuestScripts.alpineInstall(publicKey: argument(1, "public key")), terminator: "")
+case "helper-install":
+    // helper-install DISTRO-ID KEY: the script the Alpine ISO runs to write OpenWrt / Void onto the disk.
+    print(GuestScripts.helperInstall(distroID: argument(1, "distro id"), publicKey: argument(2, "public key")), terminator: "")
 case "cloud-user-data":
     let family: LinuxDistro.Family = (args.count > 2 && args[2] == "alpine") ? .alpine : .debian
     print(CloudSeed.userData(publicKey: argument(1, "public key"), family: family), terminator: "")
@@ -41,9 +44,10 @@ case "distro":
     FILE=\(distro.fileName)
     SUMS=\(distro.checksumFileName)
     PATTERN=\(distro.filePattern ?? "")
+    SYSTEM=\(distro.family.rawValue)
     SELECTABLE=\(LinuxDistro.selectable.contains(distro) ? 1 : 0)
     """)
 default:
-    FileHandle.standardError.write("usage: scriptgen hooks [vm] | alpine-install KEY | cloud-user-data KEY [alpine|debian] | cloud-meta-data ID | ready-marker | toolchain-launch SYSTEM PKG... | toolchain-poll OFFSET\n".data(using: .utf8)!)
+    FileHandle.standardError.write("usage: scriptgen hooks [vm] | alpine-install KEY | cloud-user-data KEY [alpine|debian] | cloud-meta-data ID | ready-marker | helper-install ID KEY | toolchain-launch SYSTEM PKG... | toolchain-poll OFFSET\n".data(using: .utf8)!)
     exit(2)
 }

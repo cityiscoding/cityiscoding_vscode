@@ -199,9 +199,10 @@ public final class VMGuestSetup: ObservableObject {
         case .netInstaller:
             await runNetInstall(vm)
             return
-        case .alpineInstaller:
+        case .alpineInstaller, .helperInstaller:
             break
         }
+        let helper = vm.linuxDistro.kind == .helperInstaller
         let vms = VirtualMachineService.shared
         startListening()
         phase = .booting
@@ -229,8 +230,10 @@ public final class VMGuestSetup: ObservableObject {
         try? await Task.sleep(nanoseconds: 500_000_000)
 
         phase = .installing
-        step = "Đang cài Alpine vào ổ đĩa (setup-alpine, tải gói từ mạng)…"
-        guard await upload(Self.installScript(publicKey: VMGuestSSH.shared.publicKeyLine), to: "/tmp/3012-install.sh") else {
+        step = helper
+            ? "Đang cài \(vm.linuxDistro.name) vào ổ đĩa từ ISO Alpine (tải ảnh chính thức, OpenSSH, thư mục chia sẻ)…"
+            : "Đang cài Alpine vào ổ đĩa (setup-alpine, tải gói từ mạng)…"
+        guard await upload(Self.installScript(for: vm.linuxDistro, publicKey: VMGuestSSH.shared.publicKeyLine), to: "/tmp/3012-install.sh") else {
             fail(vms.runState.isActive ? "Không chép được script cài đặt qua console (xem console)." : stopped("Máy ảo đã dừng khi đang cài."))
             return
         }
@@ -241,7 +244,7 @@ public final class VMGuestSetup: ObservableObject {
             return
         }
         guard done == "3012-DONE-0" else {
-            fail("setup-alpine báo lỗi (xem console phía trên).")
+            fail(helper ? "Script cài \(vm.linuxDistro.name) báo lỗi (dòng \"Cityiscoding: LỖI\" trên console)." : "setup-alpine báo lỗi (xem console phía trên).")
             return
         }
 
@@ -535,7 +538,11 @@ public final class VMGuestSetup: ObservableObject {
     // MARK: - Guest scripts
 
     /// The Alpine install script lives in `GuestScripts.alpineInstall`, where CI generates and runs it too.
-    nonisolated static func installScript(publicKey: String) -> String { GuestScripts.alpineInstall(publicKey: publicKey) }
+    nonisolated static func installScript(for distro: LinuxDistro, publicKey: String) -> String {
+        distro.kind == .helperInstaller
+            ? GuestScripts.helperInstall(distroID: distro.id, publicKey: publicKey)
+            : GuestScripts.alpineInstall(publicKey: publicKey)
+    }
 
     /// Hooks refreshed over SSH after every boot (idempotent, see `GuestScripts.hooks`): shares mounted, starting
     /// folder for terminal tabs, package-command shims, swap and npm settings.

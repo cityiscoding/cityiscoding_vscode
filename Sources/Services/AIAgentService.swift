@@ -3118,7 +3118,13 @@ public final class AIAgentService: ObservableObject {
             : "\nInstalled right now (rely on these before installing anything):\n\(String(alpine.environmentSummary.prefix(2000)))\n"
         let machine: String
         if alpine.usesVM {
-            let install = distro.family == .alpine ? "`apk add <pkg>` (`apt install` is translated to apk)" : "`apt-get install -y <pkg>` (`apk add` also works)"
+            let install: String
+            switch distro.family {
+            case .alpine: install = "`apk add <pkg>` (`apt install` is translated to apk)"
+            case .openwrt: install = "OpenWrt's `apk add <pkg>` (OpenWrt package names; no Node.js, no apt)"
+            case .void: install = "`xbps-install -Sy <pkg>` (Void package names; no apt or apk)"
+            case .debian, .ubuntu: install = "`apt-get install -y <pkg>` (`apk add` also works)"
+            }
             machine = """
             Terminal: a real \(distro.name) virtual machine (\(status)): aarch64 under QEMU (emulated on an iPhone/iPad), root shell, install with \(install). Several times slower than a PC: prefer short, non-interactive commands.
             Projects are /root/<name> (~ = /root = Files › Cityiscoding › root on the iPhone, shared live; there is no /workspace folder, `git clone` in /root). Native npm modules: run `cityiscoding-node-deps` first; puppeteer needs `cityiscoding-node-deps chromium`. Headless browser in the VM: `lightpanda fetch --dump markdown <url>` (downloads itself on first use); <browse url="…"/> is faster.

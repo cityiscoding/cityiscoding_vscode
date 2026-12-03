@@ -67,6 +67,164 @@ public enum GuestScripts {
         """
     }
 
+    /// Runs on the Alpine live ISO as root and writes another distribution onto /dev/vda (`LinuxDistro.Kind.helperInstaller`):
+    /// the official image or root filesystem, checked against the project's checksums, then OpenSSH with this device's
+    /// key, the 9p modules and the tools the hooks need, installed inside it with its own package manager (chroot; the
+    /// ISO and the guest are both aarch64). The VM then boots the disk like an installed Alpine.
+    public static func helperInstall(distroID: String, publicKey: String) -> String {
+        let key = publicKey.replacingOccurrences(of: "'", with: "")
+        let body: String
+        switch distroID {
+        case "openwrt-armsr": body = openwrtInstallBody
+        case "void-glibc": body = voidInstallBody
+        default: body = "die \"unknown system \(distroID.filter { $0.isLetter || $0.isNumber || $0 == "-" })\"\n"
+        }
+        return "#!/bin/sh\n# Cityiscoding first-run install: \(distroID) onto /dev/vda from the Alpine live ISO.\nset -u\nKEY='\(key)'\n"
+            + helperInstallHead + body
+    }
+
+    /// Network (DHCP from QEMU) and the tools the install needs, from Alpine's repositories into the live system.
+    private static let helperInstallHead = #"""
+    say() { echo "Cityiscoding: $*"; }
+    die() { echo "Cityiscoding: LỖI / ERROR: $*"; exit 1; }
+    ip link set eth0 up 2>/dev/null
+    udhcpc -i eth0 -q -t 15 -n >/dev/null 2>&1 || die "no DHCP lease on eth0"
+    grep -q '^nameserver' /etc/resolv.conf 2>/dev/null || echo 'nameserver 10.0.2.3' > /etc/resolv.conf
+    AV=$(cut -d. -f1,2 /etc/alpine-release)
+    printf 'https://dl-cdn.alpinelinux.org/alpine/v%s/main\nhttps://dl-cdn.alpinelinux.org/alpine/v%s/community\n' "$AV" "$AV" > /etc/apk/repositories
+    say "[1/5] công cụ cài đặt / install tools"
+    apk update >/dev/null 2>&1 && apk add curl sfdisk e2fsprogs e2fsprogs-extra dosfstools xz tar >/dev/null 2>&1 ||
+      die "apk add failed (network?)"
+    T=/tmp/3012-helper; mkdir -p "$T"; R=/mnt/3012-root
+    # The checksum list line of $2 (sha256sum "<hash>  <file>" / "<hash> *<file>", or BSD "SHA256 (<file>) = <hash>").
+    digest_of() {
+      sed -n -e "s/^\([0-9a-f]\{64\}\)[ *][ *]*$2\$/\1/p" -e "s/^SHA256 ($2) = \([0-9a-f]\{64\}\)\$/\1/p" "$1" | head -n 1
+    }
+    fetch() {
+      curl -fL --retry 3 --retry-delay 5 -s -o "$T/$2" "$1/$2" || die "download $1/$2"
+      sum=$(digest_of "$T/sums" "$2")
+      [ -n "$sum" ] || die "$2 is not in the checksum list"
+      echo "$sum  $T/$2" | sha256sum -c - >/dev/null 2>&1 || die "$2: checksum mismatch"
+    }
+    # Partitions of /dev/vda show up after a table change (mdev on the ISO).
+    settle() { sleep 1; mdev -s 2>/dev/null; for i in 1 2 3 4 5 6 7 8 9 10; do [ -b /dev/vda2 ] && return 0; sleep 1; mdev -s 2>/dev/null; done; return 1; }
+    enter() {
+      for d in proc sys dev; do mkdir -p "$R/$d"; mount --bind "/$d" "$R/$d" || die "bind /$d"; done
+      [ -e "$R/etc/resolv.conf" ] || [ -L "$R/etc/resolv.conf" ] && mv "$R/etc/resolv.conf" "$R/etc/resolv.conf.3012" 2>/dev/null
+      cp /etc/resolv.conf "$R/etc/resolv.conf"
+    }
+    leave() {
+      rm -f "$R/etc/resolv.conf"
+      [ -e "$R/etc/resolv.conf.3012" ] || [ -L "$R/etc/resolv.conf.3012" ] && mv "$R/etc/resolv.conf.3012" "$R/etc/resolv.conf"
+      for d in dev sys proc; do umount "$R/$d" 2>/dev/null; done
+    }
+    root_key() {
+      mkdir -p "$R/root/.ssh" "$R/etc/ssh/authorized_keys" "$R/documents" "$R/opt/3012-ext"
+      echo "$KEY" > "$R/root/.ssh/authorized_keys"; chmod 700 "$R/root/.ssh"; chmod 600 "$R/root/.ssh/authorized_keys"
+      echo "$KEY" > "$R/etc/ssh/authorized_keys/root"; chmod 644 "$R/etc/ssh/authorized_keys/root"
+      # Key login only; the app's environment variables; the many sessions the app opens on one connection.
+      C="$R/etc/ssh/sshd_config"
+      sed -i -E '/^(PermitRootLogin|PasswordAuthentication|UseDNS|AuthorizedKeysFile|MaxSessions|MaxStartups)[[:space:]]/d' "$C"
+      printf 'MaxSessions 64\nMaxStartups 30:30:100\n%s' "$(cat "$C")" > "$C.3012" && mv "$C.3012" "$C"
+      printf '%s\n' 'PermitRootLogin prohibit-password' 'PasswordAuthentication no' 'UseDNS no' \
+        'AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/authorized_keys/%u' 'AcceptEnv LANG LC_* A3012_*' >> "$C"
+    }
+
+    """#
+
+    /// OpenWrt for ARM SystemReady: the newest stable release (`.versions.json`), its ext4 combined EFI image written onto
+    /// the disk, the root partition grown to the disk, then OpenSSH instead of Dropbear, the 9p modules and the commands
+    /// OpenWrt's BusyBox leaves out (nohup, base64, mountpoint, pkill) that the hooks use.
+    private static let openwrtInstallBody = #"""
+    B=https://downloads.openwrt.org
+    REL=$(curl -fsSL --retry 3 "$B/.versions.json" | sed -n 's/.*"stable_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+    [ -n "$REL" ] || die "cannot read the OpenWrt stable version"
+    D="$B/releases/$REL/targets/armsr/armv8"
+    IMG="openwrt-$REL-armsr-armv8-generic-ext4-combined-efi.img.gz"
+    say "[2/5] OpenWrt $REL: $IMG"
+    curl -fsSL --retry 3 -o "$T/sums" "$D/sha256sums" || die "download sha256sums"
+    fetch "$D" "$IMG"
+    # gzip warns about the padding after the image; the image itself is complete. Its partition table is checked below.
+    gzip -dc "$T/$IMG" > /dev/vda 2>/dev/null; sync
+    sfdisk -d /dev/vda >/dev/null 2>&1 || die "no partition table after writing the image"
+    say "[3/5] phân vùng hệ thống chiếm cả ổ đĩa / root partition grown to the disk"
+    sfdisk --relocate gpt-bk-std /dev/vda >/dev/null 2>&1
+    echo ', +' | sfdisk -N 2 --force /dev/vda >/dev/null 2>&1 || die "cannot grow partition 2"
+    settle || die "/dev/vda2 missing"
+    e2fsck -fy /dev/vda2 >/dev/null 2>&1; resize2fs /dev/vda2 >/dev/null 2>&1 || die "resize2fs"
+    mkdir -p "$R" && mount /dev/vda2 "$R" || die "mount the OpenWrt root"
+    say "[4/5] OpenSSH, 9p, bash, tmux, git… (apk của OpenWrt / OpenWrt apk)"
+    enter
+    # Package scripts try to start services, which needs OpenWrt's procd; only the installed files matter here.
+    chroot "$R" /bin/sh -c 'apk update && apk add openssh-server openssh-sftp-server openssh-keygen kmod-fs-9p kmod-9pvirtio       coreutils coreutils-nohup coreutils-base64 coreutils-stat mount-utils procps-ng-pkill procps-ng-ps bash tmux sudo       ca-certificates curl git git-http rsync socat less findutils grep sed tar gzip' > "$T/apk.log" 2>&1
+    for f in /usr/sbin/sshd /usr/bin/nohup /usr/bin/base64 /usr/bin/tmux /usr/bin/git; do
+      [ -x "$R$f" ] || { tail -n 20 "$T/apk.log"; leave; die "missing $f after apk add"; }
+    done
+    ls "$R"/lib/modules/*/9p.ko >/dev/null 2>&1 || { tail -n 20 "$T/apk.log"; leave; die "9p module missing"; }
+    leave
+    root_key
+    mkdir -p "$R/etc/dropbear"; echo "$KEY" > "$R/etc/dropbear/authorized_keys"; chmod 600 "$R/etc/dropbear/authorized_keys"
+    # First boot (uci-defaults run before networking): DHCP from QEMU instead of the router's 192.168.1.1, no DHCP
+    # server, OpenSSH on port 22 instead of Dropbear, UTC, the app's hostname.
+    cat > "$R/etc/uci-defaults/99-cityiscoding" <<'EOF'
+    uci -q batch <<'UCI'
+    set network.lan.proto='dhcp'
+    delete network.lan.ipaddr
+    delete network.lan.netmask
+    delete network.lan.ip6assign
+    set dhcp.lan.ignore='1'
+    set system.@system[0].hostname='cityiscoding-vm'
+    set system.@system[0].zonename='UTC'
+    UCI
+    uci commit network; uci commit dhcp; uci commit system
+    /etc/init.d/dropbear disable 2>/dev/null; /etc/init.d/dropbear stop 2>/dev/null
+    /etc/init.d/sshd enable 2>/dev/null
+    exit 0
+    EOF
+    [ -e "$R/etc/rc.d/S50sshd" ] || ln -sf ../init.d/sshd "$R/etc/rc.d/S50sshd" 2>/dev/null
+    say "[5/5] xong / done"
+    sync; umount "$R"
+    exit 0
+    """#
+
+    /// Void Linux (glibc, runit, xbps): the newest official aarch64 ROOTFS on a fresh GPT disk (EFI system partition +
+    /// ext4), then the kernel, GRUB and OpenSSH from xbps inside it; sshd, dhcpcd and a serial login as runit services.
+    private static let voidInstallBody = #"""
+    B=https://repo-default.voidlinux.org/live/current
+    curl -fsSL --retry 3 -o "$T/sums" "$B/sha256sum.txt" || die "download sha256sum.txt"
+    F=$(grep -o 'void-aarch64-ROOTFS-[0-9]*\.tar\.xz' "$T/sums" | sort -u | tail -n 1)
+    [ -n "$F" ] || die "no aarch64 ROOTFS in sha256sum.txt"
+    say "[2/5] Void Linux: $F"
+    fetch "$B" "$F"
+    say "[3/5] phân vùng / partitions"
+    printf 'label: gpt\nsize=256MiB, type=uefi\ntype=linux\n' | sfdisk --force /dev/vda >/dev/null 2>&1 || die "sfdisk"
+    settle || die "/dev/vda2 missing"
+    mkfs.vfat -F 32 -n EFI /dev/vda1 >/dev/null 2>&1 || die "mkfs.vfat"
+    mkfs.ext4 -F -q -L void /dev/vda2 || die "mkfs.ext4"
+    mkdir -p "$R" && mount /dev/vda2 "$R" || die "mount the root"
+    tar -xJpf "$T/$F" -C "$R" || die "unpack the ROOTFS"
+    mkdir -p "$R/boot/efi" && mount /dev/vda1 "$R/boot/efi" || die "mount the EFI partition"
+    say "[4/5] kernel, GRUB, OpenSSH, bash, tmux, git… (xbps)"
+    enter
+    chroot "$R" /bin/sh -c 'xbps-install -Syu xbps && xbps-install -yu && xbps-install -y linux grub-arm64-efi openssh dhcpcd       bash tmux sudo git curl ca-certificates rsync socat less e2fsprogs dosfstools procps-ng psmisc iproute2 iputils kmod eudev dracut'       > "$T/xbps.log" 2>&1 || { tail -n 20 "$T/xbps.log"; leave; die "xbps-install failed"; }
+    UUID_ROOT=$(blkid -s UUID -o value /dev/vda2); UUID_EFI=$(blkid -s UUID -o value /dev/vda1)
+    printf 'UUID=%s / ext4 defaults 0 1\nUUID=%s /boot/efi vfat defaults 0 2\n' "$UUID_ROOT" "$UUID_EFI" > "$R/etc/fstab"
+    sed -i -E 's/^#?GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="console=ttyAMA0 loglevel=4"/' "$R/etc/default/grub"
+    chroot "$R" /bin/sh -c 'grub-install --target=arm64-efi --efi-directory=/boot/efi --removable --no-nvram &&
+      grub-mkconfig -o /boot/grub/grub.cfg && xbps-reconfigure -fa' >> "$T/xbps.log" 2>&1 ||
+      { tail -n 20 "$T/xbps.log"; leave; die "GRUB / reconfigure failed"; }
+    [ -e "$R/boot/efi/EFI/BOOT/BOOTAA64.EFI" ] || { leave; die "no EFI/BOOT/BOOTAA64.EFI"; }
+    ls "$R"/boot/vmlinuz-* >/dev/null 2>&1 || { leave; die "no kernel installed"; }
+    leave
+    root_key
+    echo cityiscoding-vm > "$R/etc/hostname"
+    for s in sshd dhcpcd agetty-ttyAMA0; do [ -d "$R/etc/sv/$s" ] && ln -sf "/etc/sv/$s" "$R/etc/runit/runsvdir/default/$s"; done
+    printf '9pnet_virtio\n9p\n' > "$R/etc/modules-load.d/3012.conf"
+    say "[5/5] xong / done"
+    sync; umount "$R/boot/efi"; umount "$R"
+    exit 0
+    """#
+
     /// Everything the app keeps up to date inside the VM; runs over SSH after every boot and is idempotent.
     /// `vmName` picks the system folders older builds had moved out of this VM's disk.
     public static func hooks(vmName: String) -> String {
@@ -90,7 +248,8 @@ public enum GuestScripts {
             + GuestToolScripts.removeNpmClaude + "\n"
             + GuestToolScripts.install(GuestToolScripts.claudeWrapper, at: "/usr/local/sbin/claude", tag: "A3012_CLAUDE")
             + "fi\n"
-            + "if [ \"$OS_ID\" != alpine ]; then\n"
+            // OpenWrt's apk and Void's xbps are the real package managers there: no apt helpers, no shim over them.
+            + "if command -v apt-get >/dev/null 2>&1; then\n"
             + GuestToolScripts.install(GuestToolScripts.aptHeal, at: "/usr/local/sbin/cityiscoding-apt-heal", tag: "A3012_APT_HEAL")
             + GuestToolScripts.install(GuestToolScripts.nodeLTS, at: "/usr/local/sbin/cityiscoding-node-lts", tag: "A3012_NODE_LTS")
             // Machines installed before this fix: point their sources where the files are.
@@ -99,7 +258,7 @@ public enum GuestScripts {
             + "if [ \"$OS_ID\" = alpine ]; then\n"
             + "mkdir -p /usr/local/bin\ncat > /usr/local/bin/apt <<'A3012_APT'\n" + aptOnAlpine + "\nA3012_APT\n"
             + "chmod 755 /usr/local/bin/apt; ln -sf /usr/local/bin/apt /usr/local/bin/apt-get\n"
-            + "else\n"
+            + "elif command -v apt-get >/dev/null 2>&1; then\n"
             + "cat > /usr/local/bin/apk <<'A3012_APK'\n" + apkOnDebian + "\nA3012_APK\n"
             + "chmod 755 /usr/local/bin/apk\n"
             + "fi\n"
@@ -109,10 +268,17 @@ public enum GuestScripts {
     private static let hooksShares = #"""
     set -u
     OS_ID=$(. /etc/os-release 2>/dev/null; echo "${ID:-alpine}")
+    # OpenWrt's BusyBox has no mountpoint applet.
+    command -v mountpoint >/dev/null 2>&1 || mountpoint() {
+      [ "$1" = -q ] && shift
+      awk -v d="$1" '$2 == d { f = 1 } END { exit !f }' /proc/mounts
+    }
     reload_sshd() {
       {
         if command -v systemctl >/dev/null 2>&1 && { systemctl reload ssh || systemctl reload sshd; }; then :
         elif command -v rc-service >/dev/null 2>&1 && rc-service sshd reload; then :
+        elif [ -x /etc/init.d/sshd ] && /etc/init.d/sshd reload; then :
+        elif command -v sv >/dev/null 2>&1 && sv hup sshd; then :
         else
           # sshd not run by its service (DietPi's first boot leaves ssh.service inactive): the reload above did nothing,
           # so the daemon kept a configuration without /etc/ssh/authorized_keys and refused the app's key once /root
@@ -686,7 +852,13 @@ public enum GuestScripts {
     # Base tools terminal tabs rely on (one background transaction).
     need=
     for t in tmux sudo; do command -v "$t" >/dev/null 2>&1 || need="$need $t"; done
-    [ -n "$need" ] && ( apk --wait 600 add --no-cache $need </dev/null >/var/log/3012-base.log 2>&1 & )
+    if [ -n "$need" ]; then
+      if command -v xbps-install >/dev/null 2>&1; then
+        ( xbps-install -Sy $need </dev/null >/var/log/3012-base.log 2>&1 & )
+      else
+        ( apk --wait 600 add --no-cache $need </dev/null >/var/log/3012-base.log 2>&1 & )
+      fi
+    fi
     # Near real-time disk: dirty pages leave the guest after ~1 s (default 30 s) and ext4 commits every second, so a
     # killed app loses at most the last moment of writes. Data then sits in the disk image on the iPhone.
     mkdir -p /etc/sysctl.d

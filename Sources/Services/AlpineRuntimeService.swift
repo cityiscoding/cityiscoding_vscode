@@ -397,7 +397,7 @@ public final class AlpineRuntimeService: ObservableObject {
                 "Không khởi động được nhân Alpine (mã lỗi \(err))."])
         }
         state = .ready
-        // Flush to disk when iOS is about to suspend / kill the app (UTM-style) and keep the terminal tabs saved.
+        // Flush to disk when iOS is about to suspend / kill the app and keep the terminal tabs saved.
         AlpinePersistenceService.shared.start()
         Task {
             await AlpineShims.installIfNeeded()

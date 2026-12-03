@@ -6,7 +6,7 @@ import UIKit
 // MARK: - Durable storage for the Alpine terminal
 
 /// Makes sure everything the Alpine terminal wrote is really on the device's flash, and that the terminal tabs come
-/// back after iOS kills the app. The approach follows UTM (`VMSessionState.didEnterBackground`): when the app is about
+/// back after iOS kills the app. The approach, as for any VM on iOS: when the app is about
 /// to be suspended, take a background task, commit everything, then let iOS freeze the process.
 ///
 /// What lives where (checked against the iSH sources this runtime is built from):
@@ -14,7 +14,7 @@ import UIKit
 ///    and no tmpfs is mounted, so `/root`, `/usr`, `/tmp`… are all on disk.
 ///  • Metadata (owners / modes): SQLite `meta.db` next to `data/` in WAL mode; SQLite fsyncs every commit.
 ///  • RAM only: running processes, `/proc`, `/dev` (virtual). A process cannot outlive the app — that is why the tabs,
-///    their folders and their output are saved and re-opened instead (UTM's "suspend / resume", without a VM image).
+///    their folders and their output are saved and re-opened instead ("suspend / resume" without a VM image).
 ///  • Gaps in the emulator that this service closes: the guest `sync` syscall is a stub (dirty pages wait in the iOS
 ///    page cache), and the SQLite write-ahead log is only folded into `meta.db` when it grows, so `meta.db` alone can be
 ///    stale when the folder is copied, backed up or moved to a re-signed copy of the app.

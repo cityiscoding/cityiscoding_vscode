@@ -38,16 +38,30 @@ public enum ToolchainSystem: String {
     case alpine
     case debian
     case ubuntu
+    case openwrt
+    case void
 
     public init(family: LinuxDistro.Family) {
         switch family {
         case .alpine: self = .alpine
         case .debian: self = .debian
         case .ubuntu: self = .ubuntu
+        case .openwrt: self = .openwrt
+        case .void: self = .void
         }
     }
 
-    public var usesApt: Bool { self != .alpine }
+    public var usesApt: Bool { self == .debian || self == .ubuntu }
+    /// The install job's package-manager branch (`ToolchainJob`).
+    var manager: String {
+        switch self {
+        case .alpine, .openwrt: return "apk"
+        case .debian, .ubuntu: return "apt"
+        case .void: return "xbps"
+        }
+    }
+    /// OpenWrt packages no Node.js.
+    public var hasNode: Bool { self != .openwrt }
 }
 
 /// A set of packages that give an AI coding agent one capability (a language, a build tool...), already resolved to
@@ -60,10 +74,11 @@ public struct AlpineToolGroup: Identifiable, Hashable {
     public let minProfile: AlpineProvisionProfile
 }
 
-/// Which packages each tool group needs on each system. Every name was checked against the arm64 package indexes of
-/// Alpine 3.24 (main + community), Debian 13 and Ubuntu 24.04 (main + universe): a name a system does not have is
-/// left out of its list instead of failing a transaction. Older releases of the same family can still lack a name;
-/// the install job then reports it as unavailable and installs the rest.
+/// Which packages each tool group needs on each system. Names were checked against the arm64 package indexes of
+/// Alpine 3.24 (main + community), Debian 13, Ubuntu 24.04 (main + universe) and OpenWrt 25.12 (aarch64_generic, all
+/// feeds): a name a system does not have is left out of its list instead of failing a transaction. Void's lists use
+/// its usual xbps names but were not checked against its index (its mirrors were unreachable when they were written).
+/// A missing name is reported by the install job as unavailable and the rest is installed.
 public enum ToolchainCatalog {
     struct Definition {
         let id: String
@@ -74,12 +89,16 @@ public enum ToolchainCatalog {
         let debian: [String]
         /// nil: same as `debian`.
         var ubuntu: [String]? = nil
+        var openwrt: [String] = []
+        var void: [String] = []
 
         func packages(for system: ToolchainSystem) -> [String] {
             switch system {
             case .alpine: return alpine
             case .debian: return debian
             case .ubuntu: return ubuntu ?? debian
+            case .openwrt: return openwrt
+            case .void: return void
             }
         }
     }
@@ -98,67 +117,96 @@ public enum ToolchainCatalog {
                    debian: ["bash", "gawk", "patch", "less", "bzip2", "xz-utils", "zip", "unzip", "curl", "wget", "ca-certificates",
                             "openssl", "git", "openssh-client", "rsync", "jq", "ripgrep", "fd-find", "tree", "file", "nano", "vim",
                             "sqlite3", "make", "bind9-dnsutils", "tzdata", "tmux", "socat", "sudo", "procps", "psmisc", "lsof",
-                            "iproute2", "iputils-ping"]),
+                            "iproute2", "iputils-ping"],
+                   openwrt: ["bash", "coreutils", "findutils", "grep", "sed", "gawk", "diffutils", "patch", "less", "tar", "gzip",
+                             "bzip2", "xz", "unzip", "curl", "wget-ssl", "ca-certificates", "openssl-util", "git", "git-http",
+                             "openssh-client", "rsync", "jq", "ripgrep", "tree", "file", "nano", "vim", "sqlite3-cli", "make",
+                             "bind-dig", "zoneinfo-core", "tmux", "socat", "sudo", "procps-ng-ps", "psmisc", "lsof", "iputils-ping"],
+                   void: ["bash", "coreutils", "findutils", "grep", "sed", "gawk", "diffutils", "patch", "less", "tar", "gzip",
+                          "bzip2", "xz", "zip", "unzip", "curl", "wget", "ca-certificates", "openssl", "git", "openssh", "rsync",
+                          "jq", "ripgrep", "fd", "tree", "file", "nano", "vim", "sqlite", "make", "bind-utils", "tzdata", "tmux",
+                          "socat", "sudo", "procps-ng", "psmisc", "lsof", "iproute2", "iputils"]),
         Definition(id: "python", viTitle: "Python 3 + pip + pytest", enTitle: "Python 3 + pip + pytest",
                    minProfile: .minimal,
                    alpine: ["python3", "py3-pip", "python3-dev", "py3-setuptools", "py3-wheel", "py3-virtualenv",
                             "libffi-dev", "openssl-dev", "py3-pytest", "py3-requests", "py3-yaml"],
                    debian: ["python3", "python3-pip", "python3-dev", "python3-setuptools", "python3-wheel", "python3-venv",
-                            "libffi-dev", "libssl-dev", "python3-pytest", "python3-requests", "python3-yaml"]),
+                            "libffi-dev", "libssl-dev", "python3-pytest", "python3-requests", "python3-yaml"],
+                   openwrt: ["python3", "python3-pip", "python3-dev", "python3-setuptools", "python3-venv", "python3-pytest",
+                             "python3-requests", "python3-yaml"],
+                   void: ["python3", "python3-pip", "python3-devel", "python3-setuptools", "python3-wheel", "python3-virtualenv",
+                          "libffi-devel", "openssl-devel", "python3-pytest", "python3-requests", "python3-yaml"]),
         Definition(id: "build", viTitle: "Biên dịch C / C++ (gcc, g++, make)", enTitle: "C / C++ compiler (gcc, g++, make)",
                    minProfile: .minimal,
                    alpine: ["build-base", "pkgconf", "linux-headers"],
-                   debian: ["build-essential", "pkg-config", "linux-libc-dev"]),
+                   debian: ["build-essential", "pkg-config", "linux-libc-dev"],
+                   openwrt: ["gcc", "binutils", "make", "pkgconf"],
+                   void: ["base-devel", "pkgconf", "kernel-libc-headers"]),
         // `node` itself is handled by AlpineNodeCompat (Alpine) and cityiscoding-node-lts (official Node.js 22 with
         // npm, yarn and typescript on Debian / Ubuntu); only what sits on top of it on Alpine is listed here.
         Definition(id: "node", viTitle: "Node.js + npm + yarn", enTitle: "Node.js + npm + yarn",
                    minProfile: .minimal,
                    // nodejs-dev: headers for native modules, so node-gyp does not download them each time.
                    alpine: ["npm", "yarn", "nodejs-dev"],
-                   debian: []),
+                   debian: [],
+                   void: ["nodejs", "yarn"]),
         Definition(id: "cpp", viTitle: "C / C++ nâng cao (clang, cmake, gdb)", enTitle: "C / C++ extras (clang, cmake, gdb)",
                    minProfile: .recommended,
                    alpine: ["cmake", "samurai", "autoconf", "automake", "libtool", "bison", "flex", "gdb", "clang", "lld"],
-                   debian: ["cmake", "ninja-build", "autoconf", "automake", "libtool", "bison", "flex", "gdb", "clang", "lld"]),
+                   debian: ["cmake", "ninja-build", "autoconf", "automake", "libtool", "bison", "flex", "gdb", "clang", "lld"],
+                   openwrt: ["autoconf", "automake", "bison", "flex", "gdb"],
+                   void: ["cmake", "ninja", "autoconf", "automake", "libtool", "bison", "flex", "gdb", "clang", "lld"]),
         Definition(id: "go", viTitle: "Go", enTitle: "Go",
                    minProfile: .recommended,
                    alpine: ["go"],
-                   debian: ["golang-go"]),
+                   debian: ["golang-go"],
+                   void: ["go"]),
         Definition(id: "ruby", viTitle: "Ruby + Bundler", enTitle: "Ruby + Bundler",
                    minProfile: .recommended,
                    alpine: ["ruby", "ruby-dev", "ruby-bundler"],
-                   debian: ["ruby", "ruby-dev", "ruby-bundler"]),
+                   debian: ["ruby", "ruby-dev", "ruby-bundler"],
+                   openwrt: ["ruby", "ruby-dev", "ruby-bundler"],
+                   void: ["ruby", "ruby-devel"]),
         Definition(id: "php", viTitle: "PHP 8", enTitle: "PHP 8",
                    minProfile: .recommended,
                    alpine: ["php83", "php83-phar", "php83-mbstring", "php83-openssl", "php83-curl", "php83-tokenizer",
                             "php83-xml", "php83-dom", "php83-iconv", "php83-ctype"],
                    // phar, openssl, tokenizer, iconv and ctype are built into Debian's php-cli.
-                   debian: ["php-cli", "php-mbstring", "php-curl", "php-xml"]),
+                   debian: ["php-cli", "php-mbstring", "php-curl", "php-xml"],
+                   openwrt: ["php8-cli", "php8-mod-mbstring", "php8-mod-curl"],
+                   void: ["php"]),
         Definition(id: "scripting", viTitle: "Lua + Perl", enTitle: "Lua + Perl",
                    minProfile: .recommended,
                    alpine: ["lua5.4", "perl"],
-                   debian: ["lua5.4", "perl"]),
+                   debian: ["lua5.4", "perl"],
+                   openwrt: ["lua5.4", "perl"],
+                   void: ["lua54", "perl"]),
         // ruff is not packaged by Debian 13 or Ubuntu 24.04 (pip installs it); typescript comes with the official Node.
         Definition(id: "devtools", viTitle: "Linter / formatter (shellcheck, shfmt, clang-format, ruff…)", enTitle: "Linters / formatters (shellcheck, shfmt, clang-format, ruff…)",
                    minProfile: .recommended,
                    alpine: ["shellcheck", "shfmt", "clang-extra-tools", "cppcheck", "ctags", "editorconfig", "ruff",
                             "py3-flake8", "py3-mypy", "typescript"],
                    debian: ["shellcheck", "shfmt", "clang-format", "clang-tidy", "cppcheck", "universal-ctags", "editorconfig",
-                            "flake8", "mypy"]),
+                            "flake8", "mypy"],
+                   void: ["shellcheck", "shfmt", "clang-tools-extra", "cppcheck", "universal-ctags", "ruff", "python3-flake8",
+                          "mypy"]),
         Definition(id: "rust", viTitle: "Rust + Cargo", enTitle: "Rust + Cargo",
                    minProfile: .full,
                    alpine: ["rust", "cargo"],
-                   debian: ["rustc", "cargo"]),
+                   debian: ["rustc", "cargo"],
+                   void: ["rust", "cargo"]),
         Definition(id: "java", viTitle: "Java (OpenJDK) + Maven", enTitle: "Java (OpenJDK) + Maven",
                    minProfile: .full,
                    alpine: ["openjdk17-jdk", "maven"],
-                   debian: ["default-jdk-headless", "maven"]),
+                   debian: ["default-jdk-headless", "maven"],
+                   void: ["openjdk17", "apache-maven"]),
         Definition(id: "more", viTitle: "Ngôn ngữ khác (OCaml, Elixir, Nim)", enTitle: "More languages (OCaml, Elixir, Nim)",
                    minProfile: .full,
                    alpine: ["ocaml", "elixir", "nim"],
                    // Debian 13 has no nim.
                    debian: ["ocaml", "elixir"],
-                   ubuntu: ["ocaml", "elixir", "nim"]),
+                   ubuntu: ["ocaml", "elixir", "nim"],
+                   void: ["ocaml", "elixir", "nim"]),
     ]
 
     /// The groups of `profile` (and every lighter profile) with the package names of `system`.
@@ -204,7 +252,7 @@ public enum ToolchainJob {
         #!/bin/sh
         # cityiscoding-toolchain v1 (\(system.rawValue))
         D=${A3012_TOOLCHAIN_DIR:-\(directory)}
-        SYS=\(system.usesApt ? "apt" : "apk")
+        SYS=\(system.manager)
         PKGS='\(names.joined(separator: " "))'
         LOW=\(lowPriority ? 1 : 0)
 
@@ -253,6 +301,22 @@ public enum ToolchainJob {
         step $RUN apk --wait 300 add --no-cache --no-progress $PKGS && break
         # "  foo (no such package):" — skip the names this release does not have and install the rest.
         miss=$(sed -n 's/^[[:space:]]*\([^[:space:]]*\) (no such package).*/\1/p' "$OUT" | sort -u | tr '\n' ' ')
+        miss=$(without "$miss" "")
+        if [ -n "$miss" ]; then
+          unavailable="$unavailable $miss"
+          PKGS=$(without "$PKGS" "$miss")
+          continue
+        fi
+        fail_step
+        break
+      done
+    elif [ "$SYS" = xbps ]; then
+      n=0
+      while [ -n "$PKGS" ] && [ $n -lt 6 ]; do
+        n=$((n + 1))
+        step $RUN xbps-install -Sy $PKGS && break
+        # "Package 'foo' not found in repository pool." — skip the names Void does not have and install the rest.
+        miss=$(sed -n "s/^Package '\([^']*\)' not found in repository pool.*/\1/p" "$OUT" | sort -u | tr '\n' ' ')
         miss=$(without "$miss" "")
         if [ -n "$miss" ]; then
           unavailable="$unavailable $miss"

@@ -3,7 +3,7 @@ import Foundation
 /// The single JIT script Cityiscoding sends to StikDebug (`script-data`, StikJIT INTEGRATION.md) on iOS 26+ (TXM/SPTM),
 /// where attaching a debugger is not enough: every executable region must be prepared through the debug connection.
 ///
-/// Cityiscoding runs UTM's QEMU build in-process. With split-wx, QEMU maps its TCG code buffer twice (RW + RX) and, when a
+/// Cityiscoding runs its QEMU build in-process. With split-wx, QEMU maps its TCG code buffer twice (RW + RX) and, when a
 /// debugger is attached (`P_TRACED`), executes `brk #0x69` with x0 = RX address and x1 = size. StikDebug's default
 /// `universal.js` answers 0x69 with an error and leaves the region unprepared, and a debugger without a script just
 /// stops the whole app at the `brk`: both looked like "the app froze on Install and boot". This script prepares the

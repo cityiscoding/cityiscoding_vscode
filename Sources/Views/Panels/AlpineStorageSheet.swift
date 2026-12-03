@@ -70,8 +70,8 @@ struct AlpineStorageSheet: View {
                     Text(preferences.tr("Dữ liệu nằm ở đâu?", "Where does the data live?"))
                 } footer: {
                     Text(preferences.tr(
-                        "Mọi tệp trong Alpine (/root, /home, /usr, /opt, /tmp…) được ghi thẳng vào thư mục data/ trên ổ đĩa, không nằm trong RAM. Lệnh free chỉ cho biết RAM của máy (iOS luôn dùng gần hết RAM), còn df -h / mới là dung lượng ổ đĩa. Chỉ tiến trình đang chạy nằm trong RAM và sẽ dừng khi iOS đóng app; vì vậy Cityiscoding lưu các tab, thư mục và nội dung terminal để mở lại, đồng thời ép ghi xuống ổ đĩa mỗi khi app xuống nền (giống cách UTM lưu trạng thái máy ảo).",
-                        "Every file inside Alpine (/root, /home, /usr, /opt, /tmp…) is written straight into the data/ folder on disk, never held in RAM. The free command only reports the device's RAM (iOS keeps it nearly full), while df -h / shows the disk. Only running processes live in RAM and they stop when iOS closes the app, so Cityiscoding saves your tabs, folders and terminal output to reopen them, and forces a write to disk whenever the app goes to the background (like UTM does for a VM)."
+                        "Mọi tệp trong Alpine (/root, /home, /usr, /opt, /tmp…) được ghi thẳng vào thư mục data/ trên ổ đĩa, không nằm trong RAM. Lệnh free chỉ cho biết RAM của máy (iOS luôn dùng gần hết RAM), còn df -h / mới là dung lượng ổ đĩa. Chỉ tiến trình đang chạy nằm trong RAM và sẽ dừng khi iOS đóng app; vì vậy Cityiscoding lưu các tab, thư mục và nội dung terminal để mở lại, đồng thời ép ghi xuống ổ đĩa mỗi khi app xuống nền.",
+                        "Every file inside Alpine (/root, /home, /usr, /opt, /tmp…) is written straight into the data/ folder on disk, never held in RAM. The free command only reports the device's RAM (iOS keeps it nearly full), while df -h / shows the disk. Only running processes live in RAM and they stop when iOS closes the app, so Cityiscoding saves your tabs, folders and terminal output to reopen them, and forces a write to disk whenever the app goes to the background."
                     ))
                 }
 

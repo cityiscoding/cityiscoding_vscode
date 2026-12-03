@@ -259,7 +259,7 @@ jobs:
             build/ModuleCache.noindex
           key: ${{ steps.dd-cache.outputs.cache-primary-key }}
 
-      - name: Cache QEMU engine download (UTM IPA)
+      - name: Cache QEMU engine download
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/qemu-engine-cache
@@ -278,7 +278,7 @@ jobs:
           /usr/libexec/PlistBuddy -c "Print :CFBundleIcons" "$APP_PATH/Info.plist"
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/
-          # QEMU engine (docs/qemu-plan.md step 2): UTM's aarch64 system emulator + dependencies + EFI firmware.
+          # QEMU engine (docs/qemu-plan.md step 2): the aarch64 system emulator + dependencies + EFI firmware.
           Engine/qemu/embed.sh Payload/Cityiscoding.app "$RUNNER_TEMP/qemu-engine-cache"
           codesign --force --deep --sign - --entitlements Tools/entitlements/cityiscoding-jit.entitlements --timestamp=none Payload/Cityiscoding.app
           zip -qry Cityiscoding-Unsigned.ipa Payload

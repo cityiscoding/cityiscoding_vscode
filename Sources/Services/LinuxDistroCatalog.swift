@@ -2,7 +2,7 @@ import Foundation
 
 /// A Linux the terminal VM can be set up with.
 public struct LinuxDistro: Identifiable, Equatable {
-    public enum Family: String, Codable { case alpine, debian, ubuntu }
+    public enum Family: String, Codable { case alpine, debian, ubuntu, openwrt, void }
     public enum Kind: Equatable {
         /// Boots the installer ISO; Cityiscoding drives `setup-alpine` over the serial console.
         case alpineInstaller
@@ -12,6 +12,9 @@ public struct LinuxDistro: Identifiable, Equatable {
         case sshImage
         /// The Debian netboot ISO, installed unattended onto the disk with a preseed file.
         case netInstaller
+        /// Boots the Alpine ISO as a live system whose script (`GuestScripts.helperInstall`) writes another distribution
+        /// onto the disk from its official image or root filesystem (OpenWrt, Void), then boots the disk.
+        case helperInstaller
     }
 
     public let id: String
@@ -33,7 +36,15 @@ public struct LinuxDistro: Identifiable, Equatable {
 
     /// The download is the system disk itself (no installer).
     public var usesDiskImage: Bool { kind == .cloudImage || kind == .sshImage }
-    public var packageManager: String { family == .alpine ? "apk" : "apt" }
+    /// Set up from the Alpine installer ISO (Alpine itself, or another system written by the helper script).
+    public var bootsAlpineISO: Bool { kind == .alpineInstaller || kind == .helperInstaller }
+    public var packageManager: String {
+        switch family {
+        case .alpine, .openwrt: return "apk"
+        case .void: return "xbps"
+        case .debian, .ubuntu: return "apt"
+        }
+    }
     /// "Alpine", "Debian 13", "Ubuntu 24.04": machine names and terminal tab titles.
     public var shortName: String {
         var short = name.replacingOccurrences(of: " Linux", with: "").replacingOccurrences(of: " LTS", with: "")
@@ -69,6 +80,21 @@ public struct LinuxDistro: Identifiable, Equatable {
         viSummary: "Alpine chính thức dựng sẵn, cấu hình bằng tiny-cloud (không cần Python/cloud-init): không qua trình cài đặt. apk, musl; thư viện cần glibc có thể không chạy.",
         enSummary: "Official ready-made Alpine configured by tiny-cloud (no Python / cloud-init): no installer. apk, musl; some glibc-only binaries will not run.",
         filePattern: "generic_alpine-[0-9]+\\.[0-9]+\\.[0-9]+-aarch64-uefi-tiny-r[0-9]+\\.qcow2")
+
+    /// OpenWrt for ARM SystemReady (armsr/armv8): the newest stable release's official image, written onto the disk from
+    /// the Alpine ISO and given OpenSSH, the 9p modules and the tools the app uses. OpenWrt packages no Node.js.
+    public static let openwrt = LinuxDistro(
+        id: "openwrt-armsr", name: "OpenWrt (armsr/armv8)", family: .openwrt, kind: .helperInstaller,
+        baseURL: alpine.baseURL, fileName: "", checksumFileName: alpine.checksumFileName, downloadMB: 14, minDiskGB: 2, minMemoryMB: 256,
+        viSummary: "Nhẹ nhất: ảnh chính thức ~14 MB (musl, BusyBox, apk), khởi động vài giây. Cài qua ISO Alpine, thêm OpenSSH, thư mục chia sẻ, bash, git, Python. Không có Node.js: extension và agent cần Node không chạy.",
+        enSummary: "The lightest: official ~14 MB image (musl, BusyBox, apk), boots in seconds. Installed via the Alpine ISO with OpenSSH, shared folders, bash, git, Python. No Node.js: extensions and Node-based agents do not run.")
+
+    /// Void Linux (glibc, runit, xbps) from its official aarch64 ROOTFS, put on the disk from the Alpine ISO.
+    public static let voidLinux = LinuxDistro(
+        id: "void-glibc", name: "Void Linux (glibc)", family: .void, kind: .helperInstaller,
+        baseURL: alpine.baseURL, fileName: "", checksumFileName: alpine.checksumFileName, downloadMB: 46, minDiskGB: 4, minMemoryMB: 512,
+        viSummary: "Void chính thức: runit (khởi động vài giây), xbps, glibc nên chạy được chương trình chỉ có bản glibc. Cài qua ISO Alpine từ ROOTFS ~46 MB, kernel và gói tải thêm khi cài.",
+        enSummary: "Official Void: runit (boots in seconds), xbps, glibc, so glibc-only programs run. Installed via the Alpine ISO from the ~46 MB ROOTFS; the kernel and packages download during the install.")
 
     /// DietPi's official ARM64 virtual machine image (the x86_64 builds cannot run: the engine is aarch64).
     public static let dietpi = LinuxDistro(
@@ -132,11 +158,12 @@ public struct LinuxDistro: Identifiable, Equatable {
     /// What the setup screen offers: only light systems that the CI boot test (Tools/ci/guest_boot_test.py) installs,
     /// runs the app's hooks on and checks the shared folders of. The hour-long network installer (`debianNetboot`)
     /// and the end-of-life `debian11` stay in `all` so machines made by earlier builds keep working.
-    public static let selectable: [LinuxDistro] = [dietpi, ubuntuMinimal, alpine, alpineTiny, debian13]
+    public static let selectable: [LinuxDistro] = [dietpi, ubuntuMinimal, alpine, alpineTiny]
     /// Every system a VM on disk may be: machines made by earlier builds keep working.
     /// (Listed explicitly: 17f7f05 took netboot / Debian 11 out of `selectable`, which silently dropped them from here too,
     /// so an existing "Debian 13 Netboot" VM was looked up as Alpine.)
-    public static let all: [LinuxDistro] = selectable + [debianNetboot, debian11, alpineCloud, debian12, ubuntu2404, ubuntu2204]
+    public static let all: [LinuxDistro] = selectable + [debian13, openwrt, voidLinux, debianNetboot, debian11, alpineCloud, debian12,
+                                                         ubuntu2404, ubuntu2204]
 
     public static func find(_ id: String?) -> LinuxDistro {
         all.first { $0.id == id } ?? alpine

@@ -1,6 +1,6 @@
 import Foundation
 
-/// QEMU devices of a graphical VM (UTM-style): a display served over VNC on a unix socket, USB keyboard and
+/// QEMU devices of a graphical VM: a display served over VNC on a unix socket, USB keyboard and
 /// absolute-pointer tablet, and disk / installer buses the guest has drivers for out of the box.
 public enum DesktopVMProfile {
     public enum GuestOS: String, Codable, CaseIterable, Identifiable {

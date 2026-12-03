@@ -78,6 +78,30 @@ Evidence-based changes (static analysis; no device run here):
 - Repo skills installed by the user (find-skills, swiftui-pro, bash-defensive-patterns + skills-lock.json) committed.
 Checks: Linux harnesses for the edited functions (identifier cache, batched log 501 lines → 2 publishes), regressions.
 
+## Request 4 (2026-12-03): terminal Linux list — drop Debian 13; add OpenWrt, MLL, Tiny Core, SliTaz, Void "working stably";
+## remove "UTM" from the system; install more ISOs; then push `main` + build IPA (token use allowed)
+- Done: Debian 13 out of `selectable` (kept in `all` for existing VMs) and out of the CI matrix.
+- Done: "UTM" removed from every UI string and Swift comment (0 left in Sources) and from build-ipa step names.
+  Kept on purpose: Engine/qemu (utm.lock, embed.sh download the engine; SHA-256 pinned), docs/qemu-plan.md, AGENT.md,
+  and the QEMU GPL-2.0 source pointer (SOURCE.txt) — licence obligation.
+- Plan "more ISOs": one generic helper-installer kind — boot the alpine-virt ISO (already used), run a per-distro script
+  that downloads the official image/rootfs, writes /dev/vda, grows it, chroots (same aarch64) to add openssh, 9p kmods,
+  tools; then reboot from disk (same flow as the Alpine installer). Targets: OpenWrt armsr/armv8 (stable from
+  downloads.openwrt.org/.versions.json; 25.12.x uses apk; no Node.js), Void aarch64 glibc (ROOTFS 46 MB + xbps).
+  Hooks need per-OS branches (openwrt: real apk, /etc/init.d/sshd; void: runit `sv`, xbps). Provisioner systems too.
+- Not feasible on this engine: MLL, Tiny Core, SliTaz (x86-only; engine aarch64-only, no TCI for x86; MLL has no
+  SSH/package manager).
+- Network note: from this host the Fastly CDNs (dl-cdn.alpinelinux.org, downloads.openwrt.org, repo-default.voidlinux.org,
+  raw.githubusercontent.com) time out since ~11:20 (IPv4 too); api.github.com works → local boot tests impossible,
+  CI (GitHub runners) does them. User: push ONLY to `main` (no other branches).
+- Implemented (not selectable yet): LinuxDistro.Kind.helperInstaller, families openwrt/void, catalog `openwrt`
+  (openwrt-armsr) and `voidLinux` (void-glibc), GuestScripts.helperInstall (+ OpenWrt busybox lacks mountpoint/nohup/
+  base64/pkill → coreutils-nohup/-base64, mount-utils, procps-ng-pkill; hooks define a mountpoint fallback),
+  hooks: apt helpers/shims only where apt-get exists, reload_sshd via /etc/init.d/sshd or `sv hup`, base tools via xbps.
+  ToolchainSystem .openwrt (apk, names checked vs 25.12 index) / .void (xbps, names NOT checked); job xbps branch;
+  AlpineNodeCompat: Void → xbps nodejs, OpenWrt → clear "no Node.js". CI: guests openwrt, void (CHECKS_OPENWRT/VOID).
+- Next: push main → watch "Linux guests" jobs Boot openwrt / Boot void → fix from logs → add to `selectable` when green.
+
 ## Open
 - Repo-level skills for Claude Code (find-skills, swiftui-pro, bash-defensive-patterns) need the user to run
   `npx skills add …` themselves (permission classifier denied it for the agent).

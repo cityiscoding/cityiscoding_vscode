@@ -157,7 +157,8 @@ public final class AlpineProvisioner: ObservableObject {
             }
         }
 
-        let nodeActive = activeGroups.contains { $0.id == "node" }
+        // OpenWrt has no Node.js package: its node group is empty and nothing waits for Node there.
+        let nodeActive = activeGroups.contains { $0.id == "node" } && system.hasNode
 
         if wifiOnly && !force && (isExpensive || !hasNetwork) {
             // Cheap local checks first: if nothing is missing there is no reason to wait for Wi-Fi.
@@ -367,13 +368,18 @@ public final class AlpineProvisioner: ObservableObject {
         var found = Set<String>()
         var index = 0
         let chunk = 60
-        let apt = system.usesApt
+        let manager = system
         while index < packages.count {
             let slice = Array(packages[index..<min(index + chunk, packages.count)]).joined(separator: " ")
             index += chunk
-            let query = apt
-                ? "dpkg-query -W -f='${Package} ${db:Status-Status}\\n' \(slice) 2>/dev/null | awk '$2 == \"installed\" { print $1 }'; true"
-                : "apk info -e \(slice) 2>/dev/null; true"
+            let query: String
+            if manager.usesApt {
+                query = "dpkg-query -W -f='${Package} ${db:Status-Status}\\n' \(slice) 2>/dev/null | awk '$2 == \"installed\" { print $1 }'; true"
+            } else if manager == .void {
+                query = "for p in \(slice); do xbps-query \"$p\" >/dev/null 2>&1 && echo \"$p\"; done; true"
+            } else {
+                query = "apk info -e \(slice) 2>/dev/null; true"
+            }
             let r = await alpine.exec(query, cwd: "/", timeout: 90, maxBytes: 16 * 1024)
             for line in r.output.split(separator: "\n") {
                 let name = line.trimmingCharacters(in: .whitespacesAndNewlines)

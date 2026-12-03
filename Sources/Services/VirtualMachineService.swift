@@ -3,9 +3,9 @@ import UIKit
 import CryptoKit
 import os
 
-/// QEMU virtual machines, UTM-style (docs/qemu-plan.md).
+/// QEMU virtual machines (docs/qemu-plan.md).
 ///
-/// A VM is a folder `Documents/VMs/<name>.3012vm/` (visible in the Files app, like UTM's `.utm` bundles):
+/// A VM is a folder `Documents/VMs/<name>.3012vm/` (visible in the Files app):
 ///  - `config.json`   — architecture, RAM, CPU count, disk size, install state;
 ///  - `disk.img`      — the VM's hard disk, a sparse raw image (takes real space only as the guest writes to it);
 ///  - `efi-vars.fd`   — the UEFI variable store (boot entries survive reboots);
@@ -22,7 +22,7 @@ public struct VirtualMachineConfig: Codable, Identifiable, Equatable {
         public var title: String { self == .x86_64 ? "x86_64 (PC)" : "ARM64 (aarch64)" }
     }
 
-    /// Terminal VMs run headless and power the editor's terminal; desktop VMs show their screen (like UTM).
+    /// Terminal VMs run headless and power the editor's terminal; desktop VMs show their screen.
     public enum Mode: String, Codable { case terminal, desktop }
 
     public var id: UUID
@@ -146,8 +146,8 @@ public final class VirtualMachineService: ObservableObject {
 
     // MARK: CPU mode (JIT / no JIT)
 
-    /// How the terminal VM executes guest code. JIT (UTM's TCG build, via StikDebug / StosDebug / TrollStore) is
-    /// fastest; without JIT the interpreter build (UTM SE's threaded interpreter) runs the same VM and disk, slower.
+    /// How the terminal VM executes guest code. JIT (the TCG build, via StikDebug / StosDebug / TrollStore) is
+    /// fastest; without JIT the interpreter build (QEMU's threaded TCI) runs the same VM and disk, slower.
     public enum CPUMode: String, CaseIterable, Identifiable {
         case automatic, jit, interpreter
         public var id: String { rawValue }
@@ -558,7 +558,7 @@ public final class VirtualMachineService: ObservableObject {
 
     // MARK: - Engine
 
-    /// UTM ships each system emulator as `qemu-<arch>-softmmu.framework`; Cityiscoding embeds the aarch64 one.
+    /// Each system emulator is a `qemu-<arch>-softmmu.framework`; Cityiscoding embeds the aarch64 one.
     public var engineStatus: EngineStatus { Self.detectedEngine }
 
     private static let detectedEngine: EngineStatus = {
@@ -1225,7 +1225,7 @@ public final class VirtualMachineService: ObservableObject {
         var tbSize = JITStatusService.shared.usesScript && jitFromDebugger ? min(128, Self.translationCacheMB) : Self.translationCacheMB
         if UserDefaults.standard.bool(forKey: Self.reducedTBKey) { tbSize = min(tbSize, 64) }
         var accel = "tcg,thread=multi,tb-size=\(tbSize)"
-        // Debugger-granted JIT has no MAP_JIT RWX pages: QEMU maps the code buffer twice (RW + RX), as UTM does.
+        // Debugger-granted JIT has no MAP_JIT RWX pages: QEMU maps the code buffer twice (RW + RX).
         // The interpreter build keeps translated code in plain memory (no executable pages at all).
         if jitFromDebugger && !interpreter { accel += ",split-wx=on" }
         switch vm.architecture {
@@ -1578,7 +1578,7 @@ public final class VirtualMachineService: ObservableObject {
         return result.output.contains("relay-ok")
     }
 
-    /// Desktop VM controls (the UTM toolbar's power / reset).
+    /// Desktop VM controls (power / reset).
     public func resetMachine() { sendQMP("system_reset") }
 
     /// Ends an install inside the running QEMU: takes the installer disc out and resets the machine, which then boots

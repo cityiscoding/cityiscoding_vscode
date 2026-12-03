@@ -4,7 +4,7 @@
 // `toolchain-test --list` prints "<system> <group> <package>" lines instead (for checking names against the indexes).
 import Foundation
 
-let systems: [ToolchainSystem] = [.alpine, .debian, .ubuntu]
+let systems: [ToolchainSystem] = [.alpine, .debian, .ubuntu, .openwrt, .void]
 
 if CommandLine.arguments.dropFirst().first == "--list" {
     for system in systems {
@@ -26,7 +26,9 @@ for system in systems {
     for heavy in ["clang", "lld", "gdb", "cmake", "go", "golang-go", "rust", "rustc"] {
         precondition(!lean.contains(heavy), "\(heavy) in the lean profile on \(system)")
     }
-    precondition(lean.contains(system.usesApt ? "build-essential" : "build-base"), "no compiler in the lean profile on \(system)")
+    let compiler = ["alpine": "build-base", "debian": "build-essential", "ubuntu": "build-essential", "openwrt": "gcc", "void": "base-devel"]
+    precondition(lean.contains(compiler[system.rawValue]!), "no compiler in the lean profile on \(system)")
+    precondition(system.hasNode || full.first { $0.id == "node" }?.packages.isEmpty == true, "OpenWrt has no Node.js packages")
 }
 precondition(ToolchainCatalog.groups(for: .debian, profile: .full).first { $0.id == "more" }?.packages.contains("nim") == false,
              "Debian 13 has no nim")
@@ -79,6 +81,15 @@ echo "(2/2) Installing bind-tools (9.20-r0)"
 [ "$SCENARIO" = offline ] && { echo "ERROR: python3-3.12.8-r0: network error (check Internet connection and firewall)"; exit 1; }
 exit 0
 """, executable: true)
+file(bin.appendingPathComponent("xbps-install"), """
+#!/bin/sh
+for a in "$@"; do [ "$a" = ghost ] && { echo "Package 'ghost' not found in repository pool."; exit 2; }; done
+echo "[*] Downloading packages"
+echo "bind-utils-9.20_1: unpacking ..."
+echo "bind-utils-9.20_1: configuring ..."
+[ "$SCENARIO" = offline ] && { echo "ERROR: [reposync] failed to fetch file \\`https://repo-default.voidlinux.org/current/aarch64/aarch64-repodata': Temporary failure in name resolution"; exit 1; }
+exit 0
+""", executable: true)
 let lists = work.appendingPathComponent("lists")
 try FileManager.default.createDirectory(at: lists, withIntermediateDirectories: true)
 file(lists.appendingPathComponent("ports_dists_noble_main_binary-arm64_Packages"), "")
@@ -118,7 +129,7 @@ func expect(_ condition: Bool, _ message: String, _ output: String) {
 }
 
 for system in systems {
-    let base = system.usesApt ? ["bind9-dnsutils", "python3"] : ["bind-tools", "python3"]
+    let base = system.usesApt ? ["bind9-dnsutils", "python3"] : (system == .void ? ["bind-utils", "python3"] : ["bind-tools", "python3"])
     var (outcome, output) = runJob(system, base, scenario: "ok")
     expect(outcome.status == .ok && outcome.unavailable.isEmpty, "\(system) ok: \(outcome)", output)
     expect(output.contains("bind"), "\(system) ok: progress lines reach the log", output)

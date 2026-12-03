@@ -3,7 +3,7 @@ import UIKit
 import UniformTypeIdentifiers
 import SwiftTerm
 
-/// Mandatory first-run setup of the terminal VM (UTM-style) and the "new / reinstall machine" screen. The user first
+/// Mandatory first-run setup of the terminal VM and the "new / reinstall machine" screen. The user first
 /// says what the VM is for: a terminal that powers the code editor (Alpine or Debian, installed automatically)
 /// or a graphical operating system with its own screen (any ARM64 installer ISO).
 struct VMSetupView: View {
@@ -67,7 +67,7 @@ struct VMSetupView: View {
                         if reinstalling == nil { usageSection }
                         if usage == .terminal {
                             distroSection
-                            if distro.kind == .alpineInstaller { isoSection } else { imageSection }
+                            if distro.bootsAlpineISO { isoSection } else { imageSection }
                         } else {
                             desktopSection
                         }
@@ -223,8 +223,8 @@ struct VMSetupView: View {
                     .foregroundColor(.orange)
             } else {
                 Text(preferences.tr(
-                    "Máy ảo QEMU (giống UTM) chạy từ ổ đĩa ảo trên iPhone (thư mục ẩn .VMs trong Cityiscoding). Mọi gói và file còn nguyên sau khi tắt app.",
-                    "QEMU virtual machines (like UTM) run from a virtual disk on the iPhone (the hidden .VMs folder inside Cityiscoding). Packages and files survive closing the app."
+                    "Máy ảo QEMU chạy từ ổ đĩa ảo trên iPhone (thư mục ẩn .VMs trong Cityiscoding). Mọi gói và file còn nguyên sau khi tắt app.",
+                    "QEMU virtual machines run from a virtual disk on the iPhone (the hidden .VMs folder inside Cityiscoding). Packages and files survive closing the app."
                 ))
                 .font(.system(size: 13))
             }
@@ -242,8 +242,8 @@ struct VMSetupView: View {
             Text(usage == .terminal
                  ? preferences.tr("Giống terminal trong VS Code: chạy code, cài thư viện, extension và agent. Cài đặt tự động.",
                                   "Like the VS Code terminal: run code, install libraries, extensions and the agent. Installed automatically.")
-                 : preferences.tr("Máy ảo có màn hình, chuột và bàn phím như UTM, cho Windows ARM64 hoặc Linux có giao diện. Chậm hơn máy thật nhiều lần.",
-                                  "A VM with a screen, mouse and keyboard like UTM, for Windows ARM64 or Linux desktops. Far slower than real hardware."))
+                 : preferences.tr("Máy ảo có màn hình, chuột và bàn phím, cho Windows ARM64 hoặc Linux có giao diện. Chậm hơn máy thật nhiều lần.",
+                                  "A VM with a screen, mouse and keyboard, for Windows ARM64 or Linux desktops. Far slower than real hardware."))
         }
     }
 
@@ -525,8 +525,8 @@ struct VMSetupView: View {
         } footer: {
             Text(vms.interpreterAvailable()
                  ? preferences.tr(
-                    "Có JIT (StikDebug, StosDebug, SideStore, AltStore, TrollStore) QEMU dịch mã máy ảo sang mã máy thật nên nhanh nhất. Không có JIT, Cityiscoding chạy cùng máy ảo bằng trình thông dịch (engine của UTM SE): cài đặt và khởi động lâu hơn, lệnh nặng (apk, npm, biên dịch) chậm hơn nhiều lần, nhưng gõ lệnh thường vẫn dùng được. Ổ đĩa giữ nguyên, nên bật JIT sau này chỉ làm máy ảo nhanh hơn. Khi không JIT, bộ công cụ lập trình vẫn tự cài nền ngay khi có mạng nhưng ở mức ưu tiên thấp nhất, nên terminal vẫn gõ được.",
-                    "With JIT (StikDebug, StosDebug, SideStore, AltStore, TrollStore) QEMU translates guest code to real machine code, the fastest mode. Without JIT, Cityiscoding runs the same VM with an interpreter (UTM SE's engine): setup and boot take longer and heavy commands (apk, npm, compilers) are several times slower, but everyday shell use works. The disk stays the same, so enabling JIT later only makes the VM faster. Without JIT, toolchains are not installed in the background (install them from the terminal menu).")
+                    "Có JIT (StikDebug, StosDebug, SideStore, AltStore, TrollStore) QEMU dịch mã máy ảo sang mã máy thật nên nhanh nhất. Không có JIT, Cityiscoding chạy cùng máy ảo bằng trình thông dịch QEMU (TCI): cài đặt và khởi động lâu hơn, lệnh nặng (apk, npm, biên dịch) chậm hơn nhiều lần, nhưng gõ lệnh thường vẫn dùng được. Ổ đĩa giữ nguyên, nên bật JIT sau này chỉ làm máy ảo nhanh hơn. Khi không JIT, bộ công cụ lập trình vẫn tự cài nền ngay khi có mạng nhưng ở mức ưu tiên thấp nhất, nên terminal vẫn gõ được.",
+                    "With JIT (StikDebug, StosDebug, SideStore, AltStore, TrollStore) QEMU translates guest code to real machine code, the fastest mode. Without JIT, Cityiscoding runs the same VM with QEMU's interpreter (TCI): setup and boot take longer and heavy commands (apk, npm, compilers) are several times slower, but everyday shell use works. The disk stays the same, so enabling JIT later only makes the VM faster. Without JIT, toolchains are not installed in the background (install them from the terminal menu).")
                  : preferences.tr(
                     "QEMU dịch mã máy ảo bằng JIT. Không có JIT (StikDebug, StosDebug, SideStore, AltStore hoặc TrollStore) máy ảo không chạy được. Bấm Cài đặt sẽ tự yêu cầu JIT nếu cần.",
                     "QEMU translates guest code with JIT. Without JIT (StikDebug, StosDebug, SideStore, AltStore or TrollStore) the VM cannot run. Install asks for JIT when needed."))
