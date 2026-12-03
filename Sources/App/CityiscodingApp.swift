@@ -83,16 +83,20 @@ public struct MainIDEWorkspaceView: View {
     @ObservedObject var preferences: EditorPreferences
     @ObservedObject var workspace: WorkspaceManager
     @ObservedObject var liveServer: LiveServerService
-    @ObservedObject var runner: CodeRunnerService
-    @ObservedObject var aiService: AIAgentService
+    /// Observed only by the Run button below (`ObservedRunLabel`): its console output streams in many times a second
+    /// and redrew the whole IDE each time.
+    let runner: CodeRunnerService
+    /// Not observed here: this view reads none of its state, and observing it redrew the whole IDE for every chunk
+    /// of a streamed answer. The agent panel, the console and the sheets observe it themselves.
+    let aiService: AIAgentService
     @ObservedObject var gitService: GitService
     @ObservedObject var sshService: SSHWorkspaceService
     @ObservedObject var extStore: ExtensionStoreService
     @ObservedObject var intelligence: CodeIntelligenceService
-    @ObservedObject var timelineService: FileTimelineAndArchiveService
+    let timelineService: FileTimelineAndArchiveService
     @ObservedObject var theosService: TheosBuildService
     @ObservedObject var xtoolService: XtoolBuildService
-    @ObservedObject var daemonService: LocalDaemonService
+    let daemonService: LocalDaemonService
     @ObservedObject var pcSyncService: PCSyncService
     @ObservedObject var extensionManager: ExtensionManagerService
     @ObservedObject private var githubAuth = GitHubAccountService.shared
@@ -981,12 +985,16 @@ public struct MainIDEWorkspaceView: View {
                     dragStartBottomHeight = activeBottomH
                 }
                 let base = dragStartBottomHeight ?? activeBottomH
-                let next = min(max(base - value.translation.height, 100), maxBottomH)
-                customBottomPanelHeight = next
-                UserDefaults.standard.set(Double(next), forKey: "3012.ui.bottomPanelHeight")
+                // Whole points only, and only when it moved: each change re-lays out the editor and the panel.
+                let next = min(max(base - value.translation.height, 100), maxBottomH).rounded()
+                if next != customBottomPanelHeight { customBottomPanelHeight = next }
             },
             onDragEnded: {
                 dragStartBottomHeight = nil
+                // Saved once, when the drag ends (it was written on every frame).
+                if let height = customBottomPanelHeight {
+                    UserDefaults.standard.set(Double(height), forKey: "3012.ui.bottomPanelHeight")
+                }
             },
             onDoubleTapReset: {
                 customBottomPanelHeight = nil
@@ -1051,12 +1059,13 @@ public struct MainIDEWorkspaceView: View {
                     dragStartRightAIWidth = activeAIW
                 }
                 let baseW = dragStartRightAIWidth ?? activeAIW
-                let clampedW = min(max(baseW - value.translation.width, 240), maxAIW)
-                rightAIPanelRatio = clampedW / max(totalWidth, 1)
-                UserDefaults.standard.set(Double(rightAIPanelRatio), forKey: "3012.ui.rightAIPanelRatio")
+                let clampedW = min(max(baseW - value.translation.width, 240), maxAIW).rounded()
+                let ratio = clampedW / max(totalWidth, 1)
+                if abs(ratio * totalWidth - rightAIPanelRatio * totalWidth) >= 1 { rightAIPanelRatio = ratio }
             },
             onDragEnded: {
                 dragStartRightAIWidth = nil
+                UserDefaults.standard.set(Double(rightAIPanelRatio), forKey: "3012.ui.rightAIPanelRatio")
             },
             onDoubleTapReset: {
                 rightAIPanelRatio = 0.38
@@ -2115,7 +2124,7 @@ public struct MainIDEWorkspaceView: View {
                     Label(preferences.tr("Chạy ở ô Kết quả", "Run into the Output panel"), systemImage: "text.alignleft")
                 }
             } label: {
-                IDERunLabel(running: runner.isRunning, compact: isCompactPhone, tint: Color(hex: palette.accent))
+                ObservedRunLabel(runner: runner, compact: isCompactPhone, tint: Color(hex: palette.accent))
             } primaryAction: {
                 triggerSmartRun()
             }

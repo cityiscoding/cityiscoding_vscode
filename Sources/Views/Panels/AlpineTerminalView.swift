@@ -22,6 +22,8 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
     private var generation = 0
     /// Last folder the shell reported (OSC 7 from the prompt); saved so the tab re-opens in the same place.
     public private(set) var lastKnownCwd: String = "/root"
+    /// Bumped on every chunk of output: lets readers such as the PiP window skip re-reading an unchanged screen.
+    public private(set) var outputRevision = 0
     /// Output of the previous run, replayed (dimmed) when the tab is restored after the app was closed.
     var restoredTranscript: String?
     var restoredAt: Date?
@@ -96,6 +98,7 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
             p.onOutput = { [weak self, weak tv] bytes in
                 guard let tv else { return }
                 guard let self else { tv.feed(byteArray: bytes[...]); return }
+                self.outputRevision &+= 1
                 // A CLI asked to open a browser (xdg-open / $BROWSER shim in the VM): open Safari right away.
                 for url in self.linkHarvester.feed(bytes) {
                     TerminalLinkActions.open(url, from: tv, fromVM: AlpineRuntimeService.shared.usesVM)
@@ -440,8 +443,17 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
         }
     }
 
+    /// Dragging a panel edge resizes the terminal every frame: only the size it ends at is sent, ~0.15 s later.
+    /// Each size sent made the shell (and any full-screen program) redraw over the VM connection, which made the drag lag.
+    private var resizeGeneration = 0
     public func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
-        process?.resize(cols: newCols, rows: newRows)
+        resizeGeneration &+= 1
+        let generation = resizeGeneration
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard let self, generation == self.resizeGeneration else { return }
+            self.process?.resize(cols: newCols, rows: newRows)
+        }
     }
 
     public func setTerminalTitle(source: TerminalView, title: String) {}
@@ -505,13 +517,17 @@ public final class AlpineTerminalManager: ObservableObject {
         persistSessions()
     }
 
-    /// Closes every tab when another VM becomes the terminal (their shells belong to the old one).
+    /// Closes every tab when another VM becomes the terminal (their shells belong to the old one). The tabs are saved
+    /// first and that record is kept: the next VM reopens them in the same folders (/root and the other shares are the
+    /// same iPhone folders in every VM) with their earlier output on screen. Writing the empty list here used to
+    /// throw all of that away.
     public func closeForMachineSwitch() {
+        persistSessions()
         sessions.forEach { $0.detach() }
         sessions = []
         selectedID = nil
         counter = 0
-        persistSessions()
+        hydrated = false
     }
 
     /// "Resume": re-opens the tabs of the previous run in the same folders with their previous output on
@@ -523,13 +539,19 @@ public final class AlpineTerminalManager: ObservableObject {
               let state = AlpineTerminalStateStore.load(), !state.sessions.isEmpty else { return false }
         let alpine = AlpineRuntimeService.shared
         var chosen: AlpineTerminalSession?
+        // Tabs saved under another VM take this one's name ("Ubuntu 24.04 Minimal 2" → "Alpine 2").
+        let name = alpine.usesVM ? VirtualMachineService.shared.terminalDistro.shortName : "Alpine"
         for (index, saved) in state.sessions.prefix(6).enumerated() {
-            let session = AlpineTerminalSession(title: saved.title, persistentName: saved.tmux)
+            var title = saved.title
+            if let space = title.lastIndex(of: " "), Int(title[title.index(after: space)...]) != nil {
+                title = name + title[space...]
+            }
+            let session = AlpineTerminalSession(title: title, persistentName: saved.tmux)
             session.restoredTranscript = saved.transcript.isEmpty ? nil : saved.transcript
             session.restoredAt = state.savedAt
             sessions.append(session)
             if index == state.selected { chosen = session }
-            let number = Int(saved.title.split(separator: " ").last ?? "") ?? 0
+            let number = Int(title.split(separator: " ").last ?? "") ?? 0
             counter = max(counter, number, sessions.count)
             session.start(cwd: alpine.existingGuestDirectory(saved.cwd) ?? fallbackCwd)
         }

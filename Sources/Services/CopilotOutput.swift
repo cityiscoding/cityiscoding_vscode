@@ -116,6 +116,8 @@ fi
         case toolStart(id: String, name: String, detail: String, writes: Bool)
         case toolEnd(id: String, failed: Bool, output: String)
         case error(String)
+        /// The run's last line, `{"type":"result","exitCode":0,"usage":{…}}`: the CLI's own verdict on the turn.
+        case finished(exitCode: Int)
     }
 
     /// Reads the CLI's event lines. The names follow the Copilot SDK's session events; anything unknown is skipped,
@@ -124,6 +126,8 @@ fi
         private var streamed: Set<String> = []
         public private(set) var sawEvent = false
         public private(set) var sawText = false
+        /// The exit code the CLI reported in its `result` line, nil until that line arrives.
+        public private(set) var reportedExitCode: Int?
 
         public init() {}
 
@@ -131,7 +135,16 @@ fi
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8),
                   let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let type = object["type"] as? String, type.contains(".") else { return nil }
+                  let type = object["type"] as? String else { return nil }
+            if type == "result" {
+                // Not part of the answer: it used to be shown as text, and as the error when the transport's code
+                // disagreed with it.
+                sawEvent = true
+                let code = (object["exitCode"] as? NSNumber)?.intValue ?? 0
+                reportedExitCode = code
+                return [.finished(exitCode: code)]
+            }
+            guard type.contains(".") else { return nil }
             sawEvent = true
             let body = object["data"] as? [String: Any] ?? object
             // Sub-agents' words are not part of the answer.

@@ -4,7 +4,7 @@ import Foundation
 /// (or on the SSH host); switching only changes which folder the CLI is pointed at. The CLIs sign in themselves and
 /// keep their own credentials there: the app never reads them.
 public enum AgentAccountKind: String, CaseIterable, Codable, Identifiable {
-    case claude, copilot, cursor
+    case claude, copilot, cursor, codex
     public var id: String { rawValue }
     /// Copilot CLI has no sign-out command.
     public var canSignOut: Bool { self != .copilot }
@@ -13,6 +13,7 @@ public enum AgentAccountKind: String, CaseIterable, Codable, Identifiable {
         case .claude: return "Claude"
         case .copilot: return "GitHub Copilot"
         case .cursor: return "Cursor"
+        case .codex: return "ChatGPT (Codex)"
         }
     }
 }
@@ -71,6 +72,8 @@ public enum AgentAccountStorage {
             return "export COPILOT_HOME=\(folder(kind, id)); mkdir -p \"$COPILOT_HOME\"; chmod 700 \"$COPILOT_HOME\"\n"
         case .cursor:
             return "export A3012_AGENT_HOME=\(folder(kind, id)) HOME=\(folder(kind, id)); mkdir -p \"$HOME\"; chmod 700 \"$HOME\"; D=\"$HOME/.3012-cursor\"; mkdir -p \"$D\"\n"
+        case .codex:
+            return "export CODEX_HOME=\(folder(kind, id)); mkdir -p \"$CODEX_HOME\"; chmod 700 \"$CODEX_HOME\"\n"
         }
     }
 
@@ -96,7 +99,8 @@ public enum AgentAccountStorage {
         case "${CLAUDE_CONFIG_DIR:-}" in \(base)/*) unset CLAUDE_CONFIG_DIR A3012_CLAUDE_DIR ;; esac
         case "${COPILOT_HOME:-}" in \(base)/*) unset COPILOT_HOME ;; esac
         case "${A3012_AGENT_HOME:-}" in \(base)/*) unset A3012_AGENT_HOME ;; esac
-        for a3012_kind in claude copilot cursor; do
+        case "${CODEX_HOME:-}" in \(base)/*) unset CODEX_HOME ;; esac
+        for a3012_kind in claude copilot cursor codex; do
           a3012_id=$(cat "\(base)/$a3012_kind.active" 2>/dev/null)
           case "$a3012_id" in ''|*[!0-9a-f]*) continue ;; esac
           a3012_dir="\(base)/$a3012_kind-$a3012_id"
@@ -104,6 +108,7 @@ public enum AgentAccountStorage {
             claude) export A3012_CLAUDE_DIR="$a3012_dir" CLAUDE_CONFIG_DIR="$a3012_dir" ;;
             copilot) export COPILOT_HOME="$a3012_dir" ;;
             cursor) export A3012_AGENT_HOME="$a3012_dir" ;;
+            codex) export CODEX_HOME="$a3012_dir" ;;
           esac
         done
         unset a3012_kind a3012_id a3012_dir

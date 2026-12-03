@@ -12,7 +12,7 @@ public enum GuestToolScripts {
     /// `A3012_APT_ETC` / `A3012_OS_RELEASE` point it at test files.
     public static let aptHeal = #"""
     #!/bin/sh
-    # cityiscoding-apt-heal v1
+    # cityiscoding-apt-heal v2
     export DEBIAN_FRONTEND=noninteractive
     ETC=${A3012_APT_ETC:-/etc/apt}
     OSR=${A3012_OS_RELEASE:-/etc/os-release}
@@ -29,6 +29,54 @@ public enum GuestToolScripts {
         echo "Cityiscoding: Debian 11 đã hết hỗ trợ, kho bảo mật chuyển sang archive.debian.org / security archive moved"
         rm -f "$STAMP"
       fi
+    fi
+    # Ubuntu for arm64 comes from ports.ubuntu.com, one site that is far from many users. Once per system the mirror
+    # that answers fastest from this VM is chosen (all of them carry Ubuntu's signed lists, which apt checks).
+    PORTS=http://ports.ubuntu.com/ubuntu-ports
+    MIRRORS="$PORTS http://mirrors.aliyun.com/ubuntu-ports http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports
+      http://mirrors.ustc.edu.cn/ubuntu-ports http://mirrors.huaweicloud.com/ubuntu-ports
+      http://ftp.tsukuba.wide.ad.jp/Linux/ubuntu-ports http://ftp.udx.icscoe.jp/Linux/ubuntu-ports
+      http://mirror.aarnet.edu.au/pub/ubuntu/ports"
+    MARK=/var/lib/3012/apt-mirror-v1
+    sources_with() { grep -l "$1" "$ETC"/sources.list "$ETC"/sources.list.d/*.list "$ETC"/sources.list.d/*.sources 2>/dev/null; }
+    fastest() {
+      if command -v python3 >/dev/null 2>&1; then
+        python3 -I - "$CODE" $MIRRORS <<'A3012_PICK'
+    import os, sys, urllib.request
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    code, mirrors = sys.argv[1], sys.argv[2:]
+    def fetch(m):
+        with urllib.request.urlopen(m + "/dists/" + code + "/InRelease", timeout=5) as r:
+            r.read()
+        return m
+    # The same file from every mirror at once: the first one to deliver it whole is the fastest.
+    pool = ThreadPoolExecutor(len(mirrors))
+    try:
+        for f in as_completed([pool.submit(fetch, m) for m in mirrors], timeout=8):
+            if f.exception() is None:
+                print(f.result())
+                break
+    except Exception:
+        pass
+    sys.stdout.flush()
+    os._exit(0)
+    A3012_PICK
+      elif command -v curl >/dev/null 2>&1; then
+        for m in $MIRRORS; do
+          t=$(curl -fso /dev/null -w '%{time_total}' --max-time 5 "$m/dists/$CODE/InRelease") && echo "$t $m"
+        done | sort -n | head -n 1 | cut -d' ' -f2
+      fi
+    }
+    if [ -z "${A3012_APT_ETC:-}" ] && [ ! -e "$MARK" ] && [ -n "$CODE" ] && [ -n "$(sources_with "$PORTS")" ]; then
+      best=$(fastest)
+      mkdir -p "${MARK%/*}"
+      if [ -n "$best" ] && [ "$best" != "$PORTS" ]; then
+        sed -i "s#$PORTS#$best#g" $(sources_with "$PORTS")
+        rm -f "$STAMP"
+        echo "Cityiscoding: dùng mirror nhanh nhất / fastest mirror: $best"
+      fi
+      # An unreachable network picks nothing: try again next time.
+      [ -n "$best" ] && echo "$best" > "$MARK"
     fi
     [ "${1:-}" = --sources-only ] && exit 0
     TMPDIR_3012=$(mktemp -d) || exit 1
@@ -77,6 +125,14 @@ public enum GuestToolScripts {
     # A first boot cut short leaves dpkg half configured, and then every install fails.
     [ -z "${A3012_APT_ETC:-}" ] && dpkg --configure -a > /dev/null 2>&1
     update && exit 0
+    # The chosen mirror failed: back to Ubuntu's own site.
+    picked=$(cat "$MARK" 2>/dev/null)
+    if [ -n "$picked" ] && [ "$picked" != "$PORTS" ] && [ -n "$(sources_with "$picked")" ]; then
+      echo "Cityiscoding: mirror $picked lỗi, quay về / failed, back to $PORTS"
+      sed -i "s#$picked#$PORTS#g" $(sources_with "$picked")
+      echo "$PORTS" > "$MARK"
+      update && exit 0
+    fi
     changed=
     for s in $(gone); do
       case "$s" in

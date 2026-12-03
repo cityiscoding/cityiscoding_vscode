@@ -24,6 +24,8 @@ on:
       - 'Sources/Services/RFBClient.swift'
       - 'Sources/Services/AppDiagnosticLog.swift'
       - 'Sources/Models/AgentAccounts.swift'
+      - 'Sources/Services/CopilotOutput.swift'
+      - 'Sources/Services/CodexOutput.swift'
       - 'Tools/ci/**'
       - '.github/workflows/linux-guests.yml'
   workflow_dispatch:
@@ -72,6 +74,11 @@ jobs:
           swiftc -swift-version 5 -parse-as-library Sources/Services/SkillRegistry.swift Sources/Services/ProjectStack.swift \
             Sources/Services/GraphContext.swift Tools/ci/skills-regression/main.swift -o "$RUNNER_TEMP/skills-test"
           "$RUNNER_TEMP/skills-test"
+      - name: Check what the agent CLIs print (Copilot result line, Codex events, sign-in and release digests)
+        run: |
+          swiftc -swift-version 5 Sources/Services/CopilotOutput.swift Sources/Services/CodexOutput.swift \
+            Tools/ci/agent-output-regression/main.swift -o "$RUNNER_TEMP/agent-output-test"
+          "$RUNNER_TEMP/agent-output-test"
       - name: Check actual QMP installer devices without a guest boot
         run: |
           sudo apt-get update

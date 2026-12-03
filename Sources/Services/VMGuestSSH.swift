@@ -10,6 +10,15 @@ import Crypto
 public protocol ClaudeShellHost: AnyObject {
     var isConnected: Bool { get }
     func executeCommandOnVPS(_ command: String) async -> String
+    /// Like `executeCommandOnVPS`, but gives up after `timeout` seconds: for status polls, which must never hold a
+    /// screen still while one SSH request is stuck.
+    func executeCommand(_ command: String, timeout: TimeInterval) async -> String
+}
+
+extension ClaudeShellHost {
+    public func executeCommand(_ command: String, timeout: TimeInterval) async -> String {
+        await executeCommandOnVPS(command)
+    }
 }
 
 extension SSHWorkspaceService: ClaudeShellHost {}
@@ -375,7 +384,11 @@ public final class VMGuestSSH: ObservableObject, ClaudeShellHost {
 
     /// `ClaudeShellHost`: same contract as `SSHWorkspaceService.executeCommandOnVPS`.
     public func executeCommandOnVPS(_ command: String) async -> String {
-        let result = await run(command, timeout: 600)
+        await executeCommand(command, timeout: 600)
+    }
+
+    public func executeCommand(_ command: String, timeout: TimeInterval) async -> String {
+        let result = await run(command, timeout: timeout)
         if result.code == 0 { return result.output }
         if result.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "[Process exited with code \(result.code)]"

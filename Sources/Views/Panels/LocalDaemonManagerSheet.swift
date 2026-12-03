@@ -154,6 +154,10 @@ public struct LocalDaemonManagerSheet: View {
                                   : preferences.tr("Bật PiP ngay (thử)", "Start PiP now (test)"),
                                   systemImage: pip.isActive ? "pip.exit" : "pip.enter")
                         }
+                        Text(preferences.tr("Cửa sổ PiP có 3 trang: Tiến trình (thiết lập máy ảo, cài gói, clone, agent kèm %), Terminal, Agent. Nút ⏮ / ⏭ trong PiP đổi trang, ⏸ giữ nguyên khung hình. Chỉ vẽ lại khi nội dung đổi, ngoài luồng chính.",
+                                            "The PiP window has 3 pages: Progress (VM setup, packages, clone, agent with %), Terminal, Agent. ⏮ / ⏭ in PiP switch pages, ⏸ freezes the frame. Redrawn only when something changes, off the main thread."))
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
                         HStack(spacing: 6) {
                             Image(systemName: pip.isReady ? "checkmark.circle.fill" : "clock")
                                 .foregroundColor(pip.isReady ? .green : .secondary)

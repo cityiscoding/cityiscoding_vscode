@@ -688,7 +688,7 @@ public struct AIAgentSidePanel: View {
     private func accountChip(palette: IDEColorPalette) -> some View {
         let format = aiService.activeProfile?.format
         let kind: AgentAccountKind? = claudeActive || format == .claudeCode ? .claude
-            : (format == .copilotCLI ? .copilot : (format == .cursorCLI ? .cursor : nil))
+            : (format == .copilotCLI ? .copilot : (format == .cursorCLI ? .cursor : (format == .codexCLI ? .codex : nil)))
         let account = kind.map { accounts.current($0) }
         Button {
             showAccounts = true

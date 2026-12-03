@@ -11,13 +11,14 @@ final class AgentAutoUpdater: ObservableObject {
     static let shared = AgentAutoUpdater()
 
     enum Kind: String, CaseIterable, Identifiable {
-        case cursor, copilot, claude, freeModels, providerModels
+        case cursor, copilot, claude, codex, freeModels, providerModels
         var id: String { rawValue }
         var title: String {
             switch self {
             case .cursor: return "Cursor CLI"
             case .copilot: return "GitHub Copilot CLI"
             case .claude: return "Claude Code (máy ảo)"
+            case .codex: return "ChatGPT · Codex CLI"
             case .freeModels: return "Agent free (model miễn phí)"
             case .providerModels: return "Danh sách model API"
             }
@@ -27,6 +28,7 @@ final class AgentAutoUpdater: ObservableObject {
             case .cursor: return "cursorarrow.rays"
             case .copilot: return "person.crop.circle.badge.checkmark"
             case .claude: return "sparkles"
+            case .codex: return "bubble.left.and.text.bubble.right"
             case .freeModels: return "gift"
             case .providerModels: return "list.bullet.rectangle"
             }
@@ -79,6 +81,34 @@ final class AgentAutoUpdater: ObservableObject {
             Task { @MainActor in await AgentAutoUpdater.shared.run() }
         }
         mirrorServices()
+        retryWhenPossible()
+    }
+
+    /// A check that had to wait ("Chờ máy ảo khởi động", "Chờ agent trả lời xong") used to wait for the next time the
+    /// app came to the front. It now runs as soon as the VM connects or the agent finishes, and hourly while the
+    /// app is open (only checks that are due do anything).
+    private func retryWhenPossible() {
+        VMGuestSSH.shared.$connected
+            .removeDuplicates()
+            .filter { $0 }
+            .debounce(for: .seconds(20), scheduler: DispatchQueue.main)
+            .sink { _ in Task { @MainActor in await AgentAutoUpdater.shared.runIfWaiting(all: true) } }
+            .store(in: &subscriptions)
+        Timer.publish(every: 3600, on: .main, in: .common).autoconnect()
+            .sink { _ in
+                Task { @MainActor in
+                    guard UIApplication.shared.applicationState == .active else { return }
+                    await AgentAutoUpdater.shared.run()
+                }
+            }
+            .store(in: &subscriptions)
+    }
+
+    /// Called when the agent stops answering, and (`all`) when the VM connects.
+    func runIfWaiting(all: Bool = false) async {
+        let waiting = items.values.contains { if case .waiting = $0.state { return true }; return false }
+        guard all || waiting else { return }
+        await run()
     }
 
     // MARK: - Live state
@@ -93,7 +123,9 @@ final class AgentAutoUpdater: ObservableObject {
             (CopilotCLIService.shared.$status.map { _ in () }.eraseToAnyPublisher(), .copilot),
             (CopilotCLIService.shared.$isInstalling.map { _ in () }.eraseToAnyPublisher(), .copilot),
             (ClaudeCodeSSHService.vm.$status.map { _ in () }.eraseToAnyPublisher(), .claude),
-            (ClaudeCodeSSHService.vm.$isInstalling.map { _ in () }.eraseToAnyPublisher(), .claude)
+            (ClaudeCodeSSHService.vm.$isInstalling.map { _ in () }.eraseToAnyPublisher(), .claude),
+            (CodexCLIService.shared.$status.map { _ in () }.eraseToAnyPublisher(), .codex),
+            (CodexCLIService.shared.$isInstalling.map { _ in () }.eraseToAnyPublisher(), .codex)
         ]
         for (publisher, kind) in changes {
             // `@Published` announces before the value is stored: read it on the next turn of the main queue.
@@ -127,6 +159,11 @@ final class AgentAutoUpdater: ObservableObject {
             case .notInstalled: missing = true
             default: break
             }
+        case .codex:
+            let service = CodexCLIService.shared
+            installing = service.isInstalling
+            if case .installed(let value) = service.status { version = value }
+            missing = service.status == .notInstalled
         case .freeModels, .providerModels:
             return
         }
@@ -164,10 +201,16 @@ final class AgentAutoUpdater: ObservableObject {
             }
             if !claude.isInstalling, claude.loginPhase == .idle { await claude.refreshStatus(ssh: VMGuestSSH.shared) }
         }
+        let fourth = Task { @MainActor in
+            let codex = CodexCLIService.shared
+            if codex.isInstalled || codex.isInstalling || codex.loggingIn { return }
+            await codex.refreshStatus()
+        }
         await first.value
         await second.value
         await third.value
-        for kind in [Kind.cursor, .copilot, .claude] { apply(kind) }
+        await fourth.value
+        for kind in [Kind.cursor, .copilot, .claude, .codex] { apply(kind) }
     }
 
     private static func checkedKey(_ kind: Kind) -> String { "3012.agents.checked." + kind.rawValue }
@@ -213,6 +256,41 @@ final class AgentAutoUpdater: ObservableObject {
         if force || due(.cursor) { await updateCursor(force: force) }
         if force || due(.copilot) { await updateCopilot(force: force) }
         if force || due(.claude) { await updateClaude(force: force) }
+        if force || due(.codex) { await updateCodex(force: force) }
+    }
+
+    private func updateCodex(force: Bool) async {
+        let codex = CodexCLIService.shared
+        if !VirtualMachineService.shared.isPrimaryRunning {
+            set(.codex, .waiting("Chờ máy ảo khởi động"))
+            return
+        }
+        if codex.status == .unknown { await codex.refreshStatus() }
+        guard case .installed(let current) = codex.status else {
+            if codex.status == .notInstalled { finished(.codex, .notInstalled, "Chưa cài") }
+            return
+        }
+        set(.codex, .checking, current)
+        guard let latest = await CodexCLIService.latestRelease()?.version else {
+            set(.codex, .failed("Không đọc được bản mới nhất"), current)
+            return
+        }
+        available[.codex] = latest
+        if latest.compare(current, options: .numeric) != .orderedDescending {
+            finished(.codex, .upToDate, current)
+            return
+        }
+        if let reason = blocker(force: force) {
+            set(.codex, .waiting(reason), "\(current) → \(latest)")
+            return
+        }
+        set(.codex, .updating, "\(current) → \(latest)")
+        await codex.install()
+        if case .installed(let now) = codex.status, now.compare(current, options: .numeric) == .orderedDescending {
+            finished(.codex, .upToDate, now)
+        } else {
+            finished(.codex, .failed("Cập nhật chưa thành công (xem nhật ký Codex)"), current)
+        }
     }
 
     private func updateFreeModels() async {
@@ -256,10 +334,6 @@ final class AgentAutoUpdater: ObservableObject {
         available[.cursor] = latest
         if latest == current {
             finished(.cursor, .upToDate, current)
-            return
-        }
-        guard force || cursor.autoUpdate else {
-            finished(.cursor, .waiting("Có bản \(latest) (tự cập nhật Cursor đang tắt)"), current)
             return
         }
         if let reason = blocker(force: force) {

@@ -87,7 +87,7 @@ public final class ModelCatalogService: ObservableObject {
         var failed = 0
         // API providers plus the official Copilot / Cursor CLIs (their lists come from GitHub / Cursor for the account).
         for profile in aiService.profiles where profile.format != .customPost
-            && (!profile.format.isAgentHosted || profile.format == .copilotCLI || profile.format == .cursorCLI) {
+            && (!profile.format.isAgentHosted || profile.format == .copilotCLI || profile.format == .cursorCLI || profile.format == .codexCLI) {
             if profile.requiresAPIKey && aiService.apiKey(for: profile).isEmpty { continue }
             let ok = await aiService.refreshModels(for: profile.id, announceChanges: announce)
             if ok { updated += 1 } else { failed += 1 }

@@ -420,7 +420,10 @@ public final class AIAgentService: ObservableObject {
     @Published public var messages: [AIChatMessage] = [AIAgentService.defaultWelcomeMessage] {
         didSet { syncMessagesToActiveSession() }
     }
-    @Published public private(set) var isThinking: Bool = false
+    @Published public private(set) var isThinking: Bool = false {
+        // A CLI update that waited for the agent to finish starts now.
+        didSet { if oldValue && !isThinking { Task { await AgentAutoUpdater.shared.runIfWaiting() } } }
+    }
     /// Human-readable phase shown while the agent is streaming or executing its tool loop.
     @Published public private(set) var activityStatus: String = ""
     @Published public private(set) var refreshingProfileIDs: Set<UUID> = []
@@ -531,6 +534,24 @@ public final class AIAgentService: ObservableObject {
         let id = ensureAgentFreeProfile()
         setActiveProfile(id)
         Task { await refreshModels(for: id, announceChanges: false) }
+    }
+
+    /// One-tap ChatGPT without an account: OpenAI's models as Pollinations serves them anonymously ("openai-fast"),
+    /// with no switch to any other provider. It is not a ChatGPT account (that is the Codex CLI agent).
+    public func activateChatGPTFree() {
+        if let existing = profiles.first(where: { $0.presetID == "chatgpt-free" }) {
+            setActiveProfile(existing.id)
+            return
+        }
+        guard let preset = AIProviderPreset.preset(id: "chatgpt-free") else { return }
+        var profile = AIProviderProfile(preset: preset)
+        profile.name = "ChatGPT miễn phí (không đăng nhập)"
+        profile.selectionMode = .fixed
+        profile.fixedModelID = "openai-fast"
+        profile.cachedModels = [AIModelInfo(id: "openai-fast", displayName: "OpenAI (Pollinations, ẩn danh)")]
+        profiles.append(profile)
+        persistProfiles()
+        setActiveProfile(profile.id)
     }
 
     // MARK: - Providers fed by other parts of the app
@@ -658,6 +679,35 @@ public final class AIAgentService: ObservableObject {
         profile.name = "Cursor (tài khoản Cursor)"
         profile.selectionMode = .fixed
         profile.fixedModelID = ids.first ?? "auto"
+        profile.cachedModels = models
+        profile.lastModelRefresh = Date()
+        profiles.append(profile)
+        persistProfiles()
+        return profile.id
+    }
+
+    /// ChatGPT's models through the official Codex CLI (the user's own ChatGPT account).
+    @discardableResult
+    public func upsertCodexProfile(models ids: [String]) -> UUID {
+        let models = ids.map { AIModelInfo(id: $0, displayName: CodexCLIService.shared.displayName(for: $0)) }
+        if let index = profiles.firstIndex(where: { $0.format == .codexCLI }) {
+            var profile = profiles[index]
+            if !models.isEmpty {
+                profile.cachedModels = models
+                if profile.fixedModelID.isEmpty || !ids.contains(profile.fixedModelID) { profile.fixedModelID = ids[0] }
+            }
+            profile.lastModelRefresh = Date()
+            profiles[index] = profile
+            persistProfiles()
+            return profile.id
+        }
+        let preset = AIProviderPreset(id: "codex-cli", name: "ChatGPT", format: .codexCLI, baseURL: "codex-cli://vm",
+                                      requiresAPIKey: false, isLocal: false, symbol: "bubble.left.and.text.bubble.right",
+                                      defaultModelFilter: "", note: "OpenAI Codex CLI (tài khoản ChatGPT)")
+        var profile = AIProviderProfile(preset: preset)
+        profile.name = "ChatGPT (tài khoản ChatGPT)"
+        profile.selectionMode = .fixed
+        profile.fixedModelID = ids.first ?? "default"
         profile.cachedModels = models
         profile.lastModelRefresh = Date()
         profiles.append(profile)
@@ -2822,7 +2872,7 @@ public final class AIAgentService: ObservableObject {
         let hostedFormat = profile(id: run.profileID)?.format
         let ownEditsOnly = commands.isEmpty && tools.isEmpty
             && edits.allSatisfy { externalEdits[messageID]?.contains($0.id) == true }
-        if hostedFormat == .cursorCLI || (hostedFormat == .copilotCLI && ownEditsOnly) {
+        if hostedFormat == .cursorCLI || ((hostedFormat == .copilotCLI || hostedFormat == .codexCLI) && ownEditsOnly) {
             if !isThinking { activityStatus = "" }
             persistSessions()
             return

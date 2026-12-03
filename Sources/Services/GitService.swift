@@ -108,7 +108,10 @@ public final class GitService: ObservableObject {
         return githubToken.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    public init() {}
+    /// The app's instance (one per app), for readers outside the view tree such as the PiP window.
+    public static weak var current: GitService?
+
+    public init() { Self.current = self }
 
     private func workspaceMetaDirectory(for workspaceRoot: URL) -> URL {
         WorkspaceManager.metaDirectory(for: workspaceRoot)

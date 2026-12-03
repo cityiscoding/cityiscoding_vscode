@@ -8,6 +8,7 @@ struct AgentAccountsSheet: View {
     @ObservedObject private var github = GitHubAccountService.shared
     @ObservedObject private var copilot = CopilotCLIService.shared
     @ObservedObject private var cursor = CursorCLIService.shared
+    @ObservedObject private var codex = CodexCLIService.shared
     @ObservedObject private var vm = VMGuestSSH.shared
     @Environment(\.dismiss) private var dismiss
 
@@ -67,6 +68,20 @@ struct AgentAccountsSheet: View {
                 signInButton(kind, busy: cursor.loggingIn)
             }
             if !cursor.loginMessage.isEmpty { Text(cursor.loginMessage).font(.caption).foregroundColor(.secondary) }
+        case .codex:
+            if codex.loggingIn, !codex.loginCode.isEmpty {
+                HStack {
+                    Text(codex.loginCode).font(.system(size: 18, weight: .bold, design: .monospaced))
+                    Spacer()
+                    Button("Sao chép") { UIPasteboard.general.string = codex.loginCode }
+                }
+            }
+            if codex.loggingIn, let url = codex.loginURL {
+                Link(destination: url) { Label("Mở trang đăng nhập ChatGPT", systemImage: "safari") }
+            } else if !codex.loggingIn {
+                signInButton(kind, busy: codex.loggingIn)
+            }
+            if !codex.loginMessage.isEmpty { Text(codex.loginMessage).font(.caption).foregroundColor(.secondary) }
         }
     }
 

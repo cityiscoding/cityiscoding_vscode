@@ -513,7 +513,9 @@ public enum GuestScripts {
     # Cityiscoding: terminal tabs open in the folder the app asked for.
     PS1='\[\033]7;file://localhost${PWD}\007\]\[\033[1;32m\]cityiscoding\[\033[0m\]:\[\033[1;34m\]\w\[\033[0m\]\$ '
     # bash dotfiles often replace PS1; keep reporting the folder to the app anyway.
-    [ -n "${BASH_VERSION:-}" ] && PROMPT_COMMAND='printf "\033]7;file://localhost%s\007" "$PWD"'
+    # History goes to ~/.bash_history (the iPhone folder) after every command: it survives the app being closed and
+    # is the same in every VM.
+    [ -n "${BASH_VERSION:-}" ] && { shopt -s histappend; PROMPT_COMMAND='history -a; printf "\033]7;file://localhost%s\007" "$PWD"'; }
     if [ -n "${A3012_CWD:-}" ] && [ -d "$A3012_CWD" ]; then cd "$A3012_CWD"; else cd /root 2>/dev/null; fi
     [ -f /etc/alpine-release ] && export USE_BUILTIN_RIPGREP=0
     # Caches stay on the VM disk (fast) even when /root is a folder on the iPhone.
@@ -885,7 +887,10 @@ public enum GuestScripts {
     exec chroot "$R" /bin/sh -c 'cd "$1" 2>/dev/null || cd /tmp; shift; exec "$@"' sh "$WD" "$BIN" "$@"
     """#
 
-    private static let hooksSystem = #"""
+    /// Debian / Ubuntu apt and dpkg settings for an emulated CPU. Shared by the boot hooks and the first boot of a
+    /// cloud image, so the first `apt update` already uses the trimmed sources (it used to download every
+    /// component once, then the hooks trimmed them and forced a second full update).
+    static let aptTuning = #"""
     # Debian / Ubuntu installs on an emulated CPU: no fsync per unpacked file, no translations or documentation
     # (copyright files stay), no index diffs.
     if command -v dpkg >/dev/null 2>&1 && [ -d /etc/apt/apt.conf.d ]; then
@@ -908,6 +913,10 @@ public enum GuestScripts {
         rm -f /var/lib/apt/3012-updated; mkdir -p /var/lib/3012; touch /var/lib/3012/apt-sources-v1
       fi
     fi
+    """#
+
+    private static let hooksSystem = #"""
+    \#(aptTuning)
     # Faster boots, once per system: every second of a boot is emulated.
     if [ ! -e /var/lib/3012/boot-tuned-v1 ]; then
       (
@@ -915,8 +924,10 @@ public enum GuestScripts {
           # Nothing here waits for "network online" (up to 2 min), snaps, the timers below or, after the first boot,
           # cloud-init (Python, every boot).
           systemctl mask systemd-networkd-wait-online.service NetworkManager-wait-online.service
-          systemctl disable --now snapd.service snapd.socket snapd.seeded.service snapd.apparmor.service
-          systemctl disable --now motd-news.timer man-db.timer e2scrub_all.timer fstrim.timer apt-daily.timer apt-daily-upgrade.timer
+          systemctl disable snapd.service snapd.socket snapd.seeded.service snapd.apparmor.service \
+            motd-news.timer man-db.timer e2scrub_all.timer fstrim.timer apt-daily.timer apt-daily-upgrade.timer
+          systemctl stop --no-block snapd.service snapd.socket snapd.seeded.service snapd.apparmor.service \
+            motd-news.timer man-db.timer e2scrub_all.timer fstrim.timer apt-daily.timer apt-daily-upgrade.timer
           [ -d /etc/cloud ] && touch /etc/cloud/cloud-init.disabled
           # No boot menu wait, and far fewer lines on the emulated serial console.
           if command -v update-grub >/dev/null 2>&1; then
@@ -1222,12 +1233,14 @@ public enum GuestScripts {
     cp /root/.ssh/authorized_keys /etc/ssh/authorized_keys/root && chmod 644 /etc/ssh/authorized_keys/root
     systemctl reload ssh 2>/dev/null || systemctl restart ssh 2>/dev/null
     say "[2/4] tắt dịch vụ nền nặng / disabling heavy background services…"
-    for u in apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service \
-             man-db.timer e2scrub_all.timer motd-news.timer snapd.service snapd.socket snapd.seeded.service fwupd.service \
-             fwupd-refresh.timer multipathd.service multipathd.socket ModemManager.service udisks2.service apport.service \
-             apparmor.service systemd-networkd-wait-online.service e2scrub_reap.service; do
-      systemctl mask --now "$u" >/dev/null 2>&1
-    done
+    # One `mask` for all of them, then the running ones are told to stop without waiting: `mask --now` per unit
+    # waited for every stop in turn (snapd alone takes minutes on an emulated CPU), 4-5 minutes in total.
+    units="apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service
+      man-db.timer e2scrub_all.timer motd-news.timer snapd.service snapd.socket snapd.seeded.service fwupd.service
+      fwupd-refresh.timer multipathd.service multipathd.socket ModemManager.service udisks2.service apport.service
+      apparmor.service systemd-networkd-wait-online.service e2scrub_reap.service"
+    systemctl mask $units >/dev/null 2>&1
+    systemctl stop --no-block $units >/dev/null 2>&1
     # Rebuilding the manual-page index after every apt install takes minutes on an emulated CPU.
     echo 'man-db man-db/auto-update boolean false' | debconf-set-selections 2>/dev/null
     rm -f /var/lib/man-db/auto-update
@@ -1239,6 +1252,7 @@ public enum GuestScripts {
       tag=${pair%%:*}; dir=${pair#*:}
       grep -q "^$tag " /etc/fstab || echo "$tag $dir 9p trans=virtio,version=9p2000.L,msize=262144,cache=mmap,nofail,x-systemd.requires=systemd-modules-load.service 0 0" >> /etc/fstab
     done
+    \#(aptTuning)
     say "[4/4] sudo, git, tmux… (cần mạng / needs network)"
     """#
 

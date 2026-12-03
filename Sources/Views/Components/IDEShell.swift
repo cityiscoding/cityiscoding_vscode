@@ -77,6 +77,17 @@ struct IDECommandCenter: View {
 }
 
 /// The title bar's primary action, in VS Code's blue.
+/// The Run label that follows the runner by itself, so the screen around it does not have to.
+struct ObservedRunLabel: View {
+    @ObservedObject var runner: CodeRunnerService
+    let compact: Bool
+    let tint: Color
+
+    var body: some View {
+        IDERunLabel(running: runner.isRunning, compact: compact, tint: tint)
+    }
+}
+
 struct IDERunLabel: View {
     let running: Bool
     /// The icon alone on narrow screens.

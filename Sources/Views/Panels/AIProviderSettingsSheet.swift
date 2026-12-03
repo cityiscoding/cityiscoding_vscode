@@ -77,6 +77,8 @@ public struct AIProviderSettingsSheet: View {
 
                 CursorCLISection()
 
+                ChatGPTSection()
+
                 AgentKnowledgeSection()
 
                 Section("Thêm nhà cung cấp — Online") {
@@ -158,6 +160,8 @@ public struct AIProviderSettingsSheet: View {
         Button {
             if preset.id == "agent-free" {
                 aiService.activateAgentFree()
+            } else if preset.id == "chatgpt-free" {
+                aiService.activateChatGPTFree()
             } else {
                 editingProfileID = aiService.addProfile(preset: preset)
             }

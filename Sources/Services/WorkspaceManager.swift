@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import SwiftUI
+import UIKit
 
 public enum WorkspaceMutationEvent: Equatable {
     case upsertFile(relativePath: String, content: String)
@@ -64,7 +65,9 @@ public final class WorkspaceManager: ObservableObject {
     @Published public var statusBannerMessage: String? = nil
     @Published public var lastFolderOpenError: String? = nil
     @Published public var lastFolderOpenSucceeded: Bool = false
-    @Published public private(set) var fileTree: [FileNode] = []
+    @Published public private(set) var fileTree: [FileNode] = [] {
+        didSet { watchShownFolders() }
+    }
     @Published public var openTabs: [OpenTab] = []
     @Published public var activeTabID: URL?
     @Published public private(set) var recentlyClosedTabs: [ClosedTabRecord] = []
@@ -83,7 +86,9 @@ public final class WorkspaceManager: ObservableObject {
     private var pendingAutosaveTask: Task<Void, Never>?
     private var loadedLazyPaths: Set<String> = []
     /// True while a project is being scanned in the background (show a spinner instead of freezing the UI).
-    @Published public private(set) var isLoadingWorkspace = false
+    @Published public private(set) var isLoadingWorkspace = false {
+        didSet { if oldValue && !isLoadingWorkspace { watchShownFolders() } }
+    }
     private var deletedGhostContents: [String: String] = [:]
     private var externalMirroredFolderURL: URL? = nil
     private var externalMirrorHasSecurityScope: Bool = false
@@ -371,6 +376,68 @@ public final class WorkspaceManager: ObservableObject {
                 copy.children = replacingChildren(in: kids, of: url, with: children)
             }
             return copy
+        }
+    }
+
+    // MARK: - Automatic refresh (no Reload button needed)
+
+    private lazy var treeWatcher = WorkspaceTreeWatcher { [weak self] in Task { @MainActor in self?.refreshTreeFromDisk() } }
+    private var treeRefreshRunning = false
+    private var treeRefreshAgain = false
+    private var watchesAppActivation = false
+
+    /// The root and every folder whose content is on screen (expanded or listed eagerly), shallowest first.
+    private func watchShownFolders() {
+        guard !isLoadingWorkspace else { return }
+        if !watchesAppActivation {
+            watchesAppActivation = true
+            // Changes made while the app was in the background (Files app, another app) show up on return.
+            NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.refreshTreeFromDisk() }
+            }
+        }
+        var folders = [rootURL.standardizedFileURL.path]
+        var level = fileTree
+        while !level.isEmpty, folders.count < 64 {
+            var next: [FileNode] = []
+            for node in level where node.isDirectory && !node.isLazy && !node.isDeletedGhost {
+                folders.append(node.url.standardizedFileURL.path)
+                next += node.children ?? []
+            }
+            level = next
+        }
+        treeWatcher.watch(folders)
+    }
+
+    /// Rebuilds the listing off the main thread after a change on disk and publishes it only when it differs, so a
+    /// busy folder (npm install, a build) costs one background scan per burst and no redraw when nothing moved.
+    func refreshTreeFromDisk() {
+        guard !isLoadingWorkspace else { return }
+        guard !treeRefreshRunning else { treeRefreshAgain = true; return }
+        treeRefreshRunning = true
+        let root = rootURL
+        let levels = Self.eagerLevels(root: rootURL, projects: documentsDirectory)
+        let lazy = loadedLazyPaths
+        let generation = loadGeneration
+        Task.detached(priority: .utility) { [weak self] in
+            let tree = Self.buildTree(directory: root, eagerLevels: levels, expandedLazy: lazy, budget: TreeBudget(Self.eagerTreeBudget))
+            await MainActor.run {
+                guard let self else { return }
+                self.treeRefreshRunning = false
+                if generation == self.loadGeneration, root == self.rootURL {
+                    let withGhosts = Self.injectingGhosts(into: tree, root: root, ghostKeys: Set(self.deletedGhostContents.keys),
+                                                          baselineKeys: self.baselineSnapshots.keys)
+                    if withGhosts != self.fileTree {
+                        self.fileTree = withGhosts
+                        self.recomputeAllFileStatuses()
+                    }
+                    if self.isShowingProjectsFolder { self.refreshAvailableWorkspaces() }
+                }
+                if self.treeRefreshAgain {
+                    self.treeRefreshAgain = false
+                    self.refreshTreeFromDisk()
+                }
+            }
         }
     }
 

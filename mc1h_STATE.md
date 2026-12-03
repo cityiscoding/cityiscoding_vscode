@@ -158,3 +158,32 @@ Checks: Linux harnesses for the edited functions (identifier cache, batched log 
 - The `origin` remote URL embeds a GitHub token: user should revoke it and use a credential helper.
 - OpenWrt (no Node.js), Void (1.17 GB aarch64 ISO, no unattended install), MLL / Tiny Core / SliTaz (x86-only engine)
   not added — evidence above.
+
+## Request 8 (2026-12-03): 9 app improvements, then push `main` + IPA 8.0 (token use allowed earlier; main only)
+Items: (1) faster VM restart + package installs, (2) VM switch keeps terminal data / shares, (3) Claude browser login,
+(4) drop Cursor's own auto-update toggle + check the updater, (5) faster Linux setup ("tắt dịch vụ nền nặng"),
+(6) Copilot chat error + ChatGPT agent (login, multi-account, and free without login), (7) PiP shows progress and does
+not slow the app, (8) faster GitHub clone + automatic file list refresh without lag, (9) smoother buttons/bars/drag.
+Evidence: user's Debug.txt session 6F4314BC: "disable background services" 13:33:11 → 13:37:52 (4m41s); apt 3m46s.
+Done (uncommitted, branch fix/vm-stability-debug-log == main 2fa6d62):
+- (6) CopilotOutput reads `{"type":"result","exitCode":0}` as `.finished` (was appended as text and became the error
+  card when the SSH channel's code was non-zero); success when CLI says exitCode 0; auth failure with status 0 caught.
+- (6) ChatGPT: CodexOutput.swift (pure parser) + CodexCLIService.swift (official openai/codex rust-v0.173.0 musl build,
+  SHA-256 from the API digest, `codex login --device-auth`, `codex login status`, `codex exec --json --ephemeral
+  --skip-git-repo-check --sandbox danger-full-access|read-only -C dir -`), AgentAccountKind.codex (CODEX_HOME),
+  AIAPIFormat.codexCLI, ChatGPTSection UI, updater kind .codex, AgentStopInfo "Codex" 401. Free: preset
+  "chatgpt-free" = Pollinations anonymous `openai-fast` (verified answers 2026-12-03), never fails over to paid.
+  Docs checked: developers.openai.com/codex/auth.md + noninteractive.md (2026-12-03).
+- (2) closeForMachineSwitch saves the tabs and keeps that record (it wrote an empty list before); restored tabs take
+  the new distro name; bash history appended after each command (histappend + history -a).
+- (3) Claude login polls time out after 25 s (were 600 s → screen stuck at "(0 s)"), live clock in the UI,
+  failure shows the CLI's own last lines + exit code.
+- (4) removed "Tự động cập nhật Cursor CLI mỗi ngày" + dead updateIfStale; updater reruns on VM connect (debounced
+  20 s), when the agent finishes, hourly. Sources verified today: cursor 2026.12.02-8b70b6c, claude 2.1.335, copilot v1.0.119.
+- (5) one `systemctl mask` + `systemctl stop --no-block` for all heavy units (and boot-tune disable without --now).
+- (1) apt-heal v2 picks the fastest Ubuntu ports mirror once (parallel InRelease fetch; 8 mirrors verified 200);
+  falls back to ports.ubuntu.com when the chosen one fails. Tested locally: 0.6 s, idempotent, offline = no change.
+- Tests: Tools/ci/agent-output-regression (Copilot result line, Codex events/login/status/release) passes locally.
+  CodexCLIService typechecks against stubs (scratchpad/tc).
+Remaining: (7) PiP, (8) clone + auto refresh, (9) lag, (1) restart; CI workflow entry for the new regression;
+version 8.0.0 in project.yml; commit, push main, IPA build.

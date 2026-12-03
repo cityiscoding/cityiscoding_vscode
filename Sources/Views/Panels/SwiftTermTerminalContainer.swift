@@ -286,8 +286,14 @@ public struct SwiftTermTerminalContainer: UIViewRepresentable {
         }
 
         // MARK: - TerminalViewDelegate
+        /// Only the size a drag ends at reaches the server (see `AlpineTerminalSession.sizeChanged`).
+        private var resizeGeneration = 0
         public func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+            resizeGeneration &+= 1
+            let generation = resizeGeneration
             Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard generation == self.resizeGeneration else { return }
                 if parent.sshService.isConnected {
                     parent.sshService.resizePTY(cols: newCols, rows: newRows)
                 }

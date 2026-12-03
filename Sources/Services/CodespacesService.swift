@@ -156,33 +156,67 @@ public final class CodespacesService: ObservableObject {
             let ref = branch.trimmingCharacters(in: .whitespaces)
             let branchArgument = ref.isEmpty ? "" : "--branch " + SSHWorkspaceService.shellQuote(ref)
             // The clone happens on the VM's own disk and is copied to the shared folder afterwards: git reading back
-            // the pack it had just written on the 9p share failed with "pack … is corrupt". The last 50 commits
-            // are fetched (pull and push work; `git fetch --unshallow` gets the rest).
+            // the pack it had just written on the 9p share failed with "pack … is corrupt".
+            // Fast first, complete afterwards: only the newest commit is downloaded (`--depth 1`, was 50), the project
+            // opens, and the rest of the history follows in the background on the VM disk; its packs are copied in
+            // (checked byte for byte) before the clone stops being shallow.
+            // The copy is checked by git itself (packs compared, files hashed once against the commit): comparing
+            // every file of both copies read the whole project twice, once through the slow share.
             let script = """
             command -v git >/dev/null 2>&1 || apk --wait 300 add --no-cache git >/dev/null 2>&1
             DEST=\(guest)
             [ -e "$DEST" ] && { echo "Thư mục đích đã tồn tại trong máy ảo"; exit 17; }
-            D=/var/lib/cityiscoding-git; umask 077; mkdir -p "$D"
-            printf %s '\(secret)' | base64 -d > "$D/token"
-            printf '#!/bin/sh\\ncase "$1" in Username*) echo x-access-token ;; *) cat /var/lib/cityiscoding-git/token ;; esac\\n' > "$D/askpass"
-            chmod 700 "$D/askpass"; umask 022
-            export GIT_TERMINAL_PROMPT=0
-            [ -s "$D/token" ] && export GIT_ASKPASS="$D/askpass"
+            find /var/tmp -maxdepth 1 -name 'cityiscoding-clone.*' -mtime +1 -exec rm -rf {} + 2>/dev/null
             W=$(mktemp -d /var/tmp/cityiscoding-clone.XXXXXX) || exit 1
-            trap 'rm -rf "$W"; rm -f "$D/token"' EXIT
-            git -c credential.helper= -c checkout.workers=0 clone --progress --depth 50 \(branchArgument) https://github.com/\(slug).git "$W/repo" 2>&1 || exit $?
+            umask 077
+            printf %s '\(secret)' | base64 -d > "$W/token"
+            printf '#!/bin/sh\\ncase "$1" in Username*) echo x-access-token ;; *) cat "%s/token" ;; esac\\n' "$W" > "$W/askpass"
+            chmod 700 "$W/askpass"; umask 022
+            export GIT_TERMINAL_PROMPT=0
+            [ -s "$W/token" ] && export GIT_ASKPASS="$W/askpass"
+            trap 'rm -rf "$W"' EXIT
+            git -c credential.helper= -c checkout.workers=0 clone --progress --depth 1 \(branchArgument) https://github.com/\(slug).git "$W/repo" 2>&1 || exit $?
             # Every branch is fetched by the next `git fetch`, not only the cloned one.
             git -C "$W/repo" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+            G="git -c safe.directory=* -c core.fileMode=false"
             copy() {
               echo "Cityiscoding: copy"
               mkdir -p "$DEST" || return 1
               ( cd "$W/repo" && tar -cf - . ) | ( cd "$DEST" && tar -xf - -o ) 2>&1 | tail -n 3
               sync; ( echo 3 > /proc/sys/vm/drop_caches ) 2>/dev/null
               echo "Cityiscoding: verify"
-              ( cd "$W/repo" && find . -type f ) | while IFS= read -r f; do cmp -s "$W/repo/$f" "$DEST/$f" || exit 1; done
+              for f in "$W"/repo/.git/objects/pack/*; do
+                [ -e "$f" ] || continue
+                cmp -s "$f" "$DEST/.git/objects/pack/${f##*/}" || return 1
+              done
+              $G -C "$DEST" update-index -q --refresh >/dev/null 2>&1
+              $G -C "$DEST" diff-files --quiet
             }
             copy || { rm -rf "$DEST"; copy; } || { rm -rf "$DEST"; echo "Chép sang thư mục dự án bị sai dữ liệu hai lần"; exit 9; }
-            git -C "$DEST" -c safe.directory='*' update-index -q --refresh >/dev/null 2>&1
+            # The rest of the history, in the background (the working folder and the token now belong to that job).
+            cat > "$W/deepen.sh" <<'A3012_DEEPEN'
+            W=$1; DEST=$2
+            export GIT_TERMINAL_PROMPT=0
+            [ -s "$W/token" ] && export GIT_ASKPASS="$W/askpass"
+            P="$DEST/.git/objects/pack"
+            if nice -n 10 git -C "$W/repo" -c credential.helper= -c fetch.unpackLimit=1 fetch -q --unshallow --no-tags origin; then
+              ok=1
+              for f in "$W"/repo/.git/objects/pack/*; do
+                n=${f##*/}
+                [ -e "$P/$n" ] && continue
+                cp "$f" "$P/$n.part" && cmp -s "$f" "$P/$n.part" && mv "$P/$n.part" "$P/$n" || { ok=; rm -f "$P/$n.part"; }
+              done
+              if [ -n "$ok" ] && [ -f "$DEST/.git/shallow" ]; then
+                mv "$DEST/.git/shallow" "$DEST/.git/shallow.3012"
+                if git -C "$DEST" -c safe.directory='*' rev-list HEAD >/dev/null 2>&1; then rm -f "$DEST/.git/shallow.3012"
+                else mv "$DEST/.git/shallow.3012" "$DEST/.git/shallow"; fi
+              fi
+            fi
+            rm -rf "$W"
+            A3012_DEEPEN
+            trap - EXIT
+            S=""; command -v setsid >/dev/null 2>&1 && S=setsid
+            nohup $S sh "$W/deepen.sh" "$W" "$DEST" </dev/null >/dev/null 2>&1 &
             exit 0
             """
             var tail = ""
@@ -192,7 +226,7 @@ public final class CodespacesService: ObservableObject {
             }
             if result.exitCode == 0 {
                 cloned = destination
-                message = "Đã clone vào “\(target)” (git thật: commit / push trong tab Git)."
+                message = "Đã clone vào “\(target)” (git thật: commit / push trong tab Git). Lịch sử commit cũ đang được tải thêm ở nền."
             } else {
                 // Progress lines are noise in an error message.
                 let output = GitParsing.scrubbed(tail).components(separatedBy: .newlines)

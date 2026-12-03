@@ -78,7 +78,19 @@ struct ClaudeSubscriptionQuickSection: View {
                 Text(note).font(.footnote).foregroundColor(.secondary)
             }
         case .starting:
-            HStack { ProgressView(); Text("Claude Code đang tạo liên kết đăng nhập…").font(.footnote) }
+            HStack {
+                ProgressView()
+                Text("Claude Code đang tạo liên kết đăng nhập…").font(.footnote)
+                Spacer(minLength: 4)
+                // Counts on its own: the polls of the VM may be slow, the clock is not.
+                if let started = claude.loginStartedAt {
+                    TimelineView(.periodic(from: started, by: 1)) { context in
+                        Text(Self.clock(context.date.timeIntervalSince(started)))
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
             Text("1. Khởi động Claude Code trong máy ảo (thường 1–3 phút)\n2. Trang đăng nhập tự mở trên trình duyệt\n3. Bấm Authorize; nếu trang đưa mã thì quay lại đây bấm Dán")
                 .font(.footnote)
                 .foregroundColor(.secondary)
@@ -123,6 +135,11 @@ struct ClaudeSubscriptionQuickSection: View {
             }
             cancelButton
         }
+    }
+
+    static func clock(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds))
+        return String(format: "%d:%02d", total / 60, total % 60)
     }
 
     private var cancelButton: some View {
@@ -446,7 +463,6 @@ struct CursorCLISection: View {
                 }
                 .disabled(cursor.busy)
             }
-            Toggle("Tự động cập nhật Cursor CLI mỗi ngày", isOn: $cursor.autoUpdate)
             if cursor.loggingIn {
                 if let url = cursor.loginURL {
                     Button { UIApplication.shared.open(url) } label: { Label("Mở trang đăng nhập Cursor", systemImage: "safari") }
@@ -494,6 +510,109 @@ struct CursorCLISection: View {
     }
 }
 
+/// ChatGPT: signed in (official OpenAI Codex CLI, one or more ChatGPT accounts) or free without signing in
+/// (OpenAI models through Pollinations, no account).
+struct ChatGPTSection: View {
+    @ObservedObject private var codex = CodexCLIService.shared
+    @ObservedObject private var updater = AgentAutoUpdater.shared
+    @State private var newModel = ""
+
+    private var newerVersion: String? {
+        guard case .installed(let current) = codex.status, let latest = updater.available[.codex],
+              latest.compare(current, options: .numeric) == .orderedDescending else { return nil }
+        return latest
+    }
+
+    var body: some View {
+        Section {
+            Button {
+                AIAgentService.current?.activateChatGPTFree()
+            } label: {
+                Label("Dùng ChatGPT miễn phí (không đăng nhập)", systemImage: "gift")
+            }
+            AgentAccountRows(kind: .codex)
+            HStack {
+                switch codex.status {
+                case .installed(let version):
+                    Label("Codex CLI \(version) · \(codex.signedIn ? "đã đăng nhập" : "chưa đăng nhập")",
+                          systemImage: codex.signedIn ? "checkmark.seal.fill" : "person.crop.circle.badge.questionmark")
+                        .foregroundColor(codex.signedIn ? .green : .orange)
+                case .notInstalled: Label("Chưa cài Codex CLI", systemImage: "arrow.down.circle")
+                case .vmNotReady: Label("Máy ảo terminal chưa sẵn sàng", systemImage: "desktopcomputer.trianglebadge.exclamationmark")
+                case .checking: Label("Đang kiểm tra…", systemImage: "hourglass")
+                case .failed(let reason): Label(reason, systemImage: "exclamationmark.triangle").foregroundColor(.orange)
+                case .unknown: Label("Chưa kiểm tra", systemImage: "questionmark.circle")
+                }
+                Spacer()
+                if codex.isInstalling { ProgressView() }
+            }
+            if !codex.isInstalled || newerVersion != nil {
+                Button(newerVersion.map { "Cập nhật lên Codex CLI \($0)" } ?? "Cài Codex CLI chính thức") {
+                    Task { await codex.install() }
+                }
+                .disabled(codex.isInstalling)
+            }
+            if codex.loggingIn {
+                if !codex.loginCode.isEmpty {
+                    HStack {
+                        Text(codex.loginCode).font(.system(size: 18, weight: .bold, design: .monospaced))
+                        Spacer()
+                        Button("Sao chép") { UIPasteboard.general.string = codex.loginCode }
+                    }
+                }
+                if let url = codex.loginURL {
+                    Button { UIApplication.shared.open(url) } label: { Label("Mở trang đăng nhập ChatGPT", systemImage: "safari") }
+                }
+                Button("Huỷ", role: .destructive) { codex.cancelLogin() }
+            } else {
+                Button {
+                    Task { await codex.beginLogin() }
+                } label: {
+                    Label(codex.signedIn ? "Đăng nhập lại tài khoản ChatGPT" : "Đăng nhập tài khoản ChatGPT", systemImage: "person.badge.key")
+                }
+                .disabled(codex.isInstalling)
+            }
+            if !codex.loginMessage.isEmpty {
+                Text(codex.loginMessage).font(.footnote).foregroundColor(.secondary)
+            }
+            HStack {
+                TextField("Thêm model (vd. tên model Codex)", text: $newModel)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.system(size: 13, design: .monospaced))
+                Button("Thêm") {
+                    let id = newModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !id.isEmpty, !codex.extraModels.contains(id) { codex.extraModels.append(id) }
+                    newModel = ""
+                }
+                .disabled(newModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if !codex.extraModels.isEmpty {
+                ForEach(codex.extraModels, id: \.self) { id in
+                    Text(id).font(.system(size: 12, design: .monospaced))
+                }
+                .onDelete { codex.extraModels.remove(atOffsets: $0) }
+            }
+            Button {
+                AIAgentService.current?.upsertCodexProfile(models: codex.suggestedModels)
+            } label: {
+                Label("Thêm / cập nhật agent “ChatGPT”", systemImage: "plus.circle")
+            }
+            if !codex.installLog.isEmpty {
+                Text(String(codex.installLog.suffix(600)))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .lineLimit(8)
+            }
+        } header: {
+            Text("ChatGPT (Codex CLI chính thức hoặc miễn phí)")
+        } footer: {
+            Text("Có đăng nhập: Codex CLI chính thức của OpenAI (github.com/openai/codex, bản musl tĩnh, kiểm SHA-256) chạy trong máy ảo terminal và tự đăng nhập bằng tài khoản ChatGPT của bạn (mã thiết bị; cần bật “device code login” trong Cài đặt › Bảo mật của ChatGPT, nếu không CLI dùng trang đăng nhập trình duyệt). Mỗi tài khoản có CODEX_HOME riêng; app không đọc auth.json. Lượt dùng và model theo gói ChatGPT của tài khoản. Không đăng nhập: model OpenAI qua Pollinations (bên thứ ba, không phải tài khoản ChatGPT, giới hạn lượt, không tự chuyển sang nhà cung cấp trả phí). Chưa kiểm chứng trên máy.")
+        }
+        .task { if VMGuestSSH.shared.isConnected, case .unknown = codex.status { await codex.refreshStatus() } }
+    }
+}
+
 /// What is installed, whether it is current, and one button to update everything now.
 struct AgentUpdateSection: View {
     @ObservedObject private var updater = AgentAutoUpdater.shared
@@ -512,9 +631,9 @@ struct AgentUpdateSection: View {
             }
             .disabled(updater.running)
         } header: {
-            Text("Cập nhật Cursor, Copilot, Claude, Agent free")
+            Text("Cập nhật Cursor, Copilot, Claude, ChatGPT, Agent free")
         } footer: {
-            Text("Kiểm tra khi mở app: model miễn phí mỗi 6 giờ, Cursor / Copilot / Claude Code và danh sách model mỗi ngày. Bản CLI mới chỉ tải khi có Wi-Fi, máy ảo đang chạy và agent không bận (bấm nút để cập nhật ngay trên mọi mạng).")
+            Text("Một công tắc cho mọi agent. Kiểm tra khi mở app, khi máy ảo vừa sẵn sàng và mỗi giờ khi app đang mở: model miễn phí mỗi 6 giờ, Cursor / Copilot / Claude Code / Codex và danh sách model mỗi ngày. Bản CLI mới chỉ tải khi có Wi-Fi, máy ảo đang chạy và agent không bận; bản đang chờ được cài ngay khi đủ điều kiện (bấm nút để cập nhật ngay trên mọi mạng).")
         }
     }
 

@@ -397,6 +397,12 @@ public enum AIProviderClient {
                 let service = CursorCLIService.shared
                 return service.suggestedModels.map { AIModelInfo(id: $0, displayName: service.displayName(for: $0)) }
             }
+        case .codexCLI:
+            // Codex has no model listing command: the account default plus the ids the user added.
+            return await MainActor.run {
+                let service = CodexCLIService.shared
+                return service.suggestedModels.map { AIModelInfo(id: $0, displayName: service.displayName(for: $0)) }
+            }
         }
     }
 
@@ -580,6 +586,9 @@ public enum AIProviderClient {
                         case .cursorCLI:
                             // Cursor's own agent loop in the project folder: it edits and runs commands itself.
                             try await CursorCLIService.streamAgent(system: systemPrompt, history: history, model: model, emit: emit)
+                        case .codexCLI:
+                            // ChatGPT's Codex agent in the project folder: it edits and runs commands itself.
+                            try await CodexCLIService.streamAgent(system: systemPrompt, history: history, model: model, emit: emit)
                         }
                         break
                         } catch let error as AIProviderError where error.statusCode == 413 && !reduced && !produced && !Task.isCancelled {

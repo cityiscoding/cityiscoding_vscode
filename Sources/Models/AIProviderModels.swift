@@ -23,12 +23,15 @@ public enum AIAPIFormat: String, Codable, CaseIterable, Identifiable {
     /// Cursor's models through the official Cursor CLI (`cursor-agent`) in the terminal VM, signed in by the CLI
     /// with the user's Cursor account. `baseURL` is `cursor-cli://vm`.
     case cursorCLI
+    /// ChatGPT's models through the official OpenAI Codex CLI (`codex exec`) in the terminal VM, signed in by the CLI
+    /// with the user's ChatGPT account. `baseURL` is `codex-cli://vm`.
+    case codexCLI
 
     public var id: String { rawValue }
 
     /// Formats driven by a local CLI / extension / on-device model instead of an HTTP API with a key.
     public var isAgentHosted: Bool {
-        self == .appleOnDevice || self == .vscodeExtension || self == .claudeCode || self == .copilotCLI || self == .cursorCLI
+        self == .appleOnDevice || self == .vscodeExtension || self == .claudeCode || self == .copilotCLI || self == .cursorCLI || self == .codexCLI
     }
 
     public var displayName: String {
@@ -43,6 +46,7 @@ public enum AIAPIFormat: String, Codable, CaseIterable, Identifiable {
         case .claudeCode: return "Claude Code (CLI chính thức)"
         case .copilotCLI: return "GitHub Copilot CLI (chính thức)"
         case .cursorCLI: return "Cursor CLI (chính thức)"
+        case .codexCLI: return "ChatGPT · Codex CLI (chính thức)"
         }
     }
 }
@@ -723,6 +727,10 @@ public struct AIProviderPreset: Identifiable, Hashable {
                          baseURL: "https://text.pollinations.ai/openai#", requiresAPIKey: false, isLocal: false,
                          symbol: "sparkles", defaultModelFilter: "",
                          note: "Một chạm. Model SuperCLI / OpenRouter free, tự nhảy khi limit — không Docker, không key."),
+        AIProviderPreset(id: "chatgpt-free", name: "ChatGPT miễn phí (không đăng nhập)", format: .openAICompatible,
+                         baseURL: "https://text.pollinations.ai/openai#", requiresAPIKey: false, isLocal: false,
+                         symbol: "gift", defaultModelFilter: "openai",
+                         note: "Một chạm. Model OpenAI qua Pollinations, không cần tài khoản; không phải tài khoản ChatGPT."),
         AIProviderPreset(id: "openai", name: "OpenAI", format: .openAICompatible,
                          baseURL: "https://api.openai.com/v1", requiresAPIKey: true, isLocal: false,
                          symbol: "cloud", defaultModelFilter: "", note: "GPT / o-series"),

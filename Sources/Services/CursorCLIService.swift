@@ -33,10 +33,6 @@ public final class CursorCLIService: ObservableObject {
     @Published public private(set) var accountEmail: String = UserDefaults.standard.string(forKey: CursorCLIService.accountKey("3012.cursor.accountEmail")) ?? "" {
         didSet { UserDefaults.standard.set(accountEmail, forKey: Self.accountKey("3012.cursor.accountEmail")) }
     }
-    /// Install the newest CLI release automatically (checked at most once a day while the VM runs).
-    @Published public var autoUpdate: Bool = UserDefaults.standard.object(forKey: "3012.cursor.autoUpdate") as? Bool ?? true {
-        didSet { UserDefaults.standard.set(autoUpdate, forKey: "3012.cursor.autoUpdate") }
-    }
 
     private var loginTask: Task<Void, Never>?
     private var loginWake = false
@@ -188,17 +184,6 @@ D="$HOME/.3012-cursor"; mkdir -p "$D"; chmod 700 "$D"
         await refreshStatus()
         // Keep the extension host's reported Cursor version in sync with the CLI edition we just installed.
         _ = await ExtensionEnvironmentUpdater.shared.refresh()
-    }
-
-    /// Daily: installs a newer official release when auto-update is on (the CLI's own updater is not used: it
-    /// writes to ~/.local, outside the chroot).
-    public func updateIfStale() async {
-        guard autoUpdate, case .installed(let current) = status else { return }
-        let last = UserDefaults.standard.double(forKey: Self.checkedKey)
-        if last > 0, Date().timeIntervalSince1970 - last < 24 * 3600 { return }
-        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.checkedKey)
-        guard let release = await Self.latestRelease(), release.version != current else { return }
-        await install()
     }
 
     // MARK: - Sign-in (the CLI's own browser login)

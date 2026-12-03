@@ -97,7 +97,7 @@ public enum AIFailoverRouter {
             // CLI agents: one run takes minutes, so do not walk the whole catalogue: the chosen model, then the
             // plan's own default ("auto" for Cursor, the account default for Copilot).
             if profile.format == .cursorCLI { return resolved == "auto" ? ids : ids + ["auto"] }
-            if profile.format == .copilotCLI { return resolved == "default" ? ids : ids + ["default"] }
+            if profile.format == .copilotCLI || profile.format == .codexCLI { return resolved == "default" ? ids : ids + ["default"] }
             if profile.format.isAgentHosted { return ids }
             let ranked = AIModelRanker.rankedCandidates(
                 from: profile.cachedModels,
@@ -164,11 +164,13 @@ public enum AIFailoverRouter {
             }
         }
         if primary.format == .copilotCLI { appendOpenRouter() }
-        if primary.format == .copilotCLI || primary.format == .cursorCLI {
+        if primary.format == .copilotCLI || primary.format == .cursorCLI || primary.format == .codexCLI {
             appendPollinations()
         }
 
-        for profile in profiles where profile.id != primary.id && primary.presetID != "agent-free" {
+        // The free agents never move on to a paid provider.
+        let staysFree = primary.presetID == "agent-free" || primary.presetID == "chatgpt-free"
+        for profile in profiles where profile.id != primary.id && !staysFree {
             if profile.format.isAgentHosted { continue }
             let key = keyFor(profile)
             if profile.requiresAPIKey && key.isEmpty { continue }
@@ -178,11 +180,11 @@ public enum AIFailoverRouter {
         }
         // Agent free has essentially one route (Pollinations Classic). Its usual refusal is "busy, retry after 10 s":
         // one retry of that route right behind it, which the chat loop sends after waiting out the short cooldown.
-        if primary.presetID == "agent-free",
+        if staysFree,
            let first = hops.firstIndex(where: { AIFreeModelCatalog.isClassic($0.baseURL) }) {
             hops.insert(hops[first], at: first + 1)
         }
-        return Array(hops.prefix(primary.presetID == "agent-free" ? 4 : 16))
+        return Array(hops.prefix(staysFree ? 4 : 16))
     }
 
     /// The same endpoint and model as the hop before it: a retry, not a switch to something else.

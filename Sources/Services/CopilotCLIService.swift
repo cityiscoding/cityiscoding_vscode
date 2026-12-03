@@ -697,6 +697,8 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
                         }
                     case .error(let message):
                         state.errors += message + "\n"
+                    case .finished:
+                        break
                     }
                 }
                 return
@@ -712,7 +714,7 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
             state.emitted = true
         }
 
-        let code: Int32 = await withTaskCancellationHandler {
+        let transportCode: Int32 = await withTaskCancellationHandler {
             await withCheckedContinuation { (cont: CheckedContinuation<Int32, Never>) in
                 let process = VMGuestSSH.shared.startProcess(program: "/bin/sh", arguments: ["-c", script],
                                                              environment: ["TERM": "dumb", "NO_COLOR": "1"], cwd: project ?? "/root")
@@ -753,13 +755,18 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         try Task.checkCancellation()
 
         var output = cleanOutput(state.all + state.errors)
+        // The CLI said the turn succeeded and the answer arrived: a non-zero status from the transport (the SSH
+        // channel closing without its exit status, the CLI failing while it shuts down) does not undo that.
+        var code = transportCode
+        if code != 0, state.reader.reportedExitCode == 0, state.reader.sawText || state.toolCount > 0 { code = 0 }
+        // An auth failure printed as plain text with status 0 is still not an answer.
+        if !state.reader.sawText, state.toolCount == 0, CopilotOutput.isAuthFailure(output) {
+            service.signedInByCLI = false
+            throw error(signInErrorCode, "GitHub Copilot chưa đăng nhập.\n\n" + String(output.suffix(600)))
+        }
         // Events were read but none held the answer: show what arrived rather than nothing.
         if code == 0, state.reader.sawEvent, !state.reader.sawText, state.toolCount == 0, output.isEmpty {
             output = "(Copilot CLI không trả về nội dung đọc được. Cập nhật Copilot CLI trong Cấu hình AI rồi thử lại.)"
-        }
-        if code != 0, CopilotOutput.isAuthFailure(output) {
-            service.signedInByCLI = false
-            throw error(signInErrorCode, "GitHub Copilot chưa đăng nhập.\n\n" + String(output.suffix(600)))
         }
         guard code == 0 else {
             let lower = output.lowercased()
@@ -780,14 +787,14 @@ $T /usr/local/bin/copilot help config >/dev/null 2>"$TMP/help.err" && echo "Copi
         }
     }
 
-    private static func snapshot(_ root: URL?) async -> (files: [String: String], truncated: Bool) {
+    static func snapshot(_ root: URL?) async -> (files: [String: String], truncated: Bool) {
         guard let root else { return ([:], true) }
         return await Task.detached(priority: .userInitiated) {
             WorkspaceManager.diskTextSnapshot(root: root, limitFiles: 3000, limitBytes: 24 * 1024 * 1024)
         }.value
     }
 
-    nonisolated private static func changedTexts(before: (files: [String: String], truncated: Bool),
+    nonisolated static func changedTexts(before: (files: [String: String], truncated: Bool),
                                                  after: (files: [String: String], truncated: Bool),
                                                  root: URL) -> [(String, String?, String)] {
         var touched = Set(before.files.keys)

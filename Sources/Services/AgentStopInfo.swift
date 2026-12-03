@@ -92,6 +92,10 @@ public struct AgentStopInfo: Codable, Equatable {
             return make(.signInCopilot, "GitHub Copilot chưa đăng nhập",
                         "Bấm Đăng nhập: app mở trang GitHub và sao chép mã sẵn. Xác nhận xong, tin nhắn này được gửi lại tự động.")
         }
+        if domain == "Codex" && code == 401 {
+            return make(.auth, "ChatGPT chưa đăng nhập",
+                        "Mở Cấu hình AI › ChatGPT (Codex CLI) › Đăng nhập: app mở trang OpenAI và sao chép mã sẵn. Xong thì bấm Thử lại.")
+        }
         if domain == "ClaudeCode" && isClaudeAuthFailure(message) {
             return make(.signInClaude, "Claude chưa đăng nhập",
                         "Đăng nhập ngay bên dưới: mở trang Claude, dán mã quay lại. Xong, tin nhắn này được gửi lại bằng Claude.")

@@ -46,6 +46,8 @@ public final class ClaudeCodeSSHService: ObservableObject {
     @Published public private(set) var loginPhase: LoginPhase = .idle
     @Published public private(set) var loginURL: URL?
     @Published public private(set) var loginMessage = ""
+    /// When the current sign-in started: the screen counts from it on its own, whatever the polls do.
+    @Published public private(set) var loginStartedAt: Date?
     @Published public private(set) var installLog = ""
     @Published public private(set) var isInstalling = false
     @Published public private(set) var messages: [ClaudeCodeMessage] = []
@@ -598,6 +600,7 @@ exit 0
         loginPhase = .starting
         loginURL = nil
         loginMessage = ""
+        loginStartedAt = Date()
         var script = loginPrelude(runID)
         script += Scripts.write(Scripts.login, name: "login.sh")
         // Starting over is safe: a login left from an earlier attempt is stopped first (checked by its command line,
@@ -641,7 +644,7 @@ exit 0
         // Installing first (when missing) takes many minutes on an emulated CPU.
         while !Task.isCancelled, loginRunID == runID, ProcessInfo.processInfo.systemUptime - startedAt < 25 * 60 {
             let command = loginPrelude(runID) + "P=$(cat \"$D/login.pid\" 2>/dev/null); if kill -0 \"$P\" 2>/dev/null; then echo __CC_ALIVE__; fi\ntail -c 8000 \"$D/login.out\" 2>/dev/null\nprintf '\\n__CC_LOGIN_DONE__:%s\\n' \"$(cat \"$D/login.done\" 2>/dev/null)\"\n"
-            let output = await ssh.executeCommandOnVPS(command)
+            let output = await ssh.executeCommand(command, timeout: 25)
             guard !Task.isCancelled, loginRunID == runID else { return }
             let now = ProcessInfo.processInfo.systemUptime
             let doneMarker = "__CC_LOGIN_DONE__:"
@@ -652,10 +655,11 @@ exit 0
 
             // A dropped SSH channel (no marker) is not the end of the login: it keeps running detached.
             guard text.contains(doneMarker) else {
-                if now - lastTransportAt > 60 {
+                // Each poll now gives up after 25 s, so a busy VM gets several tries before the sign-in is dropped.
+                if now - lastTransportAt > 150 {
                     await cleanupLogin(runID, ssh: ssh)
                     guard loginRunID == runID else { return }
-                    loginPhase = .failed("Không đọc được trạng thái CLI qua SSH trong 60 giây. Kết nối lại và thử lại.")
+                    loginPhase = .failed("Không đọc được trạng thái CLI qua SSH trong 150 giây. Kết nối lại và thử lại.")
                     return
                 }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -698,8 +702,8 @@ exit 0
                 let lastLine = visible.components(separatedBy: .newlines)
                     .map { $0.trimmingCharacters(in: .whitespaces) }
                     .last { !$0.isEmpty && !$0.hasPrefix("__CC_") } ?? ""
-                let seconds = Int(now - startedAt)
-                loginMessage = (lastLine.isEmpty ? "Đang chờ Claude Code…" : String(lastLine.prefix(200))) + " (\(seconds) s)"
+                // The elapsed time is shown by the screen's own clock (a number here froze while a poll was stuck).
+                loginMessage = lastLine.isEmpty ? "Đang chờ Claude Code…" : String(lastLine.prefix(200))
 
             }
             if visible.contains("Login successful") {
@@ -732,7 +736,9 @@ exit 0
                 if case .ready = status {
                     loginPhase = .succeeded
                 } else {
-                    loginPhase = .failed(loginMessage.isEmpty ? "Tiến trình đăng nhập đã kết thúc. Thử lại." : loginMessage)
+                    // What the CLI itself said and its exit code: the last progress line ("đang khởi động Claude
+                    // Code… (0 s)") used to be shown instead, which explained nothing.
+                    loginPhase = .failed(Self.loginEndReport(visible: visible, done: text.components(separatedBy: doneMarker).last ?? ""))
                 }
                 return
             }
@@ -743,6 +749,25 @@ exit 0
             guard loginRunID == runID else { return }
             loginPhase = .failed("Hết thời gian chờ đăng nhập (25 phút).")
         }
+    }
+
+    /// Why a sign-in ended without success, from the CLI's own last lines (after `__CC_CLI_START__`) and its exit code.
+    nonisolated static func loginEndReport(visible: String, done: String) -> String {
+        let afterStart = visible.components(separatedBy: "__CC_CLI_START__").dropFirst().joined()
+        let lines = cliOutput(afterStart).components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("__CC_") }
+        let code = done.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines).first ?? ""
+        var report = "Claude Code đã thoát trước khi đăng nhập xong"
+        if code.hasPrefix("exit:") { report += " (mã \(code.dropFirst(5)))" }
+        if lines.isEmpty {
+            report += afterStart.isEmpty && !visible.contains("__CC_CLI_START__")
+                ? ". Bước chuẩn bị trong máy ảo không hoàn tất: " + (visible.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.last { !$0.isEmpty && !$0.hasPrefix("__CC_") } ?? "")
+                : ", không in thêm gì. Thường do máy ảo thiếu RAM: thử lại, hoặc tăng RAM máy ảo."
+        } else {
+            report += ":\n" + lines.suffix(4).map { String($0.prefix(240)) }.joined(separator: "\n")
+        }
+        return report
     }
 
     /// Types the code from the Claude sign-in page into the waiting CLI.

@@ -81,7 +81,7 @@ public final class AgentAccountService: ObservableObject {
         await refresh(account.kind)
     }
 
-    /// So that `claude`, `copilot` and `cursor-agent` typed in a new terminal use the same accounts.
+    /// So that `claude`, `copilot`, `cursor-agent` and `codex` typed in a new terminal use the same accounts.
     public func publishToVM() async {
         guard VMGuestSSH.shared.isConnected else { return }
         _ = await VMGuestSSH.shared.run(AgentAccountStorage.publishScript(active), timeout: 30)
@@ -96,6 +96,8 @@ public final class AgentAccountService: ObservableObject {
             await CopilotCLIService.shared.switchedAccount()
         case .cursor:
             await CursorCLIService.shared.switchedAccount()
+        case .codex:
+            await CodexCLIService.shared.switchedAccount()
         }
     }
 
@@ -122,6 +124,8 @@ public final class AgentAccountService: ObservableObject {
             await CopilotCLIService.shared.beginLogin()
         case .cursor:
             await CursorCLIService.shared.beginLogin()
+        case .codex:
+            await CodexCLIService.shared.beginLogin()
         }
     }
 
@@ -148,6 +152,8 @@ public final class AgentAccountService: ObservableObject {
             await ClaudeCodeSSHService.vm.logout(ssh: VMGuestSSH.shared)
         case .cursor:
             await CursorCLIService.shared.logout()
+        case .codex:
+            await CodexCLIService.shared.logout()
         case .copilot:
             return
         }
@@ -170,6 +176,9 @@ public final class AgentAccountService: ObservableObject {
             let cursor = CursorCLIService.shared
             if case .unknown = cursor.status { await cursor.refreshStatus() }
             if cursor.isInstalled { await cursor.refreshAccountIdentity() }
+        case .codex:
+            let codex = CodexCLIService.shared
+            if case .unknown = codex.status { await codex.refreshStatus() }
         }
     }
 
