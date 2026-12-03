@@ -169,7 +169,9 @@ public enum GuestScripts {
     for c in sshd nohup base64 tmux git bash; do
       chroot "$R" /bin/sh -c "command -v $c" >/dev/null 2>&1 || { tail -n 20 "$T/apk.log"; leave; die "missing $c after apk add"; }
     done
-    ls "$R"/lib/modules/*/9p.ko >/dev/null 2>&1 || { tail -n 20 "$T/apk.log"; leave; die "9p module missing"; }
+    # kmod-fs-9p: the module (possibly compressed) or its autoload entry.
+    find "$R/lib/modules" -name '9p.ko*' 2>/dev/null | grep -q . || grep -rqsx '9p' "$R/etc/modules.d" ||
+      { find "$R/lib/modules" -maxdepth 2 | head -n 20; ls "$R/etc/modules.d" 2>&1 | head; leave; die "9p module missing"; }
     leave
     root_key
     mkdir -p "$R/etc/dropbear"; echo "$KEY" > "$R/etc/dropbear/authorized_keys"; chmod 600 "$R/etc/dropbear/authorized_keys"
@@ -230,7 +232,7 @@ public enum GuestScripts {
       { tail -n 20 "$T/xbps.log"; leave; die "GRUB / reconfigure failed"; }
     [ -e "$R/boot/efi/EFI/BOOT/BOOTAA64.EFI" ] || { leave; die "no EFI/BOOT/BOOTAA64.EFI"; }
     # aarch64 kernels are vmlinux-<version> (or Image) rather than vmlinuz.
-    ls "$R"/boot/vmlinu[xz]-* "$R"/boot/Image* >/dev/null 2>&1 || { ls -la "$R/boot"; leave; die "no kernel installed"; }
+    { ls "$R"/boot/vmlinu[xz]-* || ls "$R"/boot/Image*; } >/dev/null 2>&1 || { ls -la "$R/boot"; leave; die "no kernel installed"; }
     grep -q '^[[:space:]]*linux' "$R/boot/grub/grub.cfg" 2>/dev/null || { leave; die "GRUB found no kernel"; }
     leave
     root_key
