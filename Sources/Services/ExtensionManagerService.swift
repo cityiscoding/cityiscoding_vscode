@@ -945,13 +945,35 @@ public final class ExtensionManagerService: ObservableObject {
         }
     }
 
+    /// Lines not published yet. Extension hosts print in bursts, and the app shell observes this service, so every
+    /// appended line re-ran the shell's body; lines are now published together at most four times a second.
+    private var pendingLog: [String] = []
+    private var logFlush: Task<Void, Never>?
+
     private func log(_ text: String) {
-        if hostLog.last == text { return }
-        hostLog.append(text)
-        if hostLog.count > 200 { hostLog.removeFirst(hostLog.count - 200) }
+        if (pendingLog.last ?? hostLog.last) == text { return }
+        pendingLog.append(text)
+        guard logFlush == nil else { return }
+        logFlush = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            self?.flushLog()
+        }
     }
 
-    public func clearLog() { hostLog.removeAll() }
+    private func flushLog() {
+        logFlush = nil
+        guard !pendingLog.isEmpty else { return }
+        var lines = hostLog
+        lines.append(contentsOf: pendingLog)
+        pendingLog.removeAll()
+        if lines.count > 200 { lines.removeFirst(lines.count - 200) }
+        hostLog = lines
+    }
+
+    public func clearLog() {
+        pendingLog.removeAll()
+        hostLog.removeAll()
+    }
 
     // MARK: - Busy state
 

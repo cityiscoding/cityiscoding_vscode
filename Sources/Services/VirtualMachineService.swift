@@ -120,8 +120,10 @@ public final class VirtualMachineService: ObservableObject {
     @Published public var lastError: String = ""
     @Published public private(set) var runState: RunState = .stopped
     @Published public private(set) var runningID: UUID?
-    /// Last part of the serial console as text (ANSI removed), for the setup screen's status line.
-    @Published public private(set) var consoleTail: String = ""
+    /// Last part of the serial console as text (ANSI removed), for exit reports and the emergency-prompt check.
+    /// Not published: it changes with every console chunk, and IDEShell observes this service, so publishing it made
+    /// the whole IDE recompute its body for each line a booting guest printed. No view reads it.
+    public private(set) var consoleTail: String = ""
 
     /// Raw serial console output since the VM started (bounded), so a console view opened late can replay it.
     public private(set) var consoleBuffer: [UInt8] = []

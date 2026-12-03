@@ -78,6 +78,9 @@ public final class WorkspaceManager: ObservableObject {
     private var baselinePartial = false
     private var loadGeneration = 0
     private var statusGeneration = 0
+    /// Typed text waiting for the slower half of autosave (see `updateActiveContent`): content, and whether it was saved.
+    private var pendingAutosave: [URL: (content: String, saved: Bool)] = [:]
+    private var pendingAutosaveTask: Task<Void, Never>?
     private var loadedLazyPaths: Set<String> = []
     /// True while a project is being scanned in the background (show a spinner instead of freezing the UI).
     @Published public private(set) var isLoadingWorkspace = false
@@ -223,11 +226,11 @@ public final class WorkspaceManager: ObservableObject {
         ].contains(ext)
     }
 
-    private func persistTabContentIfTextFile(_ tab: OpenTab, emitSync: Bool = true) {
+    private func persistTabContentIfTextFile(_ tab: OpenTab, emitSync: Bool = true, mirror: Bool = true) {
         let ext = tab.fileURL.pathExtension.lowercased()
         guard !isArchiveOrBinaryExtension(ext) else { return }
         try? tab.content.write(to: tab.fileURL, atomically: true, encoding: .utf8)
-        syncFileChangeBackToExternalMirror(localFileURL: tab.fileURL, content: tab.content)
+        if mirror { syncFileChangeBackToExternalMirror(localFileURL: tab.fileURL, content: tab.content) }
         if emitSync && !suppressOutboundSyncEvents,
            let rel = relativePathIfInsideRoot(tab.fileURL) {
             onWorkspaceMutation?(.upsertFile(relativePath: rel, content: tab.content))
@@ -609,13 +612,46 @@ public final class WorkspaceManager: ObservableObject {
             openTabs[idx].selectedRangeLocation = selectedRange.location
             openTabs[idx].selectedRangeLength = selectedRange.length
         }
+        // Every keystroke reaches the file on disk at once (terminals, the VM's shared folders and Run read it). The
+        // costlier half waits until typing pauses: the copy into a linked external folder (NSFileCoordinator), the
+        // sync event (PC sync, SFTP mirror) and the diff decoration, which re-splits the whole file into lines. Live
+        // reload and the SFTP copy also follow from onAnyTabSavedWithURL's own debounce, so they are not triggered
+        // here for each character any more.
         if autoSave {
-            persistTabContentIfTextFile(openTabs[idx])
+            persistTabContentIfTextFile(openTabs[idx], emitSync: false, mirror: false)
             openTabs[idx].savedContent = newText
-            onFileSavedOrChanged?()
             onAnyTabSavedWithURL?(openTabs[idx].fileURL, newText)
         }
-        updateSingleFileStatus(for: openTabs[idx].fileURL, liveContent: newText)
+        scheduleAutosaveSideEffects(url: openTabs[idx].fileURL, content: newText, saved: autoSave)
+    }
+
+    private func scheduleAutosaveSideEffects(url: URL, content: String, saved: Bool) {
+        let previous = pendingAutosave[url]?.saved ?? false
+        pendingAutosave[url] = (content, saved || previous)
+        pendingAutosaveTask?.cancel()
+        pendingAutosaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard !Task.isCancelled else { return }
+            self?.flushAutosaveSideEffects()
+        }
+    }
+
+    /// Runs what autosave left for a pause in typing. Also called before a tab closes, an explicit save and a
+    /// workspace switch, so nothing is left pending against the wrong folder.
+    public func flushAutosaveSideEffects() {
+        pendingAutosaveTask?.cancel()
+        pendingAutosaveTask = nil
+        let batch = pendingAutosave
+        pendingAutosave.removeAll()
+        for (url, entry) in batch {
+            if entry.saved {
+                syncFileChangeBackToExternalMirror(localFileURL: url, content: entry.content)
+                if !suppressOutboundSyncEvents, let rel = relativePathIfInsideRoot(url) {
+                    onWorkspaceMutation?(.upsertFile(relativePath: rel, content: entry.content))
+                }
+            }
+            updateSingleFileStatus(for: url, liveContent: entry.content)
+        }
     }
 
     public func updateSelectionOnly(_ range: NSRange) {
@@ -641,6 +677,7 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     public func saveActiveTab() {
+        flushAutosaveSideEffects()
         guard let activeTabID,
               let idx = openTabs.firstIndex(where: { $0.id == activeTabID }) else { return }
         persistTabContentIfTextFile(openTabs[idx])
@@ -694,6 +731,7 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     public func closeTab(_ tabID: URL) {
+        flushAutosaveSideEffects()
         guard let idx = openTabs.firstIndex(where: { $0.id == tabID }) else { return }
         let closing = openTabs[idx]
         if closing.isDirty {
@@ -1195,6 +1233,7 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     public func switchWorkspaceFolder(to externalURL: URL, hasSecurityScope: Bool = false) {
+        flushAutosaveSideEffects()
         lastFolderOpenError = nil
         lastFolderOpenSucceeded = false
 
@@ -1387,6 +1426,7 @@ public final class WorkspaceManager: ObservableObject {
 
     @discardableResult
     public func importAndOpenZip(from zipURL: URL, hasSecurityScope: Bool = false) -> Bool {
+        flushAutosaveSideEffects()
         saveAllTabs()
         defer {
             if hasSecurityScope {

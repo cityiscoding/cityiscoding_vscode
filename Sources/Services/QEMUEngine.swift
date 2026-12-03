@@ -190,7 +190,11 @@ final class QEMUEngine {
         pthread_attr_init(&attr)
         defer { pthread_attr_destroy(&attr) }
         pthread_attr_setstacksize(&attr, 64 * 1024 * 1024)
-        pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0)
+        // User-initiated, not user-interactive: QEMU runs its main loop and starts its vCPU threads from here, and up to
+        // four TCG threads busy at 100% on the UI's own class left the scheduler no reason to prefer the UI thread, so
+        // scrolling and typing stuttered while the VM worked. The VM still gets the performance cores; it now yields
+        // to the UI when they compete.
+        pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INITIATED, 0)
 
         let context = Unmanaged.passRetained(run).toOpaque()
         var thread: pthread_t?

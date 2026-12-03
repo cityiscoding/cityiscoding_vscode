@@ -139,6 +139,13 @@ public final class CodeIntelligenceService: ObservableObject {
     private var analysisGeneration: Int = 0
     private var workspaceSymbols: [WorkspaceIndexedSymbol] = []
     private var recentAcceptedLabels: [String] = []
+    /// Identifiers of the active buffer for completion, refreshed at most every 1.5 s (or when the text length jumps)
+    /// instead of a regex pass over up to 75,000 characters on every keystroke.
+    private var bufferIdentifiers: [String] = []
+    private var bufferIdentifiersStamp = Date.distantPast
+    private var bufferIdentifiersLength = -1
+    private var bufferIdentifiersHead = ""
+    private static let identifierRegex = try? NSRegularExpression(pattern: #"\b[A-Za-z_][A-Za-z0-9_]{2,}\b"#)
 
     private final class RegexBox: @unchecked Sendable {
         private let lock = NSLock()
@@ -494,14 +501,9 @@ public final class CodeIntelligenceService: ObservableObject {
         }
 
         // E. Identifiers in Active Buffer (Variables, Parameters, Local Names)
-        if let identRegex = try? NSRegularExpression(pattern: #"\b[A-Za-z_][A-Za-z0-9_]{2,}\b"#) {
-            let scanLen = min(nsText.length, 75_000)
-            let matches = identRegex.matches(in: text, range: NSRange(location: 0, length: scanLen))
-            for m in matches {
-                let word = nsText.substring(with: m.range)
-                addCandidate(label: word, template: word, detail: "Local Identifier", kind: .variable, bonus: 25)
-                if results.count >= 45 { break }
-            }
+        for word in identifiers(in: text, nsText: nsText, cursor: cursor) {
+            addCandidate(label: word, template: word, detail: "Local Identifier", kind: .variable, bonus: 25)
+            if results.count >= 45 { break }
         }
 
         results.sort { a, b in
@@ -510,6 +512,31 @@ public final class CodeIntelligenceService: ObservableObject {
         }
 
         completions = Array(results.prefix(12))
+    }
+
+    /// The buffer's distinct identifiers in first-seen order. The word under the cursor is left out of a scan, so a
+    /// cached list never offers a half-typed word back.
+    private func identifiers(in text: String, nsText: NSString, cursor: Int) -> [String] {
+        let length = nsText.length
+        // Another file (or an edit at its very top) changes the head: scan at once rather than after 1.5 s.
+        let head = nsText.substring(to: min(length, 128))
+        let stale = Date().timeIntervalSince(bufferIdentifiersStamp) > 1.5 || abs(length - bufferIdentifiersLength) > 400
+            || head != bufferIdentifiersHead
+        guard stale, let regex = Self.identifierRegex else { return bufferIdentifiers }
+        var seen = Set<String>()
+        var words: [String] = []
+        regex.enumerateMatches(in: text, range: NSRange(location: 0, length: min(length, 75_000))) { match, _, stop in
+            guard let range = match?.range else { return }
+            if range.location <= cursor && cursor <= range.location + range.length { return }
+            let word = nsText.substring(with: range)
+            if seen.insert(word).inserted { words.append(word) }
+            if words.count >= 4000 { stop.pointee = true }
+        }
+        bufferIdentifiers = words
+        bufferIdentifiersStamp = Date()
+        bufferIdentifiersLength = length
+        bufferIdentifiersHead = head
+        return words
     }
 
     public func clearCompletions() {
