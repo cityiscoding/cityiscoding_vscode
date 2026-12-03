@@ -83,7 +83,7 @@ exit 0
 """, executable: true)
 file(bin.appendingPathComponent("xbps-install"), """
 #!/bin/sh
-for a in "$@"; do [ "$a" = ghost ] && { echo "Package 'ghost' not found in repository pool."; exit 2; }; done
+for a in "$@"; do [ "$a" = ghost ] && { echo "ERROR: Package 'ghost' not found in repository pool."; exit 2; }; done
 echo "[*] Downloading packages"
 echo "bind-utils-9.20_1: unpacking ..."
 echo "bind-utils-9.20_1: configuring ..."

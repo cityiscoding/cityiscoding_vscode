@@ -264,11 +264,13 @@ CHECKS = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; command -v git curl
 # fstab lines), so /proc/mounts is checked; their own package managers instead of apt.
 _SHARES_MOUNTED = ("awk '$2==\"/documents\" && $3==\"9p\" {f=1} END {exit !f}' /proc/mounts; "
                    "awk '$2==\"/root\" && $3==\"9p\" {f=1} END {exit !f}' /proc/mounts; ")
-CHECKS_OPENWRT = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; sshd -T | grep -q '^maxsessions 64'; " + _SHARES_MOUNTED +
-                  "command -v git tmux bash nohup base64 sudo >/dev/null; apk --version >/dev/null; sudo -n true; " +
+CHECKS_OPENWRT = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; echo check:sshd; sshd -T | grep -q '^maxsessions 64'; " +
+                  "echo check:shares; " + _SHARES_MOUNTED + "echo check:commands; " +
+                  "command -v git tmux bash nohup base64 sudo >/dev/null; echo check:apk; apk --version >/dev/null; echo check:sudo; sudo -n true; " +
                   "df -h / | tail -1; echo checks-ok")
-CHECKS_VOID = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; sshd -T | grep -q '^maxsessions 64'; " + _SHARES_MOUNTED +
-               "command -v git tmux bash sudo >/dev/null; xbps-query --version >/dev/null; sudo -n true; ldd --version | head -n 1; " +
+CHECKS_VOID = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; echo check:sshd; sshd -T | grep -q '^maxsessions 64'; " +
+               "echo check:shares; " + _SHARES_MOUNTED + "echo check:commands; " +
+               "command -v git tmux bash sudo >/dev/null; echo check:xbps; xbps-query --version >/dev/null; echo check:sudo; sudo -n true; ldd --version | head -n 1; " +
                "df -h / | tail -1; echo checks-ok")
 # Alpine as installed by the app: busybox passwd has no -S, and the toolchains come later (AlpineProvisioner).
 CHECKS_ALPINE = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; sshd -T | grep -q '^maxsessions 64'; "
@@ -440,7 +442,10 @@ def verify(work, port, checks=CHECKS):
     second = run_hooks(work, port, "second run, idempotent")
     code, output = ssh(work, port, checks)
     if code != 0 or "checks-ok" not in output:
-        raise Failed("the installed system fails a check:\n" + output)
+        _, state = ssh(work, port, "sshd -T 2>&1 | grep -i -E 'maxsessions|error'; grep -n -i -E '^[[:space:]]*(maxsessions|match)' "
+                       "/etc/ssh/sshd_config; grep ' 9p ' /proc/mounts; for c in git tmux bash nohup base64 sudo; do "
+                       "command -v $c >/dev/null || echo \"missing $c\"; done; sudo -n true 2>&1 | tail -n 2", timeout=120)
+        raise Failed("the installed system fails a check:\n" + output + "\n--- state:\n" + state)
     check_shares(work, port)
     annotate("notice", f"{output}\nhooks: {first} s first, {second} s again")
 

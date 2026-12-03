@@ -319,8 +319,8 @@ public enum ToolchainJob {
       while [ -n "$PKGS" ] && [ $n -lt 6 ]; do
         n=$((n + 1))
         step $RUN xbps-install -Sy $PKGS && break
-        # "Package 'foo' not found in repository pool." — skip the names Void does not have and install the rest.
-        miss=$(sed -n "s/^Package '\([^']*\)' not found in repository pool.*/\1/p" "$OUT" | sort -u | tr '\n' ' ')
+        # "ERROR: Package 'foo' not found in repository pool." — skip the names Void does not have and install the rest.
+        miss=$(sed -n "s/^.*Package '\([^']*\)' not found in repository pool.*/\1/p" "$OUT" | sort -u | tr '\n' ' ')
         miss=$(without "$miss" "")
         if [ -n "$miss" ]; then
           unavailable="$unavailable $miss"
