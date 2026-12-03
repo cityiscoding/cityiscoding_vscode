@@ -185,5 +185,17 @@ Done (uncommitted, branch fix/vm-stability-debug-log == main 2fa6d62):
   falls back to ports.ubuntu.com when the chosen one fails. Tested locally: 0.6 s, idempotent, offline = no change.
 - Tests: Tools/ci/agent-output-regression (Copilot result line, Codex events/login/status/release) passes locally.
   CodexCLIService typechecks against stubs (scratchpad/tc).
-Remaining: (7) PiP, (8) clone + auto refresh, (9) lag, (1) restart; CI workflow entry for the new regression;
-version 8.0.0 in project.yml; commit, push main, IPA build.
+- (7) PiP: Snapshot-driven frames (redraw only on change, 5 s keep-alive), CoreText drawing on a render queue,
+  pages Tiến trình / Terminal / Agent via skip buttons, ⏸ freezes; terminal tail re-read only on outputRevision.
+- (8) clone `--depth 1` + verify (pack cmp + update-index/diff-files with core.fileMode=false) + background
+  `fetch --unshallow` whose packs are cmp-checked before .git/shallow goes (tested locally on octocat/Spoon-Knife);
+  explorer auto refresh: WorkspaceTreeWatcher (vnode DispatchSources ≤64 folders, 0.7 s quiet) → off-main rebuild,
+  publish only when different; also on app activation.
+- (9) IDE root view no longer observes AIAgentService / runner / timeline / daemon (ObservedRunLabel); terminal PTY
+  resize debounced 150 ms; split drags round to points, persist on drag end.
+- (1) aptTuning shared by hooks and the cloud first boot (trimmed sources before the first apt update).
+- Version 8.0.0 build 31. Commit 1f167ff pushed to main (2fa6d62..1f167ff); local main fast-forwarded.
+Not verified on a device: everything UI / VM-side above; Codex device-code output format is from the docs, the
+parser has a fallback for the browser flow. CI on 1f167ff: "Build Cityiscoding Unsigned IPA" success (run 47127986703), "Linux guests (boot test)" success
+(run 47127986778: regressions + 6 distro boots). Release v8.0.0-b157 has Cityiscoding-Unsigned.ipa
+(66755031 bytes, sha256 8a9c7cda448800906759967b13fc16e89bd9839da1dae57cc3e7b93f7565e7a5).
