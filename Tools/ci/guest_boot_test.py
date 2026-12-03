@@ -257,23 +257,23 @@ def ssh(work, port, command, password=None, timeout=300, stdin=None):
 PENALTY_CHECK = ("if sshd -T 2>/dev/null | grep -qi '^persourcepenalties'; then "
                  "sshd -T | grep -i '^persourcepenaltyexemptlist' | grep -q '10.0.2.0/24'; echo penalties-exempt; fi; ")
 CHECKS = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; command -v git curl sudo tmux socat rsync >/dev/null; "
-          "passwd -S root | grep -q '^root L'; sshd -T | grep -q '^maxsessions 64'; sshd -T | grep -q '^passwordauthentication no'; "
+          "passwd -S root | grep -q '^root L'; sshd -T | grep -qi '^maxsessions 64'; sshd -T | grep -qi '^passwordauthentication no'; "
           "grep -q '^documents /documents 9p' /etc/fstab; modprobe 9pnet_virtio; mountpoint -q /documents; mountpoint -q /root; "
           "command -v apk >/dev/null; command -v apt-get >/dev/null; apt-get --version >/dev/null; sudo -n true; " + PENALTY_CHECK + "df -h / | tail -1; echo checks-ok")
 # OpenWrt / Void written from the Alpine ISO (GuestScripts.helperInstall): the hooks mount the shares at every boot (no
 # fstab lines), so /proc/mounts is checked; their own package managers instead of apt.
 _SHARES_MOUNTED = ("awk '$2==\"/documents\" && $3==\"9p\" {f=1} END {exit !f}' /proc/mounts; "
                    "awk '$2==\"/root\" && $3==\"9p\" {f=1} END {exit !f}' /proc/mounts; ")
-CHECKS_OPENWRT = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; echo check:sshd; sshd -T | grep -q '^maxsessions 64'; " +
+CHECKS_OPENWRT = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; echo check:sshd; sshd -T | grep -qi '^maxsessions 64'; " +
                   "echo check:shares; " + _SHARES_MOUNTED + "echo check:commands; " +
                   "command -v git tmux bash nohup base64 sudo >/dev/null; echo check:apk; apk --version >/dev/null; echo check:sudo; sudo -n true; " +
                   "df -h / | tail -1; echo checks-ok")
-CHECKS_VOID = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; echo check:sshd; sshd -T | grep -q '^maxsessions 64'; " +
+CHECKS_VOID = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; echo check:sshd; sshd -T | grep -qi '^maxsessions 64'; " +
                "echo check:shares; " + _SHARES_MOUNTED + "echo check:commands; " +
                "command -v git tmux bash sudo >/dev/null; echo check:xbps; xbps-query --version >/dev/null; echo check:sudo; sudo -n true; ldd --version | head -n 1; " +
                "df -h / | tail -1; echo checks-ok")
 # Alpine as installed by the app: busybox passwd has no -S, and the toolchains come later (AlpineProvisioner).
-CHECKS_ALPINE = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; sshd -T | grep -q '^maxsessions 64'; "
+CHECKS_ALPINE = ("set -e; . /etc/os-release; echo \"$PRETTY_NAME\"; sshd -T | grep -qi '^maxsessions 64'; "
                  "grep -q '^documents /documents 9p' /etc/fstab; modprobe 9pnet_virtio; mountpoint -q /documents; "
                  "mountpoint -q /root; command -v apt >/dev/null; apk --version >/dev/null; sudo -n true; " + PENALTY_CHECK + "df -h / | tail -1; echo checks-ok")
 
