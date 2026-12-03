@@ -2,3 +2,8 @@
 # (no knowledge, and each image would need its own vision pass).
 .claude/skills/
 Sources/Resources/Assets.xcassets/AppIcon.appiconset/
+
+# Third-party skills and editor rules for the agents (guidance, not this project).
+.agents/
+.cursor/
+.vscode/

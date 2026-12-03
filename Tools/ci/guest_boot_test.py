@@ -429,17 +429,18 @@ def check_graphify(work, port):
     if code == 124:
         annotate("warning", "graphify: install + first build still running after 25 minutes")
         return
-    _, found = ssh(work, port, f"grep -c '\"label\": \"Engine\"' {project}/graphify-out/graph.json", timeout=60)
-    if code != 0 or not found.strip().endswith("1"):
+    # graph.json is compact JSON: "label":"Engine".
+    _, found = ssh(work, port, f"grep -q -E '\"label\": ?\"Engine\"' {project}/graphify-out/graph.json && echo label-found", timeout=60)
+    if code != 0 or "label-found" not in found:
         annotate("warning", f"graphify: install / first build failed (exit {code}) after {first} s:\n{output[-1500:]}")
         return
     ssh(work, port, f"printf 'struct Extra {{ func go() {{}} }}\\n' > {project}/Sources/Extra.swift", timeout=60)
     began = time.time()
     code, output = ssh(work, port, gen("graphify", project), timeout=10 * 60)
     second = int(time.time() - began)
-    _, found = ssh(work, port, f"grep -c '\"label\": \"Extra\"' {project}/graphify-out/graph.json; "
-                   "graphify --version 2>/dev/null | head -n 1; ls -d ~/.local/share/uv/python/* 2>/dev/null | head -n 1", timeout=60)
-    if code != 0 or not found.strip().splitlines()[0].strip() == "1":
+    _, found = ssh(work, port, f"grep -q -E '\"label\": ?\"Extra\"' {project}/graphify-out/graph.json && echo label-found; "
+                   "ls -d ~/.local/share/uv/python/* 2>/dev/null | head -n 1", timeout=60)
+    if code != 0 or "label-found" not in found:
         annotate("warning", f"graphify: update after an edit failed (exit {code}) after {second} s:\n{output[-1500:]}")
         return
     annotate("notice", f"graphify: installed and built in {first} s, updated after an edit in {second} s\n{found.strip()}")

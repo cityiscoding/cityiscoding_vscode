@@ -1,0 +1,16 @@
+{
+  // Cursor / VS Code: keep graphify-out/graph.json current while the folder is open, whoever edits the code
+  // (the editor's agent, a terminal, git). The editor asks once to allow tasks that run on folder open.
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "graphify: keep the code graph current",
+      "type": "shell",
+      "command": "if command -v graphify >/dev/null 2>&1; then PYTHONHASHSEED=0 GRAPHIFY_NO_TIPS=1 graphify watch .; else echo 'graphify is not installed: run sh Tools/agents/setup.sh'; fi",
+      "isBackground": true,
+      "problemMatcher": [],
+      "runOptions": { "runOn": "folderOpen" },
+      "presentation": { "reveal": "never", "panel": "dedicated", "showReuseMessage": false }
+    }
+  ]
+}

@@ -109,3 +109,14 @@ Rules:
 - Read graphify-out/GRAPH_REPORT.md only for broad architecture review or when query/path/explain do not surface enough context.
 - After modifying code, run `graphify update .` to keep the graph current (AST-only, no API cost).
 - A committed graphify-out/graph.json is rewritten whole on every build, so a large diff to it in a pull request is expected. Do not flag it as churn or suggest skipping the graph rebuild or its hooks.
+
+## Graph upkeep
+
+- The graph keeps itself current: Claude Code hooks (`.claude/settings.json`: after edits, before each prompt, and a session-start bootstrap that installs graphify's git hooks and builds a missing graph), graphify's git hooks (commit, checkout, merge, rebase), and in Cursor / VS Code a `graphify watch` task that starts with the folder (`.vscode/tasks.json`). Cursor reads `.cursor/rules/graphify.mdc`. New machine or fresh clone: `sh Tools/agents/setup.sh`.
+
+## Skills
+
+- Project skills live in `.agents/skills/` (read by Cursor, Codex and GitHub Copilot) and are linked into `.claude/skills/` for Claude Code; `skills-lock.json` pins their sources and commits. Installed: `swiftui-pro`, `swift-concurrency-pro`, `bash-defensive-patterns`, `find-skills`; graphify's own skill stays in `.claude/skills/graphify`.
+- The project is Swift 5.10 for iOS 15: apply `swift-concurrency-pro`'s checks, but do not adopt the Swift 6.2-only features it describes or change the language mode.
+- Every prompt is matched against `.agents/skill-triggers.json` (English and Vietnamese keywords) by `.claude/hooks/skill-router.py`, which names the fitting skills in the context; Cursor gets the same map through `.cursor/rules/skills.mdc`.
+- No skill fits: search with `/find-skills` (`npx skills find <keywords>`). Install only after the user agrees, for every agent: `npx skills add <owner/repo> --skill <name> -a claude-code cursor codex github-copilot -y`, then add its keywords to `.agents/skill-triggers.json`. `npx skills update` updates the pinned skills.

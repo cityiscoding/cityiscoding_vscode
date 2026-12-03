@@ -1,0 +1,11 @@
+---
+description: project skills, when to open them, and how to find more
+alwaysApply: true
+---
+
+Project skills live in `.agents/skills/<name>/SKILL.md` (Claude Code reads the same folders through `.claude/skills`). Before editing, open the one that fits the task and follow it; `.agents/skill-triggers.json` maps request keywords (English and Vietnamese) to skills.
+
+- `swiftui-pro`: SwiftUI views, layout, navigation, state (giao diện, màn hình, bố cục).
+- `swift-concurrency-pro`: async/await, actors, `@MainActor`, `Task`, `Sendable` (treo, đơ, luồng). This project is Swift 5.10 for iOS 15: apply its checks, but do not adopt the Swift 6.2-only features it describes or change the language mode.
+- `bash-defensive-patterns`: shell scripts, including the guest scripts kept in Swift strings, `Tools/ci` and `Runtime/scripts`.
+- `find-skills`: when no skill fits, search with `npx skills find <keywords>`; install only after the user agrees, for every agent: `npx skills add <owner/repo> --skill <name> -a claude-code cursor codex github-copilot -y`, then add its keywords to `.agents/skill-triggers.json`.

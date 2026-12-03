@@ -1,0 +1,23 @@
+{
+  "_comment": "Request keywords (English and Vietnamese) that point at a project skill. Read by .claude/hooks/skill-router.py on every prompt and by Cursor through .cursor/rules/skills.mdc. Plain words match whole words, anything else as a substring.",
+  "swiftui-pro": {
+    "keywords": ["swiftui", "view", "views", "layout", "navigation", "sheet", "toolbar", "animation", "dark mode", "accessibility",
+                 "@state", "@binding", "@published", "@observedobject", "observableobject", "lazyvstack", "sources/views/",
+                 "giao diện", "màn hình", "bố cục", "hiệu ứng", "cuộn", "nút bấm", "thanh công cụ", "hiển thị"]
+  },
+  "swift-concurrency-pro": {
+    "keywords": ["async", "await", "actor", "mainactor", "@mainactor", "sendable", "task.detached", "task {", "taskgroup",
+                 "concurrency", "data race", "deadlock", "continuation", "thread",
+                 "đồng thời", "luồng", "bất đồng bộ", "treo", "đơ", "kẹt"]
+  },
+  "bash-defensive-patterns": {
+    "keywords": ["bash", "shell", "posix", "busybox", "set -e", ".sh", "guest script", "tools/ci/", "runtime/scripts/",
+                 "github actions", "workflow", "kịch bản", "lệnh shell"]
+  },
+  "find-skills": {
+    "keywords": ["skill", "skills", "kỹ năng", "kĩ năng"]
+  },
+  "_find_skills": {
+    "keywords": ["skill", "skills", "kỹ năng", "kĩ năng", "how do i", "is there a tool", "có công cụ", "có cách nào", "tìm công cụ"]
+  }
+}
