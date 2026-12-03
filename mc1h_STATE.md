@@ -138,6 +138,20 @@ Checks: Linux harnesses for the edited functions (identifier cache, batched log 
   (~45 s); skills regression extended (mutants fail); scriptgen graphify parses in dash/busybox. Guest test runs graphify
   in every boot job as a reported (non-failing) check.
 
+## Request 7 (2026-12-03): graphify / auto skill / find skill for THIS repository (not the app)
+- 0fdc3a0 (app features) stays on main unless the user asks for `git revert 0fdc3a0`.
+- Evidence: skills CLI 1.10.0 source → Cursor, Codex, GitHub Copilot read `.agents/skills`, Claude Code
+  `.claude/skills`. autoskills 0.4.1 --dry-run on this repo detects only Bash and proposes web-frontend skills → not used.
+  graphify 0.9.125: `cursor install` writes .cursor/rules/graphify.mdc; rebuilds take a lock; graph.json is compact.
+- d12c08e: skills restored into .agents/skills (byte-identical to the old copies) + .claude/skills symlinks;
+  swift-concurrency-pro added (reviewed; Swift 6.2 advice vs project Swift 5.10 noted in CLAUDE.md);
+  hooks: agent-bootstrap.sh (SessionStart startup|clear), skill-router.py (UserPromptSubmit, .agents/skill-triggers.json),
+  graphify-update.sh builds a missing graph in the background; .vscode/tasks.json `graphify watch` on folder open;
+  .cursor/rules/skills.mdc; Tools/agents/setup.sh; CLAUDE.md "Graph upkeep" + "Skills".
+- Checks: router on 7 prompts + broken input; fresh clone → bootstrap installs git hooks, graph built in ~40 s,
+  second run silent; graphify watch rebuilt after new files; setup.sh parses. Cursor docs unreachable
+  (cursor.com/docs → docs.grok.com), so no Cursor hooks file.
+
 ## Open
 - Repo-level skills for Claude Code (find-skills, swiftui-pro, bash-defensive-patterns) need the user to run
   `npx skills add …` themselves (permission classifier denied it for the agent).

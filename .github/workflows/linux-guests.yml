@@ -16,6 +16,8 @@ on:
       - 'Sources/Services/LinuxDistroCatalog.swift'
       - 'Sources/Services/ToolchainCatalog.swift'
       - 'Sources/Services/SkillRegistry.swift'
+      - 'Sources/Services/ProjectStack.swift'
+      - 'Sources/Services/GraphContext.swift'
       - 'Sources/Services/VirtualMachineService.swift'
       - 'Sources/Services/QMPClient.swift'
       - 'Sources/Services/QEMUEngine.swift'
