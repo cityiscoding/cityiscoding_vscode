@@ -79,6 +79,7 @@ public final class WorkspaceManager: ObservableObject {
 
     private var baselineSnapshots: [String: String] = [:]
     private var baselinePartial = false
+    private var baselineResetToken = 0
     private var loadGeneration = 0
     private var statusGeneration = 0
     /// Typed text waiting for the slower half of autosave (see `updateActiveContent`): content, and whether it was saved.
@@ -413,6 +414,10 @@ public final class WorkspaceManager: ObservableObject {
     /// busy folder (npm install, a build) costs one background scan per burst and no redraw when nothing moved.
     func refreshTreeFromDisk() {
         guard !isLoadingWorkspace else { return }
+        if !isShowingProjectsFolder, !FileManager.default.fileExists(atPath: rootURL.path) {
+            closeDeletedWorkspace()
+            return
+        }
         guard !treeRefreshRunning else { treeRefreshAgain = true; return }
         treeRefreshRunning = true
         let root = rootURL
@@ -1011,10 +1016,20 @@ public final class WorkspaceManager: ObservableObject {
         let rel = relativePath(for: url)
         let insideRel = relativePathIfInsideRoot(url)
 
+        // A whole project (a repository, or a folder of the projects list) is not a change to show as deleted files.
+        let isProject = isDir && (isShowingProjectsFolder || FileManager.default.fileExists(atPath: url.appendingPathComponent(".git").path))
+        if isProject {
+            let before = deletedGhostContents.count
+            deletedGhostContents = deletedGhostContents.filter { $0.key != rel && !$0.key.hasPrefix(rel + "/") }
+            if deletedGhostContents.count != before { saveDeletedGhostsMeta() }
+        }
         if isDir {
-            if let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isDirectoryKey], options: []) {
+            if !isProject, let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isDirectoryKey], options: []) {
                 var savedGhosts = 0
+                var visited = 0
                 for case let childURL as URL in enumerator {
+                    visited += 1
+                    if visited > 2000 { break }
                     let childName = childURL.lastPathComponent
                     if childName == ".git" || childName == ".DS_Store" || childName == "__MACOSX" {
                         enumerator.skipDescendants()
@@ -1072,12 +1087,39 @@ public final class WorkspaceManager: ObservableObject {
             let extTarget = externalRoot.appendingPathComponent(insideRel)
             try? FileManager.default.removeItem(at: extTarget)
         }
-        try? FileManager.default.removeItem(at: url)
+        Self.removeQuickly(url)
         reloadTree()
+        if isDir && isShowingProjectsFolder { refreshAvailableWorkspaces() }
         onFileSavedOrChanged?()
         if !suppressOutboundSyncEvents, let insideRel {
             onWorkspaceMutation?(.deleteItem(relativePath: insideRel, isDirectory: isDir))
         }
+    }
+
+    /// Takes an item out of the folder at once: it is renamed into the app's temporary folder (same disk, so
+    /// instant even for a project with node_modules) and erased there in the background.
+    nonisolated static func removeQuickly(_ url: URL) {
+        let fm = FileManager.default
+        let trash = fm.temporaryDirectory.appendingPathComponent("deleted-" + UUID().uuidString, isDirectory: true)
+        if (try? fm.moveItem(at: url, to: trash)) != nil {
+            Task.detached(priority: .background) { try? FileManager.default.removeItem(at: trash) }
+        } else {
+            try? fm.removeItem(at: url)
+        }
+    }
+
+    /// The open project was deleted (terminal, Files app, another device): its tabs and change marks go and the
+    /// projects folder is shown, instead of a tree of a folder that no longer exists. Tabs are dropped before the
+    /// switch so saving them cannot recreate the folder.
+    private func closeDeletedWorkspace() {
+        openTabs.removeAll()
+        activeTabID = nil
+        recentlyClosedTabs.removeAll()
+        deletedGhostContents = [:]
+        baselineSnapshots = [:]
+        fileStatuses = [:]
+        switchWorkspaceFolder(to: documentsDirectory)
+        refreshAvailableWorkspaces()
     }
 
     /// Copies a file or folder into `directory`, under a free name.
@@ -1824,12 +1866,42 @@ public final class WorkspaceManager: ObservableObject {
         baselinePartial = meta.partial
     }
 
+    /// Makes the files as they are now the reference for the U/A/M/D marks. Without a given snapshot the folder is
+    /// read on a background thread (a big project took seconds on the main thread) and the newest request wins.
     public func resetDiffBaselineToCurrentDisk(with customSnapshot: [String: String]? = nil) {
-        baselineSnapshots = customSnapshot ?? snapshotCurrentDiskTextFiles(at: rootURL)
         deletedGhostContents.removeAll()
-        saveBaselineMeta()
         saveDeletedGhostsMeta()
-        reloadTree()
+        baselineResetToken &+= 1
+        if let customSnapshot {
+            baselineSnapshots = customSnapshot
+            baselinePartial = false
+            saveBaselineMeta()
+            reloadTree()
+            return
+        }
+        guard !isShowingProjectsFolder else {
+            baselineSnapshots = [:]
+            reloadTree()
+            return
+        }
+        let token = baselineResetToken
+        let root = rootURL
+        let metaDir = workspaceMetaDirectory(for: root)
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let snap = Self.diskTextSnapshot(root: root, limitFiles: 6000, limitBytes: 48 * 1024 * 1024)
+            if let data = try? JSONEncoder().encode(snap.files) {
+                try? data.write(to: metaDir.appendingPathComponent("baseline.json"), options: .atomic)
+            }
+            let marker = metaDir.appendingPathComponent("baseline.partial")
+            if snap.truncated { try? Data().write(to: marker) } else { try? FileManager.default.removeItem(at: marker) }
+            await MainActor.run {
+                guard let self, token == self.baselineResetToken, root == self.rootURL else { return }
+                self.baselineSnapshots = snap.files
+                self.baselinePartial = snap.truncated
+                self.recomputeAllFileStatuses()
+                self.refreshTreeFromDisk()
+            }
+        }
     }
 
     private func saveBaselineMeta() {
@@ -1986,7 +2058,7 @@ public final class WorkspaceManager: ObservableObject {
     }
 
     // MARK: - Two-Way PC Sync Inbound Operations (Zero Echo)
-    public static func isSafeRelativeSyncPath(_ rel: String) -> Bool {
+    nonisolated public static func isSafeRelativeSyncPath(_ rel: String) -> Bool {
         let trimmed = rel.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
         guard !trimmed.isEmpty else { return false }
         let parts = trimmed.split(separator: "/").map(String.init)

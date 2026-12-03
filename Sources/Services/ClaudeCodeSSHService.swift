@@ -310,12 +310,28 @@ echo "__CC_CLI_START__" >> "$D/login.out"
 [ -p "$D/login.fifo" ] || mkfifo "$D/login.fifo" || exit 1
 sleep 1800 > "$D/login.fifo" &
 HOLD=$!
+rm -f "$D/login.rc"
+# `script` itself often exits 0 whatever the CLI did: the CLI's own status is written to login.rc.
 if [ "$(uname)" = Darwin ]; then
-  script -q /dev/null sh -c 'stty cols 1000 rows 50 2>/dev/null; claude auth login '"$1" < "$D/login.fifo" >> "$D/login.out" 2>&1
+  script -q /dev/null sh -c 'stty cols 1000 rows 50 2>/dev/null; claude auth login '"$1"'; echo $? > "'"$D"'/login.rc"' < "$D/login.fifo" >> "$D/login.out" 2>&1
 else
-  script -qfc "stty cols 1000 rows 50 2>/dev/null; claude auth login $1" /dev/null < "$D/login.fifo" >> "$D/login.out" 2>&1
+  script -qfc "stty cols 1000 rows 50 2>/dev/null; claude auth login $1; echo \$? > \"$D/login.rc\"" /dev/null < "$D/login.fifo" >> "$D/login.out" 2>&1
 fi
-echo "exit:$?" > "$D/login.done"
+RC=$?
+CLI_RC=$(cat "$D/login.rc" 2>/dev/null | tr -cd '0-9')
+[ -n "$CLI_RC" ] && RC=$CLI_RC
+# The CLI ended without a word: say what can be checked from here instead of guessing.
+if [ "$RC" != 0 ] && [ -z "$(sed -n '/__CC_CLI_START__/,$p' "$D/login.out" | sed 1d | tr -d '[:space:]')" ]; then
+  {
+    echo "Cityiscoding: chẩn đoán (CLI thoát mã $RC, không in gì):"
+    V=$(timeout 120 claude --version 2>&1 | tail -n 2 | tr '\n' ' ')
+    echo "claude --version: ${V:-không in gì}"
+    free -m 2>/dev/null | awk 'NR==2 { print "RAM: tổng " $2 " MiB, còn trống " $NF " MiB" }'
+    dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -n 1
+    S=$(command -v script); echo "script: ${S:-không có} $(readlink -f "$S" 2>/dev/null)"
+  } >> "$D/login.out" 2>&1
+fi
+echo "exit:$RC" > "$D/login.done"
 kill "$HOLD" 2>/dev/null
 exit 0
 """#
@@ -792,14 +808,33 @@ exit 0
         let code = done.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines).first ?? ""
         var report = "Claude Code đã thoát trước khi đăng nhập xong"
         if code.hasPrefix("exit:") { report += " (mã \(code.dropFirst(5)))" }
+        let exitCode = Int(code.hasPrefix("exit:") ? String(code.dropFirst(5)) : "")
         if lines.isEmpty {
+            let lastPrep = visible.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
+                .last { !$0.isEmpty && !$0.hasPrefix("__CC_") } ?? ""
             report += afterStart.isEmpty && !visible.contains("__CC_CLI_START__")
-                ? ". Bước chuẩn bị trong máy ảo không hoàn tất: " + (visible.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.last { !$0.isEmpty && !$0.hasPrefix("__CC_") } ?? "")
-                : ", không in thêm gì. Thường do máy ảo thiếu RAM: thử lại, hoặc tăng RAM máy ảo."
+                ? ". Bước chuẩn bị trong máy ảo không hoàn tất: " + lastPrep
+                : ", không in thêm gì."
         } else {
-            report += ":\n" + lines.suffix(4).map { String($0.prefix(240)) }.joined(separator: "\n")
+            report += ":\n" + lines.suffix(6).map { String($0.prefix(240)) }.joined(separator: "\n")
         }
+        if let reason = exitReason(exitCode) { report += "\n" + reason }
+        report += "\nCó thể bấm “Đăng nhập trong Terminal”: CLI chạy trong terminal thật, trang đăng nhập mở bằng Safari."
         return report
+    }
+
+    /// What a shell exit status says about how the CLI ended (128 + signal for a killed process).
+    nonisolated static func exitReason(_ code: Int?) -> String? {
+        switch code {
+        case 126: return "Không chạy được tệp claude (quyền thực thi hoặc sai kiến trúc)."
+        case 127: return "Không tìm thấy lệnh claude hoặc thư viện nó cần."
+        case 132: return "CLI bị dừng vì lệnh CPU không hỗ trợ (SIGILL) trên CPU giả lập."
+        case 134: return "CLI tự huỷ (SIGABRT)."
+        case 137: return "CLI bị hệ thống kết thúc (SIGKILL), thường do hết bộ nhớ."
+        case 139: return "CLI bị lỗi truy cập bộ nhớ (SIGSEGV)."
+        case 143: return "CLI bị dừng (SIGTERM)."
+        default: return nil
+        }
     }
 
     /// Types the code from the Claude sign-in page into the waiting CLI.
@@ -850,6 +885,31 @@ exit 0
         fi
         echo cancelled > "$D/login.done"
         """)
+    }
+
+    private var terminalLoginWatch: Task<Void, Never>?
+
+    /// The sign-in in a terminal tab instead: the CLI gets a real terminal, the page it opens goes to Safari through
+    /// the guest's `xdg-open` shim and the terminal bridges its localhost callback. The status is checked every few
+    /// seconds for ten minutes, so the screen turns green without another tap.
+    public func loginInTerminal(kind: LoginKind, ssh: any ClaudeShellHost) {
+        let flags = kind.loginFlags.isEmpty ? "" : " " + kind.loginFlags
+        NotificationCenter.default.post(name: .cityiscodingRunInTerminal, object: nil,
+                                        userInfo: ["command": "claude auth login" + flags + " && claude auth status"])
+        loginMessage = "Đang đăng nhập trong tab Terminal: làm theo hướng dẫn ở đó (trang đăng nhập mở bằng Safari)."
+        terminalLoginWatch?.cancel()
+        terminalLoginWatch = Task { [weak self] in
+            for _ in 0..<60 {
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                guard let self, !Task.isCancelled else { return }
+                await self.refreshStatus(ssh: ssh)
+                if self.isReady {
+                    self.loginMessage = ""
+                    self.loginPhase = .succeeded
+                    return
+                }
+            }
+        }
     }
 
     public func cancelLogin(ssh: any ClaudeShellHost) async {

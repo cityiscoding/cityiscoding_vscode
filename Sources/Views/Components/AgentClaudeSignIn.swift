@@ -56,6 +56,13 @@ struct AgentClaudeSignIn: View {
                 primary("Đăng nhập Claude", "person.badge.key", busy: claude.loginPhase == .starting) {
                     await claude.beginLogin(kind: .subscription, ssh: VMGuestSSH.shared)
                 }
+                Button {
+                    claude.loginInTerminal(kind: .subscription, ssh: VMGuestSSH.shared)
+                } label: {
+                    Label("Đăng nhập trong Terminal (mở Safari)", systemImage: "terminal").font(.system(size: 11.5, weight: .semibold))
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(Color(hex: palette.accent))
             }
             if claude.isInstalling, let line = claude.installLog.split(separator: "\n").last {
                 note(String(line.prefix(200)), color: Color(hex: palette.gutterForeground))

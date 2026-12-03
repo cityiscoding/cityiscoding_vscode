@@ -202,4 +202,76 @@ public enum AgentDiffEngine {
         flush()
         return out.joined(separator: "\n")
     }
+
+    // MARK: - Unified diff text (git diff, a CLI's edit result)
+
+    /// Rows of a unified diff printed by a tool; nil when the text is not one. A hunk that removes every old line
+    /// and adds every new line (a whole-file rewrite, what some CLIs report for any edit) is diffed line by line
+    /// again, so only what really changed is red / green instead of the whole file showing as deleted.
+    public static func parseUnified(_ text: String, limit: Int = 1500) -> [DiffRow]? {
+        guard text.utf8.count < 600_000, text.contains("@@ -") else { return nil }
+        struct Hunk { var oldStart: Int; var newStart: Int; var lines: [(Character, String)] }
+        var hunks: [Hunk] = []
+        // Line endings are compared apart (a CRLF ↔ LF rewrite is reported as such below).
+        var body = text.replacingOccurrences(of: "\r\n", with: "\n")
+        while body.hasSuffix("\n") { body.removeLast() }
+        for raw in body.components(separatedBy: "\n") {
+            if raw.hasPrefix("@@ -") {
+                guard let header = hunkHeader(raw) else { continue }
+                hunks.append(Hunk(oldStart: header.old, newStart: header.new, lines: []))
+                continue
+            }
+            guard !hunks.isEmpty else { continue }
+            if raw.hasPrefix("diff --git ") || raw.hasPrefix("index ") || raw.hasPrefix("--- ") || raw.hasPrefix("+++ ") { continue }
+            if raw.hasPrefix("\\") { continue } // "\ No newline at end of file"
+            guard let first = raw.first, "+- ".contains(first) else {
+                if raw.isEmpty { hunks[hunks.count - 1].lines.append((" ", "")) }
+                continue
+            }
+            hunks[hunks.count - 1].lines.append((first, String(raw.dropFirst())))
+        }
+        guard !hunks.isEmpty, hunks.contains(where: { $0.lines.contains { $0.0 != " " } }) else { return nil }
+        var rows: [DiffRow] = []
+        for (index, hunk) in hunks.enumerated() {
+            if index > 0 || hunk.oldStart > 1 || hunk.newStart > 1 {
+                rows.append(DiffRow(kind: .gap, oldLine: nil, newLine: nil, text: "⋯"))
+            }
+            let removed = hunk.lines.filter { $0.0 == "-" }.map(\.1)
+            let added = hunk.lines.filter { $0.0 == "+" }.map(\.1)
+            let wholeRewrite = !removed.isEmpty && !added.isEmpty && !hunk.lines.contains { $0.0 == " " }
+                && hunk.lines.prefix(removed.count).allSatisfy { $0.0 == "-" }
+            if wholeRewrite {
+                if removed.map({ $0.replacingOccurrences(of: "\r", with: "") }) == added.map({ $0.replacingOccurrences(of: "\r", with: "") }) {
+                    rows.append(DiffRow(kind: .gap, oldLine: nil, newLine: nil, text: "Chỉ đổi kiểu xuống dòng (CRLF ↔ LF), nội dung giữ nguyên"))
+                    continue
+                }
+                let again = Self.rows(old: removed.joined(separator: "\n"), new: added.joined(separator: "\n"))
+                rows += again.map { row in
+                    DiffRow(kind: row.kind, oldLine: row.oldLine.map { $0 + hunk.oldStart - 1 },
+                            newLine: row.newLine.map { $0 + hunk.newStart - 1 }, text: row.text)
+                }
+                continue
+            }
+            var old = hunk.oldStart
+            var new = hunk.newStart
+            for (sign, line) in hunk.lines {
+                switch sign {
+                case "-": rows.append(DiffRow(kind: .removed, oldLine: old, newLine: nil, text: line)); old += 1
+                case "+": rows.append(DiffRow(kind: .added, oldLine: nil, newLine: new, text: line)); new += 1
+                default: rows.append(DiffRow(kind: .context, oldLine: old, newLine: new, text: line)); old += 1; new += 1
+                }
+            }
+            if rows.count > limit { break }
+        }
+        return Array(rows.prefix(limit))
+    }
+
+    /// `@@ -12,7 +12,9 @@ …` → (12, 12).
+    static func hunkHeader(_ line: String) -> (old: Int, new: Int)? {
+        let parts = line.split(separator: " ")
+        guard parts.count >= 3, parts[1].hasPrefix("-"), parts[2].hasPrefix("+") else { return nil }
+        func start(_ part: Substring) -> Int? { Int(part.dropFirst().split(separator: ",").first ?? "") }
+        guard let old = start(parts[1]), let new = start(parts[2]) else { return nil }
+        return (max(old, 1), max(new, 1))
+    }
 }

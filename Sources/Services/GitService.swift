@@ -19,7 +19,7 @@ final class GitHubRedirectSanitizerDelegate: NSObject, URLSessionTaskDelegate, @
     }
 }
 
-public struct GitChangedFile: Identifiable, Equatable {
+public struct GitChangedFile: Identifiable, Equatable, Sendable {
     public var id: String { relativePath }
     public let relativePath: String
     public let statusBadge: String // "U", "A", "M", "D"
@@ -42,7 +42,7 @@ public struct GitChangedFile: Identifiable, Equatable {
     }
 }
 
-public struct GitCommitRecord: Codable, Identifiable, Equatable {
+public struct GitCommitRecord: Codable, Identifiable, Equatable, Sendable {
     public let id: String
     public let message: String
     public let author: String
@@ -80,6 +80,11 @@ public final class GitService: ObservableObject {
 
     private var pendingPushDeletePaths: [String] = []
     private var lastLoadedMetaWorkspacePath: String = ""
+    /// True when the last local scan stopped at the file / size cap (a very large folder).
+    @Published public private(set) var localScanTruncated = false
+    private var localScanRoot = ""
+    private var localScanAgain = false
+    private var localScanGeneration = 0
 
     private lazy var archiveDownloadSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -147,7 +152,7 @@ public final class GitService: ObservableObject {
         workspaceMetaDirectory(for: workspaceRoot).appendingPathComponent("git.json")
     }
 
-    private struct StoredRepoMeta: Codable {
+    private struct StoredRepoMeta: Codable, Sendable {
         var branch: String
         var remoteURL: String
         var commits: [GitCommitRecord]
@@ -221,55 +226,89 @@ public final class GitService: ObservableObject {
             }
         }
 
-        loadLocalRepoMeta(workspaceRoot: workspaceRoot)
-        let currentDisk = collectWorkspaceTextFiles(at: workspaceRoot)
+        await refreshLocalStatus(workspaceRoot: workspaceRoot)
+    }
+
+    /// Local (snapshot) changes: the meta file, every text file of the project and the comparison are read on a
+    /// background thread, so a big project never blocks the UI. A request made while the same project is being
+    /// scanned is folded into one more scan after it; the projects folder itself (every repo) is never scanned.
+    private func refreshLocalStatus(workspaceRoot: URL) async {
+        let canon = WorkspaceManager.canonicalPath(workspaceRoot)
+        if canon == WorkspaceManager.canonicalPath(AlpineStorage.shared.projectsDirectory)
+            || !FileManager.default.fileExists(atPath: workspaceRoot.path) {
+            lastLoadedMetaWorkspacePath = ""
+            changedFiles = []
+            localScanTruncated = false
+            return
+        }
+        if localScanRoot == canon {
+            localScanAgain = true
+            return
+        }
+        localScanRoot = canon
+        localScanGeneration &+= 1
+        let generation = localScanGeneration
+        let metaURL = metaFileURL(for: workspaceRoot)
         let metaDir = workspaceMetaDirectory(for: workspaceRoot)
-        let fallbackBaseline: [String: String] = {
-            if let data = (try? Data(contentsOf: metaDir.appendingPathComponent("baseline.json")))
-                ?? (try? Data(contentsOf: workspaceRoot.appendingPathComponent(".3012baseline.json"))),
-               let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
-                return decoded
+        let scan = await Task.detached(priority: .userInitiated) {
+            Self.scanLocalChanges(root: workspaceRoot, metaURL: metaURL, metaDir: metaDir)
+        }.value
+        if generation == localScanGeneration {
+            applyLocalRepoMeta(scan.meta, canonRoot: canon)
+            changedFiles = scan.changes
+            localScanTruncated = scan.truncated
+            localScanRoot = ""
+            if localScanAgain {
+                localScanAgain = false
+                await refreshLocalStatus(workspaceRoot: workspaceRoot)
             }
-            return [:]
-        }()
-        let deletedGhosts: [String: String] = {
-            if let data = (try? Data(contentsOf: metaDir.appendingPathComponent("deleted.json")))
-                ?? (try? Data(contentsOf: workspaceRoot.appendingPathComponent(".3012deleted.json"))),
-               let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
-                return decoded
-            }
-            return [:]
-        }()
-        let baseline = commits.first?.snapshotFiles ?? fallbackBaseline
+        }
+    }
+
+    private struct LocalScan: Sendable {
+        var meta: StoredRepoMeta?
+        var changes: [GitChangedFile]
+        var truncated: Bool
+    }
+
+    nonisolated private static func decodeJSON<T: Decodable>(_ type: T.Type, _ urls: URL...) -> T? {
+        for url in urls {
+            if let data = try? Data(contentsOf: url), let value = try? JSONDecoder().decode(type, from: data) { return value }
+        }
+        return nil
+    }
+
+    nonisolated private static func scanLocalChanges(root: URL, metaURL: URL, metaDir: URL) -> LocalScan {
+        let meta = decodeJSON(StoredRepoMeta.self, metaURL, root.appendingPathComponent(".3012git.json"))
+        let disk = scanWorkspaceTextFiles(at: root)
+        let currentDisk = disk.files
+        let fallbackBaseline = decodeJSON([String: String].self, metaDir.appendingPathComponent("baseline.json"),
+                                          root.appendingPathComponent(".3012baseline.json")) ?? [:]
+        let deletedGhosts = decodeJSON([String: String].self, metaDir.appendingPathComponent("deleted.json"),
+                                       root.appendingPathComponent(".3012deleted.json")) ?? [:]
+        let baseline = meta?.commits.first?.snapshotFiles ?? fallbackBaseline
 
         var diffs: [GitChangedFile] = []
         for (path, content) in currentDisk {
             let status = WorkspaceFileDiffStatus.classify(baselineContent: baseline[path], currentContent: content)
             if status != .unchanged, let badge = status.badgeText {
                 let delta = WorkspaceFileDiffStatus.lineDelta(baselineContent: baseline[path], currentContent: content)
-                diffs.append(GitChangedFile(
-                    relativePath: path,
-                    statusBadge: badge,
-                    diffKind: status,
-                    addedLines: delta.added,
-                    removedLines: delta.removed
-                ))
+                diffs.append(GitChangedFile(relativePath: path, statusBadge: badge, diffKind: status,
+                                            addedLines: delta.added, removedLines: delta.removed))
             }
         }
-        let allDeleted = Set(baseline.keys).union(deletedGhosts.keys).filter { currentDisk[$0] == nil }
+        // A file the scan stopped before (cap reached) is not reported as deleted.
+        let allDeleted = Set(baseline.keys).union(deletedGhosts.keys).filter {
+            currentDisk[$0] == nil && !(disk.truncated && FileManager.default.fileExists(atPath: root.appendingPathComponent($0).path))
+        }
         for oldPath in allDeleted {
             let oldText = baseline[oldPath] ?? deletedGhosts[oldPath]
             let delta = WorkspaceFileDiffStatus.lineDelta(baselineContent: oldText, currentContent: nil)
-            diffs.append(GitChangedFile(
-                relativePath: oldPath,
-                statusBadge: "D",
-                diffKind: .deleted,
-                addedLines: 0,
-                removedLines: delta.removed
-            ))
+            diffs.append(GitChangedFile(relativePath: oldPath, statusBadge: "D", diffKind: .deleted,
+                                        addedLines: 0, removedLines: delta.removed))
         }
         diffs.sort { $0.relativePath < $1.relativePath }
-        changedFiles = diffs
+        return LocalScan(meta: meta, changes: diffs, truncated: disk.truncated)
     }
 
     public func commitAll(message: String, workspaceRoot: URL, sshService: SSHWorkspaceService?) async {
@@ -294,7 +333,7 @@ public final class GitService: ObservableObject {
         let currentPendingDeletes = Set(changedFiles.filter { $0.statusBadge == "D" }.map(\.relativePath))
         var mergedDeletes = Set(pendingPushDeletePaths)
         mergedDeletes.formUnion(currentPendingDeletes)
-        let snapshot = collectWorkspaceTextFiles(at: workspaceRoot)
+        let snapshot = await collectWorkspaceTextFilesOffMain(at: workspaceRoot)
         mergedDeletes.subtract(snapshot.keys)
         pendingPushDeletePaths = Array(mergedDeletes).sorted()
 
@@ -645,7 +684,7 @@ public final class GitService: ObservableObject {
             self.lastPushRejectedNonFastForward = false
             self.lastLoadedMetaWorkspacePath = WorkspaceManager.canonicalPath(destination)
 
-            let initialFiles = collectWorkspaceTextFiles(at: destination)
+            let initialFiles = await collectWorkspaceTextFilesOffMain(at: destination)
             self.commits = [
                 GitCommitRecord(
                     id: remoteHeadSHA.isEmpty ? "initial" : String(remoteHeadSHA.prefix(7)),
@@ -1205,12 +1244,13 @@ public final class GitService: ObservableObject {
             self.pendingPushDeletePaths = []
             self.lastPushRejectedNonFastForward = false
 
+            let pulledFiles = await collectWorkspaceTextFilesOffMain(at: workspaceRoot)
             let latestCommit = GitCommitRecord(
                 id: remoteHeadSHA.isEmpty ? String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(7)) : String(remoteHeadSHA.prefix(7)),
                 message: "Pulled \(owner)/\(repo) (\(targetBranch))",
                 author: owner,
                 timestamp: Date(),
-                snapshotFiles: collectWorkspaceTextFiles(at: workspaceRoot)
+                snapshotFiles: pulledFiles
             )
             commits.insert(latestCommit, at: 0)
             if commits.count > 30 { commits = Array(commits.prefix(30)) }
@@ -1437,35 +1477,59 @@ public final class GitService: ObservableObject {
         return (comps[0], comps[1])
     }
 
-    private static let ignoredWorkspaceEntries: Set<String> = [
-        ".git", ".3012", ".3012meta", ".ExternalMirror", ".3012-claude", ".cityiscoding",
+    nonisolated private static let ignoredWorkspaceEntries: Set<String> = [
+        ".git", ".3012", ".3012meta", ".ExternalMirror", ".3012-claude", ".3012-codex", ".cityiscoding",
         // Shell and tool state of the Linux home, never part of a project.
         ".node_repl_history", ".bash_history", ".ash_history", ".python_history", ".lesshst", ".viminfo", ".wget-hsts",
         ".3012git.json", ".3012baseline.json", ".3012deleted.json",
-        ".DS_Store", "__MACOSX", "node_modules", ".build", "DerivedData", "packages"
+        ".DS_Store", "__MACOSX", "node_modules", ".build", "DerivedData", "packages",
+        // Caches and toolchains: thousands of files that no project tracks.
+        ".npm", ".cache", ".local", ".cargo", ".rustup", ".gradle", ".m2", ".bun", ".yarn", ".pnpm-store",
+        ".vscode-server", ".codex", ".copilot", ".cursor-server", ".venv", "venv",
+        "__pycache__", ".pytest_cache", ".mypy_cache", ".next", ".nuxt", ".turbo", ".parcel-cache", "Pods", ".dart_tool"
     ]
 
+    /// Scan caps: past them the listing is marked truncated instead of reading a whole disk.
+    nonisolated static let localScanMaxFiles = 6000
+    nonisolated static let localScanMaxBytes = 48 * 1024 * 1024
+
     private func collectWorkspaceTextFiles(at root: URL) -> [String: String] {
+        Self.scanWorkspaceTextFiles(at: root).files
+    }
+
+    /// The same scan on a background thread, for callers on the main actor.
+    private func collectWorkspaceTextFilesOffMain(at root: URL) async -> [String: String] {
+        await Task.detached(priority: .userInitiated) { Self.scanWorkspaceTextFiles(at: root).files }.value
+    }
+
+    nonisolated private static func scanWorkspaceTextFiles(at root: URL) -> (files: [String: String], truncated: Bool) {
         var map: [String: String] = [:]
         guard let enumerator = FileManager.default.enumerator(
             at: root,
-            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey],
             options: []
-        ) else { return map }
+        ) else { return (map, false) }
 
         let rootCanon = WorkspaceManager.canonicalPath(root)
         let rootPrefix = rootCanon == "/" ? "/" : rootCanon + "/"
+        var seen = 0
+        var bytes = 0
         for case let fileURL as URL in enumerator {
-            let vals = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            let vals = try? fileURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey])
             let isDir = vals?.isDirectory ?? false
             let name = fileURL.lastPathComponent
-            if Self.ignoredWorkspaceEntries.contains(name) {
+            if ignoredWorkspaceEntries.contains(name) {
                 if isDir { enumerator.skipDescendants() }
                 continue
             }
             if vals?.isSymbolicLink == true || isDir { continue }
+            let size = vals?.fileSize ?? 0
+            guard size < 512_000 else { continue }
+            seen += 1
+            if seen > localScanMaxFiles || bytes + size > localScanMaxBytes { return (map, true) }
 
-            guard let text = try? String(contentsOf: fileURL, encoding: .utf8), text.utf8.count < 512_000 else { continue }
+            guard let text = try? String(contentsOf: fileURL, encoding: .utf8) else { continue }
+            bytes += size
             let fileCanon = WorkspaceManager.canonicalPath(fileURL)
             guard fileCanon.hasPrefix(rootPrefix) else { continue }
             let rel = String(fileCanon.dropFirst(rootPrefix.count))
@@ -1473,7 +1537,7 @@ public final class GitService: ObservableObject {
                 map[rel] = text
             }
         }
-        return map
+        return (map, false)
     }
 
     private func collectWorkspacePushableRelativePaths(at root: URL) -> [String] {
@@ -1546,24 +1610,21 @@ public final class GitService: ObservableObject {
     }
 
     private func loadLocalRepoMeta(workspaceRoot: URL) {
-        let canonRoot = WorkspaceManager.canonicalPath(workspaceRoot)
+        let meta = Self.decodeJSON(StoredRepoMeta.self, metaFileURL(for: workspaceRoot),
+                                   workspaceRoot.appendingPathComponent(".3012git.json"))
+        applyLocalRepoMeta(meta, canonRoot: WorkspaceManager.canonicalPath(workspaceRoot))
+    }
+
+    private func applyLocalRepoMeta(_ decoded: StoredRepoMeta?, canonRoot: String) {
         let isWorkspaceSwitch = (lastLoadedMetaWorkspacePath != canonRoot)
         lastLoadedMetaWorkspacePath = canonRoot
-
-        let metaURL = metaFileURL(for: workspaceRoot)
-        let legacyURL = workspaceRoot.appendingPathComponent(".3012git.json")
-        if let data = (try? Data(contentsOf: metaURL)) ?? (try? Data(contentsOf: legacyURL)),
-           let decoded = try? JSONDecoder().decode(StoredRepoMeta.self, from: data) {
+        if let decoded {
             self.currentBranch = decoded.branch
             self.remoteOriginURL = decoded.remoteURL
             self.commits = decoded.commits
             self.lastSyncedRemoteCommitSHA = decoded.lastSyncedRemoteCommitSHA ?? ""
             self.aheadCount = decoded.localAheadCount ?? 0
             self.pendingPushDeletePaths = decoded.pendingPushDeletePaths ?? []
-            if isWorkspaceSwitch {
-                self.behindCount = 0
-                self.lastPushRejectedNonFastForward = false
-            }
         } else {
             self.currentBranch = "main"
             self.remoteOriginURL = ""
@@ -1571,10 +1632,10 @@ public final class GitService: ObservableObject {
             self.lastSyncedRemoteCommitSHA = ""
             self.aheadCount = 0
             self.pendingPushDeletePaths = []
-            if isWorkspaceSwitch {
-                self.behindCount = 0
-                self.lastPushRejectedNonFastForward = false
-            }
+        }
+        if isWorkspaceSwitch {
+            self.behindCount = 0
+            self.lastPushRejectedNonFastForward = false
         }
     }
 

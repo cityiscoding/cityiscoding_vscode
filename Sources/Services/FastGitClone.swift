@@ -63,6 +63,48 @@ enum GitTreeCheck {
     }
 }
 
+/// git's ref advertisement (`GET <repo>.git/info/refs?service=git-upload-pack`): pkt-lines of "<sha> <ref>", the
+/// first one also carrying the capabilities after a NUL, where `symref=HEAD:refs/heads/<name>` names the default
+/// branch. Pure, so the regression tool checks it.
+enum GitRefAdvertisement {
+    struct Refs: Equatable {
+        var headBranch: String?
+        var branches: [String: String]
+    }
+
+    static func parse(_ data: Data) -> Refs? {
+        let bytes = [UInt8](data)
+        var index = 0
+        var refs = Refs(headBranch: nil, branches: [:])
+        var sawRef = false
+        while index + 4 <= bytes.count {
+            guard let length = Int(String(decoding: bytes[index..<index + 4], as: UTF8.self), radix: 16) else { return nil }
+            if length == 0 { index += 4; continue }
+            guard length >= 4, index + length <= bytes.count else { return nil }
+            var line = Array(bytes[index + 4..<index + length])
+            index += length
+            if line.last == 0x0A { line.removeLast() }
+            var capabilities = ""
+            if let nul = line.firstIndex(of: 0) {
+                capabilities = String(decoding: line[(nul + 1)...], as: UTF8.self)
+                line = Array(line[..<nul])
+            }
+            let text = String(decoding: line, as: UTF8.self)
+            if text.hasPrefix("#") { continue }
+            for capability in capabilities.split(separator: " ") where capability.hasPrefix("symref=HEAD:refs/heads/") {
+                refs.headBranch = String(capability.dropFirst("symref=HEAD:refs/heads/".count))
+            }
+            let parts = text.split(separator: " ", maxSplits: 1).map(String.init)
+            guard parts.count == 2, parts[0].count == 40 else { continue }
+            sawRef = true
+            if parts[1].hasPrefix("refs/heads/") {
+                refs.branches[String(parts[1].dropFirst(11))] = parts[0].lowercased()
+            }
+        }
+        return sawRef ? refs : nil
+    }
+}
+
 /// Fast `git clone` for the terminal VM. The working tree is the commit's archive, downloaded and unpacked by the
 /// app itself (native CPU, straight onto the iPhone storage that the VM sees as /root), while the VM only fetches
 /// the git data (`--depth 1`, no checkout) onto its own disk. Then one pack crosses the share (compared byte for
@@ -98,25 +140,70 @@ enum FastGitClone {
         raw.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(CharacterSet(charactersIn: "/"))) ?? raw
     }
 
-    /// Branch to clone and its newest commit, from the GitHub API (nil: not a branch, empty repo, no access).
-    private static func resolve(owner: String, repo: String, branch: String, token: String) async -> (branch: String, sha: String)? {
-        var name = branch.trimmingCharacters(in: .whitespacesAndNewlines)
-        if name.isEmpty {
-            guard let request = apiRequest("/repos/\(segment(owner))/\(segment(repo))", token: token),
-                  let (data, response) = try? await session.data(for: request),
-                  (response as? HTTPURLResponse)?.statusCode == 200,
-                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let found = json["default_branch"] as? String, !found.isEmpty else { return nil }
-            name = found
+    /// Sends a request; on 401 (a stale token) a public repository is tried once more without it.
+    nonisolated private static func fetch(_ request: URLRequest) async -> (data: Data, status: Int) {
+        guard let (data, response) = try? await session.data(for: request) else { return (Data(), 0) }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 401, request.value(forHTTPHeaderField: "Authorization") != nil {
+            var anonymous = request
+            anonymous.setValue(nil, forHTTPHeaderField: "Authorization")
+            return await fetch(anonymous)
         }
-        let ref = name.split(separator: "/").map { segment(String($0)) }.joined(separator: "/")
-        guard let request = apiRequest("/repos/\(segment(owner))/\(segment(repo))/git/ref/heads/\(ref)", token: token),
-              let (data, response) = try? await session.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200,
-              let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let object = json["object"] as? [String: Any], (object["type"] as? String) == "commit",
-              let sha = object["sha"] as? String, sha.count == 40 else { return nil }
-        return (name, sha.lowercased())
+        return (data, status)
+    }
+
+    /// Branch to clone and its newest commit: the GitHub API first, then git's own ref advertisement
+    /// (`info/refs`, which has no API rate limit). The failure says which HTTP answers came back.
+    private static func resolve(owner: String, repo: String, branch: String, token: String) async -> Result<(branch: String, sha: String), ResolveError> {
+        var name = branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        var apiStatus = 0
+        if name.isEmpty, let request = apiRequest("/repos/\(segment(owner))/\(segment(repo))", token: token) {
+            let answer = await fetch(request)
+            apiStatus = answer.status
+            if answer.status == 200, let json = (try? JSONSerialization.jsonObject(with: answer.data)) as? [String: Any],
+               let found = json["default_branch"] as? String, !found.isEmpty {
+                name = found
+            }
+        }
+        if !name.isEmpty {
+            let ref = name.split(separator: "/").map { segment(String($0)) }.joined(separator: "/")
+            if let request = apiRequest("/repos/\(segment(owner))/\(segment(repo))/git/ref/heads/\(ref)", token: token) {
+                let answer = await fetch(request)
+                apiStatus = answer.status
+                if answer.status == 200, let json = (try? JSONSerialization.jsonObject(with: answer.data)) as? [String: Any],
+                   let object = json["object"] as? [String: Any], (object["type"] as? String) == "commit",
+                   let sha = object["sha"] as? String, sha.count == 40 {
+                    return .success((name, sha.lowercased()))
+                }
+            }
+        }
+        // Smart HTTP: the same answer git itself reads before a clone.
+        guard let url = URL(string: "https://github.com/\(segment(owner))/\(segment(repo)).git/info/refs?service=git-upload-pack") else {
+            return .failure(ResolveError(api: apiStatus, refs: 0))
+        }
+        var request = URLRequest(url: url, timeoutInterval: 30)
+        request.setValue("git/2.45.0", forHTTPHeaderField: "User-Agent")
+        if !token.isEmpty {
+            request.setValue("Basic " + Data("x-access-token:\(token)".utf8).base64EncodedString(), forHTTPHeaderField: "Authorization")
+        }
+        let answer = await fetch(request)
+        guard answer.status == 200, let refs = GitRefAdvertisement.parse(answer.data) else {
+            return .failure(ResolveError(api: apiStatus, refs: answer.status))
+        }
+        let wanted = name.isEmpty ? (refs.headBranch ?? "") : name
+        guard let sha = refs.branches[wanted] else { return .failure(ResolveError(api: apiStatus, refs: answer.status, missing: wanted)) }
+        return .success((wanted, sha))
+    }
+
+    struct ResolveError: Error {
+        var api: Int
+        var refs: Int
+        var missing = ""
+        var text: String {
+            if !missing.isEmpty { return "không có nhánh \(missing) trên GitHub" }
+            if api == 404 && refs == 404 { return "không thấy repo (riêng tư mà chưa đăng nhập GitHub, hoặc sai tên)" }
+            return "không đọc được nhánh (API HTTP \(api), info/refs HTTP \(refs))"
+        }
     }
 
     /// Downloads the commit's zip and unpacks it in the app's temporary folder (same volume as the projects, so the
@@ -127,9 +214,15 @@ enum FastGitClone {
             throw NSError(domain: "FastClone", code: 1, userInfo: [NSLocalizedDescriptionKey: "URL"])
         }
         request.timeoutInterval = 120
-        let (file, response) = try await session.download(for: request)
+        var (file, response) = try await session.download(for: request)
+        var status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if !(200...299).contains(status), let direct = URL(string: "https://codeload.github.com/\(segment(owner))/\(segment(repo))/zip/\(sha)") {
+            // The API refused (stale token, rate limit): a public repository's archive is also served here.
+            try? FileManager.default.removeItem(at: file)
+            (file, response) = try await session.download(for: URLRequest(url: direct, timeoutInterval: 120))
+            status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        }
         defer { try? FileManager.default.removeItem(at: file) }
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(status) else {
             throw NSError(domain: "FastClone", code: status, userInfo: [NSLocalizedDescriptionKey: "zip HTTP \(status)"])
         }
@@ -241,8 +334,10 @@ enum FastGitClone {
         let fm = FileManager.default
         guard VMGuestSSH.shared.isConnected, !fm.fileExists(atPath: destination.path) else { return .unavailable("VM") }
         progress("Đang đọc nhánh trên GitHub…", "", 0.02)
-        guard let target = await resolve(owner: owner, repo: repo, branch: branch, token: token) else {
-            return .unavailable("không đọc được nhánh qua GitHub API")
+        let target: (branch: String, sha: String)
+        switch await resolve(owner: owner, repo: repo, branch: branch, token: token) {
+        case .success(let found): target = found
+        case .failure(let error): return .unavailable(error.text)
         }
         let slug = "\(owner)/\(repo)"
         let runtime = AlpineRuntimeService.shared

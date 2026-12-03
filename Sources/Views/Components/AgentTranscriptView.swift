@@ -265,7 +265,25 @@ struct AgentFullOutput: View {
     }
 }
 
-/// A command's output: its last lines (or the error) until it is expanded.
+/// Parsed unified diffs of tool outputs, so a redraw does not parse the same text again.
+@MainActor
+enum AgentDiffParseCache {
+    private static var cache: [Int: [DiffRow]] = [:]
+    private static var misses: Set<Int> = []
+
+    static func rows(for output: String) -> [DiffRow]? {
+        guard output.contains("@@ -") else { return nil }
+        let key = output.hashValue
+        if let rows = cache[key] { return rows }
+        if misses.contains(key) { return nil }
+        if cache.count + misses.count > 128 { cache.removeAll(); misses.removeAll() }
+        guard let rows = AgentDiffEngine.parseUnified(output), !rows.isEmpty else { misses.insert(key); return nil }
+        cache[key] = rows
+        return rows
+    }
+}
+
+/// A command's output: its last lines (or the error) until it is expanded; a diff is drawn as one.
 struct AgentCommandOutput: View {
     let output: String
     let failed: Bool
@@ -273,8 +291,17 @@ struct AgentCommandOutput: View {
     @State private var expanded = false
 
     var body: some View {
+        if let rows = AgentDiffParseCache.rows(for: output) {
+            // A diff a tool printed (an edit, git diff): red / green rows like the edit cards, not raw text.
+            AgentDiffView(rows: rows, palette: palette, collapsedLimit: 24)
+        } else {
+            plain
+        }
+    }
+
+    private var plain: some View {
         let preview = AgentOutputPreview.make(output: output, failed: failed, scanForErrors: true, fromEnd: true, count: 4)
-        VStack(alignment: .leading, spacing: 4) {
+        return VStack(alignment: .leading, spacing: 4) {
             if expanded {
                 AgentFullOutput(output: output, palette: palette)
             } else {

@@ -1,8 +1,8 @@
 import Foundation
 
 /// The state of a real git repository, parsed from the output of the git commands run in the VM.
-public struct GitRepoSnapshot: Equatable {
-    public struct Change: Equatable, Identifiable {
+public struct GitRepoSnapshot: Equatable, Sendable {
+    public struct Change: Equatable, Identifiable, Sendable {
         public var id: String { path }
         public var path: String
         /// M modified, A added, D deleted, R renamed, U untracked, ! conflicted.
@@ -10,7 +10,7 @@ public struct GitRepoSnapshot: Equatable {
         public var staged: Bool
     }
 
-    public struct Commit: Equatable, Identifiable {
+    public struct Commit: Equatable, Identifiable, Sendable {
         public var id: String { sha }
         public var sha: String
         public var author: String
@@ -27,6 +27,8 @@ public struct GitRepoSnapshot: Equatable {
     /// `origin`, without any user name or token that was written into it.
     public var remote = ""
     public var changes: [Change] = []
+    /// Every changed path git reported; `changes` keeps only the first `GitParsing.statusLineCap`.
+    public var changesTotal = 0
     public var commits: [Commit] = []
     public var branches: [String] = []
 
@@ -123,6 +125,8 @@ public enum GitParsing {
                                           unpushed: unpushed.contains(fields[0]))
         }
         snapshot.branches = parts["BRANCHES"] ?? []
+        let listed = status.filter { !$0.hasPrefix("## ") }.count
+        snapshot.changesTotal = max(listed, (parts["TOTAL"]?.first.flatMap { Int($0.trimmingCharacters(in: .whitespaces)) } ?? 1) - 1)
         return snapshot
     }
 
@@ -213,6 +217,7 @@ public enum GitParsing {
         [ ! -e .git ] || { echo "Thư mục này đã có .git."; exit 2; }
         git init -q || exit 1
         undo() { rm -rf .git; exit 1; }
+        \(heavyExcludeLines)
         git remote add origin https://github.com/\(slug).git || undo
         git $G fetch -q origin 2>&1 || undo
         B='\(wanted)'
@@ -225,12 +230,28 @@ public enum GitParsing {
         if git rev-parse -q --verify "refs/remotes/origin/$B" >/dev/null; then
           git reset -q --mixed "refs/remotes/origin/$B" || undo
           git branch -q --set-upstream-to="origin/$B" || true
-          echo "Đã bật git thật: nhánh $B. Các khác biệt so với GitHub hiện trong danh sách thay đổi."
+          echo "Đã kết nối kho GitHub: nhánh $B. Các khác biệt so với GitHub hiện trong danh sách thay đổi."
         else
           echo "Repo trên GitHub chưa có commit: commit đầu tiên của bạn sẽ tạo nhánh $B."
         fi
         """
     }
+
+    /// At most this many status lines are sent back and listed; the total is still counted.
+    public static let statusLineCap = 1500
+
+    /// Caches and toolchain folders (a project kept in the Linux home has them) stay out of `git status` and
+    /// `git add -A` through the repository's own exclude file, once; the user's .gitignore is not touched. Also
+    /// turns on git's untracked cache, which saves most of a status on a big tree.
+    public static let heavyExcludeLines = """
+    X="$(git rev-parse --git-path info/exclude 2>/dev/null)"
+    if [ -n "$X" ] && ! grep -qx '# cityiscoding: caches' "$X" 2>/dev/null; then
+      mkdir -p "$(dirname "$X")" && printf '%s\\n' '# cityiscoding: caches' .npm/ .cache/ .cargo/registry/ .cargo/git/ .rustup/ \\
+        .gradle/ .m2/ .bun/ .yarn/cache/ .pnpm-store/ .vscode-server/ .cursor-server/ __pycache__/ .pytest_cache/ \\
+        .mypy_cache/ .3012-claude/ .3012-codex/ .3012meta/ .ExternalMirror/ >> "$X"
+      git config core.untrackedCache true 2>/dev/null
+    fi
+    """
 
     /// Removes token-looking strings from anything that is shown.
     public static func scrubbed(_ text: String) -> String {

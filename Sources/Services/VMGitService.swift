@@ -43,29 +43,63 @@ public final class VMGitService: ObservableObject {
         return (result.code, GitParsing.scrubbed(result.output))
     }
 
+    private var refreshing: URL?
+    private var refreshAgain = false
+
+    /// Reads the repository state in the VM. The status list is capped (its total is still counted) and parsed off
+    /// the main thread; a refresh asked for while one runs for the same folder becomes one more run after it.
     public func refresh(_ root: URL) async {
         if loadedRoot != root {
             loadedRoot = root
             snapshot = GitRepoSnapshot()
             outcome = nil
+            problem = ""
         }
-        guard VMGuestSSH.shared.isConnected else {
-            problem = "Dự án có git thật. Mở tab Terminal và đợi máy ảo chạy để commit / push đúng."
+        guard FileManager.default.fileExists(atPath: root.path) else {
+            snapshot = GitRepoSnapshot()
+            problem = "Thư mục dự án không còn nữa."
             return
         }
-        let result = await run(root, """
+        guard VMGuestSSH.shared.isConnected else {
+            problem = "Dự án có kho Git. Mở tab Terminal và đợi máy ảo chạy để commit / push đúng."
+            return
+        }
+        if refreshing == root {
+            refreshAgain = true
+            return
+        }
+        refreshing = root
+        defer { refreshing = nil }
+        let result = await run(root, GitParsing.heavyExcludeLines + """
+
+        S=$(mktemp 2>/dev/null || echo /tmp/cityiscoding-status.$$)
+        git -c core.quotepath=off status --porcelain=v1 -b > "$S" 2>&1; RC=$?
         echo __REMOTE__; git remote get-url origin 2>/dev/null
-        echo __STATUS__; git -c core.quotepath=off status --porcelain=v1 -b 2>&1
+        echo __STATUS__; head -n \(GitParsing.statusLineCap + 1) "$S"
+        echo __TOTAL__; wc -l < "$S"
+        rm -f "$S"
         echo __LOG__; git log -30 --pretty=format:'%h%x1f%an%x1f%ar%x1f%s' 2>/dev/null; echo
         echo __UNPUSHED__; git log --branches --not --remotes -100 --pretty=format:'%h' 2>/dev/null; echo
         echo __BRANCHES__; git branch --format='%(refname:short)' 2>/dev/null
+        exit $RC
         """)
         guard loadedRoot == root else { return }
-        if result.code == 0, let parsed = GitParsing.snapshot(from: result.output) {
-            snapshot = parsed
+        let output = result.output
+        var parsed: GitRepoSnapshot?
+        if result.code == 0 {
+            parsed = await Task.detached(priority: .userInitiated) { GitParsing.snapshot(from: output) }.value
+        }
+        guard loadedRoot == root else { return }
+        if let parsed {
+            if parsed != snapshot { snapshot = parsed }
             problem = ""
         } else {
-            problem = "Không đọc được git: " + String(result.output.suffix(300))
+            problem = "Không đọc được git: " + String(output.suffix(300))
+        }
+        if refreshAgain {
+            refreshAgain = false
+            refreshing = nil
+            await refresh(root)
         }
     }
 
@@ -171,15 +205,18 @@ public final class VMGitService: ObservableObject {
         await perform("Khôi phục file bị thiếu", root: root, "git ls-files -z --deleted | xargs -0 -r git checkout -- 2>&1")
     }
 
+    /// The name of the step that links a downloaded folder to its GitHub repository.
+    public static let adoptTitle = "Kết nối kho Git"
+
     /// Gives a folder made from a downloaded archive a real repository, keeping every file as it is.
     public func adopt(remote: String, branch: String, root: URL) async -> Bool {
         let typed = remote.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let slug = GitParsing.githubSlug(typed) ?? GitHubCodespace.slug(typed) else {
-            outcome = Outcome(title: "Bật git", ok: false, hint: "Nhập địa chỉ repo GitHub dạng chủ/tên.", output: "")
+            outcome = Outcome(title: Self.adoptTitle, ok: false, hint: "Nhập địa chỉ repo GitHub dạng chủ/tên.", output: "")
             return false
         }
         guard VMGuestSSH.shared.isConnected else {
-            outcome = Outcome(title: "Bật git", ok: false, hint: "Mở tab Terminal và đợi máy ảo chạy trước.", output: "")
+            outcome = Outcome(title: Self.adoptTitle, ok: false, hint: "Mở tab Terminal và đợi máy ảo chạy trước.", output: "")
             return false
         }
         loadedRoot = root
@@ -187,7 +224,7 @@ public final class VMGitService: ObservableObject {
         snapshot = GitRepoSnapshot()
         snapshot.remote = "https://github.com/\(slug).git"
         let auth = await authentication()
-        let ok = await perform("Bật git", root: root, "G=''\n" + auth + GitParsing.adoptScript(slug: slug, branch: branch), timeout: 600)
+        let ok = await perform(Self.adoptTitle, root: root, "G=''\n" + auth + GitParsing.adoptScript(slug: slug, branch: branch), timeout: 600)
         await forgetToken()
         return ok
     }

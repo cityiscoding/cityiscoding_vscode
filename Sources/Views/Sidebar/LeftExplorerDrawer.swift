@@ -84,6 +84,7 @@ public struct LeftExplorerDrawer: View {
     @State private var isLoadingBranches: Bool = false
     @State private var showCreateBranchAlert: Bool = false
     @State private var showCodespaces = false
+    @State private var deletingProject: URL?
     @State private var newBranchNameInput: String = ""
 
     // SSH UI state
@@ -267,10 +268,7 @@ public struct LeftExplorerDrawer: View {
                         activeActivity = tab
                         if tab == .git {
                             Task {
-                                await gitService.refreshStatus(workspaceRoot: workspace.rootURL, sshService: sshService)
-                                if !sshService.isConnected && !gitService.remoteOriginURL.isEmpty {
-                                    await gitService.refreshRemoteDivergence(workspaceRoot: workspace.rootURL)
-                                }
+                                await refreshGitTab()
                             }
                         } else if tab == .extensions && extStore.searchResults.isEmpty {
                             Task { await extStore.searchOpenVSX(query: openVSXQuery) }
@@ -972,10 +970,7 @@ public struct LeftExplorerDrawer: View {
 
                         Button {
                             Task {
-                                await gitService.refreshStatus(workspaceRoot: workspace.rootURL, sshService: sshService)
-                                if !sshService.isConnected && !gitService.remoteOriginURL.isEmpty {
-                                    await gitService.refreshRemoteDivergence(workspaceRoot: workspace.rootURL)
-                                }
+                                await refreshGitTab()
                             }
                         } label: {
                             Image(systemName: "arrow.clockwise").font(.system(size: 11))
@@ -1459,6 +1454,21 @@ public struct LeftExplorerDrawer: View {
         var id: URL { url }
     }
 
+    /// A repository is read by the real git panel (in the VM); the app's own snapshot scan is only for folders
+    /// without `.git` or a remote SSH workspace.
+    @MainActor
+    private func refreshGitTab() async {
+        let root = workspace.rootURL
+        if VMGitService.isRepository(root) && !sshService.isConnected {
+            await VMGitService.shared.refresh(root)
+            return
+        }
+        await gitService.refreshStatus(workspaceRoot: root, sshService: sshService)
+        if !sshService.isConnected && !gitService.remoteOriginURL.isEmpty {
+            await gitService.refreshRemoteDivergence(workspaceRoot: root)
+        }
+    }
+
     /// Repositories first. The list is the one the workspace keeps, so drawing does not scan the disk.
     private func homeProjects() -> [HomeProject] {
         let projects = workspace.availableWorkspaces.map { HomeProject(url: $0, isRepository: VMGitService.isRepository($0)) }
@@ -1509,12 +1519,30 @@ public struct LeftExplorerDrawer: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .contextMenu {
+                    Button(role: .destructive) { deletingProject = project.url } label: {
+                        Label(preferences.tr("Xoá dự án", "Delete project"), systemImage: "trash")
+                    }
+                }
             }
         }
         .padding(8)
         .background(Color(hex: palette.currentLineBackground))
         .cornerRadius(8)
         .onAppear { workspace.refreshAvailableWorkspaces() }
+        .confirmationDialog(preferences.tr("Xoá dự án “\(deletingProject?.lastPathComponent ?? "")”?",
+                                           "Delete project “\(deletingProject?.lastPathComponent ?? "")”?"),
+                            isPresented: Binding(get: { deletingProject != nil }, set: { if !$0 { deletingProject = nil } }),
+                            titleVisibility: .visible) {
+            Button(preferences.tr("Xoá", "Delete"), role: .destructive) {
+                if let url = deletingProject { workspace.deleteItem(at: url) }
+                deletingProject = nil
+            }
+            Button(preferences.tr("Huỷ", "Cancel"), role: .cancel) { deletingProject = nil }
+        } message: {
+            Text(preferences.tr("Mọi file của dự án bị xoá khỏi iPhone. Commit chưa push sẽ mất.",
+                                "Every file of the project is removed from the iPhone. Unpushed commits are lost."))
+        }
     }
 
     // MARK: - 4. Remote SSH, SFTP & Port Tunneling Section (Phase 3)

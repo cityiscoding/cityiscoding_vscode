@@ -220,7 +220,13 @@ struct GitRealPanel: View {
 
     private var changes: some View {
         VStack(alignment: .leading, spacing: 3) {
-            sectionTitle("THAY ĐỔI (\(snapshot.changes.count))")
+            sectionTitle("THAY ĐỔI (\(max(snapshot.changesTotal, snapshot.changes.count)))")
+            if max(snapshot.changesTotal, snapshot.changes.count) > 200 {
+                Text("Hiện 200 thay đổi đầu tiên. Thêm thư mục lớn vào .gitignore để danh sách gọn hơn.")
+                    .font(.system(size: 10))
+                    .foregroundColor(Color(hex: palette.gutterForeground))
+            }
+            LazyVStack(alignment: .leading, spacing: 3) {
             ForEach(snapshot.changes.prefix(200)) { change in
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 7) {
@@ -248,9 +254,14 @@ struct GitRealPanel: View {
                         } label: { Label("Bỏ thay đổi", systemImage: "arrow.uturn.backward") }
                     }
                     if expanded == change.path {
-                        AgentFullOutput(output: diff.isEmpty ? "Đang đọc…" : diff, palette: palette)
+                        if let rows = AgentDiffParseCache.rows(for: diff) {
+                            AgentDiffView(rows: rows, palette: palette, collapsedLimit: 60) { _ in openFile(change.path) }
+                        } else {
+                            AgentFullOutput(output: diff.isEmpty ? "Đang đọc…" : diff, palette: palette)
+                        }
                     }
                 }
+            }
             }
         }
     }
@@ -341,10 +352,10 @@ struct GitAdoptCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Text("Bật git thật cho dự án này")
+            Text("Kết nối dự án với kho GitHub")
                 .font(.system(size: 12, weight: .bold))
                 .foregroundColor(Color(hex: palette.foreground))
-            Text("Tải lịch sử từ GitHub rồi giữ nguyên mọi file của bạn: khác biệt sẽ hiện là thay đổi để commit / push.")
+            Text("Tải lịch sử commit từ GitHub và giữ nguyên mọi file của bạn: phần khác biệt hiện thành thay đổi để commit / push. Thư mục cache (.npm, .cache…) được bỏ qua.")
                 .font(.system(size: 10.5))
                 .foregroundColor(Color(hex: palette.gutterForeground))
                 .fixedSize(horizontal: false, vertical: true)
@@ -360,7 +371,7 @@ struct GitAdoptCard: View {
             } label: {
                 HStack(spacing: 6) {
                     if !git.busy.isEmpty { ProgressView().scaleEffect(0.7) }
-                    Label(vm.isConnected ? "Bật git thật" : "Cần máy ảo đang chạy (tab Terminal)", systemImage: "arrow.triangle.branch")
+                    Label(vm.isConnected ? (git.busy == VMGitService.adoptTitle ? "Đang kết nối…" : "Kết nối kho Git") : "Cần máy ảo đang chạy (tab Terminal)", systemImage: "link")
                         .font(.system(size: 11.5, weight: .bold))
                 }
                 .frame(maxWidth: .infinity)
@@ -371,7 +382,7 @@ struct GitAdoptCard: View {
             }
             .buttonStyle(.plain)
             .disabled(!vm.isConnected || repository.isEmpty || !git.busy.isEmpty)
-            if let outcome = git.outcome, outcome.title == "Bật git" {
+            if let outcome = git.outcome, outcome.title == VMGitService.adoptTitle {
                 Text(outcome.hint.isEmpty ? String(outcome.output.suffix(400)) : outcome.hint)
                     .font(.system(size: 10.5))
                     .foregroundColor(outcome.ok ? .green : .orange)

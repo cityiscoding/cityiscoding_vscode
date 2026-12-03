@@ -57,23 +57,84 @@ public final class CodespacesService: ObservableObject {
         }
     }
 
-    public func create(repository: String, branch: String) async {
+    /// A machine type the repository can use (`GET /repos/{owner}/{repo}/codespaces/machines`).
+    public struct Machine: Identifiable, Equatable {
+        public var id: String { name }
+        public var name: String
+        public var label: String
+    }
+
+    @Published public private(set) var machines: [Machine] = []
+    @Published public private(set) var machinesFor = ""
+
+    /// Loads the machine types of a repository (once per repository).
+    public func loadMachines(repository: String) async {
+        guard let slug = GitHubCodespace.slug(repository), slug != machinesFor else { return }
+        let result = await request("GET", "/repos/\(slug)/codespaces/machines")
+        guard result.status == 200,
+              let object = (try? JSONSerialization.jsonObject(with: result.data)) as? [String: Any],
+              let items = object["machines"] as? [[String: Any]] else { return }
+        machinesFor = slug
+        machines = items.compactMap { item in
+            guard let name = item["name"] as? String else { return nil }
+            let cpus = (item["cpus"] as? Int).map { "\($0) lõi" } ?? ""
+            let memory = (item["memory_in_bytes"] as? Double ?? (item["memory_in_bytes"] as? Int).map(Double.init))
+                .map { String(format: "%.0f GB RAM", $0 / 1_073_741_824) } ?? ""
+            let label = [(item["display_name"] as? String) ?? name, cpus, memory].filter { !$0.isEmpty }.joined(separator: " · ")
+            return Machine(name: name, label: label)
+        }
+    }
+
+    /// Creates a codespace; with `machine` empty GitHub picks the default. Returns it once GitHub accepted it.
+    @discardableResult
+    public func create(repository: String, branch: String, machine: String = "") async -> GitHubCodespace? {
         guard let slug = GitHubCodespace.slug(repository) else {
             message = "Nhập repo dạng chủ/tên hoặc link GitHub."
-            return
+            return nil
         }
+        var created: GitHubCodespace?
         await perform("Đang tạo codespace cho \(slug)…") {
-            var body: [String: Any] = [:]
+            var body: [String: Any] = ["idle_timeout_minutes": 30]
             let ref = branch.trimmingCharacters(in: .whitespaces)
             if !ref.isEmpty { body["ref"] = ref }
+            if !machine.isEmpty { body["machine"] = machine }
             let result = await request("POST", "/repos/\(slug)/codespaces", body: body)
             if result.status == 201 || result.status == 202 {
-                message = "Đã tạo. GitHub cần một lúc để dựng máy; bấm tải lại để xem trạng thái."
+                created = ((try? JSONSerialization.jsonObject(with: result.data)) as? [String: Any]).flatMap(GitHubCodespace.parse)
+                message = "Đã tạo. GitHub đang dựng máy (thường 1–3 phút); tự tắt sau 30 phút không dùng."
             } else {
                 message = explain(result.status, result.data)
             }
         }
-        if message.hasPrefix("Đã tạo") { await reload() }
+        if created != nil { await reload() }
+        return created
+    }
+
+    /// Waits (up to 6 minutes) until GitHub reports the codespace Available, showing its state meanwhile.
+    public func waitUntilAvailable(_ codespace: GitHubCodespace) async -> Bool {
+        for _ in 0..<72 {
+            let result = await request("GET", "/user/codespaces/\(codespace.name)")
+            if result.status == 200, let item = (try? JSONSerialization.jsonObject(with: result.data)) as? [String: Any],
+               let current = GitHubCodespace.parse(item) {
+                if current.isRunning {
+                    await reload()
+                    return true
+                }
+                message = "Codespace \(current.displayName): \(current.state)…"
+                if ["Failed", "Deleted", "Unavailable"].contains(current.state) { return false }
+            }
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            if Task.isCancelled { return false }
+        }
+        message = "Codespace chưa sẵn sàng sau 6 phút. Bấm Tải lại hoặc mở Web để xem."
+        return false
+    }
+
+    /// Creates the codespace, waits for it and returns the line that opens its terminal.
+    public func createAndConnect(repository: String, branch: String, machine: String) async -> String? {
+        guard let codespace = await create(repository: repository, branch: branch, machine: machine) else { return nil }
+        guard await waitUntilAvailable(codespace) else { return nil }
+        return await terminalCommand(codespace)
     }
 
     private func reload() async {

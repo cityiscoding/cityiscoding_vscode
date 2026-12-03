@@ -472,8 +472,14 @@ public final class AIAgentService: ObservableObject {
     private var commandRounds = 0
     /// Replies that ended with `<task_complete/>`: the loop stops after them.
     private var completedMessageIDs: Set<UUID> = []
-    /// A reply that only talked (no tool, edit or command) mid-task gets one reminder to keep going.
-    private var nudgedThisRequest = false
+    /// Replies in a row that only talked (no tool, edit or command) mid-task; each gets a reminder, up to
+    /// `maxNudges`, and any real step resets the count.
+    private var nudgesThisRequest = 0
+    private static let maxNudges = 3
+    /// A reply that went silent or stayed cut off is resumed by itself this many times per request before the
+    /// Continue button is needed.
+    private var autoResumesThisRequest = 0
+    private static let maxAutoResumes = 2
     /// The agent opened a web page while working on this request (see `AgentProposedCommand.reachesNetwork`).
     @Published public private(set) var browsedThisRequest = false
     /// The user pressed Stop: a command or tool that finishes afterwards must not start another round.
@@ -1386,7 +1392,8 @@ public final class AIAgentService: ObservableObject {
 
         let screenshotText = await Self.screenshotText(attachedImages)
         commandRounds = 0
-        nudgedThisRequest = false
+        nudgesThisRequest = 0
+        autoResumesThisRequest = 0
         loopStopped = false
         browsedThisRequest = false
         completedMessageIDs.removeAll()
@@ -2323,6 +2330,18 @@ public final class AIAgentService: ObservableObject {
             if stopInfo?.kind != .policy && !Task.isCancelled {
                 Task { [weak self] in await self?.runTools(messageID: messageID, generation: generationID) }
             }
+            // Gone silent or still cut off: pick the work up again by itself (a few times), like pressing Continue.
+            if stopInfo?.kind == .unfinished, autoResumesThisRequest < Self.maxAutoResumes, !planMode, !loopStopped {
+                autoResumesThisRequest += 1
+                let attempt = autoResumesThisRequest
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    guard let self, !self.loopStopped, !self.isThinking,
+                          self.messages.last(where: { $0.role == .assistant })?.id == messageID else { return }
+                    self.activityStatus = "Phản hồi bị ngắt — agent tự làm tiếp (\(attempt)/\(Self.maxAutoResumes))…"
+                    await self.continueTask()
+                }
+            }
         }
         if self.activeGenerationID == generationID {
             streamRevision &+= 1
@@ -2389,7 +2408,7 @@ public final class AIAgentService: ObservableObject {
               let last = messages.last, last.role == .assistant else { return false }
         updateMessage(last.id) { $0.stop = nil }
         commandRounds = 0
-        nudgedThisRequest = false
+        nudgesThisRequest = 0
         loopStopped = false
         completedMessageIDs.removeAll()
         monitor.beginTask()
@@ -2453,7 +2472,9 @@ public final class AIAgentService: ObservableObject {
         let verbs = [" sửa", " thêm", " tạo", " viết", " làm ", " xây dựng", " khắc phục", " hoàn thiện", " cập nhật",
                      " đổi", " xoá", " xóa", " cài", " chạy", " build", " fix", " implement", " add ", " create",
                      " refactor", " rewrite", " update", " write ", " make ", " install", " remove", " delete",
-                     " tối ưu", " nâng cấp", " triển khai", " chuyển", " dịch ", " migrate", " port "]
+                     " tối ưu", " nâng cấp", " triển khai", " chuyển", " dịch ", " migrate", " port ",
+                     " cải tiến", " bổ sung", " tích hợp", " chỉnh", " thiết kế", " kiểm tra", " đẩy ", " push", " commit",
+                     " deploy", " test", " debug", " hãy ", " giúp "]
         return verbs.contains { lower.contains($0) }
     }
 
@@ -2561,7 +2582,7 @@ public final class AIAgentService: ObservableObject {
         The current project path and its VM path in the environment section are authoritative. A user @mention has already been resolved when possible: trust the `Mention resolution` block, read that file, and never invent a checkout path or claim the file is unavailable just because it is not in the visible tree. If a mention is unresolved, use <find_files name=\"...\"/> in the current project before asking the user to reopen or paste anything.
         For a new file or full rewrite output <file_edit path="relative/path">COMPLETE content</file_edit>, without fences. Never replace a file with a partial excerpt; for partial changes use <file_patch>. Excerpt line numbers are annotations, not code.
         Work like an autonomous IDE agent (Cursor / Claude Code), not a chat bot: carry the WHOLE task to the end yourself. Every reply that uses a tool, edits a file or runs a command gets its results back automatically and you continue in the next turn, so act right away: read what you need, make the edits, then verify (build, test, lint or run it when a terminal exists) and fix what fails. Never stop to ask for permission or end with "shall I continue?"; ask only when truly blocked (missing secret, contradictory requirement). Prefer several small <file_patch> blocks over one huge reply. When everything is done and verified, give a short summary of what changed and end that reply with <task_complete/>.
-        """ + (budget >= 3000 ? "\n" + AgentTools.promptGuide : "\nTools: <read_file path=\"p\" lines=\"1-80\"/>, <find_files name=\"file\"/>, <read_terminal/>.")
+        """ + (budget >= 3000 ? "\n" + AgentTools.promptGuide : Self.compactToolGuide)
         guard budget >= 800 else { return AIContextBudget.clipped(rules, bytes: budget) }
         var sections = [rules, "Active file: \(ctx.activeFilePath ?? "None")"]
         // The user's rules and role come before any context, so a small endpoint shortens the context instead.
@@ -2598,6 +2619,20 @@ public final class AIAgentService: ObservableObject {
         append("Git diff:", ctx.gitDiffSummary, cap: 2000)
         return sections.joined(separator: "\n\n")
     }
+
+    /// The tool list for a small endpoint (free models): still every kind of step, reading, editing and running,
+    /// so the agent works there too instead of only answering.
+    static let compactToolGuide = """
+
+    Tools (each tag on its own line; results come back and you continue): <read_file path="p" lines="1-80"/> <find_files name="f"/> <search_code query="q"/> <list_files path="d"/> <read_terminal/> <run_command>shell command</run_command>
+    Edit: <file_patch path="p">
+    <<<<<<< SEARCH
+    exact lines
+    =======
+    new lines
+    >>>>>>> REPLACE
+    </file_patch> or <file_edit path="p">whole file</file_edit>.
+    """
 
     private func buildCompactSystemPrompt(_ ctx: PromptContext) -> String {
         buildSystemPrompt(ctx, budget: 5000)
@@ -2889,23 +2924,30 @@ public final class AIAgentService: ObservableObject {
             let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
             // Cursor / Claude Code / Copilot CLIs run their own loop: a prose-only reply there is their final answer.
             let hostedLoop = profile(id: run.profileID)?.format.isAgentHosted ?? false
-            if !hostedLoop, !declaredDone, !planMode, nudgedThisRequest, commandRounds > 1,
+            let nudgesLeft = nudgesThisRequest < Self.maxNudges
+            if !hostedLoop, !declaredDone, !planMode, !nudgesLeft, commandRounds > 1,
                !text.hasSuffix("?"), !text.contains("(Đã dừng)"), message.stop == nil {
                 setStop(AgentStopInfo(kind: .unfinished, title: "Model dừng mà chưa báo đã xong",
-                                      detail: "Nếu nhiệm vụ còn dở, bấm Tiếp tục."), messageID: messageID)
+                                      detail: "Đã nhắc \(Self.maxNudges) lần mà model vẫn chỉ trả lời bằng lời. Nếu nhiệm vụ còn dở, bấm Tiếp tục hoặc đổi model."),
+                        messageID: messageID)
                 return
             }
-            guard !hostedLoop, !declaredDone, !planMode, !nudgedThisRequest, commandRounds < Self.maxCommandRounds,
-                  commandRounds > 0 || Self.looksLikeActionRequest(run.context.requestText),
+            // Code printed in a fence for an action request is the "ask mode" answer: the model should write it.
+            let printedCode = text.contains("```") && Self.looksLikeActionRequest(run.context.requestText)
+            guard !hostedLoop, !declaredDone, !planMode, nudgesLeft, commandRounds < Self.maxCommandRounds,
+                  commandRounds > 0 || printedCode || Self.looksLikeActionRequest(run.context.requestText),
                   !commands.contains(where: { $0.state == .rejected }),
                   !text.hasSuffix("?"), !text.contains("(Đã dừng)") else {
                 if !isThinking { activityStatus = "" }
                 return
             }
-            nudgedThisRequest = true
+            nudgesThisRequest += 1
             commandRounds += 1
+            let codeHint = printedCode
+                ? "\nBạn vừa in code trong khối ``` — người dùng không chép tay: ghi nó vào file bằng <file_edit path=\"…\"> (file mới / viết lại cả file) hoặc <file_patch> (sửa một phần)."
+                : ""
             var turn = AIChatMessage(role: .user, text: """
-            Lượt vừa rồi chưa dùng công cụ, chưa sửa file và chưa chạy lệnh nào. Nhiệm vụ: \(goal)
+            Lượt vừa rồi chưa dùng công cụ, chưa sửa file và chưa chạy lệnh nào. Nhiệm vụ: \(goal)\(codeHint)
             Nếu nhiệm vụ đã hoàn tất và đã kiểm tra, trả lời một tóm tắt ngắn và kết thúc bằng <task_complete/>. Nếu chưa, làm bước tiếp theo NGAY bằng công cụ / <file_patch> / <file_edit> / <run_command> — đừng chỉ mô tả kế hoạch hay hỏi xin phép.
             """)
             turn.isToolReport = true
@@ -2914,6 +2956,8 @@ public final class AIAgentService: ObservableObject {
             await launchGeneration(profileID: run.profileID, apiKey: run.apiKey, context: run.context, reader: run.reader)
             return
         }
+        // A real step: the reminders count again from zero.
+        nudgesThisRequest = 0
         // Edits applied and the model says it is finished: nothing new for it to look at.
         if declaredDone && !ranSomething {
             activityStatus = ""

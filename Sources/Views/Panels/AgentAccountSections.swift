@@ -74,8 +74,17 @@ struct ClaudeSubscriptionQuickSection: View {
                 }
             }
             .disabled(working)
+            Button {
+                claude.loginInTerminal(kind: .subscription, ssh: host)
+            } label: {
+                Label("Đăng nhập trong Terminal (mở Safari)", systemImage: "terminal")
+            }
+            .disabled(working || !vmSSH.connected)
             if !note.isEmpty {
                 Text(note).font(.footnote).foregroundColor(.secondary)
+            }
+            if !claude.loginMessage.isEmpty {
+                Text(claude.loginMessage).font(.footnote).foregroundColor(.secondary)
             }
         case .starting:
             HStack {

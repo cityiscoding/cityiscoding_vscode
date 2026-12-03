@@ -231,3 +231,39 @@ extended + passes; Codex login script with a fake CLI (ok / refused→browser / 
 fast-clone scripts end-to-end in dash on octocat/Spoon-Knife with damaged files (restored, status clean, history
 deepened, temp removed); GitTreeCheck symlink + exec-bit case; Claude CPU probe in dash + busybox awk.
 Not verified on a device: everything VM/UI-side above.
+
+## Request 10 (2026-12-04) — 8.2.0 (build 33)
+Asked: git lag on big projects + professional wording for "Bật git thật" + smarter sync (deleted project still shown,
+Git tab lag); agents stopping mid-task / "ask mode"; create GitHub Codespaces in-app with its terminal; Claude Safari
+login still failing; Cursor-like code-update view; full review; push to main, CI without a from-scratch rebuild.
+Evidence: user Debug.txt (build 32: Auto RAM 1536→2048, Available 3794 MiB, "fast clone unavailable: không đọc được
+nhánh qua GitHub API"); screenshots were not delivered to the agent.
+- Git lag causes found: `GitService.refreshStatus` read every text file (≤512 KB) of the folder + decoded the meta JSON
+  on the MainActor, also for ~ (projects folder) and for real repos; `resetDiffBaselineToCurrentDisk` read up to 48 MB
+  on main after "adopt"; `deleteItem` enumerated/read a deleted project and removed it synchronously.
+  Now: scan + meta decode + compare in `Task.detached` (`scanLocalChanges`), coalesced per root, capped 6000 files /
+  48 MB (`localScanTruncated`), heavy dirs ignored; skipped for ~ and missing roots; Git tab of a real repo refreshes
+  only `VMGitService` (`refreshGitTab`). Baseline reset async with token. Delete = rename into tmp + background erase;
+  deleting a project keeps no "D" ghosts; open root vanishing → `closeDeletedWorkspace` (tabs cleared first, switch to
+  projects folder). Projects card in Git tab: context-menu "Xoá dự án".
+- VMGitService.refresh: status to a temp file, at most `GitParsing.statusLineCap` (1500) lines sent + `__TOTAL__`,
+  parsed off main, coalesced, `GitParsing.heavyExcludeLines` writes .git/info/exclude once (+ core.untrackedCache).
+  Adopt renamed "Kết nối kho Git" (`VMGitService.adoptTitle`). Change list is a LazyVStack, shows total.
+- FastGitClone.resolve: API (401 → retried anonymously) then smart-HTTP info/refs (`GitRefAdvertisement.parse`,
+  checked against live octocat/Spoon-Knife = git ls-remote); failure text names both HTTP statuses. Zip download falls
+  back to codeload.github.com.
+- Agent: silence-stop/cut-off → auto `continueTask()` up to 2× per request; prose-only replies nudged up to 3× in a row
+  (reset after a real step), fenced code for an action request gets an explicit "write it with <file_edit>" nudge;
+  small endpoints (<3000 B system budget) keep a compact guide with edit + run tools.
+- Claude login: `script` exit status was always 0 → CLI status now via login.rc; silent exit prints a diagnosis
+  (claude --version, RAM, OOM line, script binary); end report maps 126/127/132/134/137/139/143; "thiếu RAM" guess
+  removed. New "Đăng nhập trong Terminal (mở Safari)": runs `claude auth login` in a real terminal tab (xdg-open shim
+  → Safari + loopback bridge) and polls status 10 min.
+- Diffs: `AgentDiffEngine.parseUnified` (whole-file rewrite hunks re-diffed line by line, CRLF-only noted) drawn with
+  AgentDiffView for tool outputs (Copilot edit detailedContent) and the Git panel's per-file diff.
+- Codespaces: machine types (`/repos/{slug}/codespaces/machines`), create with idle_timeout 30, wait for Available,
+  "Tạo codespace và mở terminal"; Terminal on a stopped codespace starts it first.
+- CI: build-ipa.yml already restores DerivedData/SPM/runtime/QEMU caches (restore-keys survive the project.yml bump).
+Checks: Linux run of AgentDiffEngine.parseUnified cases, GitParsing snapshot + adopt script `sh -n`, exclude snippet in
+dash (idempotent, hides .npm), VM status script in dash, login.sh with fake CLIs (SIGILL → exit:132; silent exit 3 →
+diagnosis), info/refs parser vs live GitHub. Not verified on a device: all UI/VM behaviour above.

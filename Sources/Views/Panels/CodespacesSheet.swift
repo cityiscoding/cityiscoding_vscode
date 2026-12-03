@@ -15,6 +15,8 @@ struct CodespacesSheet: View {
     @State private var branch = ""
     @State private var folder = ""
     @State private var deleting: GitHubCodespace?
+    @State private var machine = ""
+    @State private var connecting = false
 
     var body: some View {
         CompatibleNavigationContainer {
@@ -28,12 +30,33 @@ struct CodespacesSheet: View {
                     TextField("Nhánh (bỏ trống = mặc định)", text: $branch)
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
-                    Button {
-                        Task { await service.create(repository: repository, branch: branch) }
-                    } label: {
-                        Label("Tạo codespace", systemImage: "cloud.fill")
+                    if !service.machines.isEmpty {
+                        Picker("Cấu hình máy", selection: $machine) {
+                            Text("Mặc định của repo").tag("")
+                            ForEach(service.machines) { Text($0.label).tag($0.name) }
+                        }
                     }
-                    .disabled(repository.isEmpty || !service.busy.isEmpty)
+                    Button {
+                        connecting = true
+                        Task {
+                            defer { connecting = false }
+                            guard let command = await service.createAndConnect(repository: repository, branch: branch, machine: machine) else { return }
+                            NotificationCenter.default.post(name: .cityiscodingRunInTerminal, object: nil, userInfo: ["command": command])
+                            dismiss()
+                        }
+                    } label: {
+                        HStack {
+                            Label("Tạo codespace và mở terminal", systemImage: "terminal.fill")
+                            if connecting { Spacer(); ProgressView() }
+                        }
+                    }
+                    .disabled(repository.isEmpty || !service.busy.isEmpty || connecting)
+                    Button {
+                        Task { await service.create(repository: repository, branch: branch, machine: machine) }
+                    } label: {
+                        Label("Chỉ tạo codespace", systemImage: "cloud.fill")
+                    }
+                    .disabled(repository.isEmpty || !service.busy.isEmpty || connecting)
                 } header: {
                     Text("Repo")
                 }
@@ -74,7 +97,7 @@ struct CodespacesSheet: View {
                     }
                 }
                 Section {} footer: {
-                    Text("Codespaces chạy trên máy chủ GitHub và tính vào hạn mức / chi phí của tài khoản bạn; nhớ dừng khi xong. Terminal dùng gh codespace ssh chính thức (image của codespace cần có SSH server, image mặc định có sẵn). Chưa kiểm chứng trên máy.")
+                    Text("Codespaces chạy trên máy chủ GitHub và tính vào hạn mức / chi phí của tài khoản bạn; nhớ dừng khi xong. Terminal dùng gh codespace ssh chính thức (image của codespace cần có SSH server, image mặc định có sẵn). Codespace mới tự tắt sau 30 phút không dùng.")
                 }
             }
             .navigationTitle("Codespaces & Clone")
@@ -86,6 +109,15 @@ struct CodespacesSheet: View {
         .task {
             if repository.isEmpty { repository = suggestedRepository }
             await service.refresh()
+            await service.loadMachines(repository: repository)
+        }
+        .onChange(of: repository) { value in
+            machine = ""
+            Task {
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                guard value == repository else { return }
+                await service.loadMachines(repository: value)
+            }
         }
         .confirmationDialog("Xoá codespace “\(deleting?.displayName ?? "")”? Thay đổi chưa push sẽ mất.",
                             isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
@@ -111,6 +143,11 @@ struct CodespacesSheet: View {
             HStack(spacing: 14) {
                 Button {
                     Task {
+                        // A stopped codespace is started first (gh would wait silently for it).
+                        if !codespace.isRunning {
+                            await service.control(codespace, action: "start")
+                            guard await service.waitUntilAvailable(codespace) else { return }
+                        }
                         guard let command = await service.terminalCommand(codespace) else { return }
                         NotificationCenter.default.post(name: .cityiscodingRunInTerminal, object: nil, userInfo: ["command": command])
                         dismiss()
