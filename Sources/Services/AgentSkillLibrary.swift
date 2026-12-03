@@ -400,8 +400,8 @@ public final class AgentSkillLibrary: ObservableObject {
             parts.append("=== Skill /\(skill.name) (\(skill.source), \(skill.path.lastPathComponent)) ===\n\(body)")
         }
         if let extra = stackSkill(for: prompt, excluding: picked) {
-            parts.append("=== Skill /\(extra.name) — about this project's stack (excerpt; follow it for code in that stack) ===\n"
-                         + String(extra.body.prefix(1500)) + (extra.body.count > 1500 ? "\n…" : ""))
+            let excerpt: String = extra.body.count > 1500 ? String(extra.body.prefix(1500)) + "\n…" : extra.body
+            parts.append("=== Skill /\(extra.name) — about this project's stack (excerpt; follow it for code in that stack) ===\n" + excerpt)
         }
         if !suggestions.isEmpty {
             parts.append("Not installed, on skills.sh for this stack (when one would clearly help, suggest `/add-skill <spec>` to the user):\n"

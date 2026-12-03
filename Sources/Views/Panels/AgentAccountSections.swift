@@ -317,8 +317,7 @@ struct AgentKnowledgeSection: View {
         Section {
             Toggle("Tự chọn skill phù hợp cho mọi model", isOn: $skills.autoUse)
             Toggle("Tự cài skill chính thức cho stack dự án", isOn: $skills.autoInstall)
-            Text("\(skills.skills.count) skill" + (skills.stack.isEmpty ? "" : " · stack: " + skills.stack.joined(separator: ", "))
-                 + (skills.note.isEmpty ? "" : " · " + skills.note) + " · /skills, /find-skills, /learn.")
+            Text(skillsSummary)
                 .font(.footnote)
                 .foregroundColor(.secondary)
             ForEach(skills.suggestions, id: \.id) { hit in
@@ -354,6 +353,14 @@ struct AgentKnowledgeSection: View {
         } footer: {
             Text("Mỗi yêu cầu chỉ gửi mục lục skill, tối đa 3 skill khớp nhất (ưu tiên skill hợp stack dự án) và các file, symbol liên quan nhất kèm dòng trong đồ thị graphify, nên tiết kiệm token hơn gửi cả cây thư mục. Khi máy ảo đang chạy, đồ thị tự dựng lần đầu và tự cập nhật sau mỗi lần agent (Claude Code, Cursor, Copilot, model API) hoặc editor sửa code. Skill tự cài nằm ở .cityiscoding/auto-skills (git bỏ qua); skill dùng chung ở Tệp › Cityiscoding › root › .cityiscoding › skills.")
         }
+    }
+
+    private var skillsSummary: String {
+        var parts: [String] = ["\(skills.skills.count) skill"]
+        if !skills.stack.isEmpty { parts.append("stack: " + skills.stack.joined(separator: ", ")) }
+        if !skills.note.isEmpty { parts.append(skills.note) }
+        parts.append("/skills, /find-skills, /learn.")
+        return parts.joined(separator: " · ")
     }
 
     private func install(_ hit: SkillRegistry.Hit) {

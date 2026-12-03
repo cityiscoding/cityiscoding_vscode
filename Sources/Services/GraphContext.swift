@@ -102,8 +102,11 @@ public enum GraphContext {
         for (id, _, _) in picked {
             guard let node = graph.nodes[id] else { continue }
             var block = ["• \(node.label)\(place(node))"]
+            func rank(_ link: (String, String, Bool)) -> (Int, String) {
+                (relationOrder[link.1] ?? 4, graph.nodes[link.0]?.label ?? "")
+            }
             let links = (graph.neighbours[id] ?? []).filter { graph.nodes[$0.0].map(isProjectNode) ?? false }
-                .sorted { (relationOrder[$0.1] ?? 4, graph.nodes[$0.0]?.label ?? "") < (relationOrder[$1.1] ?? 4, graph.nodes[$1.0]?.label ?? "") }
+                .sorted { rank($0) < rank($1) }
             for (other, relation, outgoing) in links.prefix(8) {
                 guard let neighbour = graph.nodes[other] else { continue }
                 block.append(outgoing ? "    --\(relation)--> \(neighbour.label)\(place(neighbour))"
