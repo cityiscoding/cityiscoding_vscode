@@ -260,7 +260,7 @@ public enum ToolchainJob {
     }
 
     private static let jobBody = #"""
-    export DEBIAN_FRONTEND=noninteractive LC_ALL=C
+    export DEBIAN_FRONTEND=noninteractive LC_ALL=C NEEDRESTART_SUSPEND=1 NEEDRESTART_MODE=l
     mkdir -p "$D"
     OUT=$D/step.out
     RUN=
@@ -295,10 +295,14 @@ public enum ToolchainJob {
     }
 
     if [ "$SYS" = apk ]; then
+      # --no-cache downloaded both indexes again for every call; keep them and refresh at most every 6 hours (OpenWrt
+      # keeps them in RAM, so a reboot refreshes them).
+      [ -n "$(find /var/cache/apk /etc/apk/cache /lib/apk/db -name 'APKINDEX*' -mmin -360 2>/dev/null | head -n 1)" ] ||
+        step $RUN apk --wait 300 update
       n=0
       while [ -n "$PKGS" ] && [ $n -lt 6 ]; do
         n=$((n + 1))
-        step $RUN apk --wait 300 add --no-cache --no-progress $PKGS && break
+        step $RUN apk --wait 300 add --no-progress $PKGS && break
         # "  foo (no such package):" — skip the names this release does not have and install the rest.
         miss=$(sed -n 's/^[[:space:]]*\([^[:space:]]*\) (no such package).*/\1/p' "$OUT" | sort -u | tr '\n' ' ')
         miss=$(without "$miss" "")
@@ -400,7 +404,7 @@ public enum ToolchainJob {
         N=$((S - O)); [ "$N" -gt \(chunk) ] && N=\(chunk)
         echo "__NEXT:$((O + N))"
         echo __RESULT; cat "$D/result" 2>/dev/null
-        echo __LOG; tail -c +$((O + 1)) "$D/log" 2>/dev/null | head -c "$N"
+        echo __LOG; tail -c +$((O + 1)) "$D/log" 2>/dev/null | head -c "$N"; printf '\\n__TC_END__'
         """
     }
 
@@ -412,9 +416,14 @@ public enum ToolchainJob {
         public var log: String
     }
 
-    /// nil when the text is not the answer of `pollScript` (connection lost half way).
+    /// nil when the text is not the whole answer of `pollScript` (connection lost half way). The log chunk sits between
+    /// `__LOG` and the closing `__TC_END__`: VMGuestSSH.run trims newlines at both ends of an answer, so without the
+    /// closing marker an empty chunk (apt quiet for a moment, or the job just finished) lost the line break after
+    /// `__LOG`, the answer did not parse, and the install looked like a lost connection that never finished.
     public static func parsePoll(_ text: String) -> Poll? {
-        guard let resultRange = text.range(of: "__RESULT\n"), let logRange = text.range(of: "__LOG\n", range: resultRange.upperBound..<text.endIndex),
+        guard let end = text.range(of: "__TC_END__", options: .backwards),
+              let resultRange = text.range(of: "__RESULT\n"),
+              let logRange = text.range(of: "__LOG\n", range: resultRange.upperBound..<end.lowerBound),
               let nextRange = text.range(of: "__NEXT:") else { return nil }
         let head = String(text[..<resultRange.lowerBound])
         let doneLine = head.components(separatedBy: "\n").first { $0.hasPrefix("__DONE:") }
@@ -422,7 +431,7 @@ public enum ToolchainJob {
         let next = Int(text[nextRange.upperBound...].prefix { $0.isNumber }) ?? 0
         return Poll(exitCode: exitCode, alive: head.contains("__ALIVE"), next: next,
                     result: String(text[resultRange.upperBound..<logRange.lowerBound]),
-                    log: String(text[logRange.upperBound...]))
+                    log: String(String(text[logRange.upperBound..<end.lowerBound]).dropLast()))
     }
 
     /// The job's `result` file; a job that ended without one failed with `exitCode`.

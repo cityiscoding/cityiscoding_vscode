@@ -390,6 +390,7 @@ def check_toolchain(work, port):
             continue  # a dropped poll is only retried, like the app does
         offset = int(re.search(r"__NEXT:(\d+)", output).group(1))
         result, _, chunk = output.partition("__RESULT\n")[2].partition("__LOG\n")
+        chunk = chunk.rsplit("__TC_END__", 1)[0][:-1]
         log_text += chunk
         finished = re.search(r"^__DONE:(\d+)$", output, re.M)
         if finished:
@@ -428,7 +429,7 @@ def verify(work, port, checks=CHECKS):
         if code != 0:
             raise Failed(f"fresh connection {attempt} of 5 refused after the hooks\n" + why_no_key_login(work, port))
     # Exercise a real small package installation on native apt guests in disposable CI VMs.
-    code, output = ssh(work, port, "if ! command -v apt-get >/dev/null 2>&1; then echo alpine-skip; else "
+    code, output = ssh(work, port, "if ! command -v dpkg >/dev/null 2>&1; then echo alpine-skip; else "
                        "apt-get -o DPkg::Lock::Timeout=900 update && "
                        "apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends sl && "
                        "dpkg-query -W -f='${Status}' sl | grep -q 'install ok installed' && "

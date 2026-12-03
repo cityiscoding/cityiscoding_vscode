@@ -164,7 +164,8 @@ func sh(_ script: String) -> String {
     try! process.run()
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
-    return String(decoding: data, as: UTF8.self)
+    // VMGuestSSH.run trims newlines at both ends of an answer: parse what the app parses.
+    return String(decoding: data, as: UTF8.self).trimmingCharacters(in: CharacterSet(charactersIn: "\n"))
 }
 
 let detached = work.appendingPathComponent("detached").path
@@ -196,6 +197,14 @@ for _ in 0..<100 {
 expect(final?.status == .ok && final?.unavailable == ["ghost"], "detached job result: \(String(describing: final))", log)
 expect(log.contains("(2/2) Installing bind-tools") && log.contains("not available here: ghost"), "detached log read in pieces", log)
 precondition(ToolchainJob.parsePoll("__DONE:\n__NEXT:0\n") == nil, "a cut answer is not a poll")
+precondition(ToolchainJob.parsePoll("__DONE:0\n__NEXT:5\n__RESULT\nstatus=ok\n__LOG\nabc") == nil, "no end marker: cut half way")
+// The case that left the app at 0 % "reconnecting": nothing new in the log, then the job finished, newlines trimmed.
+let quiet = ToolchainJob.parsePoll("__ALIVE\n__DONE:\n__NEXT:7\n__RESULT\n__LOG\n\n__TC_END__")
+precondition(quiet?.alive == true && quiet?.log == "" && quiet?.next == 7, "a quiet poll parses: \(String(describing: quiet))")
+let finished = ToolchainJob.parsePoll("__DONE:0\n__NEXT:9\n__RESULT\nstatus=ok\nunavailable=\nerror=\n__LOG\n\n__TC_END__")
+precondition(finished?.exitCode == 0 && finished?.result.contains("status=ok") == true, "a finished poll parses")
+let chunk = ToolchainJob.parsePoll("__DONE:\n__NEXT:4\n__RESULT\n__LOG\nab\n\n\n__TC_END__")
+precondition(chunk?.log == "ab\n\n", "the chunk keeps its own line breaks: \(String(describing: chunk?.log))")
 
 try? FileManager.default.removeItem(at: work)
 print("toolchain regression passed")

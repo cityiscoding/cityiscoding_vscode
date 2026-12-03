@@ -95,6 +95,8 @@ public enum GuestScripts {
     say "[1/5] công cụ cài đặt / install tools"
     apk update >/dev/null 2>&1 && apk add curl sfdisk e2fsprogs e2fsprogs-extra dosfstools xz tar >/dev/null 2>&1 ||
       die "apk add failed (network?)"
+    # The live kernel loads file systems on demand only for setup-alpine: BusyBox mount does not ("Invalid argument").
+    for m in ext4 vfat nls_cp437 nls_iso8859-1; do modprobe "$m" 2>/dev/null; done
     T=/tmp/3012-helper; mkdir -p "$T"; R=/mnt/3012-root
     # The checksum list line of $2 (sha256sum "<hash>  <file>" / "<hash> *<file>", or BSD "SHA256 (<file>) = <hash>").
     digest_of() {
@@ -152,7 +154,7 @@ public enum GuestScripts {
     echo ', +' | sfdisk -N 2 --force /dev/vda >/dev/null 2>&1 || die "cannot grow partition 2"
     settle || die "/dev/vda2 missing"
     e2fsck -fy /dev/vda2 >/dev/null 2>&1; resize2fs /dev/vda2 >/dev/null 2>&1 || die "resize2fs"
-    mkdir -p "$R" && mount /dev/vda2 "$R" || die "mount the OpenWrt root"
+    mkdir -p "$R" && mount -t ext4 /dev/vda2 "$R" || die "mount the OpenWrt root"
     say "[4/5] OpenSSH, 9p, bash, tmux, git… (apk của OpenWrt / OpenWrt apk)"
     enter
     # Package scripts try to start services, which needs OpenWrt's procd; only the installed files matter here.
@@ -182,6 +184,11 @@ public enum GuestScripts {
     exit 0
     EOF
     [ -e "$R/etc/rc.d/S50sshd" ] || ln -sf ../init.d/sshd "$R/etc/rc.d/S50sshd" 2>/dev/null
+    # OpenWrt's GRUB waits 5 s at every boot.
+    mkdir -p /mnt/3012-esp && mount -t vfat /dev/vda1 /mnt/3012-esp 2>/dev/null && {
+      find /mnt/3012-esp -name grub.cfg -exec sed -i 's/set timeout="[0-9]*"/set timeout="0"/' {} \;
+      umount /mnt/3012-esp
+    }
     say "[5/5] xong / done"
     sync; umount "$R"
     exit 0
@@ -201,15 +208,16 @@ public enum GuestScripts {
     settle || die "/dev/vda2 missing"
     mkfs.vfat -F 32 -n EFI /dev/vda1 >/dev/null 2>&1 || die "mkfs.vfat"
     mkfs.ext4 -F -q -L void /dev/vda2 || die "mkfs.ext4"
-    mkdir -p "$R" && mount /dev/vda2 "$R" || die "mount the root"
+    mkdir -p "$R" && mount -t ext4 /dev/vda2 "$R" || die "mount the root"
     tar -xJpf "$T/$F" -C "$R" || die "unpack the ROOTFS"
-    mkdir -p "$R/boot/efi" && mount /dev/vda1 "$R/boot/efi" || die "mount the EFI partition"
+    mkdir -p "$R/boot/efi" && mount -t vfat /dev/vda1 "$R/boot/efi" || die "mount the EFI partition"
     say "[4/5] kernel, GRUB, OpenSSH, bash, tmux, git… (xbps)"
     enter
     chroot "$R" /bin/sh -c 'xbps-install -Syu xbps && xbps-install -yu && xbps-install -y linux grub-arm64-efi openssh dhcpcd       bash tmux sudo git curl ca-certificates rsync socat less e2fsprogs dosfstools procps-ng psmisc iproute2 iputils kmod eudev dracut'       > "$T/xbps.log" 2>&1 || { tail -n 20 "$T/xbps.log"; leave; die "xbps-install failed"; }
     UUID_ROOT=$(blkid -s UUID -o value /dev/vda2); UUID_EFI=$(blkid -s UUID -o value /dev/vda1)
     printf 'UUID=%s / ext4 defaults 0 1\nUUID=%s /boot/efi vfat defaults 0 2\n' "$UUID_ROOT" "$UUID_EFI" > "$R/etc/fstab"
-    sed -i -E 's/^#?GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="console=ttyAMA0 loglevel=4"/' "$R/etc/default/grub"
+    sed -i -E 's/^#?GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="console=ttyAMA0 loglevel=4 quiet"/' "$R/etc/default/grub"
+    sed -i -E 's/^#?GRUB_TIMEOUT=.*/GRUB_TIMEOUT=0/' "$R/etc/default/grub"
     chroot "$R" /bin/sh -c 'grub-install --target=arm64-efi --efi-directory=/boot/efi --removable --no-nvram &&
       grub-mkconfig -o /boot/grub/grub.cfg && xbps-reconfigure -fa' >> "$T/xbps.log" 2>&1 ||
       { tail -n 20 "$T/xbps.log"; leave; die "GRUB / reconfigure failed"; }
@@ -229,11 +237,8 @@ public enum GuestScripts {
     /// `vmName` picks the system folders older builds had moved out of this VM's disk.
     public static func hooks(vmName: String) -> String {
         let safe = vmName.filter { $0.isLetter || $0.isNumber || "-_ .".contains($0) }
-        return """
-        A3012_VM_NAME='\(safe)'
-
-        """
-            + hooksShares
+        let body: String = hooksShares
+            + hooksFastBoot
             + hooksProfile
             + "cat > /usr/local/bin/xdg-open <<'A3012_XDG'\n" + xdgOpen + "\nA3012_XDG\n"
             + "cat > /usr/local/sbin/cityiscoding-node-setup <<'A3012_NODE'\n" + nodeSetup + "\nA3012_NODE\n"
@@ -248,8 +253,9 @@ public enum GuestScripts {
             + GuestToolScripts.removeNpmClaude + "\n"
             + GuestToolScripts.install(GuestToolScripts.claudeWrapper, at: "/usr/local/sbin/claude", tag: "A3012_CLAUDE")
             + "fi\n"
-            // OpenWrt's apk and Void's xbps are the real package managers there: no apt helpers, no shim over them.
-            + "if command -v apt-get >/dev/null 2>&1; then\n"
+            // Debian / Ubuntu are told by dpkg (Alpine gets an apt-get shim from these hooks): OpenWrt's apk and Void's xbps
+            // are the real package managers there, with no apt helpers and no shim over them.
+            + "if command -v dpkg >/dev/null 2>&1; then\n"
             + GuestToolScripts.install(GuestToolScripts.aptHeal, at: "/usr/local/sbin/cityiscoding-apt-heal", tag: "A3012_APT_HEAL")
             + GuestToolScripts.install(GuestToolScripts.nodeLTS, at: "/usr/local/sbin/cityiscoding-node-lts", tag: "A3012_NODE_LTS")
             // Machines installed before this fix: point their sources where the files are.
@@ -258,16 +264,46 @@ public enum GuestScripts {
             + "if [ \"$OS_ID\" = alpine ]; then\n"
             + "mkdir -p /usr/local/bin\ncat > /usr/local/bin/apt <<'A3012_APT'\n" + aptOnAlpine + "\nA3012_APT\n"
             + "chmod 755 /usr/local/bin/apt; ln -sf /usr/local/bin/apt /usr/local/bin/apt-get\n"
-            + "elif command -v apt-get >/dev/null 2>&1; then\n"
+            + "elif command -v dpkg >/dev/null 2>&1; then\n"
             + "cat > /usr/local/bin/apk <<'A3012_APK'\n" + apkOnDebian + "\nA3012_APK\n"
             + "chmod 755 /usr/local/bin/apk\n"
             + "fi\n"
             + hooksSystem
+        // Changes whenever the app sends different hooks (another app version or VM name): see hooksFastBoot.
+        return "A3012_VM_NAME='\(safe)'\nA3012_HOOKS_ID='\(stableID(safe + "\n" + body))'\n\n" + body
     }
+
+    /// FNV-1a (64 bit) of `text`: the same on every launch and platform (`hashValue` is seeded per process).
+    static func stableID(_ text: String) -> String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in text.utf8 { hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3 }
+        return String(hash, radix: 16)
+    }
+
+    /// After a full run with the same hooks, a boot (the app reopened, the VM restarted) only needs the shares mounted
+    /// and the per-boot pieces started: the helper scripts, settings and one-time conversions are already there, and
+    /// re-checking them took hundreds of emulated commands (10–40 s) before the terminal could open.
+    private static let hooksFastBoot = #"""
+    if [ -n "$A3012_FAST" ]; then
+      if awk '$2=="/tmp" && $3=="tmpfs" {f=1} END {exit !f}' /proc/mounts; then mount -o remount,size=2G /tmp 2>/dev/null; fi
+      [ -f /var/swapfile ] && ! grep -q '^/var/swapfile' /proc/swaps && swapon /var/swapfile 2>/dev/null
+      if [ ! -f /run/3012-mirror.pid ] || ! kill -0 "$(cat /run/3012-mirror.pid 2>/dev/null)" 2>/dev/null; then
+        nohup sh -c 'sleep 60; while :; do nice -n 19 /usr/local/sbin/cityiscoding-mirror; sleep 600; done' </dev/null >/dev/null 2>&1 &
+        echo $! > /run/3012-mirror.pid
+      fi
+      echo hooks-ok
+      exit 0
+    fi
+
+    """#
 
     private static let hooksShares = #"""
     set -u
     OS_ID=$(. /etc/os-release 2>/dev/null; echo "${ID:-alpine}")
+    # Same hooks as the last full run and its results still in place: this boot takes the fast path (hooksFastBoot).
+    A3012_FAST=
+    if [ "$(cat /var/lib/3012/hooks.id 2>/dev/null)" = "${A3012_HOOKS_ID:-none}" ] && [ -s /etc/profile.d/3012.sh ] &&
+       grep -q '^MaxSessions 64' /etc/ssh/sshd_config 2>/dev/null; then A3012_FAST=1; fi
     # OpenWrt's BusyBox has no mountpoint applet.
     command -v mountpoint >/dev/null 2>&1 || mountpoint() {
       [ "$1" = -q ] && shift
@@ -295,7 +331,7 @@ public enum GuestScripts {
     # showed as "NIOConnectionError" and as shared folders that never became ready. Exempt QEMU's network and loopback,
     # first (before any reload), only where sshd knows the option, and keep the old file if sshd rejects the new one.
     SSHD_BIN=$(command -v sshd || echo /usr/sbin/sshd)
-    if ! grep -qi '^PerSourcePenaltyExemptList' /etc/ssh/sshd_config 2>/dev/null &&
+    if [ -z "$A3012_FAST" ] && ! grep -qi '^PerSourcePenaltyExemptList' /etc/ssh/sshd_config 2>/dev/null &&
        { "$SSHD_BIN" -T 2>/dev/null | grep -qi '^persourcepenalt' || grep -aqi persourcepenaltyexemptlist "$SSHD_BIN" 2>/dev/null; }; then
       cp /etc/ssh/sshd_config /etc/ssh/sshd_config.3012bak
       sed -i '1i PerSourcePenaltyExemptList 10.0.2.0/24,127.0.0.0/8' /etc/ssh/sshd_config
@@ -305,11 +341,11 @@ public enum GuestScripts {
     for m in 9pnet_virtio 9p; do modprobe "$m" 2>/dev/null; done
     # Older builds shared /etc, /opt, /var, /root, /home and /workspace; their fstab lines must go
     # (projects now live directly in /root, which the hooks below mount).
-    if grep -qE '^(lroot|lhome|letc|lopt|lvar|workspace)[[:space:]]' /etc/fstab 2>/dev/null; then
+    if [ -z "$A3012_FAST" ] && grep -qE '^(lroot|lhome|letc|lopt|lvar|workspace)[[:space:]]' /etc/fstab 2>/dev/null; then
       sed -i -E '/^(lroot|lhome|letc|lopt|lvar|workspace)[[:space:]]/d' /etc/fstab
     fi
     # cache=mmap lets tools map files on the shares (SQLite WAL, bundlers); changes still show on the iPhone at once.
-    sed -i -E '/[[:space:]]9p[[:space:]]/ s/cache=none/cache=mmap/' /etc/fstab 2>/dev/null
+    [ -z "$A3012_FAST" ] && sed -i -E '/[[:space:]]9p[[:space:]]/ s/cache=none/cache=mmap/' /etc/fstab 2>/dev/null
     tags=$(cat /sys/bus/virtio/drivers/9pnet_virtio/*/mount_tag 2>/dev/null | tr '\000' '\n')
     has_tag() { printf '%s\n' "$tags" | grep -qx "$1"; }
     share() {
@@ -329,7 +365,7 @@ public enum GuestScripts {
     # Files made in /workspace or /documents while the shares did not work stayed on the VM disk, hidden under the
     # mount now: copy them into the shared folder once ("tu-may-ao"). The disk copy is kept.
     mkdir -p /mnt/3012-rootfs
-    if mount -o bind / /mnt/3012-rootfs 2>/dev/null; then
+    if [ -z "$A3012_FAST" ] && mount -o bind / /mnt/3012-rootfs 2>/dev/null; then
       for d in documents; do
         mountpoint -q "/$d" || continue
         [ -e "/var/lib/3012/recovered-$d" ] && continue
@@ -351,7 +387,7 @@ public enum GuestScripts {
         sort -u /etc/ssh/authorized_keys/root -o /etc/ssh/authorized_keys/root
         chmod 755 /etc/ssh/authorized_keys; chmod 644 /etc/ssh/authorized_keys/root
         SSHD=$(command -v sshd || echo /usr/sbin/sshd)
-        if ! "$SSHD" -T 2>/dev/null | grep -i '^authorizedkeysfile' | grep -q '/etc/ssh/authorized_keys/%u'; then
+        if [ -z "$A3012_FAST" ] && ! "$SSHD" -T 2>/dev/null | grep -i '^authorizedkeysfile' | grep -q '/etc/ssh/authorized_keys/%u'; then
           sed -i '/^AuthorizedKeysFile/d' /etc/ssh/sshd_config
           sed -i '1i AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/authorized_keys/%u' /etc/ssh/sshd_config
           reload_sshd
@@ -454,7 +490,7 @@ public enum GuestScripts {
       touch /var/lib/3012/system-restored
     fi
     # Files on the shares belong to the iPhone user, not root: let git work there.
-    if command -v git >/dev/null 2>&1 && ! git config --system --get-all safe.directory 2>/dev/null | grep -qx '\*'; then
+    if [ -z "$A3012_FAST" ] && command -v git >/dev/null 2>&1 && ! git config --system --get-all safe.directory 2>/dev/null | grep -qx '\*'; then
       git config --system --add safe.directory '*'
     fi
 
@@ -848,6 +884,42 @@ public enum GuestScripts {
         > /etc/dpkg/dpkg.cfg.d/90-cityiscoding
       printf '%s\n' 'Acquire::Languages "none";' 'Acquire::PDiffs "false";' 'Acquire::Retries "3";' \
         > /etc/apt/apt.conf.d/90-cityiscoding
+      # man-db rebuilt its index after every install (minutes when emulated); manuals are not installed anyway.
+      rm -f /var/lib/man-db/auto-update
+      # Only main + universe of the release, -updates and -security: restricted, multiverse and backports made every
+      # `apt update` download and parse lists nothing here installs from (once; the next update refreshes them).
+      if [ ! -e /var/lib/3012/apt-sources-v1 ]; then
+        for f in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list.d/debian.sources; do
+          [ -f "$f" ] || continue
+          sed -i -E '/^Suites:/ s/ [a-z0-9]+-backports//g' "$f"
+          case "$f" in *ubuntu.sources) sed -i -E 's/^Components:.*/Components: main universe/' "$f" ;; esac
+        done
+        rm -f /var/lib/apt/3012-updated; mkdir -p /var/lib/3012; touch /var/lib/3012/apt-sources-v1
+      fi
+    fi
+    # Faster boots, once per system: every second of a boot is emulated.
+    if [ ! -e /var/lib/3012/boot-tuned-v1 ]; then
+      (
+        if command -v systemctl >/dev/null 2>&1; then
+          # Nothing here waits for "network online" (up to 2 min), snaps, the timers below or, after the first boot,
+          # cloud-init (Python, every boot).
+          systemctl mask systemd-networkd-wait-online.service NetworkManager-wait-online.service
+          systemctl disable --now snapd.service snapd.socket snapd.seeded.service snapd.apparmor.service
+          systemctl disable --now motd-news.timer man-db.timer e2scrub_all.timer fstrim.timer apt-daily.timer apt-daily-upgrade.timer
+          [ -d /etc/cloud ] && touch /etc/cloud/cloud-init.disabled
+          # No boot menu wait, and far fewer lines on the emulated serial console.
+          if command -v update-grub >/dev/null 2>&1; then
+            mkdir -p /etc/default/grub.d
+            printf '%s\n' 'GRUB_TIMEOUT=0' 'GRUB_TIMEOUT_STYLE=hidden' 'GRUB_RECORDFAIL_TIMEOUT=0' \
+              'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT quiet systemd.show_status=auto"' \
+              > /etc/default/grub.d/99-cityiscoding.cfg
+            update-grub
+          fi
+        elif [ -f /etc/default/grub ] && command -v grub-mkconfig >/dev/null 2>&1; then
+          sed -i -E 's/^#?GRUB_TIMEOUT=.*/GRUB_TIMEOUT=0/' /etc/default/grub && grub-mkconfig -o /boot/grub/grub.cfg
+        fi
+        mkdir -p /var/lib/3012 && touch /var/lib/3012/boot-tuned-v1
+      ) </dev/null >/var/log/3012-boot-tune.log 2>&1 &
     fi
     # Base tools terminal tabs rely on (one background transaction).
     need=
@@ -902,6 +974,8 @@ public enum GuestScripts {
       nohup sh -c 'sleep 60; while :; do nice -n 19 /usr/local/sbin/cityiscoding-mirror; sleep 600; done' </dev/null >/dev/null 2>&1 &
       echo $! > /run/3012-mirror.pid
     fi
+    # The next boot with these same hooks takes the fast path.
+    mkdir -p /var/lib/3012 && echo "${A3012_HOOKS_ID:-}" > /var/lib/3012/hooks.id
     echo hooks-ok
     """#
 

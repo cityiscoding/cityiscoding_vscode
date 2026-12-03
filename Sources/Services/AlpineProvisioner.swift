@@ -188,9 +188,14 @@ public final class AlpineProvisioner: ObservableObject {
         progress = 0
         currentItem = ""
 
-        // `node` must run before npm/yarn are touched; the crashing Alpine 3.19 build is replaced here.
+        // `node` must run before npm/yarn are touched; the crashing Alpine 3.19 build is replaced here. On Debian and
+        // Ubuntu Node.js is the official tarball, independent of apt: it downloads and unpacks while the packages
+        // install instead of before them.
         var nodeReady = true
-        if nodeActive {
+        var nodeTask: Task<Bool, Never>?
+        if nodeActive && system.usesApt {
+            nodeTask = Task { @MainActor in await AlpineNodeCompat.shared.ensureNode(force: force) }
+        } else if nodeActive {
             phase = .installing("Đang kiểm tra Node.js…")
             nodeReady = await AlpineNodeCompat.shared.ensureNode(force: force)
             if !nodeReady { appendLog("✗ node: " + AlpineNodeCompat.shared.summary) }
@@ -207,6 +212,8 @@ public final class AlpineProvisioner: ObservableObject {
             groupStates["node"] = .failed(AlpineNodeCompat.shared.summary)
         }
         if pending.isEmpty {
+            if let nodeTask { nodeReady = await nodeTask.value }
+            if nodeActive && !nodeReady { groupStates["node"] = .failed(AlpineNodeCompat.shared.summary) }
             await postSetup(alpine: alpine)
             phase = nodeReady ? .finished : .failed(AlpineNodeCompat.shared.summary)
             lastCheck = Date()
@@ -219,6 +226,7 @@ public final class AlpineProvisioner: ObservableObject {
         }
 
         if !hasNetwork {
+            nodeTask?.cancel()
             phase = .failed("Không có mạng để cài gói")
             return
         }
@@ -296,6 +304,10 @@ public final class AlpineProvisioner: ObservableObject {
         }
 
         if !newlyUnavailable.isEmpty { rememberUnavailable(newlyUnavailable, alpine: alpine) }
+        if let nodeTask {
+            nodeReady = await nodeTask.value
+            if !nodeReady { groupStates["node"] = .failed(AlpineNodeCompat.shared.summary) }
+        }
         await postSetup(alpine: alpine)
         lastCheck = Date()
         progress = 1

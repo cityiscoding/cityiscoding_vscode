@@ -100,7 +100,19 @@ Checks: Linux harnesses for the edited functions (identifier cache, batched log 
   hooks: apt helpers/shims only where apt-get exists, reload_sshd via /etc/init.d/sshd or `sv hup`, base tools via xbps.
   ToolchainSystem .openwrt (apk, names checked vs 25.12 index) / .void (xbps, names NOT checked); job xbps branch;
   AlpineNodeCompat: Void → xbps nodejs, OpenWrt → clear "no Node.js". CI: guests openwrt, void (CHECKS_OPENWRT/VOID).
-- Next: push main → watch "Linux guests" jobs Boot openwrt / Boot void → fix from logs → add to `selectable` when green.
+- CI c8b4e9f: IPA ok; ubuntu-minimal, dietpi ok; alpine + alpine-tiny FAILED (my `command -v apt-get` test: Alpine has an
+  apt-get shim → use dpkg); openwrt + void FAILED at `mount /dev/vda2` (live ISO: ext4/vfat modules not loaded → modprobe,
+  mount -t). Both got through DHCP, download, checksum, partitioning.
+## Request 5 (2026-12-03): faster VM restart after reopening the app, faster package installs, per Linux type
+- Screenshot bug: provisioner stuck "Đang kết nối lại máy ảo" 0 %: VMGuestSSH.run trims \n → empty log chunk lost the \n
+  after __LOG → parsePoll nil → treated as unreachable, never saw done. Fix: poll prints `\n__TC_END__`; parser uses it.
+  Regression parses trimmed answers (mutation with the old parser hangs/fails).
+- Restart: hooks fast path (A3012_HOOKS_ID = FNV-1a of the hooks; /var/lib/3012/hooks.id written at the end of a full
+  run) → later boots only mount shares + per-boot pieces. One-time boot tuning (background, marker boot-tuned-v1):
+  systemd: mask *-wait-online, disable snapd + timers, cloud-init.disabled, GRUB_TIMEOUT=0 + quiet (update-grub);
+  GRUB-based OpenRC: GRUB_TIMEOUT=0. OpenWrt install: grub timeout 0; Void install: GRUB_TIMEOUT=0 + quiet.
+- Installs: apt sources trimmed (Ubuntu main+universe, no backports; marker apt-sources-v1), man-db auto-update off,
+  NEEDRESTART_SUSPEND; apk index kept (update at most every 6 h, no --no-cache); Node.js tarball in parallel on apt.
 
 ## Open
 - Repo-level skills for Claude Code (find-skills, swiftui-pro, bash-defensive-patterns) need the user to run
