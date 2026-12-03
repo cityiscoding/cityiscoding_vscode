@@ -1839,7 +1839,7 @@ public final class TheosBuildService: ObservableObject {
         cfg.httpMaximumConnectionsPerHost = 2
         cfg.timeoutIntervalForRequest = requestTimeout
         cfg.timeoutIntervalForResource = resourceTimeout
-        let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.0.0"
+        let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "7.0.0"
         cfg.httpAdditionalHeaders = [
             "User-Agent": "Cityiscoding/\(appVer) (iOS)",
             "Accept": "application/json, application/octet-stream;q=0.9, */*;q=0.8"

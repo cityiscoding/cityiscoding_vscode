@@ -65,6 +65,19 @@
       (release v6.0.0-b147); "Linux guests" success — regressions incl. toolchain + skills, real boots of alpine,
       alpine-tiny, dietpi, debian13, ubuntu-minimal (each runs check_toolchain).
 
+## Request 3 (2026-12-03): review everything for smoothness, push to `main`, build IPA 7.0 (token use allowed)
+Evidence-based changes (static analysis; no device run here):
+- QEMUEngine: QEMU thread QoS USER_INTERACTIVE → USER_INITIATED (since b378986; vCPU threads on the UI's class).
+- VirtualMachineService.consoleTail no longer @Published (only read internally; IDEShell observes the service).
+- WorkspaceManager.updateActiveContent: disk write stays per keystroke; external-folder copy, sync event, live reload
+  and diff decoration are debounced (450 ms) and flushed on save / tab close / workspace switch.
+- CodeIntelligenceService: buffer identifiers cached (1.5 s, length jump, head change) instead of a 75K regex pass
+  per keystroke; regex compiled once.
+- ExtensionManagerService.hostLog: lines batched, published at most 4×/s (was one publish per host line).
+- Version 7.0.0 (build 30) in project.yml and the Swift fallbacks.
+- Repo skills installed by the user (find-skills, swiftui-pro, bash-defensive-patterns + skills-lock.json) committed.
+Checks: Linux harnesses for the edited functions (identifier cache, batched log 501 lines → 2 publishes), regressions.
+
 ## Open
 - Repo-level skills for Claude Code (find-skills, swiftui-pro, bash-defensive-patterns) need the user to run
   `npx skills add …` themselves (permission classifier denied it for the agent).

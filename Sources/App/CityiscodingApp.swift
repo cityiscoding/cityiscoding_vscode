@@ -2267,7 +2267,7 @@ public struct MainIDEWorkspaceView: View {
             branch: gitService.currentBranch,
             changes: gitService.changedFiles.count,
             language: workspace.activeTab?.language.shortBadgeName ?? "",
-            version: (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.0.0",
+            version: (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "7.0.0",
             onMachine: { handleActivity(.terminal) },
             onBranch: { handleActivity(.git) },
             onLanguage: { showLanguagePickerSheet = true }
@@ -2591,7 +2591,7 @@ public struct MainIDEWorkspaceView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             BrandWordmarkView(height: 22, inkColor: Color(hex: palette.foreground))
                             Text(preferences.tr("Soạn mã và máy trạm từ xa", "Code editor and remote workstation")
-                                 + " · " + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "6.0.0"))
+                                 + " · " + ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "7.0.0"))
                                 .font(.system(size: 12))
                                 .foregroundColor(Color(hex: palette.gutterForeground))
                         }
