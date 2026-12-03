@@ -602,12 +602,14 @@ public enum AIProviderClient {
                 }
                 }
             }
-            // Only anonymous Classic has this short first-output deadline. Paid reasoning and CLI agents retain their limits.
+            // Only anonymous Classic has a first-output deadline. Paid reasoning and CLI agents retain their limits.
+            // Classic now queues anonymous requests and sends the whole answer at once: measured 2026-12-03, the
+            // first byte came after 17 s (500-char prompt) and 44-46 s (6-12.5K chars), so 25 s failed every agent turn.
             let deadline = Task {
                 guard AIFreeModelCatalog.isClassic(rawBase), key.isEmpty else { return }
-                do { try await Task.sleep(nanoseconds: 25_000_000_000) } catch { return }
+                do { try await Task.sleep(nanoseconds: UInt64(AIFreeModelCatalog.classicFirstOutputSeconds) * 1_000_000_000) } catch { return }
                 guard !Task.isCancelled, !freeState.hasReceived else { return }
-                continuation.finish(throwing: AIProviderError.unavailable("Pollinations Classic không trả lời trong 25 giây. Dịch vụ miễn phí có thể đang ngoại tuyến; không chuyển sang model trả phí."))
+                continuation.finish(throwing: AIProviderError.unavailable("Pollinations Classic không trả lời trong \(AIFreeModelCatalog.classicFirstOutputSeconds) giây. Dịch vụ miễn phí có thể đang quá tải; không chuyển sang model trả phí."))
                 task.cancel()
             }
             continuation.onTermination = { @Sendable _ in deadline.cancel(); task.cancel() }

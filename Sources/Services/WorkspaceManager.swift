@@ -1715,10 +1715,12 @@ public final class WorkspaceManager: ObservableObject {
                 try fm.createDirectory(at: dstItem, withIntermediateDirectories: true)
                 try copyDirectoryContentsRecursively(from: item, to: dstItem)
             } else {
-                if let data = try? Data(contentsOf: item) {
+                // copyItem clones on APFS (same volume: no data is read or written) and streams otherwise; reading
+                // each file into memory and writing it atomically (temp file + rename) is only the fallback.
+                if fm.fileExists(atPath: dstItem.path) { try? fm.removeItem(at: dstItem) }
+                if (try? fm.copyItem(at: item, to: dstItem)) == nil {
+                    let data = try Data(contentsOf: item)
                     try data.write(to: dstItem, options: .atomic)
-                } else {
-                    try? fm.copyItem(at: item, to: dstItem)
                 }
             }
         }

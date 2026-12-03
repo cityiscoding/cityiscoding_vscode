@@ -42,11 +42,38 @@ public final class CodexCLIService: ObservableObject {
 
     private var loginTask: Task<Void, Never>?
     private var loginWake = false
+    private var switchedToBrowser = false
+    private var loginMethod: LoginMethod = .deviceCode
 
     private init() {
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.loginWake = true }
         }
+    }
+
+    /// The sign-in job, detached from SSH: device code, then the browser flow when OpenAI refuses device codes
+    /// (HTTP 404 "not enabled", or another 4xx on the user-code request). `$1` = device | browser.
+    nonisolated static let loginScript = #"""
+    #!/bin/sh
+    D="$HOME/.3012-codex"
+    OUT="$D/login.out"
+    rc=1
+    if [ "$1" != browser ]; then
+      codex login --device-auth >> "$OUT" 2>&1 </dev/null; rc=$?
+      if [ "$rc" != 0 ] && grep -qiE 'not enabled|device code request failed|status 40[0-9]' "$OUT"; then
+        set -- browser
+      fi
+    fi
+    if [ "$1" = browser ]; then
+      echo "__CODEX_BROWSER__" >> "$OUT"
+      # No browser in the VM: the URL is read from the output and opened on the iPhone.
+      BROWSER=true codex login >> "$OUT" 2>&1 </dev/null; rc=$?
+    fi
+    echo "exit:$rc" > "$D/login.done"
+    """#
+
+    nonisolated static var writeLoginScript: String {
+        "printf %s '\(Data(loginScript.utf8).base64EncodedString())' | base64 -d > \"$D/login.sh\"\n"
     }
 
     /// The CLI keeps its sign-in and sessions under CODEX_HOME on the VM disk (not the shared /root).
@@ -111,14 +138,38 @@ D="$HOME/.3012-codex"; mkdir -p "$D"; chmod 700 "$D"
     }
 
     /// The newest release on GitHub with the digests of its static musl builds.
+    /// Anonymous first; GitHub allows 60 anonymous API calls an hour per address, which a carrier NAT shares with
+    /// many phones, so a refusal is retried with the signed-in GitHub account (if any).
     nonisolated static func latestRelease() async -> CodexOutput.Release? {
-        guard let url = URL(string: "https://api.github.com/repos/openai/codex/releases/latest") else { return nil }
-        var request = URLRequest(url: url, timeoutInterval: 20)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("Cityiscoding", forHTTPHeaderField: "User-Agent")
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
-        return CodexOutput.release(fromAPI: data)
+        await latestReleaseResult().release
+    }
+
+    nonisolated static func latestReleaseResult() async -> (release: CodexOutput.Release?, problem: String) {
+        guard let url = URL(string: "https://api.github.com/repos/openai/codex/releases/latest") else { return (nil, "URL") }
+        func fetch(_ token: String) async -> (Int, Data) {
+            var request = URLRequest(url: url, timeoutInterval: 25)
+            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            request.setValue("Cityiscoding", forHTTPHeaderField: "User-Agent")
+            if !token.isEmpty { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
+            guard let (data, response) = try? await URLSession.shared.data(for: request) else { return (-1, Data()) }
+            return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
+        }
+        var (status, data) = await fetch("")
+        if status != 200 {
+            let token = await MainActor.run { GitHubAccountService.shared.activeToken }
+            if !token.isEmpty { (status, data) = await fetch(token) }
+        }
+        guard status == 200 else {
+            let problem: String
+            switch status {
+            case -1: problem = "không kết nối được api.github.com"
+            case 403, 429: problem = "GitHub giới hạn lượt gọi API từ mạng này (HTTP \(status)); đăng nhập GitHub trong app rồi thử lại"
+            default: problem = "GitHub trả HTTP \(status)"
+            }
+            return (nil, problem)
+        }
+        guard let release = CodexOutput.release(fromAPI: data) else { return (nil, "bản phát hành không có gói musl kèm SHA-256") }
+        return (release, "")
     }
 
     /// Installs (or updates to) the newest official release: download, SHA-256 check, unpack next to the older
@@ -128,16 +179,17 @@ D="$HOME/.3012-codex"; mkdir -p "$D"; chmod 700 "$D"
         isInstalling = true
         defer { isInstalling = false }
         installLog = "Đang tìm bản Codex CLI mới nhất (github.com/openai/codex)…\n"
-        guard let release = await Self.latestRelease() else {
-            installLog += "Không đọc được bản phát hành mới nhất từ GitHub. Thử lại sau.\n"
+        let lookup = await Self.latestReleaseResult()
+        guard let release = lookup.release else {
+            installLog += "Không đọc được bản phát hành mới nhất từ GitHub: \(lookup.problem).\n"
             return
         }
         var cases = ""
         for (arch, asset) in release.assets.sorted(by: { $0.key < $1.key }) {
             cases += "  \(arch)) URL='\(asset.url)'; SHA=\(asset.sha256) ;;\n"
         }
-        installLog += "Cài Codex CLI \(release.version)…\n"
-        let script = Self.prelude + """
+        installLog += "Cài Codex CLI \(release.version) (gói ~115 MB, tải và giải nén trong máy ảo)…\n"
+        let job = """
         V='\(release.version)'
         case "$(uname -m)" in
         \(cases)  *) echo "Codex CLI không có bản cho $(uname -m)"; exit 4 ;;
@@ -164,16 +216,56 @@ D="$HOME/.3012-codex"; mkdir -p "$D"; chmod 700 "$D"
         for old in "$DIR"/*; do [ "$old" = "$DIR/$V" ] || rm -rf "$old"; done
         codex --version 2>&1 | head -n 1
         """
-        let result = await VMGuestSSH.shared.run(script, timeout: 45 * 60)
-        installLog += ClaudeCodeSSHService.stripANSI(result.output) + "\n"
+        // Detached from SSH (output in files, polled): a dropped channel or the app in the background no longer
+        // fails a download of this size half way.
+        let start = Self.prelude + """
+        printf %s '\(Data(job.utf8).base64EncodedString())' | base64 -d > "$D/install.sh"
+        P=$(cat "$D/install.pid" 2>/dev/null)
+        if [ -n "$P" ] && kill -0 "$P" 2>/dev/null && grep -qa 'install[.]sh' "/proc/$P/cmdline" 2>/dev/null; then echo running; exit 0; fi
+        : > "$D/install.out"; : > "$D/install.done"
+        S=""; command -v setsid >/dev/null 2>&1 && S=setsid
+        nohup $S sh -c 'sh "$HOME/.3012-codex/install.sh" > "$HOME/.3012-codex/install.out" 2>&1; echo "exit:$?" > "$HOME/.3012-codex/install.done"' </dev/null >/dev/null 2>&1 &
+        echo $! > "$D/install.pid"
+        echo started
+        """
+        let started = await VMGuestSSH.shared.run(start, timeout: 60)
+        guard started.output.contains("started") || started.output.contains("running") else {
+            installLog += "Không khởi động được bước cài trong máy ảo: " + String(started.output.prefix(200)) + "\n"
+            return
+        }
+        let begin = Date()
+        var misses = 0
+        var shown = 0
+        while Date().timeIntervalSince(begin) < 45 * 60, !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            let poll = await VMGuestSSH.shared.run(Self.prelude + "cat \"$D/install.out\" 2>/dev/null | tail -c 4000; printf '\\n__INSTALL_DONE__:%s' \"$(cat \"$D/install.done\" 2>/dev/null)\"", timeout: 25)
+            let raw = ClaudeCodeSSHService.stripANSI(poll.output)
+            guard let marker = raw.range(of: "__INSTALL_DONE__:", options: .backwards) else {
+                misses += 1
+                if misses >= 40 { installLog += "Mất kết nối tới máy ảo trong lúc cài; bước cài vẫn chạy tiếp trong máy ảo, mở lại mục ChatGPT để xem.\n"; break }
+                continue
+            }
+            misses = 0
+            let text = String(raw[..<marker.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.count != shown {
+                installLog = String((installLog.components(separatedBy: "\n--\n").first ?? installLog) + "\n--\n" + text)
+                shown = text.count
+            }
+            if !raw[marker.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { break }
+        }
         await refreshStatus()
     }
 
     // MARK: - Sign-in (the CLI's own device code or browser flow)
 
-    public func beginLogin() async {
+    public enum LoginMethod { case deviceCode, browser }
+
+    /// Device code first (works from anywhere); when OpenAI refuses device codes for the account / workspace, the same
+    /// job continues with the CLI's browser sign-in, whose localhost:1455 callback is forwarded into the VM.
+    public func beginLogin(method: LoginMethod = .deviceCode) async {
         guard !loggingIn else { return }
         loggingIn = true
+        loginMethod = method
         loginURL = nil
         loginCode = ""
         loginMessage = "Đang chuẩn bị Codex CLI trong máy ảo…"
@@ -190,12 +282,12 @@ D="$HOME/.3012-codex"; mkdir -p "$D"; chmod 700 "$D"
             loggingIn = false
             return
         }
-        loginMessage = "Đang xin mã đăng nhập từ OpenAI…"
+        loginMessage = method == .browser ? "Đang mở đăng nhập ChatGPT qua trình duyệt…" : "Đang xin mã đăng nhập từ OpenAI…"
         await stopLoginProcess()
-        let script = Self.prelude + """
+        let script = Self.prelude + Self.writeLoginScript + """
         : > "$D/login.out"; : > "$D/login.done"
         S=""; command -v setsid >/dev/null 2>&1 && S=setsid
-        nohup $S sh -c 'codex login --device-auth >> "$HOME/.3012-codex/login.out" 2>&1 </dev/null; echo "exit:$?" > "$HOME/.3012-codex/login.done"' </dev/null >/dev/null 2>&1 &
+        nohup $S sh "$D/login.sh" \(method == .browser ? "browser" : "device") </dev/null >/dev/null 2>&1 &
         echo started
         """
         let started = await VMGuestSSH.shared.run(script, timeout: 30)
@@ -210,6 +302,7 @@ D="$HOME/.3012-codex"; mkdir -p "$D"; chmod 700 "$D"
 
     private func pollLogin() async {
         let startedAt = Date()
+        switchedToBrowser = false
         var failures = 0
         while !Task.isCancelled, Date().timeIntervalSince(startedAt) < 20 * 60 {
             let result = await VMGuestSSH.shared.run(Self.prelude + "tail -c 6000 \"$D/login.out\"; printf '\\n__DONE__:%s' \"$(cat \"$D/login.done\" 2>/dev/null)\"", timeout: 25)
@@ -223,16 +316,27 @@ D="$HOME/.3012-codex"; mkdir -p "$D"; chmod 700 "$D"
             failures = 0
             let text = raw.components(separatedBy: "__DONE__:").first ?? ""
             let done = raw.components(separatedBy: "__DONE__:").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if loginCode.isEmpty, let code = CodexOutput.deviceCode(in: text) {
+            let browserStep = CodexOutput.browserStep(of: text)
+            if browserStep != nil, !switchedToBrowser {
+                // The device code was refused: the browser sign-in replaces it.
+                switchedToBrowser = true
+                loginCode = ""
+                loginURL = nil
+            }
+            let current = browserStep ?? text
+            if loginCode.isEmpty, browserStep == nil, let code = CodexOutput.deviceCode(in: current) {
                 loginCode = code
                 UIPasteboard.general.string = code
                 loginMessage = "Mã đã được sao chép: dán vào trang OpenAI, xác nhận rồi quay lại app."
             }
-            if loginURL == nil, let url = CodexOutput.loginURL(in: text) {
+            if loginURL == nil, let url = CodexOutput.loginURL(in: current) {
                 // Browser sign-in: its redirect goes to the CLI's localhost port in the VM.
                 await TerminalLoopbackBridge.prepare(for: url)
                 loginURL = url
-                if loginCode.isEmpty { loginMessage = "Đăng nhập ChatGPT trên trang vừa mở; Cityiscoding chờ Codex CLI xác nhận…" }
+                if loginCode.isEmpty {
+                    loginMessage = (switchedToBrowser && loginMethod == .deviceCode ? "Tài khoản chưa bật đăng nhập bằng mã thiết bị, nên Cityiscoding chuyển sang đăng nhập qua trình duyệt. " : "")
+                        + "Đăng nhập ChatGPT trên trang vừa mở rồi quay lại app; Cityiscoding chờ Codex CLI xác nhận…"
+                }
                 UIApplication.shared.open(url, options: [:], completionHandler: nil)
             }
             if !done.isEmpty {
@@ -264,7 +368,9 @@ D="$HOME/.3012-codex"; mkdir -p "$D"; chmod 700 "$D"
         guard signedIn else {
             var tail = String(output.trimmingCharacters(in: .whitespacesAndNewlines).suffix(400))
             if tail.lowercased().contains("device") && (tail.lowercased().contains("not enabled") || tail.lowercased().contains("disabled")) {
-                tail += "\n\nBật “device code login” trong Cài đặt › Bảo mật của ChatGPT (hoặc nhờ quản trị workspace) rồi thử lại."
+                tail += "\n\nBật “device code login” trong Cài đặt › Bảo mật của ChatGPT (hoặc nhờ quản trị workspace), hoặc dùng “Đăng nhập qua trình duyệt”."
+            } else if switchedToBrowser || output.contains(CodexOutput.browserMarker) {
+                tail += "\n\nĐăng nhập qua trình duyệt cần Cityiscoding chạy nền tới khi trang báo thành công (Safari chuyển về localhost:1455 của máy ảo)."
             }
             loginMessage = "Codex CLI chưa đăng nhập (\(exit)). CLI báo: " + (tail.isEmpty ? "(không có gì)" : tail)
             return
@@ -282,7 +388,7 @@ D="$HOME/.3012-codex"; mkdir -p "$D"; chmod 700 "$D"
     }
 
     private func stopLoginProcess() async {
-        _ = await VMGuestSSH.shared.run("pkill -f '[c]odex login' 2>/dev/null; true", timeout: 20)
+        _ = await VMGuestSSH.shared.run("pkill -f '[c]odex login' 2>/dev/null; pkill -f '[.]3012-codex/login[.]sh' 2>/dev/null; true", timeout: 20)
     }
 
     public func logout() async {

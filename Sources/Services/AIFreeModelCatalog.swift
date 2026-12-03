@@ -39,6 +39,9 @@ public enum AIFreeModelCatalog {
 
     public static let classicBase = "https://text.pollinations.ai/openai#"
     public static let pollinationsModels: [String] = ["openai-fast"]
+    /// How long an anonymous Classic request may stay without output. Classic queues anonymous requests and answers in
+    /// one piece (17-46 s measured 2026-12-03), so this is well above that.
+    public static let classicFirstOutputSeconds = 120
 
     public static func isClassic(_ base: String) -> Bool {
         URLComponents(string: base)?.host?.lowercased() == "text.pollinations.ai"

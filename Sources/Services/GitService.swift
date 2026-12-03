@@ -3,7 +3,7 @@ import CryptoKit
 import Foundation
 import ZIPFoundation
 
-private final class GitHubRedirectSanitizerDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class GitHubRedirectSanitizerDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -524,6 +524,22 @@ public final class GitService: ObservableObject {
             while FileManager.default.fileExists(atPath: parentDocumentsURL.appendingPathComponent(name).path) {
                 name = "\(repo)-\(number)"
                 number += 1
+            }
+            // Fast path: the app unpacks the commit onto the iPhone storage (/root in the VM) while the VM fetches
+            // only the git data; the classic clone below stays the fallback.
+            let fast = await FastGitClone.run(owner: owner, repo: repo, branch: branchOverride ?? "",
+                                              destination: parentDocumentsURL.appendingPathComponent(name, isDirectory: true),
+                                              token: resolvedGitHubToken) { [weak self] stage, detail, fraction in
+                self?.showCloneProgress(CloneStatus(repo: "\(owner)/\(repo)", stage: stage, detail: detail, fraction: fraction))
+            }
+            switch fast {
+            case .cloned(let url, _, let fixed):
+                let rewritten: String = fixed > 0 ? ", git ghi lại \(fixed) tệp" : ""
+                statusBanner = L10n.tr("Đã clone vào “\(name)” (git thật, tệp ghi thẳng vào bộ nhớ iPhone\(rewritten)). Lịch sử commit cũ đang được tải thêm ở nền.",
+                                       "Cloned into “\(name)” (real git, files written straight to the iPhone storage). Older history is being fetched in the background.")
+                return url
+            case .unavailable(let reason):
+                AppDiagnosticLog.shared.record("clone", "fast clone unavailable: " + reason)
             }
             if let cloned = await CodespacesService.shared.clone(repository: "\(owner)/\(repo)", folder: name,
                                                                  parent: parentDocumentsURL, branch: branchOverride ?? "",

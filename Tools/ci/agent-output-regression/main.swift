@@ -56,6 +56,19 @@ check(CodexOutput.signedIn("Not logged in") == false, "codex status no")
 check(CodexOutput.signedIn("") == nil, "codex status unknown")
 check(CodexOutput.signInMethod("Logged in using ChatGPT\n") == "ChatGPT", "codex sign-in method")
 check(CodexOutput.version(in: "codex-cli 0.173.0") == "0.173.0", "codex version")
+// codex-rs/cli/src/login.rs (rust-v0.173.0): an API key login reports "API key configured - sk-…".
+check(CodexOutput.signedIn("API key configured - sk-proj-***ABCD") == true, "codex status api key")
+check(CodexOutput.signInMethod("API key configured - sk-proj-***ABCD") == "API key", "codex api key method")
+// Device codes refused → Cityiscoding's job switches to the browser flow; only what follows the marker counts.
+let fellBack = "Error logging in with device code: device code login is not enabled for this Codex server.\n"
+    + CodexOutput.browserMarker + "\n" + browser.replacingOccurrences(of: "localhost%3A1455", with: "127.0.0.1%3A1455")
+check(CodexOutput.browserStep(of: device) == nil, "device flow has no browser step")
+check(CodexOutput.browserStep(of: fellBack).flatMap { CodexOutput.loginURL(in: $0) }?.host == "auth.openai.com", "browser step URL")
+check(CodexOutput.browserStep(of: fellBack).flatMap { CodexOutput.deviceCode(in: $0) } == nil, "browser step has no device code")
+// The 0.173 device prompt (colour codes already stripped by the app).
+let prompt173 = "\nWelcome to Codex [v0.173.0]\nOpenAI's command-line coding agent\n\n1. Open this link in your browser and sign in to your account\n   https://auth.openai.com/codex/device\n\n2. Enter this one-time code (expires in 15 minutes)\n   ABCD-EFGH\n\nContinue only if you started this login in Codex. If a website or another person gave you this code, cancel.\n"
+check(CodexOutput.deviceCode(in: prompt173) == "ABCD-EFGH", "codex 0.173 device code")
+check(CodexOutput.loginURL(in: prompt173)?.absoluteString == "https://auth.openai.com/codex/device", "codex 0.173 device URL")
 
 // Release assets: only digests that are real SHA-256 values.
 let api = """

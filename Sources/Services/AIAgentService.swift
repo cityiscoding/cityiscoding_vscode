@@ -2133,7 +2133,8 @@ public final class AIAgentService: ObservableObject {
                 // can take a minute to start, and a silent spinner looks like a frozen app.
                 let waiting = WaitFlag()
                 let label = hop.model.isEmpty ? hop.profileName : "\(hop.profileName) · \(hop.model)"
-                let slowHint = hop.format.isAgentHosted ? " · agent CLI chạy trong máy ảo nên khởi động chậm" : ""
+                let slowHint = hop.format.isAgentHosted ? " · agent CLI chạy trong máy ảo nên khởi động chậm"
+                    : (AIFreeModelCatalog.isClassic(hop.baseURL) ? " · dịch vụ miễn phí xếp hàng rồi trả cả câu một lần (thường 20-50 s)" : "")
                 if !isContinuation { activityStatus = "Đang gửi yêu cầu tới \(label)…" }
                 let ticker = Task { @MainActor [weak self] in
                     var seconds = 0

@@ -57,14 +57,18 @@ struct AgentTimelineView: View {
 struct AgentDot: View {
     let color: Color
     var pulsing = false
+    @State private var dim = false
 
     var body: some View {
         Group {
             if pulsing {
-                TimelineView(.periodic(from: .now, by: 0.1)) { timeline in
-                    Circle().fill(color)
-                        .opacity(0.3 + 0.7 * abs(sin(timeline.date.timeIntervalSinceReferenceDate * 3.2)))
-                }
+                // A render-server animation: the view's body is not re-run for every frame (a 10 Hz TimelineView per
+                // running line competed with the streamed text for the main thread).
+                Circle().fill(color)
+                    .opacity(dim ? 0.3 : 1)
+                    .animation(.easeInOut(duration: 0.5).repeatForever(autoreverses: true), value: dim)
+                    .onAppear { dim = true }
+                    .onDisappear { dim = false }
             } else {
                 Circle().fill(color)
             }
@@ -589,23 +593,26 @@ struct AgentStatusLine: View {
 
     var body: some View {
         Button { onTap?() } label: {
-            TimelineView(.periodic(from: .now, by: 0.1)) { timeline in
-                let time = timeline.date.timeIntervalSinceReferenceDate
-                HStack(spacing: 7) {
-                    Text(Self.frames[Int(time / 0.12) % Self.frames.count])
+            // Only the glyph (5 Hz) and the meter (1 Hz) are re-rendered by timelines; the shimmer runs as a
+            // render-server animation. One 10 Hz timeline around everything rebuilt the whole row while text streamed.
+            HStack(spacing: 7) {
+                TimelineView(.periodic(from: .now, by: 0.2)) { timeline in
+                    Text(Self.frames[Int(timeline.date.timeIntervalSinceReferenceDate / 0.2) % Self.frames.count])
                         .font(.system(size: 13, weight: .bold))
                         .foregroundColor(tint)
                         .frame(width: 15)
-                    shimmer(phase: (time.truncatingRemainder(dividingBy: 1.8)) / 1.8)
-                    Spacer(minLength: 4)
+                }
+                AgentShimmerText(text: status, color: Color(hex: palette.foreground))
+                Spacer(minLength: 4)
+                TimelineView(.periodic(from: .now, by: 1)) { timeline in
                     Text(meter(at: timeline.date))
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundColor(Color(hex: palette.gutterForeground))
-                    if onTap != nil {
-                        Image(systemName: "info.circle")
-                            .font(.system(size: 11))
-                            .foregroundColor(Color(hex: palette.gutterForeground))
-                    }
+                }
+                if onTap != nil {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 11))
+                        .foregroundColor(Color(hex: palette.gutterForeground))
                 }
             }
             .padding(.horizontal, 10)
@@ -617,28 +624,40 @@ struct AgentStatusLine: View {
         .accessibilityLabel(status)
     }
 
-    private func shimmer(phase: Double) -> some View {
-        let label = Text(status)
-            .font(.system(size: 11, weight: .medium))
-        return label
-            .foregroundColor(Color(hex: palette.foreground).opacity(0.65))
-            .lineLimit(2)
-            .multilineTextAlignment(.leading)
-            .overlay(
-                LinearGradient(colors: [.clear, Color(hex: palette.foreground), .clear],
-                               startPoint: UnitPoint(x: phase * 1.6 - 0.6, y: 0.5),
-                               endPoint: UnitPoint(x: phase * 1.6, y: 0.5))
-                    .mask(label.lineLimit(2).multilineTextAlignment(.leading))
-                    .allowsHitTesting(false)
-            )
-    }
-
     private func meter(at date: Date) -> String {
         guard let start = startedAt() else { return "" }
         let elapsed = Int(max(0, date.timeIntervalSince(start)))
         let time = elapsed < 60 ? "\(elapsed)s" : "\(elapsed / 60)m\(elapsed % 60)s"
         let count = received()
         return count > 0 ? "\(time) · ↓\(count >= 1000 ? String(format: "%.1fk", Double(count) / 1000) : "\(count)")" : time
+    }
+}
+
+/// The status text with a light band sweeping across it (Core Animation drives the offset; no per-frame body).
+struct AgentShimmerText: View {
+    let text: String
+    let color: Color
+    @State private var sweep = false
+
+    var body: some View {
+        let label = Text(text)
+            .font(.system(size: 11, weight: .medium))
+            .lineLimit(2)
+            .multilineTextAlignment(.leading)
+        label
+            .foregroundColor(color.opacity(0.65))
+            .overlay(
+                GeometryReader { proxy in
+                    LinearGradient(colors: [.clear, color, .clear], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: max(24, proxy.size.width * 0.6))
+                        .offset(x: sweep ? proxy.size.width : -proxy.size.width * 0.6)
+                        .animation(.linear(duration: 1.8).repeatForever(autoreverses: false), value: sweep)
+                }
+                .mask(label)
+                .allowsHitTesting(false)
+            )
+            .onAppear { sweep = true }
+            .onDisappear { sweep = false }
     }
 }
 

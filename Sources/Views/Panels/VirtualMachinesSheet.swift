@@ -92,6 +92,14 @@ struct VirtualMachinesSheet: View {
             .foregroundColor(jit.isEnabled ? .green : .secondary)
     }
 
+    private func summary(_ vm: VirtualMachineConfig) -> String {
+        let system: String = vm.mode == .desktop ? vm.desktopOS.title : vm.linuxDistro.name
+        let ram: String = vm.mode == .terminal && vm.autoMemory
+            ? preferences.tr(" · RAM tự động (≥ \(vm.memoryMB) MB)", " · auto RAM (≥ \(vm.memoryMB) MB)") : " · \(vm.memoryMB) MB"
+        let state: String = vm.installed ? "" : preferences.tr(" · chưa cài", " · not installed")
+        return system + ram + " · \(vm.cpuCount) CPU" + state
+    }
+
     private func machineRow(_ vm: VirtualMachineConfig) -> some View {
         let usage = service.diskUsage(vm)
         return VStack(alignment: .leading, spacing: 3) {
@@ -106,8 +114,7 @@ struct VirtualMachinesSheet: View {
                     Image(systemName: "play.circle.fill").foregroundColor(.green).font(.system(size: 12))
                 }
             }
-            Text(verbatim: (vm.mode == .desktop ? vm.desktopOS.title : vm.linuxDistro.name)
-                 + " · \(vm.memoryMB) MB · \(vm.cpuCount) CPU" + (vm.installed ? "" : preferences.tr(" · chưa cài", " · not installed")))
+            Text(verbatim: summary(vm))
                 .font(.system(size: 11.5)).foregroundColor(.secondary)
             Text(verbatim: "Disk \(ByteCountFormatter.string(fromByteCount: usage.allocated, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: usage.virtual, countStyle: .file))")
                 .font(.system(size: 11)).foregroundColor(.secondary)
@@ -124,6 +131,7 @@ private struct VirtualMachineDetail: View {
 
     @State private var name = ""
     @State private var memoryMB = 1024
+    @State private var autoMemory = true
     @State private var cpuCount = 2
     @State private var showReinstall = false
     @State private var showDisplay = false
@@ -188,6 +196,7 @@ private struct VirtualMachineDetail: View {
         guard let vm = machine else { return }
         name = vm.name
         memoryMB = vm.memoryMB
+        autoMemory = vm.autoMemory
         cpuCount = vm.cpuCount
     }
 
@@ -240,8 +249,12 @@ private struct VirtualMachineDetail: View {
         return Section {
             TextField(preferences.tr("Tên", "Name"), text: $name)
                 .disabled(locked)
+            if vm.mode == .terminal {
+                Toggle(preferences.tr("RAM tự động theo bộ nhớ còn trống", "Auto RAM from free memory"), isOn: $autoMemory)
+                    .disabled(locked)
+            }
             Stepper(value: $memoryMB, in: 256...VirtualMachineService.maximumMemoryMB, step: 256) {
-                Text(verbatim: "RAM: \(memoryMB) MB")
+                Text(verbatim: (vm.mode == .terminal && autoMemory ? preferences.tr("RAM tối thiểu: ", "Minimum RAM: ") : "RAM: ") + "\(memoryMB) MB")
             }
             .disabled(locked)
             Stepper(value: $cpuCount, in: 1...max(1, min(8, ProcessInfo.processInfo.activeProcessorCount))) {
@@ -250,6 +263,7 @@ private struct VirtualMachineDetail: View {
             .disabled(locked)
             Button(preferences.tr("Lưu thay đổi", "Save changes")) {
                 var updated = vm
+                updated.autoMemory = vm.mode == .terminal && autoMemory
                 updated.memoryMB = memoryMB
                 updated.cpuCount = cpuCount
                 service.update(updated)

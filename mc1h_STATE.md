@@ -199,3 +199,35 @@ Not verified on a device: everything UI / VM-side above; Codex device-code outpu
 parser has a fallback for the browser flow. CI on 1f167ff: "Build Cityiscoding Unsigned IPA" success (run 47127986703), "Linux guests (boot test)" success
 (run 47127986778: regressions + 6 distro boots). Release v8.0.0-b157 has Cityiscoding-Unsigned.ipa
 (66755031 bytes, sha256 8a9c7cda448800906759967b13fc16e89bd9839da1dae57cc3e7b93f7565e7a5).
+
+## Request 9 (2026-12-03): ChatGPT agent no answer + login error, Claude login, faster clone into /root, smoother UI; push `main` + IPA
+Screenshots #32-#36 were not delivered to the agent; evidence = source, user's Debug (2).txt (build 31: Available 4043 MiB,
+guest 1536, reserve 512), live probes.
+- ChatGPT free (Pollinations Classic), measured 2026-12-03: anonymous requests are queued and answered in one piece;
+  first byte 17 s (500 chars), 44-46 s (6-12.5K chars); >16,000 chars → HTTP 413 (budget already 14K). The app aborted
+  Classic after 25 s without output → every agent turn failed. Now 120 s (`AIFreeModelCatalog.classicFirstOutputSeconds`)
+  + wait hint in the status line.
+- Codex CLI (source rust-v0.173.0 read via API; running the binary locally was denied by the permission classifier):
+  device-code request 404 → "device code login is not enabled…"; browser flow prints the authorize URL with
+  redirect_uri http://127.0.0.1:1455/auth/callback. Sign-in job (`CodexCLIService.loginScript`, detached) falls back to
+  `BROWSER=true codex login` after the device code is refused (marker __CODEX_BROWSER__), "Đăng nhập qua trình duyệt"
+  button; `login status` "API key configured" = signed in. Install: detached job + poll; GitHub API retried with the
+  signed-in GitHub token (anonymous 60/h per NAT address), reason shown.
+- Claude login: no longer killed 180 s after CLI start without a URL; poll reads CPU ticks of the login session
+  (`loginCPUProbe`, one cat + awk) — fails only after 3 min with no output AND no CPU; message no longer blames RAM.
+- RAM: `VirtualMachineConfig.autoMemory` (default true, decode-missing true): at start guest = (available − reserve −
+  1024) in 256 MB steps, capped by device max, never under distro min, runtime only. 6 GB device in the log: 1536 → 2304.
+  Toggle in the VM editor; list shows "RAM tự động (≥ N MB)".
+- Clone (`FastGitClone.swift`): GitHub API branch → sha; in parallel native zipball/<sha> unpack (iPhone storage = /root)
+  and VM `git fetch --depth 1` (no checkout) on VM disk; .git tar-copied to the project (packs cmp), `read-tree HEAD`,
+  ls-tree; native SHA-1 per blob (CryptoKit Insecure.SHA1), exec bits set; mismatches → `git checkout HEAD
+  --pathspec-from-file`; background: update-index --refresh, unshallow, pack copy. Falls back to the classic clone.
+  Folder copies use FileManager.copyItem (APFS clone) before read+atomic write.
+- UI: AgentDot pulse and status-line shimmer are Core Animation loops (were 10 Hz TimelineViews re-running body while
+  streaming); glyph 5 Hz, meter 1 Hz.
+- Version 8.1.0 (build 32).
+Checks: Linux typecheck (stubs) CodexCLIService/CodexOutput/FastGitClone/AIFreeModelCatalog; agent-output regression
+extended + passes; Codex login script with a fake CLI (ok / refused→browser / timeout no fallback / direct browser);
+fast-clone scripts end-to-end in dash on octocat/Spoon-Knife with damaged files (restored, status clean, history
+deepened, temp removed); GitTreeCheck symlink + exec-bit case; Claude CPU probe in dash + busybox awk.
+Not verified on a device: everything VM/UI-side above.

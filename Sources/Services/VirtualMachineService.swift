@@ -44,11 +44,14 @@ public struct VirtualMachineConfig: Codable, Identifiable, Equatable {
     public var diskFormat: String
     public var mode: Mode
     public var desktopOS: DesktopVMProfile.GuestOS
+    /// Terminal VMs: at each start the guest gets as much RAM as the iPhone can spare right then (never below
+    /// `memoryMB`'s floor for the distro). Off once the user sets RAM by hand.
+    public var autoMemory: Bool
 
     public init(id: UUID, name: String, architecture: Architecture, memoryMB: Int, cpuCount: Int, diskSizeGB: Int,
                 hasInstaller: Bool, installerName: String?, createdAt: Date, installed: Bool = false, sshPort: Int = 22022,
                 distro: String = "alpine", diskFormat: String = "raw", mode: Mode = .terminal,
-                desktopOS: DesktopVMProfile.GuestOS = .linux) {
+                desktopOS: DesktopVMProfile.GuestOS = .linux, autoMemory: Bool = true) {
         self.id = id
         self.name = name
         self.architecture = architecture
@@ -64,6 +67,7 @@ public struct VirtualMachineConfig: Codable, Identifiable, Equatable {
         self.diskFormat = diskFormat
         self.mode = mode
         self.desktopOS = desktopOS
+        self.autoMemory = autoMemory
     }
 
     // VMs created by the previous build have no `installed` / `sshPort`.
@@ -84,6 +88,7 @@ public struct VirtualMachineConfig: Codable, Identifiable, Equatable {
         diskFormat = try c.decodeIfPresent(String.self, forKey: .diskFormat) ?? "raw"
         mode = try c.decodeIfPresent(Mode.self, forKey: .mode) ?? .terminal
         desktopOS = try c.decodeIfPresent(DesktopVMProfile.GuestOS.self, forKey: .desktopOS) ?? .linux
+        autoMemory = try c.decodeIfPresent(Bool.self, forKey: .autoMemory) ?? true
     }
 
     public var linuxDistro: LinuxDistro { LinuxDistro.find(distro) }
@@ -625,7 +630,23 @@ public final class VirtualMachineService: ObservableObject {
         return min(physicalDefault, budget)
     }
 
-    public static var maximumMemoryMB: Int {
+    /// Headroom left to the app itself (editor, SwiftUI, file cache, SSH) and iOS on top of the engine reserve.
+    nonisolated static let autoMemoryHeadroomMB = 1024
+
+    /// Guest RAM for an `autoMemory` terminal VM: everything the app can spare above engine + headroom, in 256 MB
+    /// steps, capped by the device maximum, never under the distro minimum. nil when the available memory is unknown.
+    /// QEMU maps guest RAM lazily, so an idle guest does not take it all; Linux uses the spare part as disk cache.
+    nonisolated static func autoMemoryMB(current: Int, minimum: Int, availableMB: Int, reserveMB: Int,
+                                         maximum: Int? = nil) -> Int? {
+        guard availableMB > 0 else { return nil }
+        let cap = maximum ?? maximumMemoryMB
+        let fit = ((availableMB - reserveMB - autoMemoryHeadroomMB) / 256) * 256
+        // The saved size stays when it still fits (it only grows); one that no longer fits shrinks to what does.
+        let keep = current + reserveMB <= availableMB ? current : fit
+        return max(minimum, min(cap, max(fit, keep)))
+    }
+
+    nonisolated public static var maximumMemoryMB: Int {
         let gb = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
         return gb >= 7.5 ? 4096 : (gb >= 5.5 ? 3072 : (gb >= 3.5 ? 2048 : 1024))
     }
@@ -1675,8 +1696,15 @@ public final class VirtualMachineService: ObservableObject {
         var changed = false
         let availableMB = Int(os_proc_available_memory() / 1_048_576)
         let reserveMB = Self.translationCacheMB + (vm.mode == .desktop ? 384 : 256)
-        AppDiagnosticLog.shared.record("memory", "Available=\(availableMB) MiB, guest=\(vm.memoryMB) MiB, reserve=\(reserveMB) MiB")
         let minimum = vm.mode == .terminal ? vm.linuxDistro.minMemoryMB : 512
+        // Runtime only (not saved): what fits changes with what else is open on the iPhone.
+        if vm.mode == .terminal, vm.autoMemory,
+           let sized = Self.autoMemoryMB(current: vm.memoryMB, minimum: minimum, availableMB: availableMB, reserveMB: reserveMB),
+           sized != vm.memoryMB {
+            AppDiagnosticLog.shared.record("memory", "Auto RAM \(vm.memoryMB) → \(sized) MiB")
+            vm.memoryMB = sized
+        }
+        AppDiagnosticLog.shared.record("memory", "Available=\(availableMB) MiB, guest=\(vm.memoryMB) MiB, reserve=\(reserveMB) MiB")
         guard vm.memoryMB >= minimum, vm.memoryMB <= Self.maximumMemoryMB,
               availableMB == 0 || vm.memoryMB + reserveMB <= availableMB else {
             throw NSError(domain: "VM", code: 8, userInfo: [NSLocalizedDescriptionKey:

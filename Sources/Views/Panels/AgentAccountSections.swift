@@ -568,7 +568,13 @@ struct ChatGPTSection: View {
                 Button {
                     Task { await codex.beginLogin() }
                 } label: {
-                    Label(codex.signedIn ? "Đăng nhập lại tài khoản ChatGPT" : "Đăng nhập tài khoản ChatGPT", systemImage: "person.badge.key")
+                    Label(codex.signedIn ? "Đăng nhập lại tài khoản ChatGPT (mã thiết bị)" : "Đăng nhập tài khoản ChatGPT (mã thiết bị)", systemImage: "person.badge.key")
+                }
+                .disabled(codex.isInstalling)
+                Button {
+                    Task { await codex.beginLogin(method: .browser) }
+                } label: {
+                    Label("Đăng nhập qua trình duyệt", systemImage: "safari")
                 }
                 .disabled(codex.isInstalling)
             }
@@ -607,7 +613,7 @@ struct ChatGPTSection: View {
         } header: {
             Text("ChatGPT (Codex CLI chính thức hoặc miễn phí)")
         } footer: {
-            Text("Có đăng nhập: Codex CLI chính thức của OpenAI (github.com/openai/codex, bản musl tĩnh, kiểm SHA-256) chạy trong máy ảo terminal và tự đăng nhập bằng tài khoản ChatGPT của bạn (mã thiết bị; cần bật “device code login” trong Cài đặt › Bảo mật của ChatGPT, nếu không CLI dùng trang đăng nhập trình duyệt). Mỗi tài khoản có CODEX_HOME riêng; app không đọc auth.json. Lượt dùng và model theo gói ChatGPT của tài khoản. Không đăng nhập: model OpenAI qua Pollinations (bên thứ ba, không phải tài khoản ChatGPT, giới hạn lượt, không tự chuyển sang nhà cung cấp trả phí). Chưa kiểm chứng trên máy.")
+            Text("Có đăng nhập: Codex CLI chính thức của OpenAI (github.com/openai/codex, bản musl tĩnh, kiểm SHA-256) chạy trong máy ảo terminal và tự đăng nhập bằng tài khoản ChatGPT của bạn (mã thiết bị; nếu tài khoản chưa bật “device code login” trong Cài đặt › Bảo mật của ChatGPT, Cityiscoding tự chuyển sang trang đăng nhập trình duyệt, chuyển tiếp localhost:1455 vào máy ảo). Mỗi tài khoản có CODEX_HOME riêng; app không đọc auth.json. Lượt dùng và model theo gói ChatGPT của tài khoản. Không đăng nhập: model OpenAI qua Pollinations (bên thứ ba, không phải tài khoản ChatGPT, giới hạn lượt, không tự chuyển sang nhà cung cấp trả phí). Chưa kiểm chứng trên máy.")
         }
         .task { if VMGuestSSH.shared.isConnected, case .unknown = codex.status { await codex.refreshStatus() } }
     }

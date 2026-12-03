@@ -33,12 +33,21 @@ public enum CodexOutput {
         return nil
     }
 
-    /// `codex login status`: "Logged in using ChatGPT" / "Logged in using an API key" / "Not logged in".
-    /// nil when the output says neither.
+    /// Printed by Cityiscoding's sign-in job before it switches to the browser flow.
+    public static let browserMarker = "__CODEX_BROWSER__"
+
+    /// What the CLI printed after the switch to the browser sign-in, or nil while still on the device code.
+    public static func browserStep(of text: String) -> String? {
+        guard let range = text.range(of: browserMarker, options: .backwards) else { return nil }
+        return String(text[range.upperBound...])
+    }
+
+    /// `codex login status` (codex-rs/cli/src/login.rs): "Logged in using ChatGPT" / "… access token" /
+    /// "API key configured - sk-…" / "Not logged in". nil when the output says none of them.
     public static func signedIn(_ text: String) -> Bool? {
         let t = text.lowercased()
         if t.contains("not logged in") || t.contains("not signed in") { return false }
-        if t.contains("logged in") || t.contains("signed in") { return true }
+        if t.contains("logged in") || t.contains("signed in") || t.contains("api key configured") { return true }
         return nil
     }
 
@@ -46,6 +55,7 @@ public enum CodexOutput {
     public static func signInMethod(_ text: String) -> String {
         for line in text.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.lowercased().contains("api key configured") { return "API key" }
             if let range = trimmed.range(of: "Logged in using ", options: .caseInsensitive) {
                 return String(trimmed[range.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: " ."))
             }

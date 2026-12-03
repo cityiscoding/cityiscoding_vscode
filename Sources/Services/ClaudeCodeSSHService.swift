@@ -641,9 +641,11 @@ exit 0
         var cliStartedAt: TimeInterval?
         var urlSeenAt: TimeInterval?
         var lastTransportAt = startedAt
+        var lastCPU = -1
         // Installing first (when missing) takes many minutes on an emulated CPU.
         while !Task.isCancelled, loginRunID == runID, ProcessInfo.processInfo.systemUptime - startedAt < 25 * 60 {
-            let command = loginPrelude(runID) + "P=$(cat \"$D/login.pid\" 2>/dev/null); if kill -0 \"$P\" 2>/dev/null; then echo __CC_ALIVE__; fi\ntail -c 8000 \"$D/login.out\" 2>/dev/null\nprintf '\\n__CC_LOGIN_DONE__:%s\\n' \"$(cat \"$D/login.done\" 2>/dev/null)\"\n"
+            let command = loginPrelude(runID) + "P=$(cat \"$D/login.pid\" 2>/dev/null); if kill -0 \"$P\" 2>/dev/null; then echo __CC_ALIVE__; fi\n" + Self.loginCPUProbe
+                + "tail -c 8000 \"$D/login.out\" 2>/dev/null\nprintf '\\n__CC_LOGIN_DONE__:%s\\n' \"$(cat \"$D/login.done\" 2>/dev/null)\"\n"
             let output = await ssh.executeCommand(command, timeout: 25)
             guard !Task.isCancelled, loginRunID == runID else { return }
             let now = ProcessInfo.processInfo.systemUptime
@@ -675,7 +677,15 @@ exit 0
                 loginURL = url
                 if urlSeenAt == nil { urlSeenAt = now }
             }
-            let visible = (text.components(separatedBy: doneMarker).first ?? text)
+            let visible = Self.withoutCPUMarker(text.components(separatedBy: doneMarker).first ?? text)
+            // CPU time of the sign-in's processes going up is progress too: on an emulated CPU the CLI can work for
+            // minutes before it prints its first line. Only a CLI that is idle and silent is stuck.
+            var working = false
+            if let cpu = Self.loginCPUTicks(in: text) {
+                working = lastCPU >= 0 && cpu > lastCPU
+                lastCPU = cpu
+            }
+            if working { lastChange = now }
             let newProgress = visible != lastVisible
             let delta = visible.hasPrefix(lastVisible) ? String(visible.dropFirst(lastVisible.count)) : (newProgress ? visible : "")
             if newProgress { lastVisible = visible; lastChange = now }
@@ -686,12 +696,15 @@ exit 0
                 codeSubmittedAt = nil
                 loginMessage = "CLI chưa xác nhận mã. Có thể gửi lại mã hoặc bắt đầu phiên mới."
             }
-            if (cliStartedAt.map { loginURL == nil && now - $0 > 180 } ?? false)
-                || (urlSeenAt.map { now - $0 > 15 * 60 } ?? false)
+            if (urlSeenAt.map { now - $0 > 15 * 60 } ?? false)
                 || (loginURL == nil && now - lastChange > 180) {
                 await cleanupLogin(runID, ssh: ssh)
                 guard loginRunID == runID else { return }
-                loginPhase = .failed("CLI không tiến triển trong thời gian cho phép. Máy ảo giả lập/thiếu RAM có thể không đáp ứng yêu cầu Claude Code (4 GB RAM trở lên). Bắt đầu lại hoặc dùng máy SSH đủ tài nguyên.")
+                let ran: String = cliStartedAt.map { " (đã chạy \(Int(now - $0)) s)" } ?? ""
+                let idle: String = "Claude Code không in gì và không dùng CPU trong 3 phút" + ran
+                    + ": thường là máy ảo không ra được mạng tới claude.ai / platform.claude.com. Kiểm tra mạng của máy ảo (Terminal: curl -I https://claude.ai) rồi thử lại."
+                let expired = "Trang đăng nhập đã mở hơn 15 phút mà CLI chưa nhận được xác nhận. Bấm Đăng nhập để lấy liên kết mới."
+                loginPhase = .failed(urlSeenAt != nil ? expired : idle)
                 return
             }
             if loginURL != nil, loginPhase == .starting {
@@ -749,6 +762,25 @@ exit 0
             guard loginRunID == runID else { return }
             loginPhase = .failed("Hết thời gian chờ đăng nhập (25 phút).")
         }
+    }
+
+    /// Prints `__CC_CPU__:<ticks>`: user + system CPU time of every process in the sign-in's session / group ($P is
+    /// the setsid'd login.sh). One `cat` + one `awk`, cheap enough for an emulated CPU every poll.
+    nonisolated static let loginCPUProbe = """
+    case "$P" in ''|*[!0-9]*) ;; *)
+      printf '__CC_CPU__:%s\\n' "$(cat /proc/[0-9]*/stat 2>/dev/null | awk -v p="$P" '{ s=$0; sub(/^.*\\) /, "", s); split(s, a, " "); if (a[3]==p || a[4]==p) t+=a[12]+a[13] } END { print t+0 }')" ;;
+    esac
+
+    """
+
+    nonisolated static func loginCPUTicks(in output: String) -> Int? {
+        guard let range = output.range(of: "__CC_CPU__:") else { return nil }
+        let digits = output[range.upperBound...].prefix { $0.isNumber }
+        return Int(digits)
+    }
+
+    nonisolated static func withoutCPUMarker(_ text: String) -> String {
+        text.components(separatedBy: .newlines).filter { !$0.hasPrefix("__CC_CPU__:") }.joined(separator: "\n")
     }
 
     /// Why a sign-in ended without success, from the CLI's own last lines (after `__CC_CLI_START__`) and its exit code.
