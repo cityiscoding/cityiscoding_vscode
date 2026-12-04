@@ -384,8 +384,9 @@ struct AgentSkillDetail: View {
         .navigationTitle(skill.slash)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if editable && text != loaded {
-                ToolbarItem(placement: .confirmationAction) {
+            // `if` around a ToolbarItem needs iOS 16; inside its content it works on iOS 15.
+            ToolbarItem(placement: .confirmationAction) {
+                if editable && text != loaded {
                     Button("Lưu", action: save)
                 }
             }
