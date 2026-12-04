@@ -124,7 +124,10 @@ public struct LocalDaemonManagerSheet: View {
                             .foregroundColor(jit.isEnabled ? .green : .orange)
                         Text(jit.detail.isEmpty ? "…" : jit.detail).font(.system(size: 12.5))
                     }
-                    Toggle(preferences.tr("Tự động yêu cầu bật JIT khi mở app", "Auto-request JIT on launch"), isOn: $jit.autoEnable)
+                    // iOS 26 (TXM): only a VM start asks StikDebug / StosDebug (the detail above says so).
+                    if !jit.usesScript {
+                        Toggle(preferences.tr("Tự động yêu cầu bật JIT khi mở app", "Auto-request JIT on launch"), isOn: $jit.autoEnable)
+                    }
                     Button(preferences.tr("Bật JIT bằng StikDebug", "Enable JIT with StikDebug")) {
                         if !jit.requestEnable() { jit.refresh() }
                     }

@@ -14,12 +14,22 @@ import Foundation
 /// Right after attaching, while the app is stopped, it writes the request's nonce into the app's marker
 /// (`a3012_jit_marker_address()`, an `M` packet) and clears it again before detaching: that is how the app tells this script from another one (StikDebug's
 /// own `universal.js` when the user connects from StikDebug, which answers QEMU's `brk #0x69` with 0xE0000069 and
-/// leaves the region unprepared) without executing a `brk` to ask.
+/// leaves the region unprepared) without executing a `brk` to ask. Right before detaching it also writes a `Report`
+/// (`a3012_jit_report_address()`), which the app logs.
+///
+/// Every other stop goes back to the app at once and every thread runs again (`c`, or `vCont;C<sig>:<tid>;c` to hand
+/// a signal back). Until 8.6.1 a signal went back with `vCont;S<sig>:<tid>`: `S` is a single *step* of that one thread
+/// while every other thread stays stopped, and the step's own stop (T05) came back into the loop as a new signal, so
+/// one thread crawled an instruction at a time for up to 20000 round trips while the main thread never ran: the
+/// black, frozen screen after switching back from StikDebug / StosDebug. A traced process stops for every signal,
+/// even an ignored one such as SIGPIPE. (StikDebug's universal.js also sends `S`, but it drops the step's stop and
+/// continues with `c`.)
 enum StikDebugJITScript {
-    /// The script for one request. `markerAddress` 0 (a relaunch: another process, another address) skips the marker;
-    /// it is also written only into the process `pid` names.
-    static func source(markerAddress: UInt64, nonce: UInt64, pid: Int32) -> String {
+    /// The script for one request. `markerAddress` 0 (a relaunch: another process, another address) skips the marker
+    /// and the report; they are also written only into the process `pid` names.
+    static func source(markerAddress: UInt64, reportAddress: UInt64, nonce: UInt64, pid: Int32) -> String {
         let header = "const MARKER_ADDR = 0x\(String(markerAddress, radix: 16))n;\n"
+            + "const REPORT_ADDR = 0x\(String(reportAddress, radix: 16))n;\n"
             + "const MARKER = 0x\(String(nonce, radix: 16))n;\n"
             + "const EXPECTED_PID = \(pid);\n"
         return header + body
@@ -27,15 +37,20 @@ enum StikDebugJITScript {
 
     private static let body = #"""
 // Cityiscoding JIT script (QEMU TCG, split-wx). brk #0x69: x0 = RX address, x1 = size -> prepare, skip, detach.
-// brk #0xf00d: x16 = 0 detach, x16 = 1 prepare region (x0 = address or 0 to allocate, x1 = size).
+// brk #0xf00d: x16 = 0 detach, 1 prepare region (x0 = address or 0 to allocate, x1 = size), 2 "which script".
+// Any other stop goes straight back and every thread runs again. Never `S` (step): it runs one instruction of one
+// thread while all the others stay stopped.
 const pid = get_pid();
 log(`Cityiscoding: attaching to ${pid}`);
 log(`Cityiscoding: ${send_command(`vAttach;${pid.toString(16)}`)}`);
-// The app reads this to know its own script is attached (only for the process the request came from).
+// The app reads the marker and the report only for the process the request came from.
 const marks = MARKER_ADDR !== 0n && MARKER !== 0n && Number(pid) === EXPECTED_PID;
+function writeWord(addr, value) {
+    return send_command(`M${addr.toString(16)},8:${toLE(value)}`);
+}
 function writeMarker(value) {
     if (!marks) { return; }
-    log(`Cityiscoding: marker ${value === 0n ? 'cleared' : 'set'} -> ${send_command(`M${MARKER_ADDR.toString(16)},8:${toLE(value)}`)}`);
+    log(`Cityiscoding: marker ${value === 0n ? 'cleared' : 'set'} -> ${writeWord(MARKER_ADDR, value)}`);
 }
 writeMarker(MARKER);
 
@@ -75,78 +90,182 @@ function prepareRegion(addr, size) {
     return page;
 }
 
+// Why the script detached, as the app reads it (StikDebugJITScript.Report).
+const QEMU_READY = 1, APP_ASKED = 2, APP_TRAP = 3, APP_FAULT = 4, TOO_MANY = 5, SAME_STOP = 6, NO_ANSWER = 7;
+const MAX_STOPS = 2000;
+const MAX_REPEATS = 50;
 let detached = false;
 let prepared = 0;
+let passed = 0;
+let lastPassed = 0;
+let continued = 0;
+let stops = 0;
 let rounds = 0;
-function detach(reason) {
+function detach(reason, code, cause) {
+    if (marks && REPORT_ADDR !== 0n) {
+        const sat = (n, max) => BigInt(Math.min(n, max));
+        writeWord(REPORT_ADDR, (0xC1n << 56n) | (BigInt(code) << 48n) | (BigInt(cause & 0xFF) << 40n)
+            | (BigInt(lastPassed) << 32n) | (sat(passed, 0xFFFF) << 16n) | (sat(continued, 0xFF) << 8n)
+            | sat(prepared, 0xFF));
+    }
     writeMarker(0n);
     log(`Cityiscoding: detach (${reason}) -> ${send_command('D')}`);
     detached = true;
 }
-function resume(resp) {
-    return (resp && /^[TS]/.test(resp)) ? resp : send_command('c');
-}
 
+let lastStop = '';
+let repeats = 0;
+let silent = 0;
 let resp = send_command('c');
 while (!detached) {
-    rounds++;
-    if (rounds > 20000) { detach('too many stops'); break; }
-    if (!resp || resp.length === 0) { resp = send_command('c'); continue; }
+    if (++rounds > 20000) { detach('too many stops', TOO_MANY, 0); break; }
+    if (!resp || resp.length === 0) {
+        // No reply: the connection failed. A few more tries, then let the app go.
+        if (++silent >= 3) { detach('no answer from debugserver', NO_ANSWER, 0); break; }
+        resp = send_command('c');
+        continue;
+    }
+    silent = 0;
     if (resp[0] === 'W' || resp[0] === 'X') { log(`Cityiscoding: process ended (${resp})`); break; }
+    if (resp[0] === 'E') { detach(`continue failed (${resp})`, NO_ANSWER, 0); break; }
     const sigMatch = /^[TS]([0-9a-f]{2})/.exec(resp);
+    const sig = sigMatch ? parseInt(sigMatch[1], 16) : -1;
     const tidMatch = /thread:([0-9a-f]+);/.exec(resp);
+    const tid = tidMatch ? tidMatch[1] : null;
     const pc = reg(resp, '20', 5);
-    if (!sigMatch || !tidMatch || pc === null) {
-        if (sigMatch) {
-            resp = resume(send_command(`C${sigMatch[1]}`));
-        } else {
-            log(`Cityiscoding: unparsed stop ${resp}`);
+    // A brk stops with EXC_BREAKPOINT, reported as SIGTRAP (T05), pc on the brk itself.
+    let insn = 0;
+    if (sig === 5 && tid !== null && pc !== null) {
+        const insnHex = send_command(`m${pc.toString(16)},4`);
+        insn = insnHex && /^[0-9a-f]{8}/.test(insnHex) ? Number(le(insnHex, 4)) : 0;
+    }
+    if (((insn & 0xFFE0001F) >>> 0) === 0xD4200000) {
+        lastStop = '';
+        repeats = 0;
+        const imm = (insn >>> 5) & 0xFFFF;
+        const x0 = reg(resp, '00', 5);
+        const x1 = reg(resp, '01', 8);
+        const x16 = reg(resp, '10', 8);
+        if (imm === 0x69 || (imm === 0xf00d && x16 === 1n)) {
+            const page = prepareRegion(x0 === null ? 0n : x0, x1 === null ? 0n : x1);
+            send_command(`P0=${toLE(page)};thread:${tid};`);
+            send_command(`P20=${toLE(pc + 4n)};thread:${tid};`);
+            prepared++;
+            if (imm === 0x69) {
+                // QEMU allocates its code buffer once per start: nothing else to prepare.
+                detach('QEMU code buffer ready', QEMU_READY, 0);
+                break;
+            }
             resp = send_command('c');
+        } else if (imm === 0xf00d && x16 === 2n) {
+            // Cityiscoding checking which script is attached: this one already handles brk #0x69.
+            send_command(`P0=${toLE(0x3012F00Dn)};thread:${tid};`);
+            send_command(`P20=${toLE(pc + 4n)};thread:${tid};`);
+            resp = send_command('c');
+        } else if (imm === 0xf00d && x16 === 0n) {
+            send_command(`P20=${toLE(pc + 4n)};thread:${tid};`);
+            detach('requested by app', APP_ASKED, 0);
+        } else {
+            // A trap in the app (a Swift runtime check is brk #1): detached, it crashes normally instead of hanging.
+            log(`Cityiscoding: unexpected brk #0x${imm.toString(16)}`);
+            detach('unexpected brk', APP_TRAP, imm);
         }
         continue;
     }
-    const tid = tidMatch[1];
-    const insnHex = send_command(`m${pc.toString(16)},4`);
-    const insn = insnHex && insnHex.length >= 8 ? Number(le(insnHex, 4)) : 0;
-    const isBrk = ((insn & 0xFFE0001F) >>> 0) === 0xD4200000;
-    if (!isBrk) {
-        // A real signal: hand it back to the thread.
-        resp = resume(send_command(`vCont;S${sigMatch[1]}:${tid}`));
-        continue;
-    }
-    const imm = (insn >>> 5) & 0xFFFF;
-    const x0 = reg(resp, '00', 5);
-    const x1 = reg(resp, '01', 8);
-    const x16 = reg(resp, '10', 8);
-    if (imm === 0x69 || (imm === 0xf00d && x16 === 1n)) {
-        const page = prepareRegion(x0 === null ? 0n : x0, x1 === null ? 0n : x1);
-        send_command(`P0=${toLE(page)};thread:${tid};`);
-        send_command(`P20=${toLE(pc + 4n)};thread:${tid};`);
-        prepared++;
-        if (imm === 0x69) {
-            // QEMU allocates its code buffer once per start: nothing else to prepare.
-            detach('QEMU code buffer ready');
-            break;
-        }
+    // Not one of Cityiscoding's calls. One that keeps coming back at the same place, or far too many: let the app
+    // go rather than serve it one round trip at a time.
+    const key = `${sig}/${tid}/${pc}`;
+    repeats = key === lastStop ? repeats + 1 : 0;
+    lastStop = key;
+    if (repeats >= MAX_REPEATS) { detach(`stop ${resp.slice(0, 3)} keeps coming back`, SAME_STOP, Math.max(sig, 0)); break; }
+    if (++stops > MAX_STOPS) { detach('too many stops', TOO_MANY, Math.max(sig, 0)); break; }
+    if (sig < 0) {
+        log(`Cityiscoding: unparsed reply ${resp.slice(0, 60)}`);
         resp = send_command('c');
-    } else if (imm === 0xf00d && x16 === 2n) {
-        // Cityiscoding checking which script is attached: this one already handles brk #0x69.
-        send_command(`P0=${toLE(0x3012F00Dn)};thread:${tid};`);
-        send_command(`P20=${toLE(pc + 4n)};thread:${tid};`);
+    } else if (sig >= 0x91 && sig <= 0x95) {
+        // A Mach exception without a signal (0x91 EXC_BAD_ACCESS, 0x92 EXC_BAD_INSTRUCTION, 0x93 EXC_ARITHMETIC...):
+        // continuing runs the faulting instruction again, forever. Detached, the app crashes normally.
+        detach(`exception 0x${sigMatch[1]}`, APP_FAULT, sig);
+        break;
+    } else if (sig === 0 || sig === 5 || sig === 0x11) {
+        // Nothing to hand back: SIGSTOP (attach, interrupt), a SIGTRAP that is no brk, an exception debugserver
+        // reports without a signal. Every thread continues.
+        continued++;
         resp = send_command('c');
-    } else if (imm === 0xf00d && x16 === 0n) {
-        send_command(`P20=${toLE(pc + 4n)};thread:${tid};`);
-        detach('requested by app');
     } else {
-        log(`Cityiscoding: unexpected brk #0x${imm.toString(16)}`);
-        detach('unexpected brk');
+        // A real signal (SIGPIPE, SIGUSR1...) goes to its thread, and every thread continues.
+        passed++;
+        lastPassed = sig;
+        log(`Cityiscoding: signal ${sig} handed back to thread ${tid}`);
+        resp = send_command(tid !== null ? `vCont;C${sigMatch[1]}:${tid};c` : `C${sigMatch[1]}`);
     }
 }
-log(`Cityiscoding: done, prepared ${prepared} region(s)`);
+log(`Cityiscoding: done, prepared ${prepared} region(s), handed back ${passed} signal(s)`);
 """#
 
-    static func base64(markerAddress: UInt64, nonce: UInt64, pid: Int32) -> String {
-        Data(source(markerAddress: markerAddress, nonce: nonce, pid: pid).utf8).base64EncodedString()
+    static func base64(markerAddress: UInt64, reportAddress: UInt64, nonce: UInt64, pid: Int32) -> String {
+        Data(source(markerAddress: markerAddress, reportAddress: reportAddress, nonce: nonce, pid: pid).utf8).base64EncodedString()
+    }
+
+    /// What the script did during one attach, written into the app right before it detaches
+    /// (`a3012_jit_report_take()`). Byte 7: 0xC1. Byte 6: why it detached. Byte 5: the stop behind it (signal or
+    /// exception code; for a trap, the low byte of the brk immediate). Byte 4: the last signal handed back. Bytes 2-3:
+    /// signals handed back. Byte 1: stops continued without a signal. Byte 0: regions prepared.
+    struct Report: Equatable {
+        enum Reason: UInt8 {
+            case qemuReady = 1, appAsked, appTrap, appFault, tooManyStops, sameStop, noAnswer
+        }
+        let reason: Reason?
+        let rawReason: UInt8
+        let cause: UInt8
+        let lastSignal: UInt8
+        let signals: Int
+        let continued: Int
+        let prepared: Int
+
+        init?(raw: UInt64) {
+            guard raw >> 56 == 0xC1 else { return nil }
+            rawReason = UInt8(truncatingIfNeeded: raw >> 48)
+            reason = Reason(rawValue: rawReason)
+            cause = UInt8(truncatingIfNeeded: raw >> 40)
+            lastSignal = UInt8(truncatingIfNeeded: raw >> 32)
+            signals = Int((raw >> 16) & 0xFFFF)
+            continued = Int((raw >> 8) & 0xFF)
+            prepared = Int(raw & 0xFF)
+        }
+
+        /// The detach was one Cityiscoding expects (QEMU's buffer prepared, or the app asked).
+        var expected: Bool { reason == .qemuReady || reason == .appAsked }
+
+        var summary: String {
+            let why: String
+            switch reason {
+            case .qemuReady?: why = "QEMU's code buffer prepared"
+            case .appAsked?: why = "the app asked"
+            case .appTrap?: why = String(format: "a trap in the app (brk, low byte 0x%02x)", cause)
+            case .appFault?: why = "\(Self.stopName(cause)) in the app"
+            case .tooManyStops?: why = "too many stops (last \(Self.stopName(cause)))"
+            case .sameStop?: why = "the same stop kept coming back (\(Self.stopName(cause)))"
+            case .noAnswer?: why = "debugserver stopped answering"
+            case nil: why = "reason \(rawReason)"
+            }
+            var text = "Cityiscoding's JIT script detached: \(why); \(prepared) region(s) prepared; \(signals) signal(s) handed back"
+            if signals > 0 { text += " (last \(Self.stopName(lastSignal)))" }
+            if continued > 0 { text += "; \(continued) other stop(s) continued" }
+            return text
+        }
+
+        /// debugserver's stop codes: Darwin signal numbers, 0x91... for Mach exceptions without one.
+        static func stopName(_ code: UInt8) -> String {
+            let exceptions: [UInt8: String] = [0x91: "EXC_BAD_ACCESS", 0x92: "EXC_BAD_INSTRUCTION", 0x93: "EXC_ARITHMETIC",
+                                               0x94: "EXC_EMULATION", 0x95: "EXC_SOFTWARE"]
+            if let name = exceptions[code] { return name }
+            let signals = ["HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "EMT", "FPE", "KILL", "BUS", "SEGV", "SYS", "PIPE",
+                           "ALRM", "TERM", "URG", "STOP", "TSTP", "CONT", "CHLD", "TTIN", "TTOU", "IO", "XCPU", "XFSZ",
+                           "VTALRM", "PROF", "WINCH", "INFO", "USR1", "USR2"]
+            if code >= 1, Int(code) <= signals.count { return "SIG\(signals[Int(code) - 1]) (\(code))" }
+            return code == 0 ? "an exception without a signal" : String(format: "stop 0x%02x", code)
+        }
     }
 
     /// Value a script leaves in x0 after Cityiscoding's `brk #0xf00d` / x16 = 2 call when it can serve QEMU.

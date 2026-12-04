@@ -428,6 +428,11 @@ final class ProcessDiagnosticCapture {
         // Copies to it are therefore non-blocking: dropped while it is full, given up once it fails.
         let originalFlags = fcntl(original, F_GETFL)
         if originalFlags >= 0 { _ = fcntl(original, F_SETFL, originalFlags | O_NONBLOCK) }
+        #if canImport(Darwin)
+        // Such a pipe whose reader is gone raises SIGPIPE. Ignored, it still stops the whole app while a JIT debugger
+        // is attached (a traced process stops for every signal); EPIPE alone ends the forwarding just as well.
+        _ = fcntl(original, F_SETNOSIGPIPE, 1)
+        #endif
         var forwarding = true
         let readFD = fds[0]
         var line = [UInt8]()

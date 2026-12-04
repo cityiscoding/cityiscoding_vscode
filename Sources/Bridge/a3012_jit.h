@@ -21,4 +21,9 @@ uint64_t a3012_jit_marker_address(void);
 uint64_t a3012_jit_marker_read(void);
 void a3012_jit_marker_clear(void);
 
+/// The same script writes what it did during the attach here (an `M` packet) right before it detaches: why it
+/// detached and how many signals it handed back (layout: `StikDebugJITScript.Report`). Read once, then cleared.
+uint64_t a3012_jit_report_address(void);
+uint64_t a3012_jit_report_take(void);
+
 #endif

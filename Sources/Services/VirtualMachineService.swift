@@ -200,6 +200,8 @@ public final class VirtualMachineService: ObservableObject {
             UserDefaults.standard.set(true, forKey: Self.jitStartingKey)
         } else {
             UserDefaults.standard.removeObject(forKey: Self.jitStartingKey)
+            // The JIT script detached at QEMU's brk #0x69 (or the start ended): log what it reported.
+            JITStatusService.shared.collectScriptReport()
         }
         // The point is to survive a crash a moment later.
         UserDefaults.standard.synchronize()
