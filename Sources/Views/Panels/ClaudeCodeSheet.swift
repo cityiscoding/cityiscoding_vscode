@@ -246,6 +246,32 @@ struct ClaudeCodeSheet: View {
         }
     }
 
+    /// The VM's sign-in: `claude auth login` in a terminal tab, followed until the CLI reports the result.
+    @ViewBuilder
+    private var vmTerminalLoginRows: some View {
+        Button {
+            let kind = loginKind
+            Task { await service.signInInTerminal(kind: kind, force: true) }
+        } label: {
+            HStack {
+                Label(loginKind == .console
+                      ? preferences.tr("Đăng nhập Anthropic Console trong Terminal", "Sign in with Anthropic Console in the Terminal")
+                      : preferences.tr("Đăng nhập trong Terminal (mở Safari)", "Sign in in the Terminal (opens Safari)"),
+                      systemImage: "terminal")
+                if !service.terminalLoginNote.isEmpty { Spacer(); ProgressView() }
+            }
+        }
+        .disabled(service.isInstalling)
+        if !service.terminalLoginNote.isEmpty {
+            Text(service.terminalLoginNote).font(.system(size: 12)).foregroundColor(.secondary)
+        }
+        if service.terminalLoginActive {
+            Button(preferences.tr("Thôi theo dõi đăng nhập", "Stop following the sign-in"), role: .destructive) {
+                service.cancelTerminalLogin()
+            }
+        }
+    }
+
     private var loginSection: some View {
         Section {
             switch service.loginPhase {
@@ -273,23 +299,27 @@ struct ClaudeCodeSheet: View {
                     if !gatewayNote.isEmpty {
                         Text(gatewayNote).font(.system(size: 12)).foregroundColor(.secondary)
                     }
+                } else if useVM {
+                    vmTerminalLoginRows
                 } else {
+                    // The terminal tab runs in the VM, not on this SSH host: here the CLI's link and code are relayed.
                     Button {
                         codeInput = ""
                         let kind = loginKind
                         Task { await service.beginLogin(kind: kind, ssh: host) }
                     } label: {
                         Label(loginKind == .console
-                              ? preferences.tr("Đăng nhập Anthropic Console (API)", "Sign in with Anthropic Console (API)")
-                              : preferences.tr("Đăng nhập bằng tài khoản Claude", "Sign in with your Claude account"),
+                              ? preferences.tr("Đăng nhập Anthropic Console trên máy chủ SSH", "Sign in with Anthropic Console on the SSH host")
+                              : preferences.tr("Lấy liên kết đăng nhập trên máy chủ SSH", "Get the sign-in link on the SSH host"),
                               systemImage: "person.badge.key")
                     }
                     .disabled(!hostConnected)
                 }
-                Text(preferences.tr(
-                    "Claude Code chính thức tự đăng nhập: Cityiscoding chỉ mở trang đăng nhập và chuyển mã bạn dán. Bạn cũng có thể gõ claude trong terminal và đăng nhập ngay trong CLI — app tự nhận diện kiểu đăng nhập và tạo agent tương ứng.",
-                    "The official Claude Code signs in by itself: Cityiscoding only opens the sign-in page and relays the code you paste. You can also type claude in the terminal and sign in inside the CLI — the app detects the sign-in type and creates the matching agent."
-                ))
+                Text(useVM
+                     ? preferences.tr("Lệnh claude auth login chạy trong tab Terminal của máy ảo, trang đăng nhập mở bằng Safari; màn hình tự chuyển khi CLI báo xong. App tự nhận diện kiểu đăng nhập và tạo agent tương ứng.",
+                                      "claude auth login runs in a Terminal tab of the VM and opens the sign-in page in Safari; this screen updates when the CLI reports success. The app detects the sign-in type and creates the matching agent.")
+                     : preferences.tr("Claude Code chính thức trên máy chủ SSH tự đăng nhập: Cityiscoding chỉ mở trang đăng nhập và chuyển mã bạn dán. Bạn cũng có thể chạy claude auth login trong một phiên SSH.",
+                                      "The official Claude Code on the SSH host signs in by itself: Cityiscoding only opens the sign-in page and relays the code you paste. You can also run claude auth login in an SSH session."))
                 .font(.system(size: 11))
                 .foregroundColor(.secondary)
             case .starting:
@@ -528,7 +558,6 @@ struct ClaudeVMLoginHost: View {
     @ObservedObject private var vmSSH = VMGuestSSH.shared
     @Environment(\.dismiss) private var dismiss
     @State private var kind: ClaudeCodeSSHService.LoginKind = .subscription
-    @State private var code = ""
     @State private var gatewayURL = ""
     @State private var gatewayToken = ""
     @State private var gatewayModel = ""
@@ -577,28 +606,12 @@ struct ClaudeVMLoginHost: View {
                         }
                         .disabled(!vmSSH.connected || gatewayURL.isEmpty || gatewayToken.isEmpty)
                     } else {
-                        switch service.loginPhase {
-                        case .waitingForCode:
-                            if let url = service.loginURL {
-                                Button("1. Mở trang đăng nhập") { ClaudeLoginOpener.open(url) }
-                            }
-                            TextField("2. Dán mã xác thực", text: $code)
-                                .autocorrectionDisabled().textInputAutocapitalization(.never)
-                                .font(.system(size: 13, design: .monospaced))
-                            Button("3. Gửi mã") {
-                                let value = code
-                                code = ""
-                                Task { await service.submitLoginCode(value, ssh: VMGuestSSH.shared) }
-                            }
-                            .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                            Button("Huỷ", role: .cancel) { Task { await service.cancelLogin(ssh: VMGuestSSH.shared) } }
-                        case .starting, .verifying:
-                            HStack { ProgressView(); Text("Đang chờ Claude Code…") }
-                        case .failed(let reason):
-                            Text(reason).font(.system(size: 12)).foregroundColor(.red)
-                            loginButton
-                        default:
-                            loginButton
+                        loginButton
+                        if !service.terminalLoginNote.isEmpty {
+                            Text(service.terminalLoginNote).font(.system(size: 12)).foregroundColor(.secondary)
+                        }
+                        if service.terminalLoginActive {
+                            Button("Thôi theo dõi đăng nhập", role: .destructive) { service.cancelTerminalLogin() }
                         }
                     }
                     if !note.isEmpty { Text(note).font(.system(size: 12)).foregroundColor(.secondary) }
@@ -606,7 +619,7 @@ struct ClaudeVMLoginHost: View {
                 } header: {
                     Text("Đăng nhập")
                 } footer: {
-                    Text("Cũng có thể gõ claude trong terminal và đăng nhập ngay trong CLI. Sau khi đăng nhập, agent “Claude Code · <kiểu đăng nhập>” được tạo tự động.")
+                    Text("Lệnh claude auth login chạy trong tab Terminal, trang đăng nhập mở bằng Safari; màn hình tự chuyển khi CLI báo xong. Sau khi đăng nhập, agent “Claude Code · <kiểu đăng nhập>” được tạo tự động.")
                 }
             }
             .navigationTitle("Claude Code (máy ảo)")
@@ -623,13 +636,16 @@ struct ClaudeVMLoginHost: View {
     }
 
     private var loginButton: some View {
-        Button(kind == .console ? "Đăng nhập Anthropic Console (API)" : "Đăng nhập tài khoản Claude") {
+        Button {
             let selected = kind
-            Task {
-                if case .notInstalled = service.status { await service.install(ssh: VMGuestSSH.shared) }
-                await service.beginLogin(kind: selected, ssh: VMGuestSSH.shared)
+            Task { await service.signInInTerminal(kind: selected, force: true) }
+        } label: {
+            HStack {
+                Label(kind == .console ? "Đăng nhập Anthropic Console trong Terminal" : "Đăng nhập trong Terminal (mở Safari)",
+                      systemImage: "terminal")
+                if !service.terminalLoginNote.isEmpty { Spacer(); ProgressView() }
             }
         }
-        .disabled(!vmSSH.connected)
+        .disabled(service.isInstalling)
     }
 }

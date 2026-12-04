@@ -1322,6 +1322,7 @@ public struct LeftExplorerDrawer: View {
                         .sheet(isPresented: $showCodespaces) {
                             CodespacesSheet(suggestedRepository: VMGitService.shared.snapshot.githubSlug ?? gitService.remoteOriginURL,
                                             parent: workspace.documentsDirectory,
+                                            gitService: gitService,
                                             onOpenProject: { url in
                                                 workspace.refreshAvailableWorkspaces()
                                                 workspace.switchWorkspaceFolder(to: url)

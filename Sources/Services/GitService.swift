@@ -1,6 +1,7 @@
 import Combine
 import CryptoKit
 import Foundation
+import UIKit
 import ZIPFoundation
 
 final class GitHubRedirectSanitizerDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -520,12 +521,31 @@ public final class GitService: ObservableObject {
     public func cloneGitHubRepository(
         repoInput: String,
         into parentDocumentsURL: URL,
-        branchOverride: String? = nil
+        branchOverride: String? = nil,
+        folderName: String? = nil
     ) async -> URL? {
-        guard !isBusy else { return nil }
+        guard !isBusy else {
+            statusBanner = L10n.tr("Đang có một thao tác git khác: đợi xong rồi clone.", "Another git operation is running.")
+            return nil
+        }
         let name = parseGitHubOwnerRepo(repoInput).map { "\($0.0)/\($0.1)" } ?? repoInput
         cloneStatus = CloneStatus(repo: name, stage: L10n.tr("Đang kết nối GitHub…", "Connecting to GitHub…"))
-        let cloned = await performClone(repoInput: repoInput, into: parentDocumentsURL, branchOverride: branchOverride)
+        // Leaving the app mid-clone: iOS grants it some more time before it suspends the app.
+        let app = UIApplication.shared
+        var background: UIBackgroundTaskIdentifier = .invalid
+        background = app.beginBackgroundTask(withName: "3012.clone") {
+            AppDiagnosticLog.shared.record("clone", "background time ran out during a clone" + AppDiagnosticLog.memoryText(), level: "warning")
+            app.endBackgroundTask(background)
+            background = .invalid
+        }
+        defer {
+            if background != .invalid {
+                app.endBackgroundTask(background)
+                background = .invalid
+            }
+        }
+        let cloned = await performClone(repoInput: repoInput, into: parentDocumentsURL, branchOverride: branchOverride,
+                                        folderName: folderName)
         cloneStatus = cloned != nil ? nil : CloneStatus(repo: name, stage: "", error: statusBanner)
         return cloned
     }
@@ -534,13 +554,15 @@ public final class GitService: ObservableObject {
 
     /// Many views observe this service: redraw for a new stage at once, otherwise at most four times a second.
     private func showCloneProgress(_ status: CloneStatus) {
-        guard status != cloneStatus,
+        // Progress hops to the main actor on its own: one arriving after the clone ended must not bring the card back.
+        guard isBusy, status != cloneStatus,
               status.stage != cloneStatus?.stage || Date().timeIntervalSince(lastCloneUpdate) >= 0.25 else { return }
         lastCloneUpdate = Date()
         cloneStatus = status
     }
 
-    private func performClone(repoInput: String, into parentDocumentsURL: URL, branchOverride: String?) async -> URL? {
+    private func performClone(repoInput: String, into parentDocumentsURL: URL, branchOverride: String?,
+                              folderName: String? = nil) async -> URL? {
         guard let (owner, repo) = parseGitHubOwnerRepo(repoInput) else {
             statusBanner = L10n.tr("Nhập dạng owner/repo hoặc https://github.com/owner/repo", "Enter owner/repo or https://github.com/owner/repo")
             return nil
@@ -554,45 +576,83 @@ public final class GitService: ObservableObject {
         statusBanner = L10n.tr("Đang tải repository \(owner)/\(repo) từ GitHub...", "Cloning \(owner)/\(repo) from GitHub...")
         defer { isBusy = false }
 
-        // With the VM running this is a real `git clone` (history, commit, push). The archive download below makes
-        // a folder without `.git` and is only the fallback.
-        var gitFailure = ""
-        if VMGuestSSH.shared.isConnected {
-            var name = repo
+        let slug = "\(owner)/\(repo)"
+        let started = Date()
+        var name = (folderName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty {
+            name = repo
             var number = 2
             while FileManager.default.fileExists(atPath: parentDocumentsURL.appendingPathComponent(name).path) {
                 name = "\(repo)-\(number)"
                 number += 1
             }
+        } else if !GitHubCodespace.isSafeName(name) || name == "." || name == ".." {
+            statusBanner = L10n.tr("Tên thư mục chỉ gồm chữ, số, - _ .", "Use letters, digits, - _ . for the folder name.")
+            return nil
+        } else if FileManager.default.fileExists(atPath: parentDocumentsURL.appendingPathComponent(name).path) {
+            statusBanner = L10n.tr("Đã có thư mục “\(name)”. Đặt tên khác.", "“\(name)” already exists.")
+            return nil
+        }
+        let destination = parentDocumentsURL.appendingPathComponent(name, isDirectory: true)
+        AppDiagnosticLog.shared.record("clone", "clone requested: vm=\(VMGuestSSH.shared.isConnected ? "running" : "off"), branch=\(branchOverride?.isEmpty == false ? "chosen" : "default")")
+
+        // 1. On the iPhone itself: one pack over HTTPS (git protocol v2), indexed and checked out by the native CPU
+        // straight onto the storage the VM sees as /root. Needs no VM; the VM's paths below are the fallback.
+        let native = await FastGitClone.runNative(owner: owner, repo: repo, branch: branchOverride ?? "", destination: destination,
+                                                  token: resolvedGitHubToken) { [weak self] stage, detail, fraction in
+            self?.showCloneProgress(CloneStatus(repo: slug, stage: stage, detail: detail, fraction: fraction))
+        }
+        switch native {
+        case .cloned(let url, _, _):
+            let seconds = max(1, Int(Date().timeIntervalSince(started).rounded()))
+            statusBanner = L10n.tr("Đã clone vào “\(name)” trong \(seconds) giây (git thật, tải và ghi thẳng trên iPhone). Lịch sử commit cũ đang được tải thêm ở nền.",
+                                   "Cloned into “\(name)” in \(seconds) s (real git, done on the iPhone itself). Older history is being fetched in the background.")
+            return url
+        case .unavailable(let reason):
+            AppDiagnosticLog.shared.record("clone", "native clone unavailable: " + reason, level: "warning")
+        }
+
+        // 2. With the VM running this is a real `git clone` (history, commit, push). The archive download below makes
+        // a folder without `.git` and is only the last fallback.
+        var gitFailure = ""
+        if VMGuestSSH.shared.isConnected {
             // Fast path: the app unpacks the commit onto the iPhone storage (/root in the VM) while the VM fetches
             // only the git data; the classic clone below stays the fallback.
+            let vmStarted = Date()
             let fast = await FastGitClone.run(owner: owner, repo: repo, branch: branchOverride ?? "",
-                                              destination: parentDocumentsURL.appendingPathComponent(name, isDirectory: true),
+                                              destination: destination,
                                               token: resolvedGitHubToken) { [weak self] stage, detail, fraction in
-                self?.showCloneProgress(CloneStatus(repo: "\(owner)/\(repo)", stage: stage, detail: detail, fraction: fraction))
+                self?.showCloneProgress(CloneStatus(repo: slug, stage: stage, detail: detail, fraction: fraction))
             }
             switch fast {
             case .cloned(let url, _, let fixed):
+                AppDiagnosticLog.shared.record("clone", String(format: "vm fast clone ok in %.1f s (%d files rewritten by git)",
+                                                               Date().timeIntervalSince(vmStarted), fixed))
                 let rewritten: String = fixed > 0 ? ", git ghi lại \(fixed) tệp" : ""
                 statusBanner = L10n.tr("Đã clone vào “\(name)” (git thật, tệp ghi thẳng vào bộ nhớ iPhone\(rewritten)). Lịch sử commit cũ đang được tải thêm ở nền.",
                                        "Cloned into “\(name)” (real git, files written straight to the iPhone storage). Older history is being fetched in the background.")
                 return url
             case .unavailable(let reason):
-                AppDiagnosticLog.shared.record("clone", "fast clone unavailable: " + reason)
+                AppDiagnosticLog.shared.record("clone", "vm fast clone unavailable: " + reason, level: "warning")
             }
-            if let cloned = await CodespacesService.shared.clone(repository: "\(owner)/\(repo)", folder: name,
+            let classicStarted = Date()
+            if let cloned = await CodespacesService.shared.clone(repository: slug, folder: name,
                                                                  parent: parentDocumentsURL, branch: branchOverride ?? "",
                                                                  progress: { [weak self] stage, detail, fraction in
-                self?.showCloneProgress(CloneStatus(repo: "\(owner)/\(repo)", stage: stage, detail: detail, fraction: fraction))
+                self?.showCloneProgress(CloneStatus(repo: slug, stage: stage, detail: detail, fraction: fraction))
             }) {
-                statusBanner = CodespacesService.shared.message
+                AppDiagnosticLog.shared.record("clone", String(format: "classic vm clone ok in %.1f s", Date().timeIntervalSince(classicStarted)))
+                statusBanner = CodespacesService.shared.cloneMessage
                 return cloned
             }
-            gitFailure = CodespacesService.shared.message
+            gitFailure = CodespacesService.shared.cloneMessage
+            AppDiagnosticLog.shared.record("clone", "classic vm clone failed: " + gitFailure, level: "warning")
             statusBanner = L10n.tr("git clone không được (\(gitFailure)). Đang tải bản .zip (không có .git)…",
                                    "git clone failed; downloading an archive without .git…")
-            cloneStatus = CloneStatus(repo: "\(owner)/\(repo)",
+            cloneStatus = CloneStatus(repo: slug,
                                       stage: L10n.tr("git clone lỗi, đang tải bản .zip (không có lịch sử)…", "git clone failed, downloading a .zip (no history)…"))
+        } else {
+            AppDiagnosticLog.shared.record("clone", "vm clone skipped: the VM is not running", level: "warning")
         }
 
         do {
@@ -660,7 +720,7 @@ public final class GitService: ObservableObject {
                 return isDir && item.lastPathComponent != "__MACOSX"
             }) ?? innerItems.first ?? extractTemp
 
-            var destination = parentDocumentsURL.appendingPathComponent(repo, isDirectory: true)
+            var destination = parentDocumentsURL.appendingPathComponent(name, isDirectory: true)
             if fm.fileExists(atPath: destination.path) {
                 let existing = (try? fm.contentsOfDirectory(atPath: destination.path)) ?? []
                 if existing.isEmpty {
@@ -708,9 +768,13 @@ public final class GitService: ObservableObject {
                 done += L10n.tr(" Đây là bản .zip, không có .git vì: \(gitFailure)", " This is a .zip copy without .git: \(gitFailure)")
             }
             statusBanner = done
+            AppDiagnosticLog.shared.record("clone", String(format: "zip copy (no .git) ok in %.1f s", Date().timeIntervalSince(started)),
+                                           level: "warning")
             return destination
         } catch {
             let reason = gitFailure.isEmpty ? error.localizedDescription : gitFailure + " · .zip: " + error.localizedDescription
+            AppDiagnosticLog.shared.record("clone", "every clone path failed; zip: \((error as NSError).domain) \((error as NSError).code)",
+                                           level: "error")
             statusBanner = L10n.tr("Lỗi clone GitHub: \(reason)", "GitHub clone error: \(reason)")
             return nil
         }

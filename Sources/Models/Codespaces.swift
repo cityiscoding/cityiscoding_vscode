@@ -9,8 +9,36 @@ public struct GitHubCodespace: Identifiable, Equatable {
     public var state: String
     public var machine: String
     public var webURL: URL?
+    public var lastUsed: Date?
 
     public var isRunning: Bool { state == "Available" }
+
+    /// GitHub is moving it between states (starting, stopping, being built): the list follows it on its own.
+    public var isSettling: Bool { Self.settlingStates.contains(state) }
+
+    /// Stopped in a way a start request wakes up.
+    public var canStart: Bool { ["Shutdown", "Archived", "Unknown", ""].contains(state) }
+
+    public static let settlingStates: Set<String> = ["Starting", "ShuttingDown", "Provisioning", "Queued", "Created", "Awaiting",
+                                                     "Rebuilding", "Exporting", "Updating", "Moved"]
+
+    /// The REST API's states, in Vietnamese.
+    public var stateLabel: String {
+        switch state {
+        case "Available": return "Đang chạy"
+        case "Shutdown": return "Đã dừng"
+        case "Starting": return "Đang bật"
+        case "ShuttingDown": return "Đang dừng"
+        case "Provisioning", "Queued", "Created", "Awaiting": return "Đang dựng máy"
+        case "Rebuilding": return "Đang dựng lại"
+        case "Updating", "Exporting", "Moved": return "Đang cập nhật"
+        case "Archived": return "Đã lưu trữ"
+        case "Failed": return "Lỗi"
+        case "Unavailable": return "Không dùng được"
+        case "Deleted": return "Đã xoá"
+        default: return state.isEmpty ? "Không rõ" : state
+        }
+    }
 
     /// The `codespaces` list of the REST API.
     public static func list(from data: Data) -> [GitHubCodespace] {
@@ -27,7 +55,8 @@ public struct GitHubCodespace: Identifiable, Equatable {
         return GitHubCodespace(name: name, displayName: (item["display_name"] as? String) ?? name, repository: repository,
                                branch: git?["ref"] as? String ?? "", state: item["state"] as? String ?? "",
                                machine: (item["machine"] as? [String: Any])?["display_name"] as? String ?? "",
-                               webURL: (item["web_url"] as? String).flatMap { URL(string: $0) })
+                               webURL: (item["web_url"] as? String).flatMap { URL(string: $0) },
+                               lastUsed: (item["last_used_at"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) })
     }
 
     public static func isSafeName(_ name: String) -> Bool {

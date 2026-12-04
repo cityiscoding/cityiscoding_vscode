@@ -137,7 +137,6 @@ public final class AlpineProvisioner: ObservableObject {
 
     /// Re-checks right now (also used by the "Install now" button).
     public func run(force: Bool) async {
-        AppDiagnosticLog.shared.record("provisioning", "provisioning requested")
         guard !isRunning else { return }
         let alpine = AlpineRuntimeService.shared
         guard alpine.state == .ready else { return }
@@ -174,15 +173,24 @@ public final class AlpineProvisioner: ObservableObject {
                 return
             }
             phase = .waitingForWiFi
+            AppDiagnosticLog.shared.record("provisioning", "packages missing; waiting for Wi-Fi")
             return
         }
 
         isRunning = true
         startedAt = Date()
         packageProgress = PackageProgress()
+        let runStarted = Date()
+        AppDiagnosticLog.shared.record("provisioning", force ? "check started (asked by the user)" : "check started")
         defer {
             isRunning = false
             startedAt = nil
+            let seconds = Int(Date().timeIntervalSince(runStarted))
+            switch phase {
+            case .finished: AppDiagnosticLog.shared.record("provisioning", "finished in \(seconds) s")
+            case .failed(let failure): AppDiagnosticLog.shared.record("provisioning", "failed after \(seconds) s: \(failure)", level: "warning")
+            default: AppDiagnosticLog.shared.record("provisioning", "stopped after \(seconds) s")
+            }
         }
         phase = .checking
         progress = 0

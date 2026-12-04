@@ -245,13 +245,19 @@ public enum GitParsing {
     /// turns on git's untracked cache, which saves most of a status on a big tree.
     public static let heavyExcludeLines = """
     X="$(git rev-parse --git-path info/exclude 2>/dev/null)"
-    if [ -n "$X" ] && ! grep -qx '# cityiscoding: caches' "$X" 2>/dev/null; then
-      mkdir -p "$(dirname "$X")" && printf '%s\\n' '# cityiscoding: caches' .npm/ .cache/ .cargo/registry/ .cargo/git/ .rustup/ \\
-        .gradle/ .m2/ .bun/ .yarn/cache/ .pnpm-store/ .vscode-server/ .cursor-server/ __pycache__/ .pytest_cache/ \\
-        .mypy_cache/ .3012-claude/ .3012-codex/ .3012meta/ .ExternalMirror/ >> "$X"
+    if [ -n "$X" ] && ! grep -qx '\(heavyExcludeMarker)' "$X" 2>/dev/null; then
+      mkdir -p "$(dirname "$X")" && printf '%s\\n' '\(heavyExcludeMarker)' \(heavyExcludePatterns.joined(separator: " ")) >> "$X"
       git config core.untrackedCache true 2>/dev/null
     fi
     """
+
+    /// The marker line of that block (the app's own clone writes the same block, so the script then skips it).
+    public static let heavyExcludeMarker = "# cityiscoding: caches"
+    public static let heavyExcludePatterns = [
+        ".npm/", ".cache/", ".cargo/registry/", ".cargo/git/", ".rustup/", ".gradle/", ".m2/", ".bun/", ".yarn/cache/",
+        ".pnpm-store/", ".vscode-server/", ".cursor-server/", "__pycache__/", ".pytest_cache/", ".mypy_cache/",
+        ".3012-claude/", ".3012-codex/", ".3012meta/", ".ExternalMirror/"
+    ]
 
     /// Removes token-looking strings from anything that is shown.
     public static func scrubbed(_ text: String) -> String {

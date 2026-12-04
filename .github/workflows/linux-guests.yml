@@ -26,6 +26,7 @@ on:
       - 'Sources/Models/AgentAccounts.swift'
       - 'Sources/Services/CopilotOutput.swift'
       - 'Sources/Services/CodexOutput.swift'
+      - 'Sources/Services/NativeGitClone.swift'
       - 'Tools/ci/**'
       - '.github/workflows/linux-guests.yml'
   workflow_dispatch:
@@ -61,6 +62,12 @@ jobs:
         run: |
           swiftc -swift-version 5 -D DIAGNOSTIC_TESTING Sources/Services/AppDiagnosticLog.swift Tools/ci/log-regression/main.swift -o "$RUNNER_TEMP/log-test"
           DIAGNOSTIC_TEST_DIRECTORY=$(mktemp -d) "$RUNNER_TEMP/log-test" >/dev/null 2>/dev/null
+      - name: Check the app's own git clone against git (packs with deltas, index, checkout, protocol v2 answer)
+        run: |
+          [ -f /usr/include/zlib.h ] || { sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends zlib1g-dev; }
+          swiftc -swift-version 5 -O -I Tools/ci/native-git-regression/zlib Sources/Services/NativeGitClone.swift \
+            Tools/ci/native-git-regression/SHA1.swift Tools/ci/native-git-regression/main.swift -o "$RUNNER_TEMP/native-git-test"
+          TMPDIR="$RUNNER_TEMP" "$RUNNER_TEMP/native-git-test"
       - name: Check RFB frame bounds and disconnects
         run: python3 -I Tools/ci/rfb-regression/test.py
       - name: Check the toolchain install job (stub apk / apt)

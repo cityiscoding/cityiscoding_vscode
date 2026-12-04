@@ -4,14 +4,32 @@ import Darwin
 #elseif canImport(Glibc)
 import Glibc
 #endif
+#if os(iOS)
+import os
+#endif
 
-/// A private file sink. Callers must supply generic diagnostics, never program output.
+/// The app's own log, Documents/Debug.txt (2 MiB, then rolled over to Debug.previous.txt), for reading what happened
+/// on a device. Every message is scrubbed before it reaches the file: an address keeps only its scheme and host, a
+/// file path its last component, and credentials, e-mail addresses and long token-like runs become [redacted];
+/// multiline text is joined with " ⏎ ", control characters and terminal escapes are dropped, long text is cut.
+/// A line repeated back to back within a minute is written once, followed by how many times it came again.
 final class AppDiagnosticLog {
     static let shared = AppDiagnosticLog()
     private let queue = DispatchQueue(label: "app.diagnostic.file")
     private let limit = 2 * 1024 * 1024
-    private let session = UUID().uuidString
+    /// Short to read, long enough to tell the sessions of one file apart.
+    private let session = String(UUID().uuidString.prefix(8))
+    private let build = AppDiagnosticLog.word(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown")
     private var started = false
+    private var lastKey = ""
+    private var lastKeyDate = Date.distantPast
+    private var repeats = 0
+    /// Used on `queue` only.
+    private let stamp: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
     private var directory: URL {
         #if DIAGNOSTIC_TESTING
         if let path = ProcessInfo.processInfo.environment["DIAGNOSTIC_TEST_DIRECTORY"] { return URL(fileURLWithPath: path, isDirectory: true) }
@@ -21,30 +39,53 @@ final class AppDiagnosticLog {
     private var current: URL { directory.appendingPathComponent("Debug.txt") }
     private var previous: URL { directory.appendingPathComponent("Debug.previous.txt") }
     private let marker = "AppDiagnosticLog.sessionActive"
+    private let lastSeenKey = "AppDiagnosticLog.lastSeen"
 
     func start() {
         ProcessDiagnosticCapture.shared.install()
         queue.sync {
             guard !started else { return }
             started = true
-            let incomplete = UserDefaults.standard.bool(forKey: marker)
-            UserDefaults.standard.set(true, forKey: marker)
-            write("session", incomplete ? "session started; previous session incomplete" : "session started", "info")
-            let process = ProcessInfo.processInfo
-            write("session", "OS \(process.operatingSystemVersion.majorVersion).\(process.operatingSystemVersion.minorVersion).\(process.operatingSystemVersion.patchVersion); memory \(process.physicalMemory / 1048576) MiB", "info")
+            let defaults = UserDefaults.standard
+            let incomplete = defaults.bool(forKey: marker)
+            defaults.set(true, forKey: marker)
+            var opening = "session started"
+            if incomplete {
+                // iOS ends a suspended app, or one over its memory limit, without a last line: what it last saw.
+                opening += "; previous session incomplete"
+                if let seen = defaults.string(forKey: lastSeenKey), !seen.isEmpty { opening += " (last seen \(seen))" }
+            }
+            let now = Date()
+            // Replaced as the app runs; a session that ends while starting up says so.
+            defaults.set(stamp.string(from: now) + " starting up", forKey: lastSeenKey)
+            write("session", opening, "info", at: now)
+            write("session", Self.deviceSummary(), "info", at: now)
         }
     }
 
     func record(_ component: String, _ message: String, level: String = "info") {
+        let now = Date()
         queue.async { [self] in
             guard started else { return }
-            write(component, message, level)
+            let key = level + "\u{1}" + component + "\u{1}" + message
+            if key == lastKey, now.timeIntervalSince(lastKeyDate) < 60 {
+                repeats += 1
+                lastKeyDate = now
+                return
+            }
+            writeRepeats()
+            lastKey = key
+            lastKeyDate = now
+            write(component, message, level, at: now)
         }
-        if level.lowercased() == "error" { flush() }
+        // An error is in the file before the caller goes on (a crash may follow).
+        if level.lowercased() == "error" { queue.sync {} }
     }
 
+    /// Writes what is pending (the count of a repeated line) and syncs the file: on leaving the screen and on exit.
     func flush() {
         queue.sync {
+            writeRepeats()
             guard let handle = try? FileHandle(forWritingTo: current) else { return }
             try? handle.synchronize()
             try? handle.close()
@@ -54,24 +95,33 @@ final class AppDiagnosticLog {
     func endSession() {
         queue.sync {
             guard started else { return }
-            write("session", "session ended", "info")
+            writeRepeats()
+            write("session", "session ended", "info", at: Date())
             UserDefaults.standard.set(false, forKey: marker)
+            UserDefaults.standard.removeObject(forKey: lastSeenKey)
             started = false
         }
     }
 
-    // Conservative fail-closed filtering: potentially sensitive or multiline input is discarded whole.
-    private func safe(_ text: String) -> String {
-        guard text.utf8.count <= 1024, !text.contains("\n"), !text.contains("\r") else { return "[redacted]" }
-        let pattern = #"(?i)(https?://|[a-z][a-z0-9+.-]*://|(?:^|[\s=:"'])/(?:[^\s/]+/)*[^\s]+|[A-Za-z]:\\|\b(?:authorization|cookie|password|passwd|secret|token|api[_-]?key|credential|bearer|private[_-]?key|pin)\b|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|[A-Za-z0-9_-]{32,})"#
-        guard text.range(of: pattern, options: .regularExpression) == nil else { return "[redacted]" }
-        return text
+    /// Kept for the first line of the next launch: what the app was doing when it was last heard from.
+    func remember(_ state: String) {
+        let now = Date()
+        queue.async { [self] in
+            guard started else { return }
+            UserDefaults.standard.set(stamp.string(from: now) + " " + state, forKey: lastSeenKey)
+        }
     }
 
-    private func write(_ component: String, _ message: String, _ level: String) {
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
-        let timestamp = ISO8601DateFormatter().string(from: Date())
-        let line = "\(timestamp) [\(safe(level))] [\(safe(component))] build=\(safe(build)) session=\(session) \(safe(message))\n"
+    private func writeRepeats() {
+        guard repeats > 0 else { return }
+        let count = repeats
+        repeats = 0
+        write("log", "the line above came \(count) more time\(count == 1 ? "" : "s"), the last at \(stamp.string(from: lastKeyDate))",
+              "info", at: lastKeyDate)
+    }
+
+    private func write(_ component: String, _ message: String, _ level: String, at date: Date) {
+        let line = "\(stamp.string(from: date)) [\(Self.word(level))] [\(Self.word(component))] build=\(build) session=\(session) \(Self.scrub(message))\n"
         guard let data = line.data(using: .utf8), data.count <= limit else { return }
         let fm = FileManager.default
         do {
@@ -87,6 +137,244 @@ final class AppDiagnosticLog {
             try handle.seekToEnd()
             try handle.write(contentsOf: data)
         } catch { /* File errors must not recurse into process capture. */ }
+    }
+
+    // MARK: - Scrubbing
+
+    /// Level, component and build: one short plain word.
+    static func word(_ text: String) -> String {
+        let kept = String(text.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == ".") }.prefix(32))
+        return kept.isEmpty ? "-" : kept
+    }
+
+    /// In order: terminal escapes and control characters; addresses (credentials, port, path and query dropped);
+    /// HTTP credentials; `key: value` / `key=value` secrets; well-known token shapes; e-mail addresses; absolute
+    /// paths (to their last component); and any run of 32 or more letters, digits, '-' or '_'.
+    private static let rules: [(NSRegularExpression, String)] = {
+        let patterns: [(String, String)] = [
+            (#"\u001B\[[0-9;?]*[ -/]*[@-~]|\u001B\][^\u0007\u001B]*(?:\u0007|\u001B\\)?"#, ""),
+            (#"[\u0000-\u001F\u007F]"#, " "),
+            (#"(?i)\b([a-z][a-z0-9+.-]{1,15})://(?:[^\s/?#@]*@)?([^\s/?#:@]*)(?::\d+)?(?:[/?#]\S*)?"#, "$1://$2"),
+            (#"(?i)\b(bearer)\s+[^\s,;]+"#, "$1 [redacted]"),
+            (#"\b(Basic)\s+[A-Za-z0-9+/]{8,}={0,2}"#, "$1 [redacted]"),
+            (#"(?i)\b(authorization|proxy-authorization|cookie|set-cookie|password|passwd|pwd|passphrase|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|api[_-]?key|apikey|x-api-key|credentials?|private[_-]?key|session[_-]?(?:id|key|token)|pin|otp)\b(["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&]+)"#,
+             "$1$2[redacted]"),
+            (#"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,})"#,
+             "[redacted]"),
+            (#"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#, "[redacted]"),
+            (#"(?<![\w.~-])/(?:[^\s/:"'<>|]+/)+([^\s/:"'<>|]+)"#, "…/$1"),
+            (#"[A-Za-z0-9_-]{32,}"#, "[redacted]"),
+        ]
+        return patterns.compactMap { pattern, template in
+            (try? NSRegularExpression(pattern: pattern)).map { ($0, template) }
+        }
+    }()
+
+    static func scrub(_ message: String) -> String {
+        var text = message
+        if text.count > 16_000 {
+            // The tail of a cut word could be the readable part of a secret.
+            text = String(text.prefix(16_000))
+            if let space = text.lastIndex(where: { $0 == " " || $0.isNewline }) { text = String(text[..<space]) }
+        }
+        if text.contains(where: { $0.isNewline }) {
+            text = text.split(whereSeparator: { $0.isNewline })
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ⏎ ")
+        }
+        for (rule, template) in rules {
+            text = rule.stringByReplacingMatches(in: text, options: [], range: NSRange(text.startIndex..., in: text), withTemplate: template)
+        }
+        if text.count > 1_000 { text = String(text.prefix(1_000)) + " …(+\(text.count - 1_000))" }
+        return text
+    }
+
+    // MARK: - Device and memory
+
+    static func deviceSummary() -> String {
+        let process = ProcessInfo.processInfo
+        let system = process.operatingSystemVersion
+        var parts: [String] = []
+        if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String { parts.append("app \(word(version))") }
+        parts.append("OS \(system.majorVersion).\(system.minorVersion).\(system.patchVersion)")
+        var name = utsname()
+        if uname(&name) == 0 {
+            // "iPhone15,2": the model.
+            let machine = withUnsafeBytes(of: &name.machine) { raw in String(decoding: raw.prefix(while: { $0 != 0 }), as: UTF8.self) }
+                .filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "," || $0 == "_" || $0 == "-") }
+            if !machine.isEmpty { parts.append("device \(machine.prefix(32))") }
+        }
+        parts.append("memory \(process.physicalMemory / 1_048_576) MiB")
+        parts.append("cores \(process.activeProcessorCount)")
+        #if os(iOS)
+        if process.isLowPowerModeEnabled { parts.append("low power mode") }
+        parts.append("thermal \(thermalName(process.thermalState))")
+        #endif
+        if let memory = memory() { parts.append(describe(memory)) }
+        return parts.joined(separator: "; ")
+    }
+
+    #if os(iOS)
+    static func thermalName(_ state: ProcessInfo.ThermalState) -> String {
+        switch state {
+        case .nominal: return "nominal"
+        case .fair: return "fair"
+        case .serious: return "serious"
+        case .critical: return "critical"
+        @unknown default: return "unknown"
+        }
+    }
+    #endif
+
+    struct Memory {
+        let footprint: Int
+        let available: Int
+    }
+
+    /// What iOS judges the app by when memory runs short: its physical footprint and what it may still allocate,
+    /// in MiB. Nil where it cannot be read.
+    static func memory() -> Memory? {
+        #if os(iOS)
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return nil }
+        return Memory(footprint: Int(info.phys_footprint / 1_048_576), available: Int(os_proc_available_memory() / 1_048_576))
+        #else
+        return nil
+        #endif
+    }
+
+    static func describe(_ memory: Memory) -> String {
+        "footprint \(memory.footprint) MiB, available \(memory.available) MiB"
+    }
+
+    /// "; footprint 812 MiB, available 1830 MiB", or "" where memory cannot be read.
+    static func memoryText() -> String {
+        memory().map { "; " + describe($0) } ?? ""
+    }
+}
+
+/// Watches the running app from a utility queue: a main thread that does not answer for two seconds while the app
+/// is on screen (logged when the hang starts and when it ends), memory that moved by 128 MiB or runs low (sampled
+/// every 30 s, also in the background, where iOS ends apps for memory first), thermal state, and the moves between
+/// foreground and background, each with the memory at that moment.
+final class AppHealthMonitor {
+    static let shared = AppHealthMonitor()
+    private let queue = DispatchQueue(label: "app.diagnostic.health", qos: .utility)
+    private var timer: DispatchSourceTimer?
+    private var foreground = true
+    private var phaseSince = Date()
+    private var generation = 0
+    private var waiting = false
+    private var sentAt = DispatchTime.now()
+    private var hangReported = false
+    private var ticks = 0
+    private var loggedFootprint = -1
+    private var lastMemoryLog = Date.distantPast
+
+    func start() {
+        let first: Bool = queue.sync {
+            guard timer == nil else { return false }
+            let source = DispatchSource.makeTimerSource(queue: queue)
+            source.schedule(deadline: .now() + .seconds(2), repeating: .milliseconds(500), leeway: .milliseconds(100))
+            source.setEventHandler { [weak self] in self?.tick() }
+            timer = source
+            source.resume()
+            return true
+        }
+        guard first else { return }
+        #if os(iOS)
+        _ = NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: nil) { _ in
+            let state = ProcessInfo.processInfo.thermalState
+            AppDiagnosticLog.shared.record("device", "thermal state \(AppDiagnosticLog.thermalName(state))",
+                                           level: state == .serious || state == .critical ? "warning" : "info")
+        }
+        _ = NotificationCenter.default.addObserver(forName: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil, queue: nil) { _ in
+            AppDiagnosticLog.shared.record("device", ProcessInfo.processInfo.isLowPowerModeEnabled ? "low power mode on" : "low power mode off")
+        }
+        #endif
+    }
+
+    /// The scene moved to the foreground (active) or the background; inactive moments in between are not logged.
+    func sceneMoved(toForeground: Bool) {
+        let now = Date()
+        queue.sync {
+            guard toForeground != foreground else { return }
+            let stayed = Self.duration(now.timeIntervalSince(phaseSince))
+            foreground = toForeground
+            phaseSince = now
+            // A ping sent before the move says nothing about a hang.
+            generation &+= 1
+            waiting = false
+            hangReported = false
+            let memory = AppDiagnosticLog.memoryText()
+            AppDiagnosticLog.shared.record("app", toForeground ? "foreground after \(stayed) in background\(memory)"
+                                                              : "background after \(stayed) on screen\(memory)")
+            AppDiagnosticLog.shared.remember((toForeground ? "on screen" : "in background") + memory)
+        }
+    }
+
+    private func tick() {
+        ticks &+= 1
+        if foreground {
+            if !waiting {
+                waiting = true
+                sentAt = .now()
+                let sent = generation
+                DispatchQueue.main.async { [self] in
+                    queue.async { [self] in answered(sent) }
+                }
+            } else if !hangReported {
+                let waited = Self.seconds(since: sentAt)
+                if waited >= 2 {
+                    hangReported = true
+                    AppDiagnosticLog.shared.record("hang", String(format: "main thread blocked for %.1f s and counting", waited) + AppDiagnosticLog.memoryText(),
+                                                   level: "warning")
+                    AppDiagnosticLog.shared.remember("on screen, main thread blocked")
+                }
+            }
+        }
+        // About two seconds after launch, then every 30 s.
+        if ticks % 60 == 1 { sampleMemory() }
+    }
+
+    private func answered(_ sent: Int) {
+        guard sent == generation, waiting else { return }
+        waiting = false
+        if hangReported {
+            hangReported = false
+            AppDiagnosticLog.shared.record("hang", String(format: "main thread answered after %.1f s", Self.seconds(since: sentAt)), level: "warning")
+            AppDiagnosticLog.shared.remember(foreground ? "on screen" : "in background")
+        }
+    }
+
+    private func sampleMemory() {
+        guard let memory = AppDiagnosticLog.memory() else { return }
+        AppDiagnosticLog.shared.remember((foreground ? "on screen; " : "in background; ") + AppDiagnosticLog.describe(memory))
+        let low = memory.available < 300
+        let moved = loggedFootprint < 0 || abs(memory.footprint - loggedFootprint) >= 128
+        guard moved || (low && Date().timeIntervalSince(lastMemoryLog) >= 60) else { return }
+        loggedFootprint = memory.footprint
+        lastMemoryLog = Date()
+        AppDiagnosticLog.shared.record("memory", AppDiagnosticLog.describe(memory) + (foreground ? "" : " (background)"),
+                                       level: low ? "warning" : "info")
+    }
+
+    private static func seconds(since start: DispatchTime) -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds &- start.uptimeNanoseconds) / 1_000_000_000
+    }
+
+    static func duration(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds))
+        if total < 60 { return "\(total) s" }
+        if total < 3600 { return "\(total / 60) min \(total % 60) s" }
+        return "\(total / 3600) h \(total % 3600 / 60) min"
     }
 }
 

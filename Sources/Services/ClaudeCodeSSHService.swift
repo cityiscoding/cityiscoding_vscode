@@ -888,27 +888,130 @@ exit 0
     }
 
     private var terminalLoginWatch: Task<Void, Never>?
+    private var terminalLoginRun = 0
 
-    /// The sign-in in a terminal tab instead: the CLI gets a real terminal, the page it opens goes to Safari through
-    /// the guest's `xdg-open` shim and the terminal bridges its localhost callback. The status is checked every few
-    /// seconds for ten minutes, so the screen turns green without another tap.
-    public func loginInTerminal(kind: LoginKind, ssh: any ClaudeShellHost) {
+    /// What the terminal sign-in is doing, for the screens ("" = nothing): starting the VM, installing Claude Code, or
+    /// waiting for the CLI in its terminal tab.
+    @Published public private(set) var terminalLoginNote = ""
+    /// A terminal sign-in is being prepared or followed (the screens offer to stop following it).
+    @Published public private(set) var terminalLoginActive = false
+
+    /// The sign-in of the terminal VM in one tap: starts the VM when it is off, installs Claude Code when it is
+    /// missing, then runs `claude auth login` in a terminal tab (its page opens in Safari, the terminal bridges the
+    /// callback) and follows it until the CLI reports the result. Nothing to paste. `force` signs in again although
+    /// the status says signed in (the CLI refused its sign-in, or another kind of sign-in is wanted).
+    public func signInInTerminal(kind: LoginKind = .subscription, force: Bool = false) async {
+        guard isVM, kind != .gateway else { return }
+        terminalLoginRun &+= 1
+        let run = terminalLoginRun
+        terminalLoginWatch?.cancel()
+        terminalLoginWatch = nil
+        terminalLoginActive = true
+        loginMessage = ""
+        let host = VMGuestSSH.shared
+        let started = Date()
+        if !host.isConnected {
+            terminalLoginNote = "Đang khởi động máy ảo terminal…"
+            let ready = await AlpineRuntimeService.shared.prepare()
+            guard run == terminalLoginRun else { return }
+            guard ready, host.isConnected else {
+                endTerminalLogin("Máy ảo terminal chưa chạy được: mở tab Terminal xem lỗi rồi thử lại.")
+                AppDiagnosticLog.shared.record("claude", "terminal sign-in: the VM did not start", level: "warning")
+                return
+            }
+        }
+        terminalLoginNote = "Đang kiểm tra Claude Code…"
+        await refreshStatus(ssh: host)
+        guard run == terminalLoginRun else { return }
+        if case .notInstalled = status {
+            terminalLoginNote = "Đang cài Claude Code chính thức (lần đầu mất vài phút)…"
+            await install(ssh: host)
+            guard run == terminalLoginRun else { return }
+            if case .notInstalled = status {
+                let reason = installLog.split(separator: "\n").last.map(String.init) ?? "không rõ lỗi"
+                endTerminalLogin("Chưa cài được Claude Code: " + reason)
+                AppDiagnosticLog.shared.record("claude", "terminal sign-in: install failed: " + reason, level: "warning")
+                return
+            }
+        }
+        if isReady && !force {
+            endTerminalLogin("Claude Code đã đăng nhập sẵn.")
+            return
+        }
+        AppDiagnosticLog.shared.record("claude", "terminal sign-in started (\(kind.rawValue)), ready after \(Int(Date().timeIntervalSince(started))) s")
+        loginInTerminal(kind: kind, ssh: host, force: force)
+    }
+
+    /// Stops following the terminal sign-in (the command in the terminal tab is left alone).
+    public func cancelTerminalLogin() {
+        terminalLoginRun &+= 1
+        terminalLoginWatch?.cancel()
+        terminalLoginWatch = nil
+        endTerminalLogin("")
+    }
+
+    private func endTerminalLogin(_ message: String) {
+        terminalLoginActive = false
+        terminalLoginNote = ""
+        loginMessage = message
+    }
+
+    /// The command goes to a new terminal tab and writes the CLI's exit code to a marker file, which is read every
+    /// five seconds for ten minutes: success turns the screens green without another tap, a failure says so.
+    public func loginInTerminal(kind: LoginKind, ssh: any ClaudeShellHost, force: Bool = true) {
         let flags = kind.loginFlags.isEmpty ? "" : " " + kind.loginFlags
+        let marker = "/tmp/3012-claude-login-" + String(UUID().uuidString.prefix(8))
         NotificationCenter.default.post(name: .cityiscodingRunInTerminal, object: nil,
-                                        userInfo: ["command": "claude auth login" + flags + " && claude auth status"])
-        loginMessage = "Đang đăng nhập trong tab Terminal: làm theo hướng dẫn ở đó (trang đăng nhập mở bằng Safari)."
+                                        userInfo: ["command": "claude auth login\(flags); echo $? > \(marker); claude auth status"])
+        terminalLoginRun &+= 1
+        let run = terminalLoginRun
+        loginMessage = ""
+        // `.succeeded` at the end must be a change, for the screens that react to it.
+        if loginPhase == .succeeded { loginPhase = .idle }
+        terminalLoginActive = true
+        terminalLoginNote = "Đang chờ đăng nhập trong tab Terminal: trang đăng nhập mở bằng Safari, bấm Authorize rồi quay lại app."
+        let started = Date()
         terminalLoginWatch?.cancel()
         terminalLoginWatch = Task { [weak self] in
-            for _ in 0..<60 {
-                try? await Task.sleep(nanoseconds: 10_000_000_000)
-                guard let self, !Task.isCancelled else { return }
-                await self.refreshStatus(ssh: ssh)
-                if self.isReady {
-                    self.loginMessage = ""
+            for poll in 1...120 {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard let self, !Task.isCancelled, run == self.terminalLoginRun else { return }
+                let code = await ssh.executeCommand("cat \(marker) 2>/dev/null", timeout: 15)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !Task.isCancelled, run == self.terminalLoginRun else { return }
+                let seconds = Int(Date().timeIntervalSince(started))
+                if code == "0" {
+                    await self.refreshStatus(ssh: ssh)
+                    guard run == self.terminalLoginRun else { return }
+                    self.terminalLoginWatch = nil
+                    self.endTerminalLogin("")
                     self.loginPhase = .succeeded
+                    AppDiagnosticLog.shared.record("claude", "terminal sign-in done after \(seconds) s")
                     return
                 }
+                if let failure = Int(code) {
+                    self.terminalLoginWatch = nil
+                    self.endTerminalLogin("Đăng nhập trong Terminal không thành công (mã \(failure)). Xem tab Terminal rồi thử lại.")
+                    AppDiagnosticLog.shared.record("claude", "terminal sign-in failed with exit code \(failure) after \(seconds) s", level: "warning")
+                    return
+                }
+                // Signed in some other way (claude typed in a terminal): every 30 s, unless a new sign-in was asked.
+                if !force, poll % 6 == 0 {
+                    await self.refreshStatus(ssh: ssh)
+                    guard run == self.terminalLoginRun else { return }
+                    if self.isReady {
+                        self.terminalLoginWatch = nil
+                        self.endTerminalLogin("")
+                        self.loginPhase = .succeeded
+                        AppDiagnosticLog.shared.record("claude", "signed in (seen by the status) after \(seconds) s")
+                        return
+                    }
+                }
             }
+            guard let self, run == self.terminalLoginRun else { return }
+            self.terminalLoginWatch = nil
+            self.endTerminalLogin("Chưa thấy đăng nhập xong sau 10 phút. Xem tab Terminal rồi bấm đăng nhập lại.")
+            AppDiagnosticLog.shared.record("claude", "terminal sign-in not finished after 10 minutes", level: "warning")
         }
     }
 

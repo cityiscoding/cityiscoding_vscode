@@ -119,7 +119,7 @@ public final class AgentAccountService: ObservableObject {
     public func signIn(_ kind: AgentAccountKind) async {
         switch kind {
         case .claude:
-            await ClaudeCodeSSHService.vm.beginLogin(ssh: VMGuestSSH.shared)
+            await ClaudeCodeSSHService.vm.signInInTerminal(force: true)
         case .copilot:
             await CopilotCLIService.shared.beginLogin()
         case .cursor:

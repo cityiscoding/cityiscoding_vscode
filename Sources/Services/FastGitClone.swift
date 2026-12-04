@@ -329,6 +329,73 @@ enum FastGitClone {
         return nil
     }
 
+    /// The clone without the VM (NativeGitClone.swift): the iPhone fetches, indexes and checks out by itself, so
+    /// it also works while the VM is off. `.unavailable` leaves nothing behind; the VM paths are the fallback.
+    /// On success the older history follows in the background (Low Data Mode is respected).
+    static func runNative(owner: String, repo: String, branch: String, destination: URL, token: String,
+                          progress: @escaping (String, String, Double?) -> Void) async -> Outcome {
+        let slug = "\(owner)/\(repo)"
+        guard NativeGit.isSafeSlug(slug) else { return .unavailable("tên repo cần git trong máy ảo") }
+        let started = Date()
+        progress("Đang đọc nhánh trên GitHub…", "", 0.02)
+        let target: (branch: String, sha: String)
+        switch await resolve(owner: owner, repo: repo, branch: branch, token: token) {
+        case .success(let found): target = found
+        case .failure(let error): return .unavailable("đọc nhánh: " + error.text)
+        }
+        guard let head = GitOID(hex: target.sha) else { return .unavailable("mã commit lạ") }
+        guard NativeGit.isSafeBranch(target.branch) else { return .unavailable("tên nhánh cần git trong máy ảo") }
+        let resolved = Date()
+        let isDefault = branch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let excludes = [GitParsing.heavyExcludeMarker] + GitParsing.heavyExcludePatterns
+        let relay = CloneProgressRelay { step in
+            switch step {
+            case .downloading(let bytes, let objects, let note):
+                let seconds = max(0.1, Date().timeIntervalSince(resolved))
+                let megabytes = Double(bytes) / 1_048_576
+                let detail = bytes == 0 ? note
+                    : String(format: "%.1f MB · %.1f MB/s", megabytes, megabytes / seconds) + (objects > 0 ? " · \(objects) đối tượng" : "")
+                progress("Đang tải gói git từ GitHub (trên iPhone, không cần máy ảo)…", detail, nil)
+            case .indexing(let done, let total):
+                progress("Đang lập chỉ mục gói git…", "\(done)/\(total) đối tượng", 0.55 + 0.3 * Double(done) / Double(max(total, 1)))
+            case .writing(let done, let total):
+                progress("Đang ghi tệp vào bộ nhớ iPhone…", "\(done)/\(total) tệp", 0.85 + 0.14 * Double(done) / Double(max(total, 1)))
+            }
+        }
+        let work = Task.detached(priority: .userInitiated) { () -> Result<NativeGit.Report, Error> in
+            do {
+                return .success(try await NativeGit.clone(slug: slug, branch: target.branch, head: head, isDefaultBranch: isDefault,
+                                                          destination: destination, token: token, excludes: excludes) { relay.send($0) })
+            } catch {
+                return .failure(error)
+            }
+        }
+        let result = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+        switch result {
+        case .success(let report):
+            let rate = report.download > 0 ? Double(report.packBytes) / 1_048_576 / report.download : 0
+            AppDiagnosticLog.shared.record("clone", String(
+                format: "native clone ok: %d objects (%d deltas), %.1f MiB pack (%.1f MiB/s), %d files %.1f MiB; resolve %.2f s, download %.2f s, index %.2f s, checkout %.2f s, total %.2f s, auth=%@",
+                report.objects, report.deltas, Double(report.packBytes) / 1_048_576, rate, report.files,
+                Double(report.bytes) / 1_048_576, resolved.timeIntervalSince(started), report.download, report.index,
+                report.checkout, Date().timeIntervalSince(started), token.isEmpty ? "no" : "yes"))
+            Task.detached(priority: .utility) {
+                // Let the project open first; the history is a second pack in the same folder.
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                do {
+                    let history = try await NativeGit.deepen(repository: destination, slug: slug, token: token)
+                    AppDiagnosticLog.shared.record("clone", String(format: "history fetched: %d objects, %.1f MiB in %.1f s",
+                                                                   history.objects, Double(history.bytes) / 1_048_576, history.seconds))
+                } catch {
+                    AppDiagnosticLog.shared.record("clone", "history fetch failed: \(NativeGit.describe(error))", level: "warning")
+                }
+            }
+            return .cloned(destination, headSHA: target.sha, fixed: 0)
+        case .failure(let error):
+            return .unavailable(NativeGit.describe(error))
+        }
+    }
+
     static func run(owner: String, repo: String, branch: String, destination: URL, token: String,
                     progress: @escaping (String, String, Double?) -> Void) async -> Outcome {
         let fm = FileManager.default
@@ -422,5 +489,35 @@ enum FastGitClone {
             return await abandon("hoàn tất: " + String(finished.output.suffix(200)))
         }
         return .cloned(destination, headSHA: head, fixed: wrong.count)
+    }
+}
+
+/// Hands clone progress from worker threads to the main actor: at once for a new stage, else five times a second.
+final class CloneProgressRelay: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last = Date.distantPast
+    private var lastKind = -1
+    private let deliver: @MainActor (NativeGit.Step) -> Void
+
+    init(_ deliver: @escaping @MainActor (NativeGit.Step) -> Void) { self.deliver = deliver }
+
+    func send(_ step: NativeGit.Step) {
+        let kind: Int
+        switch step {
+        case .downloading: kind = 0
+        case .indexing: kind = 1
+        case .writing: kind = 2
+        }
+        let now = Date()
+        lock.lock()
+        guard kind != lastKind || now.timeIntervalSince(last) >= 0.2 else {
+            lock.unlock()
+            return
+        }
+        last = now
+        lastKind = kind
+        lock.unlock()
+        let deliver = self.deliver
+        Task { @MainActor in deliver(step) }
     }
 }

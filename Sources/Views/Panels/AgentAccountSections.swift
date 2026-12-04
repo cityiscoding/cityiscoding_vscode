@@ -1,22 +1,14 @@
 import SwiftUI
 import UIKit
 
-/// "Account Claude mua gói" in the AI settings: one tap starts the **official** Claude Code login
-/// (`claude auth login`) in the terminal VM, Safari opens Claude's sign-in page by itself, and when the user comes back
-/// with the code the page shows, one tap pastes it into the waiting CLI — the same round trip as in the terminal.
-/// Cityiscoding only relays the link and the code; the CLI keeps the credentials, the app never reads them.
+/// "Account Claude mua gói" in the AI settings: one tap runs the **official** Claude Code sign-in
+/// (`claude auth login`) in a terminal tab of the VM, starting the VM and installing Claude Code first when needed.
+/// The sign-in page opens in Safari and the terminal bridges its callback; the screen turns green by itself when the
+/// CLI reports success. The CLI keeps the credentials; the app never reads them.
 struct ClaudeSubscriptionQuickSection: View {
     @ObservedObject private var claude = ClaudeCodeSSHService.vm
-    @ObservedObject private var vmSSH = VMGuestSSH.shared
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var code = ""
     @State private var note = ""
-    @State private var working = false
-    @State private var openedURL: URL?
-    @State private var openedInApp = false
     @State private var showAdvanced = false
-
-    private var host: any ClaudeShellHost { VMGuestSSH.shared }
 
     var body: some View {
         Section {
@@ -32,9 +24,9 @@ struct ClaudeSubscriptionQuickSection: View {
                     .font(.footnote)
                     .foregroundColor(.secondary)
             } else {
-                loginFlow
+                loginRows
             }
-            // The sheet and the observers sit on one row: on a Section they are copied to every row of it, the
+            // The sheet and the observer sit on one row: on a Section they are copied to every row of it, the
             // copies compete to present and tapping did nothing.
             Button {
                 showAdvanced = true
@@ -42,154 +34,41 @@ struct ClaudeSubscriptionQuickSection: View {
                 Label("Kiểu đăng nhập khác (Console API, gateway)…", systemImage: "slider.horizontal.3")
             }
             .sheet(isPresented: $showAdvanced) { ClaudeVMLoginHost() }
-            .onChange(of: claude.loginURL) { url in
-                // Like the terminal flow: the sign-in page opens by itself.
-                guard let url, url != openedURL else { return }
-                openedURL = url
-                ClaudeLoginOpener.open(url) { inApp in openedInApp = inApp }
-            }
             .onChange(of: claude.loginPhase) { phase in
                 if phase == .succeeded { note = "Đăng nhập thành công." }
             }
         } header: {
             Text("Claude Code trong máy ảo (gói Pro / Max / Team)")
         } footer: {
-            Text("Dùng Claude Code chính thức trong máy ảo terminal: CLI tự đăng nhập với Anthropic, Cityiscoding chỉ mở trang đăng nhập và chuyển mã bạn dán vào CLI. App không đọc hay lưu thông tin đăng nhập.")
+            Text("Dùng Claude Code chính thức trong máy ảo terminal: lệnh claude auth login chạy trong tab Terminal, trang đăng nhập mở bằng Safari. App không đọc hay lưu thông tin đăng nhập.")
         }
     }
 
     @ViewBuilder
-    private var loginFlow: some View {
-        switch claude.loginPhase {
-        case .idle, .failed, .succeeded:
-            if case .failed(let message) = claude.loginPhase {
-                Text(message).font(.footnote).foregroundColor(.orange)
-            }
-            Button {
-                Task { await start() }
-            } label: {
-                HStack {
-                    Label(working ? "Đang chuẩn bị…" : "Đăng nhập bằng tài khoản Claude", systemImage: "person.crop.circle.badge.checkmark")
-                    if working { Spacer(); ProgressView() }
-                }
-            }
-            .disabled(working)
-            Button {
-                claude.loginInTerminal(kind: .subscription, ssh: host)
-            } label: {
-                Label("Đăng nhập trong Terminal (mở Safari)", systemImage: "terminal")
-            }
-            .disabled(working || !vmSSH.connected)
-            if !note.isEmpty {
-                Text(note).font(.footnote).foregroundColor(.secondary)
-            }
-            if !claude.loginMessage.isEmpty {
-                Text(claude.loginMessage).font(.footnote).foregroundColor(.secondary)
-            }
-        case .starting:
+    private var loginRows: some View {
+        Button {
+            note = ""
+            Task { await claude.signInInTerminal() }
+        } label: {
             HStack {
-                ProgressView()
-                Text("Claude Code đang tạo liên kết đăng nhập…").font(.footnote)
-                Spacer(minLength: 4)
-                // Counts on its own: the polls of the VM may be slow, the clock is not.
-                if let started = claude.loginStartedAt {
-                    TimelineView(.periodic(from: started, by: 1)) { context in
-                        Text(Self.clock(context.date.timeIntervalSince(started)))
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(.secondary)
-                    }
-                }
-            }
-            Text("1. Khởi động Claude Code trong máy ảo (thường 1–3 phút)\n2. Trang đăng nhập tự mở trên trình duyệt\n3. Bấm Authorize; nếu trang đưa mã thì quay lại đây bấm Dán")
-                .font(.footnote)
-                .foregroundColor(.secondary)
-            if !claude.loginMessage.isEmpty {
-                Text(claude.loginMessage).font(.system(size: 11, design: .monospaced)).foregroundColor(.secondary).lineLimit(3)
-            }
-            cancelButton
-        case .waitingForCode, .verifying:
-            if let url = claude.loginURL {
-                Button {
-                    ClaudeLoginOpener.open(url) { inApp in openedInApp = inApp }
-                } label: {
-                    Label(openedInApp ? "Mở lại trong app Claude" : "Mở lại trang đăng nhập Claude", systemImage: openedInApp ? "app.badge" : "safari")
-                }
-            }
-            Text((openedInApp ? "Đã mở app Claude." : "Đã mở trang đăng nhập Claude.") + " Đăng nhập, bấm Authorize, sao chép mã hiện ra rồi quay lại đây và bấm Dán.")
-                .font(.footnote)
-                .foregroundColor(.secondary)
-            if #available(iOS 16.0, *) {
-                PasteButton(payloadType: String.self) { strings in
-                    guard let first = strings.first else { return }
-                    Task { @MainActor in
-                        code = first
-                        await submit()
-                    }
-                }
-                .disabled(claude.loginPhase == .verifying)
-            }
-            HStack {
-                TextField("Mã từ trang Claude", text: $code)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .font(.system(size: 13, design: .monospaced))
-                Button("Gửi") { Task { await submit() } }
-                    .disabled(code.trimmingCharacters(in: .whitespaces).isEmpty || claude.loginPhase == .verifying)
-            }
-            if claude.loginPhase == .verifying {
-                HStack { ProgressView(); Text("Claude Code đang xác nhận…").font(.footnote) }
-            }
-            if !claude.loginMessage.isEmpty {
-                Text(claude.loginMessage).font(.footnote).foregroundColor(.orange)
-            }
-            cancelButton
-        }
-    }
-
-    static func clock(_ seconds: TimeInterval) -> String {
-        let total = max(0, Int(seconds))
-        return String(format: "%d:%02d", total / 60, total % 60)
-    }
-
-    private var cancelButton: some View {
-        Button("Huỷ đăng nhập", role: .destructive) {
-            Task { await claude.cancelLogin(ssh: host) }
-        }
-    }
-
-    private func start() async {
-        working = true
-        defer { working = false }
-        note = ""
-        if !vmSSH.connected {
-            note = "Đang khởi động máy ảo terminal…"
-            guard await AlpineRuntimeService.shared.prepare(), VMGuestSSH.shared.isConnected else {
-                note = "Máy ảo terminal chưa sẵn sàng. Mở terminal (cài đặt máy ảo) rồi thử lại."
-                return
+                Label(claude.terminalLoginActive ? "Mở lại đăng nhập trong Terminal" : "Đăng nhập trong Terminal (mở Safari)",
+                      systemImage: "terminal")
+                if !claude.terminalLoginNote.isEmpty { Spacer(); ProgressView() }
             }
         }
-        await claude.refreshStatus(ssh: host)
-        if case .notInstalled = claude.status {
-            note = "Đang cài Claude Code chính thức…"
-            await claude.install(ssh: host)
-            if case .notInstalled = claude.status {
-                note = "Chưa cài được Claude Code: " + (claude.installLog.split(separator: "\n").last.map(String.init) ?? "không rõ lỗi")
-                return
-            }
+        .disabled(claude.isInstalling)
+        if !claude.terminalLoginNote.isEmpty {
+            Text(claude.terminalLoginNote).font(.footnote).foregroundColor(.secondary)
         }
-        if claude.isReady {
-            note = "Claude Code đã đăng nhập sẵn."
-            return
+        if claude.terminalLoginActive {
+            Button("Thôi theo dõi đăng nhập", role: .destructive) { claude.cancelTerminalLogin() }
         }
-        note = ""
-        await claude.beginLogin(kind: .subscription, ssh: host)
-    }
-
-    private func submit() async {
-        let value = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { return }
-        await claude.submitLoginCode(value, ssh: host)
-        code = ""
+        if !note.isEmpty {
+            Text(note).font(.footnote).foregroundColor(.secondary)
+        }
+        if !claude.loginMessage.isEmpty {
+            Text(claude.loginMessage).font(.footnote).foregroundColor(.orange)
+        }
     }
 }
 

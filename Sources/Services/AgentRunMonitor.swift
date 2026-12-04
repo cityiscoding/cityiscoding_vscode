@@ -123,7 +123,8 @@ public final class AgentRunMonitor: ObservableObject {
     }
 
     public func requestFinished(error: String?) {
-        pending.finishedAt = Date()
+        let now = Date()
+        pending.finishedAt = now
         pending.currentTool = ""
         pending.currentToolStartedAt = nil
         if let error {
@@ -131,6 +132,17 @@ public final class AgentRunMonitor: ObservableObject {
             log(.error, error)
         } else {
             log(.done, "Xong yêu cầu #\(pending.requests): \(pending.charsReceived) ký tự")
+        }
+        // One line per request in Debug.txt: who answered, how much, how fast (never the prompt or the answer).
+        let started = pending.requestStartedAt ?? now
+        let firstData = pending.firstDataAt.map { Self.seconds($0.timeIntervalSince(started)) } ?? "none"
+        let summary = "request #\(pending.requests) provider=\(pending.provider) format=\(pending.format) model=\(pending.model) host=\(pending.server)"
+            + " round=\(pending.round)\(pending.continuation > 0 ? " continuation=\(pending.continuation)" : ""): sent \(pending.charsSent) chars,"
+            + " received \(pending.charsReceived) chars, first data after \(firstData), took \(Self.seconds(now.timeIntervalSince(started)))"
+        if let error {
+            AppDiagnosticLog.shared.record("agent", summary + "; failed: " + String(error.prefix(400)), level: "warning")
+        } else {
+            AppDiagnosticLog.shared.record("agent", summary)
         }
         publish()
     }

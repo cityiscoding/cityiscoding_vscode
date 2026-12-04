@@ -267,3 +267,34 @@ nhánh qua GitHub API"); screenshots were not delivered to the agent.
 Checks: Linux run of AgentDiffEngine.parseUnified cases, GitParsing snapshot + adopt script `sh -n`, exclude snippet in
 dash (idempotent, hides .npm), VM status script in dash, login.sh with fake CLIs (SIGILL → exit:132; silent exit 3 →
 diagnosis), info/refs parser vs live GitHub. Not verified on a device: all UI/VM behaviour above.
+
+## Request 11 (2026-12-04) — 8.3.0 (build 34), not pushed yet
+Asked: remove "Đăng nhập bằng tài khoản Claude" (terminal login works); clone still slow (newest techniques); easier
+Codespaces with a ready repo list, "running an old codespace gives no response"; better system log for diagnosis.
+Evidence: user Debug.txt (build 33: Auto RAM 1536→2304, available 4029 MiB, clone line redacted, background → memory
+warning → next launch "previous session incomplete"; build 32 "fast clone unavailable"); OS 26.2.0, 5636 MiB device.
+- Clone: `NativeGitClone.swift` — git protocol v2 fetch (stateless POST git-upload-pack, side-band), pack v2 parse with
+  OFS/REF deltas resolved in parallel (≤4 workers), idx v2 byte-identical to `git index-pack`, safe checkout
+  (O_EXCL|O_NOFOLLOW, .git name checks), DIRC v2 index with real stat data and racy-git safe mtime; staged in tmp and
+  moved into place. `FastGitClone.runNative` (no VM needed) is now the first path in `GitService.performClone`, then the
+  VM fast path, the classic VM clone, the zip copy; every path logs its time / reason. History follows in background
+  (`NativeGit.deepen`, Low Data Mode respected). Clone holds a background task. Folder name validated (isSafeName).
+- Codespaces: per-codespace `activity`/`rowError` (no global busy drop), start → poll to Available (re-sends start),
+  stop/delete states, list follows settling states every 5 s while the sheet is open, one tap "Bật & mở terminal"
+  starts the VM too; repo list from `GitHubAccountService.repositories` with search + manual owner/repo; clone from the
+  sheet goes through GitService (native clone). API failures logged by label + HTTP status only.
+- Claude: VM sign-in is only `signInInTerminal` (VM start, install, `claude auth login; echo $? > /tmp/marker`, polled
+  every 5 s for 10 min, exit code reported). Paste-code UI removed for the VM (quick section, agent card, advanced
+  sheet, account rows); kept, relabelled, only for a remote SSH host (terminal tab is the VM, not that host).
+- Log: targeted scrub (URL → scheme://host, path → …/last, credentials/token shapes/e-mail/32+ runs → [redacted],
+  multiline joined with ⏎, cut at 1000 chars), repeat collapsing, 8-char session id, ms timestamps; device summary;
+  `AppHealthMonitor`: main-thread hang ≥2 s (start + end), memory every 30 s (logged on ±128 MiB or <300 MiB available),
+  thermal / low-power, foreground/background moves with memory; last state kept for "previous session incomplete
+  (last seen …)". Provisioning logs start/result instead of every request; one line per agent request.
+- CI: linux-guests.yml step "Check the app's own git clone against git" (Tools/ci/native-git-regression).
+Checks run: native git regression (offline, ofs+ref packs vs git: fsck, ls-files, stat, status, idx bytes, parser in
+random pieces, corrupt pack) passed; online scratch check (Spoon-Knife + deepen = upstream 3 commits; git/git 4981
+objects in ~15 s) passed on rerun (first run aborted in Linux Foundation URLSession `_MultiHandle` teardown, a Linux
+corelibs path); log regression (new expectations) passed. Not compiled here: the iOS-only files (SwiftUI/UIKit).
+Not verified on a device: everything UI / VM / network on iOS.
+Next: ask before commit/push; then CI build of the IPA (cache restore keeps it incremental).

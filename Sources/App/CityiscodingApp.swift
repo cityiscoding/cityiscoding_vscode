@@ -15,6 +15,7 @@ struct CityiscodingApp: App {
     init() {
         AppDiagnosticLog.shared.start()
         AppDiagnosticLog.shared.record("app", "launch")
+        AppHealthMonitor.shared.start()
         AlpineStorageBootstrap.migrateIfNeeded()
         FilePickerFix.install()
         Task { @MainActor in
@@ -495,7 +496,7 @@ public struct MainIDEWorkspaceView: View {
             AppDiagnosticLog.shared.flush()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
-            AppDiagnosticLog.shared.record("app", "memory warning", level: "warning")
+            AppDiagnosticLog.shared.record("app", "memory warning" + AppDiagnosticLog.memoryText(), level: "warning")
         }
         .onChange(of: sshService.isConnected) { connected in
             // Claude Code runs on the SSH host: read its status (and install it when missing) as soon as we connect.
@@ -506,11 +507,12 @@ public struct MainIDEWorkspaceView: View {
             }
         }
         .onChange(of: scenePhase) { newPhase in
-            AppDiagnosticLog.shared.record("app", "scene phase: \(String(describing: newPhase))")
             switch newPhase {
             case .active:
+                AppHealthMonitor.shared.sceneMoved(toForeground: true)
                 pcSyncService.autoConnectIfConfigured()
             case .inactive, .background:
+                if newPhase == .background { AppHealthMonitor.shared.sceneMoved(toForeground: false) }
                 AppDiagnosticLog.shared.flush()
                 flushPendingSaveSideEffects()
                 if preferences.enableAutoSave {
