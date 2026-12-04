@@ -1090,7 +1090,7 @@ public final class VirtualMachineService: ObservableObject {
         if let pattern = distro.filePattern {
             let names = (try? fm.contentsOfDirectory(atPath: isoCacheDirectory.path)) ?? []
             name = names.filter { $0.range(of: "^" + pattern + "$", options: .regularExpression) != nil }
-                .max { $0.compare($1, options: .numeric) == .orderedAscending } ?? ""
+                .max(by: LinuxDistro.isOlder) ?? ""
         }
         let file = isoCacheDirectory.appendingPathComponent(name)
         guard !name.isEmpty, distro.usesDiskImage, fm.fileExists(atPath: file.path),

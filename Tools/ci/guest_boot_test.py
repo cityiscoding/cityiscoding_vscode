@@ -709,7 +709,10 @@ def pattern_image(info):
     names = re.findall('href="(' + info["PATTERN"] + ')"', index)
     if not names:
         raise Failed(f"no file matching {info['PATTERN']} at {info['BASE']}")
-    key = lambda name: [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", name)]
+    def key(name):
+        # Compared from the first digit (LinuxDistro.isOlder): Alpine renamed the series at 3.24.2.
+        version = name[re.search(r"\d", name).start():]
+        return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", version)]
     name = max(names, key=key)
     digest = download(info["BASE"] + name + ".sha512").decode().split()[0].lower()
     if not re.fullmatch(r"[0-9a-f]{128}", digest):

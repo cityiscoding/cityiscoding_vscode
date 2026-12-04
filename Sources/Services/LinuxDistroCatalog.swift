@@ -61,25 +61,29 @@ public struct LinuxDistro: Identifiable, Equatable {
         viSummary: "Nhẹ và nhanh nhất. apk, sudo, lệnh apt tương thích. Thư viện cần glibc có thể không chạy.",
         enSummary: "Lightest and fastest. apk, sudo and an apt-compatible command. Some glibc-only binaries will not run.")
 
-    /// The official Alpine cloud image: a ready disk, so there is no installer to wait for. The 3.24 images are named
-    /// `generic_alpine-<version>-aarch64-uefi-cloudinit-r<n>.qcow2` (the older pattern here matched nothing any more).
+    /// The official Alpine cloud image: a ready disk, so there is no installer to wait for. Alpine renamed these files:
+    /// `generic_alpine-<version>-aarch64-uefi-cloudinit-r<n>.qcow2` up to 3.24.1, `alpine-<version>-aarch64-cloudinit-r<n>.qcow2`
+    /// from 3.24.2 (started by Limine instead of GRUB, still from UEFI). Only the old name matched here, which kept
+    /// finding 3.24.1 until `latest-stable` moved to 3.25 (no old name left). Both names match now, so an image
+    /// downloaded before the rename is still found in the cache.
     public static let alpineCloud = LinuxDistro(
         id: "alpine-cloud", name: "Alpine (ảnh đĩa sẵn)", family: .alpine, kind: .cloudImage,
         baseURL: "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/cloud/", fileName: "",
-        checksumFileName: "", downloadMB: 228, minDiskGB: 4, minMemoryMB: 512,
+        checksumFileName: "", downloadMB: 207, minDiskGB: 4, minMemoryMB: 512,
         viSummary: "Alpine chính thức đã cài sẵn trên ổ đĩa: tải xong là chạy, không qua trình cài đặt.",
         enSummary: "Official Alpine already installed on a disk image: boots right after the download, no installer.",
-        filePattern: "generic_alpine-[0-9]+\\.[0-9]+\\.[0-9]+-aarch64-uefi-cloudinit-r[0-9]+\\.qcow2")
+        filePattern: "(?:generic_)?alpine-[0-9]+\\.[0-9]+\\.[0-9]+-aarch64-(?:uefi-)?cloudinit-r[0-9]+\\.qcow2")
 
     /// Alpine's "tiny" cloud image: configured by tiny-cloud (a few shell scripts) instead of cloud-init (Python), so
-    /// the first boot is short and nothing heavy stays installed. Same Alpine and apk as the installer gives.
+    /// the first boot is short and nothing heavy stays installed. Same Alpine and apk as the installer gives. Named like
+    /// `alpineCloud`'s image, with `tiny` for `cloudinit`.
     public static let alpineTiny = LinuxDistro(
         id: "alpine-tiny", name: "Alpine Tiny (ảnh đĩa sẵn)", family: .alpine, kind: .cloudImage,
         baseURL: "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/cloud/", fileName: "",
-        checksumFileName: "", downloadMB: 161, minDiskGB: 4, minMemoryMB: 512,
+        checksumFileName: "", downloadMB: 139, minDiskGB: 4, minMemoryMB: 512,
         viSummary: "Alpine chính thức dựng sẵn, cấu hình bằng tiny-cloud (không cần Python/cloud-init): không qua trình cài đặt. apk, musl; thư viện cần glibc có thể không chạy.",
         enSummary: "Official ready-made Alpine configured by tiny-cloud (no Python / cloud-init): no installer. apk, musl; some glibc-only binaries will not run.",
-        filePattern: "generic_alpine-[0-9]+\\.[0-9]+\\.[0-9]+-aarch64-uefi-tiny-r[0-9]+\\.qcow2")
+        filePattern: "(?:generic_)?alpine-[0-9]+\\.[0-9]+\\.[0-9]+-aarch64-(?:uefi-)?tiny-r[0-9]+\\.qcow2")
 
     /// OpenWrt for ARM SystemReady (armsr/armv8): the newest stable release's official image, written onto the disk from
     /// the Alpine ISO and given OpenSSH, the 9p modules and the tools the app uses. OpenWrt packages no Node.js.
@@ -174,7 +178,16 @@ public struct LinuxDistro: Identifiable, Equatable {
         guard let regex = try? NSRegularExpression(pattern: "href=\"(" + pattern + ")\"") else { return nil }
         let text = html as NSString
         let names = regex.matches(in: html, range: NSRange(location: 0, length: text.length)).map { text.substring(with: $0.range(at: 1)) }
-        return names.max { $0.compare($1, options: .numeric) == .orderedAscending }
+        return names.max(by: isOlder)
+    }
+
+    /// Orders file names by the version they carry: compared from the first digit on, numbers numerically, so a series
+    /// that was renamed ("generic_alpine-3.24.1-…", then "alpine-3.24.2-…") still sorts by version, not by prefix.
+    public static func isOlder(_ first: String, _ second: String) -> Bool {
+        func version(_ name: String) -> String {
+            name.firstIndex { ("0"..."9").contains($0) }.map { String(name[$0...]) } ?? name
+        }
+        return version(first).compare(version(second), options: .numeric) == .orderedAscending
     }
 
     /// The digest of `file` in a `sha256sum`/`sha512sum` list (`<hex>  name` or `<hex> *name`).

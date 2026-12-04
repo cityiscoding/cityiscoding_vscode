@@ -298,3 +298,30 @@ objects in ~15 s) passed on rerun (first run aborted in Linux Foundation URLSess
 corelibs path); log regression (new expectations) passed. Not compiled here: the iOS-only files (SwiftUI/UIKit).
 Not verified on a device: everything UI / VM / network on iOS.
 Next: ask before commit/push; then CI build of the IPA (cache restore keeps it incremental).
+Result (2026-12-04): committed 3e62d4d, pushed to main (user approved). Build IPA run 47283624909 success (DerivedData
+restored, app build 5 min) → release v8.3.0-b160 (Cityiscoding-Unsigned.ipa, .vsix, SHA256SUMS). Linux guests run
+47283624879: regressions job success (incl. the new native git step); boots dietpi, openwrt, void, ubuntu-minimal,
+alpine success; alpine-tiny failed at "Fingerprint the guest scripts": upstream rename, not this change.
+Alpine rename (evidence: dl-cdn index pages and image .yaml, 2026-12-04): cloud images are named
+`generic_alpine-X-aarch64-uefi-{tiny,cloudinit}-rN.qcow2` up to 3.24.1, `alpine-X-aarch64-{tiny,cloudinit}-rN.qcow2` from
+3.24.2 (yaml `firmware: limine`, qcow2 for nocloud/oci). The app's pattern kept matching 3.24.1 in latest-stable; Alpine
+3.25.0 (published 2026-12-04 01:33 UTC) moved latest-stable, which has no old name → the app's "Alpine Tiny" (and hidden
+alpine-cloud) find nothing for a new download (a cached image is still used). Prepared, not applied:
+scratchpad fix-alpine/alpine-rename.patch (both names, `LinuxDistro.isOlder` compares from the first digit, the same in
+the CI helper; sizes 139/207 MB); its pattern check on the real 3.25 and 3.24 indexes passed. Local boot of
+alpine-3.25.0-aarch64-tiny-r0 (QEMU 10.0.13 TCG + AAVMF, the CI harness with local firmware paths, scriptgen from the
+patched catalog): UEFI → Limine 12.11.3 → Linux 7.3.7-1-virt, "Welcome to Alpine Linux 3.25"; configured from the app's
+seed in 3 min; hooks, key login + 5 fresh connections, toolchain job, idempotent hooks, checks-ok, 9p round trip all ok,
+again after QEMU restarted as a new process. graphify (report-only) still running after 25 min on the first boot (local
+TCG); run stopped during the second boot's graphify step (/tmp is tmpfs, 89% full), so no formal PASS line.
+Fixing needs the user's go-ahead (new commit + push).
+
+## Request 12 (2026-12-04) — 8.3.1 (build 35): Alpine cloud image rename
+User approved: apply the prepared fix, bump to 8.3.1 / 35, commit, push to main, follow the IPA build and alpine-tiny.
+- LinuxDistroCatalog: alpineTiny / alpineCloud patterns accept both names
+  (`(?:generic_)?alpine-X-aarch64-(?:uefi-)?{tiny,cloudinit}-rN.qcow2`); `LinuxDistro.isOlder` orders names from the
+  first digit (version, not prefix) for `newestFile`; sizes 139 / 207 MB. VirtualMachineService.cachedCloudImage uses
+  `isOlder` (a cached 3.24.1 image still matches; the newest version wins). guest_boot_test.pattern_image: same order.
+Checks: pattern check on the real 3.25 + 3.24 index pages (3.25.0 tiny/cloudinit; 3.24.4 over 3.24.1 in a mixed folder;
+old pattern finds nothing on 3.25) passed; scriptgen hooks/graphify parse; fingerprints of alpine, dietpi,
+ubuntu-minimal, alpine-tiny, openwrt, void computed. VirtualMachineService.swift not compiled here (iOS-only).
