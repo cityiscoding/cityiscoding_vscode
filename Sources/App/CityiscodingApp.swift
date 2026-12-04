@@ -31,22 +31,6 @@ struct CityiscodingApp: App {
         }
     }
 
-    /// Loads the QEMU engine ahead of the VM start, only when the start will certainly use it: one process can hold
-    /// just one of them, and the JIT engine is not certain until JIT is on (on iOS 26 not until StikDebug attaches).
-    /// Called once the first screen is up: loading a framework of that size while it is built slowed it down.
-    @MainActor
-    private static func preloadEngineIfCertain() {
-        let vms = VirtualMachineService.shared
-        guard VMOpenRequest.load() == nil, let vm = vms.primary, vm.installed else { return }
-        let interpreter = vms.plannedInterpreter(for: vm.architecture)
-        let jit = JITStatusService.shared
-        guard interpreter || jit.state == .entitled || (jit.isEnabled && !jit.usesScript) else { return }
-        let arch = vm.architecture.rawValue
-        Task.detached(priority: .utility) {
-            try? QEMUEngine.shared.preload(arch: arch, interpreter: interpreter)
-        }
-    }
-
     @StateObject private var preferences = EditorPreferences()
     @StateObject private var workspace = WorkspaceManager()
     @StateObject private var liveServer = LiveServerService()
@@ -868,6 +852,22 @@ public struct MainIDEWorkspaceView: View {
     }
 
     @MainActor
+    /// Loads the QEMU engine ahead of the VM start, only when the start will certainly use it: one process can hold
+    /// just one of them, and the JIT engine is not certain until JIT is on (on iOS 26 not until StikDebug attaches).
+    /// Called once the first screen is up: loading a framework of that size while it is built slowed it down.
+    @MainActor
+    private static func preloadEngineIfCertain() {
+        let vms = VirtualMachineService.shared
+        guard VMOpenRequest.load() == nil, let vm = vms.primary, vm.installed else { return }
+        let interpreter = vms.plannedInterpreter(for: vm.architecture)
+        let jit = JITStatusService.shared
+        guard interpreter || jit.state == .entitled || (jit.isEnabled && !jit.usesScript) else { return }
+        let arch = vm.architecture.rawValue
+        Task.detached(priority: .utility) {
+            try? QEMUEngine.shared.preload(arch: arch, interpreter: interpreter)
+        }
+    }
+
     private func openInitialVM() async {
         let vms = VirtualMachineService.shared
         let runtime = AlpineRuntimeService.shared

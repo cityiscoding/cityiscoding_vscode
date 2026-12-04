@@ -219,7 +219,9 @@ public enum SkillRegistry {
     @discardableResult
     public static func install(_ spec: Spec, into destination: URL, fetch: Fetch = defaultFetch) async throws -> URL {
         let api = "https://api.github.com/repos/\(spec.owner)/\(spec.repo)"
-        guard let repoInfo = try JSONSerialization.jsonObject(with: try await fetch(URL(string: api)!)) as? [String: Any],
+        // A name with a non-ASCII letter passes `parseSpec` but is no URL on iOS 15 / 16 (nil there, not a crash).
+        guard let apiURL = URL(string: api) else { throw Failure.badResponse(api) }
+        guard let repoInfo = try JSONSerialization.jsonObject(with: try await fetch(apiURL)) as? [String: Any],
               let branch = repoInfo["default_branch"] as? String, !branch.isEmpty else {
             throw Failure.badResponse(api)
         }
