@@ -144,6 +144,12 @@ public final class PCSyncService: NSObject, ObservableObject {
     private var debounceTasks: [String: Task<Void, Never>] = [:]
     private var reconnectTask: Task<Void, Never>?
     private var outbox: [SyncOutboxItem] = []
+    /// outbox.json holds the content of every queued file: it is read and written off the main thread, in order.
+    private static let outboxStore = DispatchQueue(label: "3012.pcsync.outbox", qos: .userInitiated)
+    private var outboxLoaded = false
+    private var outboxWaiters: [CheckedContinuation<Void, Never>] = []
+    /// The outbox was emptied (workspace changed, or by the user) before the saved one was read: drop what is read.
+    private var dropSavedOutbox = false
     private var pendingCommandContinuations: [String: CheckedContinuation<(Int, String), Never>] = [:]
     private var shouldStayConnected: Bool = false
 
@@ -158,6 +164,8 @@ public final class PCSyncService: NSObject, ObservableObject {
     private var boundWorkspaceCanonicalPath: String? = nil
 
     public override init() {
+        let started = Date()
+        defer { LaunchTiming.step("PC Sync", since: started) }
         let savedRelay = UserDefaults.standard.string(forKey: "3012.pcsync.relay") ?? Self.defaultRelayBaseURL
         let savedPerm = KeychainVault.loadString(forKey: "pcsync.permanentKey") ?? ""
         let savedAuto = UserDefaults.standard.object(forKey: "3012.pcsync.autoconnect") as? Bool
@@ -196,8 +204,9 @@ public final class PCSyncService: NSObject, ObservableObject {
         boundWorkspaceCanonicalPath = newCanon
         for (_, task) in debounceTasks { task.cancel() }
         debounceTasks.removeAll()
-        if !outbox.isEmpty {
+        if !outbox.isEmpty || !outboxLoaded {
             outbox.removeAll()
+            if !outboxLoaded { dropSavedOutbox = true }
             saveOutboxToDisk()
         }
         if isConnected || isConnecting {
@@ -971,6 +980,9 @@ public final class PCSyncService: NSObject, ObservableObject {
             // Strict Outbox-First Handshake: flush offline edits BEFORE requesting snapshot!
             Task { @MainActor [weak self] () -> Void in
                 guard let self, self.connectionGeneration == generation else { return }
+                // The saved outbox must be in first, or the snapshot could overwrite edits it still holds.
+                await self.waitForOutbox()
+                guard self.connectionGeneration == generation else { return }
                 if !self.outbox.isEmpty {
                     await self.flushOutbox()
                 }
@@ -1002,7 +1014,7 @@ public final class PCSyncService: NSObject, ObservableObject {
             break
 
         case "snapshot":
-            if !outbox.isEmpty || isFlushingOutbox {
+            if !outbox.isEmpty || isFlushingOutbox || !outboxLoaded {
                 appendLog("SYS", "Bỏ qua snapshot ban đầu để bảo vệ \(outbox.count) thay đổi trong Outbox.")
                 return
             }
@@ -1054,7 +1066,9 @@ public final class PCSyncService: NSObject, ObservableObject {
 
     // MARK: - Outbound Sync (Mobile -> PC with 250ms debounce & offline Outbox)
     public func handleWorkspaceMutation(_ event: WorkspaceMutationEvent) {
-        guard autoSyncEdits else { return }
+        // Without a PC to send to, queued edits could never be delivered: 8.5.0 kept every edited file's content in
+        // outbox.json anyway, and read the whole file on the main thread at launch.
+        guard autoSyncEdits, hasSyncTarget else { return }
         switch event {
         case .upsertFile(let rel, let content):
             let key = "upsert::\(rel)"
@@ -1172,7 +1186,16 @@ public final class PCSyncService: NSObject, ObservableObject {
         return (exitCode: raw.0, output: raw.1)
     }
 
-    private func enqueueOrSend(_ item: SyncOutboxItem) async {
+    /// PC Sync has somewhere to send edits: a permanent key, a direct URL, or a session in progress.
+    private var hasSyncTarget: Bool {
+        !permanentSyncKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !lanWebSocketURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !internetWebSocketURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || isConnected || isConnecting || isRelayRoomActive
+    }
+
+    /// Adds `item`, replacing what it makes obsolete (an older upsert of the same path, the content of a deleted folder).
+    private func insertIntoOutbox(_ item: SyncOutboxItem) {
         if item.kind == "upsert" {
             outbox.removeAll { $0.kind == "upsert" && $0.path == item.path }
         } else if item.kind == "delete" {
@@ -1183,6 +1206,10 @@ public final class PCSyncService: NSObject, ObservableObject {
             }
         }
         outbox.append(item)
+    }
+
+    private func enqueueOrSend(_ item: SyncOutboxItem) async {
+        insertIntoOutbox(item)
         saveOutboxToDisk()
 
         if isConnected {
@@ -1191,7 +1218,9 @@ public final class PCSyncService: NSObject, ObservableObject {
     }
 
     public func flushOutbox() async {
-        guard !isFlushingOutbox, let task = webSocketTask, isConnected, !outbox.isEmpty else { return }
+        // Not before the saved outbox is read: its older edits would reach the PC after newer ones of the same file.
+        // Reading it flushes once it is in.
+        guard outboxLoaded, !isFlushingOutbox, let task = webSocketTask, isConnected, !outbox.isEmpty else { return }
         isFlushingOutbox = true
         defer { isFlushingOutbox = false }
 
@@ -1220,6 +1249,7 @@ public final class PCSyncService: NSObject, ObservableObject {
 
     public func clearOutbox() {
         outbox.removeAll()
+        if !outboxLoaded { dropSavedOutbox = true }
         saveOutboxToDisk()
     }
 
@@ -1253,19 +1283,69 @@ public final class PCSyncService: NSObject, ObservableObject {
         return dir.appendingPathComponent("outbox.json")
     }
 
+    /// Saves the outbox at once (it protects queued edits from the PC's snapshot), encoded off the main thread.
+    /// Nothing is written before the saved outbox is read: it would be overwritten.
     private func saveOutboxToDisk() {
         pendingOutboxCount = outbox.count
-        if let data = try? JSONEncoder().encode(outbox) {
-            try? data.write(to: outboxFileURL, options: .atomic)
+        guard outboxLoaded else { return }
+        let snapshot = outbox
+        let url = outboxFileURL
+        Self.outboxStore.async {
+            if snapshot.isEmpty {
+                try? FileManager.default.removeItem(at: url)
+            } else if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: url, options: .atomic)
+            }
         }
     }
 
     private func loadOutboxFromDisk() {
-        if let data = try? Data(contentsOf: outboxFileURL),
-           let items = try? JSONDecoder().decode([SyncOutboxItem].self, from: data) {
-            outbox = items
+        let url = outboxFileURL
+        let started = Date()
+        Self.outboxStore.async {
+            let data = try? Data(contentsOf: url)
+            let items = data.flatMap { try? JSONDecoder().decode([SyncOutboxItem].self, from: $0) } ?? []
+            let bytes = data?.count ?? 0
+            let seconds = Date().timeIntervalSince(started)
+            Task { @MainActor [weak self] in
+                self?.applyLoadedOutbox(items, bytes: bytes, seconds: seconds)
+            }
         }
-        pendingOutboxCount = outbox.count
+    }
+
+    private func applyLoadedOutbox(_ saved: [SyncOutboxItem], bytes: Int, seconds: Double) {
+        let queuedSinceLaunch = outbox
+        outboxLoaded = true
+        if seconds > 0.5 {
+            AppDiagnosticLog.shared.record("sync", "outbox read in \(String(format: "%.1f", seconds)) s (\(bytes / 1024) KB)")
+        }
+        var changed = false
+        if dropSavedOutbox {
+            dropSavedOutbox = false
+            changed = bytes > 0
+        } else if !saved.isEmpty, !hasSyncTarget {
+            AppDiagnosticLog.shared.record("sync", "dropped \(saved.count) queued edits (\(bytes / 1024) KB): PC Sync has no target")
+            changed = true
+        } else {
+            // Edits queued since launch are newer than the saved ones.
+            outbox = saved
+            for item in queuedSinceLaunch { insertIntoOutbox(item) }
+            changed = !queuedSinceLaunch.isEmpty
+        }
+        let waiters = outboxWaiters
+        outboxWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+        if changed { saveOutboxToDisk() } else { pendingOutboxCount = outbox.count }
+        if isConnected, !outbox.isEmpty {
+            Task { @MainActor [weak self] in await self?.flushOutbox() }
+        }
+    }
+
+    private func waitForOutbox() async {
+        guard !outboxLoaded else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            outboxWaiters.append(continuation)
+        }
     }
 
     private func appendLog(_ direction: String, _ detail: String) {

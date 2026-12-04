@@ -10,13 +10,34 @@ import Foundation
 /// region, steps over the `brk` and detaches, so no debugger stays attached while the VM runs (no per-signal round
 /// trips). It also understands the universal calls (`brk #0xf00d`, x16 = 0 detach, 1 prepare region). Any other
 /// `brk` (for example a Swift runtime trap) makes it detach so the app crashes normally instead of hanging.
+///
+/// Right after attaching, while the app is stopped, it writes the request's nonce into the app's marker
+/// (`a3012_jit_marker_address()`, an `M` packet) and clears it again before detaching: that is how the app tells this script from another one (StikDebug's
+/// own `universal.js` when the user connects from StikDebug, which answers QEMU's `brk #0x69` with 0xE0000069 and
+/// leaves the region unprepared) without executing a `brk` to ask.
 enum StikDebugJITScript {
-    static let source = #"""
+    /// The script for one request. `markerAddress` 0 (a relaunch: another process, another address) skips the marker;
+    /// it is also written only into the process `pid` names.
+    static func source(markerAddress: UInt64, nonce: UInt64, pid: Int32) -> String {
+        let header = "const MARKER_ADDR = 0x\(String(markerAddress, radix: 16))n;\n"
+            + "const MARKER = 0x\(String(nonce, radix: 16))n;\n"
+            + "const EXPECTED_PID = \(pid);\n"
+        return header + body
+    }
+
+    private static let body = #"""
 // Cityiscoding JIT script (QEMU TCG, split-wx). brk #0x69: x0 = RX address, x1 = size -> prepare, skip, detach.
 // brk #0xf00d: x16 = 0 detach, x16 = 1 prepare region (x0 = address or 0 to allocate, x1 = size).
 const pid = get_pid();
 log(`Cityiscoding: attaching to ${pid}`);
 log(`Cityiscoding: ${send_command(`vAttach;${pid.toString(16)}`)}`);
+// The app reads this to know its own script is attached (only for the process the request came from).
+const marks = MARKER_ADDR !== 0n && MARKER !== 0n && Number(pid) === EXPECTED_PID;
+function writeMarker(value) {
+    if (!marks) { return; }
+    log(`Cityiscoding: marker ${value === 0n ? 'cleared' : 'set'} -> ${send_command(`M${MARKER_ADDR.toString(16)},8:${toLE(value)}`)}`);
+}
+writeMarker(MARKER);
 
 function le(hex, bytes) {
     let n = 0n;
@@ -58,6 +79,7 @@ let detached = false;
 let prepared = 0;
 let rounds = 0;
 function detach(reason) {
+    writeMarker(0n);
     log(`Cityiscoding: detach (${reason}) -> ${send_command('D')}`);
     detached = true;
 }
@@ -123,7 +145,9 @@ while (!detached) {
 log(`Cityiscoding: done, prepared ${prepared} region(s)`);
 """#
 
-    static var base64: String { Data(source.utf8).base64EncodedString() }
+    static func base64(markerAddress: UInt64, nonce: UInt64, pid: Int32) -> String {
+        Data(source(markerAddress: markerAddress, nonce: nonce, pid: pid).utf8).base64EncodedString()
+    }
 
     /// Value a script leaves in x0 after Cityiscoding's `brk #0xf00d` / x16 = 2 call when it can serve QEMU.
     static let adoptedMarker: UInt64 = 0x3012F00D
@@ -137,28 +161,78 @@ log(`Cityiscoding: done, prepared ${prepared} region(s)`);
     send_command(`P0=${numberToLittleEndianHexString(0x3012F00Dn)};thread:${tid};`);
     """
 
-    /// Asks the debugger script already attached (StikDebug launched Cityiscoding itself, usually with universal.js) to take
-    /// Cityiscoding's 0x69 handler. Runs the `brk` on its own thread with a deadline: a script that does not understand the
-    /// call cannot freeze the app, the attempt is just reported as failed.
-    static func adoptAttachedScript(timeout: TimeInterval = 5) async -> Bool {
+    /// Asks the debugger script already attached (StikDebug or StosDebug connected without Cityiscoding's script,
+    /// usually with universal.js) to take Cityiscoding's 0x69 handler. Returns whether it did.
+    ///
+    /// A debugger stops every thread of the app at the `brk` until its script answers. universal.js answers within a
+    /// few round trips; a debugger without a script never does, and then nothing in the app runs until it detaches
+    /// (the deadline below cannot fire either). That is why this is tried at most once per attach, and why the caller
+    /// keeps a crash mark around it.
+    ///
+    /// universal.js (2026-03-29) reads the script with `m<address>,<length>`, the length written in decimal where
+    /// debugserver reads hex, so it reads more than `length` bytes; its hexToAscii stops at the first NUL. The buffer is
+    /// therefore as long as that read and padded with NULs: the read never leaves it, and the script ends where it
+    /// should whichever way the length is read.
+    enum AdoptAnswer: Equatable {
+        /// The script took the handler (universal.js) or is Cityiscoding's own.
+        case adopted
+        /// The call came back without the marker: the script stepped over it but cannot serve QEMU.
+        case refused
+        /// Not back within the deadline.
+        case noAnswer
+    }
+
+    static func adoptAttachedScript(timeout: TimeInterval = 5) async -> AdoptAnswer {
+        let bytes = Array(universalHandler.utf8)
+        let length = bytes.count
+        let capacity = paddedLength(for: length) + 1
+        let buffer = UnsafeMutablePointer<CChar>.allocate(capacity: capacity)
+        buffer.initialize(repeating: 0, count: capacity)
+        for (index, byte) in bytes.enumerated() { buffer[index] = CChar(bitPattern: byte) }
+        let address = UInt(bitPattern: buffer)
+        let result = await onOwnThread(name: "3012.jit.adopt", timeout: timeout) {
+            let value = a3012_jit26_send_script(UnsafePointer<CChar>(bitPattern: address), length)
+            // Freed only once the call returned: a script may still read it until then.
+            UnsafeMutablePointer<CChar>(bitPattern: address)?.deallocate()
+            return value
+        }
+        guard let result else { return .noAnswer }
+        return result == adoptedMarker ? .adopted : .refused
+    }
+
+    /// Bytes a script reading `length` may take: `length`, or the decimal digits of `length` read as hex.
+    static func paddedLength(for length: Int) -> Int {
+        max(length, Int(String(length), radix: 16) ?? length)
+    }
+
+    /// The documented universal call `brk #0xf00d`, x16 = 0 (StikJIT INTEGRATION.md "JIT26Detach"): the attached
+    /// script detaches. Only for a script known to answer it (Cityiscoding's own, or a universal.js that took the
+    /// handler), for the reasons on `adoptAttachedScript`. Returns false when the call did not come back in time.
+    static func requestDetach(timeout: TimeInterval = 5) async -> Bool {
+        await onOwnThread(name: "3012.jit.detach", timeout: timeout) {
+            a3012_jit26_detach()
+            return 1
+        } != nil
+    }
+
+    /// Runs `body` (a `brk` call) on a thread of its own and returns its result, or nil when it has not returned by
+    /// `timeout` (the thread is left to finish on its own).
+    private static func onOwnThread(name: String, timeout: TimeInterval, _ body: @escaping @Sendable () -> UInt64) async -> UInt64? {
         final class Once: @unchecked Sendable {
             private let lock = NSLock()
             private var done = false
             func claim() -> Bool { lock.lock(); defer { lock.unlock() }; if done { return false }; done = true; return true }
         }
         let once = Once()
-        let script = universalHandler
         return await withCheckedContinuation { continuation in
             let thread = Thread {
-                let result = script.withCString { pointer in
-                    a3012_jit26_send_script(pointer, strlen(pointer))
-                }
-                if once.claim() { continuation.resume(returning: result == adoptedMarker) }
+                let value = body()
+                if once.claim() { continuation.resume(returning: value) }
             }
-            thread.name = "3012.jit.adopt"
+            thread.name = name
             thread.start()
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                if once.claim() { continuation.resume(returning: false) }
+                if once.claim() { continuation.resume(returning: nil) }
             }
         }
     }

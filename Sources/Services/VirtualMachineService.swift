@@ -287,6 +287,15 @@ public final class VirtualMachineService: ObservableObject {
         UserDefaults.standard.removeObject(forKey: Self.jitFailedKey)
         if cpuMode == .interpreter { cpuMode = .automatic }
         jitUpgradeAvailable = runState.isActive && runningWithoutJIT
+        if jitUpgradeAvailable {
+            // The no-JIT engine already runs in this process (one engine per process): the debugger that just
+            // attached cannot serve it. Let it go once its script has marked the app; the upgrade relaunches anyway.
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard self.runState.isActive, self.runningWithoutJIT else { return }
+                JITStatusService.shared.releaseDebuggerIfUnneeded(reason: "the VM already runs without JIT in this process")
+            }
+        }
     }
 
     /// Stops the interpreter VM cleanly and relaunches the app so the VM boots with the JIT engine (the same disk).
@@ -1391,6 +1400,10 @@ public final class VirtualMachineService: ObservableObject {
             busyMessage = ""
             if runningID == vm.id { return }
             throw failure(1, "Một máy ảo khác đang chạy.")
+        }
+        if interpreter {
+            // One engine per process: a JIT debugger still attached cannot serve this process any more.
+            jit.releaseDebuggerIfUnneeded(reason: "the VM starts without JIT")
         }
         busyMessage = interpreter ? "Đang nạp engine QEMU không JIT…" : "Đang nạp engine QEMU…"
         let arch = vm.architecture.rawValue

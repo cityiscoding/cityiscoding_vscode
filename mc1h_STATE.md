@@ -465,3 +465,51 @@ Plan / status:
   47361126256 success; no new warnings in the changed files (3, same as 8.4.0). Not run: the app on a device.
   Lesson: no `if` directly inside `.toolbar {}` while the target is iOS 15.
 checks, commit + push main, CI watch, Telegram.
+
+## Request 15 (2026-12-04) — 8.6.0 (build 38), in progress
+Request (verbatim): "Tốc độ khởi động ứng dụng còn quá chậm và bị màn hình đen mất khoảng 10 giây mới hiện giao
+diện. Và khi tôi ấn kết nối với skikdebug, hoặc stos debug thành công và chuyển qua app Cityiscoding thì bị đơ không
+hiển thị gì sau đó thì bị văng app. Hãy tìm nguyên nhân và khắc phục tình trạng này" + mid-task: "Cải tiến hệ thống để
+hỗ trợ không JIT và có JIT đều có thể hoạt động với hiệu xuất tối ưu nhất, hệ thống mượt mà nhất và không lỗi .Sau
+khi khắc phục tôi muốn kiểm tra lại toàn bộ hệ thống và chức năng để đảm bảo mọi chức năng đều ổn định mượt mà không lỗi."
+No new Debug.txt / crash log supplied. Old log (builds 31-36): JIT VM started ~1 s after returning from StikDebug
+(builds 31, 36), launches fast except build 32 (8 s from "launch" to first scene event).
+Evidence (StikDebug/StikDebug StikDebug/Scripts/universal.js, header "last updated 2026-29-03", read 2026-12-04):
+- brk #0x69 → JIT26HandleBrk0x69: x0 = 0xE0000069, PC+4, region NOT prepared, no detach.
+- brk with an immediate not in legacyCommands (e.g. Swift trap brk #1): "Skipping breakpoint", PC not advanced, `c`
+  → re-traps forever = app frozen while attached. No auto-detach, no stop limit.
+- brk #0xf00d x16: 0 detach, 1 prepare region, 2 JIT26NewBreakpoints = eval(script at x0, length x1) — length is
+  sent DECIMAL in the hex `m` packet (reads parseInt(dec,16) bytes); hexToAscii stops at the first NUL.
+- tid/x0/x1/x16/pc are top-level `let`s (visible to eval'd code and to legacyCommands handlers); eval is caught.
+- StikJIT INTEGRATION.md documents only x16 = 0 / 1.
+Root cause (JIT): prepareForQEMU treated any attached debugger as Cityiscoding's own script when the app had
+requested one in the last minute (scriptRequestedAt) → if StikDebug/StosDebug attached universal.js instead (connect
+from its own UI, per-app script), QEMU's brk #0x69 got 0xE0000069 and ran from an unprepared region (crash), and any
+trap under universal.js freezes the app.
+Done (8.6.0 / build 38):
+- [x] JIT handshake: Bridge/a3012_jit.c/.h marker global (+ address/read/clear) and a3012_jit26_detach (x16=0);
+  StikDebugJITScript.source(markerAddress:nonce:pid:) writes the request nonce with `M` right after vAttach (only into
+  the requesting pid) and clears it before every `D`; relaunch script carries no marker (answers x16=2 instead).
+  JITStatusService: requestNonce per request, ownScriptAttached, attachedScriptServesQEMU (wait 3 s for the mark,
+  else adoption probe with crash guard: adopted / refused → detach (x16=0) / noAnswer), never starts JIT under an
+  unverified script (automatic mode falls back to no-JIT with a message); releaseDebuggerIfUnneeded when the no-JIT
+  engine starts or JIT arrives while a no-JIT VM runs; auto request waits 1.5 s after launch, skips while a VM start
+  is in flight or a VM already runs; "jit" records in Debug.txt. Adoption buffer padded for universal.js's decimal
+  length (215 B script → 533 B read).
+- [x] Launch: AIAgentService history read off-main (placeholder chat, merge, nothing saved before it is in), saves
+  coalesced (0.7 s) and encoded off-main, flushed on resign/background; PCSyncService queues edits only with a target
+  (key / LAN / WAN / live session), outbox read/written off-main, snapshot + flush wait for the saved outbox, an
+  undeliverable outbox is dropped (logged); extension host files written off-main (workbench layout/hook now
+  nonisolated); VM auto-start + engine preload wait until the app is active (+0.3 s).
+- [x] Hardening: SIGPIPE ignored from launch; stdout/stderr copies to the original fds non-blocking, given up on error
+  (a debugger-opened pipe nobody reads could block every printing thread). Hang monitor pings from +0.5 s.
+- [x] Diagnostics: LaunchTiming (process start → app code, → first screen, → active, slow inits ≥ 50 ms: workspace,
+  agent, PC Sync, extensions, storage migration; debugger-attached flag) one line per launch.
+Checks run: node simulation of both scripts against a fake debugserver incl. the real universal.js (sha256
+e9828331a815c10c2077df6c66c2a974dfec235d03231aba4e50044c6015ea14): 19/19 (scratchpad jitsim/); Swift type-check +
+run of StikDebugJITScript with C stubs (14/14, tc3/); LaunchTiming type-check + run with stand-ins (tc4/); arm64
+object of a3012_jit.c: mov x16,#2|#0; brk #0xf00d; ret; parse of every changed Swift file. Not run: the app on a
+device (no device here); CI compile pending.
+Not changed (noted): every keystroke republishes WorkspaceManager.openTabs (root view + docked explorer re-evaluate);
+TCI/JIT QEMU arguments reviewed, no evidence-based change (cortex-a76, MTTCG, tb-size 128 MB under the script).
+[ ] commit + push main, CI, Telegram, report.

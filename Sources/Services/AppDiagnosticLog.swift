@@ -282,7 +282,8 @@ final class AppHealthMonitor {
         let first: Bool = queue.sync {
             guard timer == nil else { return false }
             let source = DispatchSource.makeTimerSource(queue: queue)
-            source.schedule(deadline: .now() + .seconds(2), repeating: .milliseconds(500), leeway: .milliseconds(100))
+            // From early in the launch, so a main thread blocked while the first screen is built is reported too.
+            source.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500), leeway: .milliseconds(100))
             source.setEventHandler { [weak self] in self?.tick() }
             timer = source
             source.resume()
@@ -421,6 +422,13 @@ final class ProcessDiagnosticCapture {
             close(original); close(fds[0]); close(fds[1]); return
         }
         close(fds[1])
+        // The original descriptor can be a pipe or terminal that a debugger opened when it launched the app
+        // (StikDebug / StosDebug) and that nobody reads, or no longer exists. A blocking write there stopped this
+        // queue, and once the capture pipe was full every thread that prints (the main thread too) stopped with it.
+        // Copies to it are therefore non-blocking: dropped while it is full, given up once it fails.
+        let originalFlags = fcntl(original, F_GETFL)
+        if originalFlags >= 0 { _ = fcntl(original, F_SETFL, originalFlags | O_NONBLOCK) }
+        var forwarding = true
         let readFD = fds[0]
         var line = [UInt8]()
         var discarded = false
@@ -431,10 +439,11 @@ final class ProcessDiagnosticCapture {
                 if count < 0 && errno == EINTR { continue }
                 if count <= 0 { break }
                 var offset = 0
-                while offset < count {
+                while forwarding, offset < count {
                     let n = buffer.withUnsafeBytes { write(original, $0.baseAddress!.advanced(by: offset), count - offset) }
                     if n < 0 && errno == EINTR { continue }
-                    if n <= 0 { break }
+                    if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) { break }
+                    if n <= 0 { forwarding = false; break }
                     offset += n
                 }
                 if isStderr {

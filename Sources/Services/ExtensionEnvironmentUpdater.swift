@@ -343,7 +343,9 @@ return{isPure:a,proof:a,isAllowedCpp:a,handleTextDelta:a,verifyExtension:a,regis
             .joined()
     }
 
-    static func ensureWorkbenchLayout() {
+    /// File work only (no actor state): the launch runs it off the main thread, since it reads the workbench files,
+    /// which are megabytes once the official build is extracted.
+    nonisolated static func ensureWorkbenchLayout() {
         let app = ExtensionPaths.hostDirectory.appendingPathComponent("app", isDirectory: true)
         let names = [
             "out/vs/workbench/workbench.desktop.main.js",
@@ -413,7 +415,7 @@ return{isPure:a,proof:a,isAllowedCpp:a,handleTextDelta:a,verifyExtension:a,regis
 
     /// Prepend the exact call site patchers scan for: this.urlService.registerHandler({handleURL:async(e,t)=>{ ... Start of
     /// `workbench.desktop.main.js`; appending after a 10 MB Cursor extract is invisible to them.
-    static func ensureUrlServiceHook(in app: URL) {
+    nonisolated static func ensureUrlServiceHook(in app: URL) {
         let rels = [
             "out/vs/workbench/workbench.desktop.main.js",
             "out/vs/code/electron-browser/workbench/workbench.desktop.main.js",

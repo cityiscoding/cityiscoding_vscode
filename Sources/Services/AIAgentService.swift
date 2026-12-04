@@ -500,6 +500,8 @@ public final class AIAgentService: ObservableObject {
     public private(set) static weak var current: AIAgentService?
 
     public init() {
+        let started = Date()
+        defer { LaunchTiming.step("agent", since: started) }
         loadProfiles()
         ensureAgentFreeProfile()
         loadCustomSkills()
@@ -809,21 +811,75 @@ public final class AIAgentService: ObservableObject {
         return dir.appendingPathComponent("sessions.json")
     }
 
+    /// Reads and writes sessions.json off the main thread, in order. The file holds up to 15 chats with their tool
+    /// output and attached images (megabytes): decoding it on the main thread delayed the first screen, and encoding
+    /// it after every tool call made agent runs stutter.
+    private static let sessionStore = DispatchQueue(label: "3012.ai.sessions", qos: .userInitiated)
+    /// The saved history is still being read: nothing is saved before it is in.
+    private var historyPending = false
+    private var sessionSaveScheduled = false
+    private var sessionFlushObservers: [NSObjectProtocol] = []
+
+    /// Shows a new chat at once and reads the history in the background. Nothing is saved until the history is in
+    /// (`historyPending`), so a quick first message cannot overwrite it; whatever was started meanwhile stays first.
     private func loadSessions() {
+        historyPending = true
         isLoadingSession = true
-        defer { isLoadingSession = false }
-        if let data = try? Data(contentsOf: sessionsFileURL),
-           let decoded = try? JSONDecoder().decode([AIChatSession].self, from: data),
-           !decoded.isEmpty {
-            sessions = decoded
-            activeSessionID = decoded.first?.id
-            messages = decoded.first?.messages ?? [Self.defaultWelcomeMessage]
-            return
-        }
         let initial = AIChatSession(title: "Phiên mới", messages: [Self.defaultWelcomeMessage])
         sessions = [initial]
         activeSessionID = initial.id
         messages = initial.messages
+        isLoadingSession = false
+        let url = sessionsFileURL
+        let started = Date()
+        Self.sessionStore.async {
+            var decoded: [AIChatSession] = []
+            var bytes = 0
+            if let data = try? Data(contentsOf: url) {
+                bytes = data.count
+                decoded = (try? JSONDecoder().decode([AIChatSession].self, from: data)) ?? []
+            }
+            let seconds = Date().timeIntervalSince(started)
+            Task { @MainActor [weak self] in
+                self?.applyLoadedSessions(decoded, placeholderID: initial.id)
+                if seconds > 0.5 {
+                    AppDiagnosticLog.shared.record("agent", "chat history read in \(String(format: "%.1f", seconds)) s (\(bytes / 1024) KB)")
+                }
+            }
+        }
+        if sessionFlushObservers.isEmpty {
+            // A save waiting for its moment is written before iOS may suspend or end the app.
+            for name in [UIApplication.willResignActiveNotification, UIApplication.didEnterBackgroundNotification] {
+                sessionFlushObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor in self?.flushSessions() }
+                })
+            }
+        }
+    }
+
+    private func applyLoadedSessions(_ decoded: [AIChatSession], placeholderID: UUID) {
+        let untouched = sessions.count == 1 && activeSessionID == placeholderID
+            && !messages.contains { $0.role == .user } && !isThinking
+        if untouched {
+            if !decoded.isEmpty {
+                isLoadingSession = true
+                sessions = decoded
+                activeSessionID = decoded.first?.id
+                messages = decoded.first?.messages ?? [Self.defaultWelcomeMessage]
+                isLoadingSession = false
+            }
+            historyPending = false
+            return
+        }
+        // Chats started while the history was being read stay first (they are kept in `sessions` meanwhile); the
+        // placeholder goes if nothing was written in it.
+        let started = sessions.filter { session in
+            session.id != placeholderID || session.id == activeSessionID || session.messages.contains { $0.role == .user }
+        }
+        let known = Set(started.map(\.id))
+        sessions = Array((started + decoded.filter { !known.contains($0.id) }).prefix(15))
+        historyPending = false
+        persistSessions()
     }
 
     private func syncMessagesToActiveSession() {
@@ -841,19 +897,40 @@ public final class AIAgentService: ObservableObject {
         }
     }
 
+    /// Saves a moment later, once for a burst of changes (an agent run saves after every tool call).
     private func persistSessions() {
-        guard !isLoadingSession else { return }
-        let trimmed = Array(sessions.prefix(15)).map { session -> AIChatSession in
-            var copy = session
-            copy.messages = session.messages.map { msg in
-                var m = msg
-                m.isStreaming = false
-                return m
-            }
-            return copy
+        guard !isLoadingSession, !historyPending, !sessionSaveScheduled else { return }
+        sessionSaveScheduled = true
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            self?.flushSessions()
         }
-        if let data = try? JSONEncoder().encode(trimmed) {
-            try? data.write(to: sessionsFileURL, options: .atomic)
+    }
+
+    /// Writes the chats now if a save is waiting: the snapshot is taken here, encoding and writing run off the main
+    /// thread (in order), under a background task so leaving the app does not cut the write short.
+    private func flushSessions() {
+        guard sessionSaveScheduled, !historyPending else { return }
+        sessionSaveScheduled = false
+        let snapshot = Array(sessions.prefix(15))
+        let url = sessionsFileURL
+        let task = UIApplication.shared.beginBackgroundTask(withName: "3012.ai.sessions")
+        Self.sessionStore.async {
+            let trimmed = snapshot.map { session -> AIChatSession in
+                var copy = session
+                copy.messages = session.messages.map { msg in
+                    var m = msg
+                    m.isStreaming = false
+                    return m
+                }
+                return copy
+            }
+            if let data = try? JSONEncoder().encode(trimmed) {
+                try? data.write(to: url, options: .atomic)
+            }
+            if task != .invalid {
+                Task { @MainActor in UIApplication.shared.endBackgroundTask(task) }
+            }
         }
     }
 

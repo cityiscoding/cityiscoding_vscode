@@ -141,6 +141,8 @@ public final class WorkspaceManager: ObservableObject {
     private static let lastProjectKey = "3012.workspace.lastProject"
 
     public init() {
+        let started = Date()
+        defer { LaunchTiming.step("workspace", since: started) }
         AlpineStorage.shared.ensureLayout()
         let docs = AlpineStorage.shared.projectsDirectory
         try? FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)

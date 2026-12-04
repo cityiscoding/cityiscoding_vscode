@@ -205,6 +205,8 @@ public final class ExtensionManagerService: ObservableObject {
     }
 
     public init() {
+        let started = Date()
+        defer { LaunchTiming.step("extensions", since: started) }
         if let data = UserDefaults.standard.data(forKey: Self.indexKey),
            let decoded = try? JSONDecoder().decode([InstalledExtension].self, from: data) {
             installed = decoded
@@ -214,7 +216,9 @@ public final class ExtensionManagerService: ObservableObject {
         }
         // Hosts never survive an app restart, so any inbox left behind is stale.
         try? FileManager.default.removeItem(at: ExtensionPaths.inboxRoot)
-        ensureHostScript()
+        // Off the main thread: the layout check reads the workbench files (megabytes once the official build is
+        // extracted) and this runs while the first screen is built. Starting a host writes them again first.
+        DispatchQueue.global(qos: .utility).async { Self.writeHostFiles() }
         Self.current = self
     }
 
@@ -226,6 +230,10 @@ public final class ExtensionManagerService: ObservableObject {
 
     /// Writes the extension host script next to the extensions (the folder Alpine mounts).
     public func ensureHostScript() {
+        Self.writeHostFiles()
+    }
+
+    private nonisolated static func writeHostFiles() {
         let fm = FileManager.default
         try? fm.createDirectory(at: ExtensionPaths.hostDirectory, withIntermediateDirectories: true)
         let file = ExtensionPaths.hostDirectory.appendingPathComponent("host.js")

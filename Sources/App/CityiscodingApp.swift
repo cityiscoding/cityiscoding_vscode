@@ -13,27 +13,37 @@ public enum MarkdownDisplayMode: String, CaseIterable, Identifiable {
 @main
 struct CityiscodingApp: App {
     init() {
+        LaunchTiming.appInitStarted()
+        // A write to a socket or pipe whose reader is gone (a closed connection, the output a debugger opened when it
+        // launched the app) returns EPIPE instead of ending the app. QEMU's own startup (os-posix.c) does the same.
+        signal(SIGPIPE, SIG_IGN)
         AppDiagnosticLog.shared.start()
         AppDiagnosticLog.shared.record("app", "launch")
         AppHealthMonitor.shared.start()
+        let migration = Date()
         AlpineStorageBootstrap.migrateIfNeeded()
+        LaunchTiming.step("storage migration", since: migration)
         FilePickerFix.install()
         Task { @MainActor in
             TerminalTrackpad.install()
             JITStatusService.shared.start()
             AppPiPService.shared.start()
-            let vms = VirtualMachineService.shared
-            if VMOpenRequest.load() == nil, let vm = vms.primary, vm.installed {
-                let interpreter = vms.plannedInterpreter(for: vm.architecture)
-                // Preload only the engine the start will certainly use: one process can hold just one of them, and
-                // the JIT engine is not certain until JIT is on (on iOS 26 not until StikDebug attaches).
-                let jit = JITStatusService.shared
-                guard interpreter || jit.state == .entitled || (jit.isEnabled && !jit.usesScript) else { return }
-                let arch = vm.architecture.rawValue
-                Task.detached(priority: .utility) {
-                    try? QEMUEngine.shared.preload(arch: arch, interpreter: interpreter)
-                }
-            }
+        }
+    }
+
+    /// Loads the QEMU engine ahead of the VM start, only when the start will certainly use it: one process can hold
+    /// just one of them, and the JIT engine is not certain until JIT is on (on iOS 26 not until StikDebug attaches).
+    /// Called once the first screen is up: loading a framework of that size while it is built slowed it down.
+    @MainActor
+    private static func preloadEngineIfCertain() {
+        let vms = VirtualMachineService.shared
+        guard VMOpenRequest.load() == nil, let vm = vms.primary, vm.installed else { return }
+        let interpreter = vms.plannedInterpreter(for: vm.architecture)
+        let jit = JITStatusService.shared
+        guard interpreter || jit.state == .entitled || (jit.isEnabled && !jit.usesScript) else { return }
+        let arch = vm.architecture.rawValue
+        Task.detached(priority: .utility) {
+            try? QEMUEngine.shared.preload(arch: arch, interpreter: interpreter)
         }
     }
 
@@ -395,6 +405,7 @@ public struct MainIDEWorkspaceView: View {
             windowWasWide = wide
         }
         .onAppear {
+            LaunchTiming.firstScreenAppeared()
             workspace.onFileSavedOrChanged = { [weak liveServer] in
                 liveServer?.notifyFileChanged()
             }
@@ -426,7 +437,14 @@ public struct MainIDEWorkspaceView: View {
             pcSyncService.autoConnectIfConfigured()
             if !didInitialVMOpen {
                 didInitialVMOpen = true
-                Task { @MainActor in await openInitialVM() }
+                // After the first screen is on display: booting the VM (and, on iOS 26, leaving for StikDebug)
+                // while it was still being drawn kept the launch screen up.
+                Task { @MainActor in
+                    await LaunchTiming.untilActive()
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    Self.preloadEngineIfCertain()
+                    await openInitialVM()
+                }
             }
             Task { @MainActor () -> Void in
                 await gitService.refreshStatus(workspaceRoot: workspace.rootURL, sshService: sshService)
@@ -484,6 +502,7 @@ public struct MainIDEWorkspaceView: View {
         .onChange(of: scenePhase) { newPhase in
             switch newPhase {
             case .active:
+                LaunchTiming.becameActive(debuggerAttached: JITStatusService.shared.debuggerAttached)
                 AppHealthMonitor.shared.sceneMoved(toForeground: true)
                 pcSyncService.autoConnectIfConfigured()
                 // A codespace in use may have stopped, or changed, meanwhile.
