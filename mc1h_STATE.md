@@ -466,7 +466,7 @@ Plan / status:
   Lesson: no `if` directly inside `.toolbar {}` while the target is iOS 15.
 checks, commit + push main, CI watch, Telegram.
 
-## Request 15 (2026-12-04) — 8.6.0 (build 38), in progress
+## Request 15 (2026-12-04) — 8.6.0 (build 38), shipped
 Request (verbatim): "Tốc độ khởi động ứng dụng còn quá chậm và bị màn hình đen mất khoảng 10 giây mới hiện giao
 diện. Và khi tôi ấn kết nối với skikdebug, hoặc stos debug thành công và chuyển qua app Cityiscoding thì bị đơ không
 hiển thị gì sau đó thì bị văng app. Hãy tìm nguyên nhân và khắc phục tình trạng này" + mid-task: "Cải tiến hệ thống để
@@ -512,4 +512,28 @@ object of a3012_jit.c: mov x16,#2|#0; brk #0xf00d; ret; parse of every changed S
 device (no device here); CI compile pending.
 Not changed (noted): every keystroke republishes WorkspaceManager.openTabs (root view + docked explorer re-evaluate);
 TCI/JIT QEMU arguments reviewed, no evidence-based change (cortex-a76, MTTCG, tb-size 128 MB under the script).
-[ ] commit + push main, CI, Telegram, report.
+Enabler evidence (read 2026-12-04, main branches):
+- StikDebug/StikDebug: UI connect = debugApp(withBundleID:) → process_control_launch_app(start_suspended = true):
+  a NEW suspended process, then the script. Without a script for the app (none assigned; AutoScriptAssignments lists
+  only named apps, not Cityiscoding) runDebugServerCommand sends vAttach then D: nothing stays attached. URL request:
+  script-data / scriptData / script_data, pid preferred over bundle id (debugApp(withPID:)).
+- stossy11/StosDebug (pushed 2026-04-01): scripts/universal.js is byte-identical to StikDebug's (same sha256);
+  Scripts.getScriptFromName("Cityiscoding") → universal (UI connect and URL without script); URL host enableJIT,
+  keys bundleId / appName / pid / relaunchApp / forcePID / script (EnableJIT); with relaunchApp=false
+  DeviceManager.startDebugApp takes its `else if let bundleID` branch (launch suspended, kill_existing false, PID
+  from that call): whether that returns the running PID is unverified (device check).
+- Known limit, not changed: a manually assigned legacy.js / classic.js (UTM script) steps over only brk #0x69 and
+  re-traps forever on the adoption call (brk #0xf00d) → one freeze, then the 12 h crash guard and its message.
+  A signal-based script check was rejected: it needs a handler next to QEMU's / iSH's, untestable without a device.
+Launch-time review of 8.5.0 additions: Codespaces hooks return unless a codespace project is in use; PiP start only
+registers observers (controller + audio session 2 s after active, only with auto-PiP on); skill library has no launch
+work (custom skills = one small UserDefaults decode). SkillRegistry.install: URL(string:)! → throws badResponse.
+Commits: 4a49b3d (8.6.0 main change; its iOS run was superseded), e7ef9fb (preload helper moved into
+MainIDEWorkspaceView where `Self.` is used; SkillRegistry) → CI failure "multiple global actor attributes" (helper
+inserted between openInitialVM and its @MainActor), 57ec9e8 fix.
+CI: iOS build 57ec9e8 success (run 47381126802) → release v8.6.0-b167 (Cityiscoding-Unsigned.ipa, vsix, SHA256SUMS);
+Linux guests boot test e7ef9fb success (run 47379390498: 6 guests + control/log/display regressions; 57ec9e8 is
+outside its paths). 4a49b3d guests run: openwrt failed at "Install QEMU and the AArch64 firmware" (runner step),
+then cancelled by the next push.
+[x] Telegram, report. Next: user's device run (cold launch, JIT by request, connect from StikDebug / StosDebug UI,
+no-JIT VM, PC Sync, chat history) and their Debug.txt ("launch timing", "jit" lines) + any .ips.
