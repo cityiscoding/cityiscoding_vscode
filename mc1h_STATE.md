@@ -386,7 +386,7 @@ Node.js 20 deprecation annotation gone. Pre-existing (also with checkout@v4, not
 128" on every job — the index holds gitlink .claude/worktrees/improvements-8 (160000) without .gitmodules.
 Not observed: the app on an iPhone (automatic install after boot, Auto RAM limit in the log / settings).
 
-## Request 14 (2026-12-04) — 8.5.0 (build 37), in progress, not committed
+## Request 14 (2026-12-04) — 8.5.0 (build 37), shipped (a489e51)
 Request (verbatim summary): read the code with /graphify, then: (1) key bar "^V" → the word "dán"; (2) PiP is lost when
 the user switches apps: fix it, make it smooth/optimized and operable; (3) codespace project folder list in the explorer
 with updates; after a codespace connects, a list of its terminals that updates when the codespace is stopped; several
@@ -460,5 +460,8 @@ Plan / status:
 - [x] version 8.5.0 / build 37 (project.yml), all 23 changed Swift files parse, graphify update (no diff left).
 - Not mine, left untouched and NOT staged: working-tree deletions of .cursor/rules/graphify.mdc and
   .cursor/rules/skills.mdc (appeared during the session), .claude/mcp.json, .claude/worktrees/improvements-8.
-- [ ] commit + push main, CI watch, Telegram, final report
+- [x] Pushed to main: da97382 (8.5.0) → CI failed: AgentSkillsSheet.swift `if` around ToolbarItem needs iOS 16
+  (ToolbarContentBuilder.buildIf) → a489e51 moves it inside the item → CI "Build Cityiscoding Unsigned IPA" run
+  47361126256 success; no new warnings in the changed files (3, same as 8.4.0). Not run: the app on a device.
+  Lesson: no `if` directly inside `.toolbar {}` while the target is iOS 15.
 checks, commit + push main, CI watch, Telegram.
