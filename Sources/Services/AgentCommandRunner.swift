@@ -6,6 +6,8 @@ extension Notification.Name {
     static let cityiscodingRunInTerminal = Notification.Name("cityiscoding.runInTerminal")
     /// Opens the rules and roles sheet of the agent panel.
     static let cityiscodingShowRules = Notification.Name("cityiscoding.showRules")
+    /// Opens the skill manager (every skill, every agent) of the agent panel.
+    static let cityiscodingShowSkills = Notification.Name("cityiscoding.showSkills")
 }
 
 /// Everything a slash command may act on.
@@ -284,7 +286,9 @@ enum AgentCommandRunner {
             lines.append(tr("Tự dùng skill phù hợp: ", "Auto-use matching skills: ") + autoUse)
             lines.append(tr("Tự cài skill chính thức cho stack: ", "Auto-install official stack skills: ") + autoInstall)
             lines.append(tr("Thêm skill: /find-skills <từ khoá>, /add-skill owner/repo@skill, /autoskills, /learn", "Add skills: /find-skills <keywords>, /add-skill owner/repo@skill, /autoskills, /learn"))
+            if !shared.bridgeNote.isEmpty { lines.append(shared.bridgeNote) }
             ctx.note(lines.joined(separator: "\n"))
+            NotificationCenter.default.post(name: .cityiscodingShowSkills, object: nil)
             return .handled
         case "learn":
             let global = args.contains("--global")
@@ -333,7 +337,8 @@ enum AgentCommandRunner {
             ctx.note(tr("Đang tải skill \(spec.skill) từ github.com/\(spec.owner)/\(spec.repo)…", "Downloading skill \(spec.skill) from github.com/\(spec.owner)/\(spec.repo)…"))
             do {
                 let skill = try await AgentSkillLibrary.shared.installSkill(spec, projectRoot: root, global: global)
-                let place = global ? tr("thư mục skill chung", "the global skill folder") : ".claude/skills"
+                let place = global ? tr("thư mục skill chung (mọi agent trong máy ảo đều thấy)", "the global skill folder (every agent in the VM sees it)")
+                    : tr(".agents/skills + .claude/skills (Claude Code, Codex, Copilot, Cursor đều thấy)", ".agents/skills + .claude/skills (Claude Code, Codex, Copilot and Cursor see it)")
                 ctx.note(tr("Đã cài /\(skill?.name ?? spec.skill) vào \(place). Model tự dùng khi yêu cầu khớp, hoặc gõ /\(skill?.name ?? spec.skill).",
                             "Installed /\(skill?.name ?? spec.skill) into \(place). Models use it when a request matches, or type /\(skill?.name ?? spec.skill)."))
             } catch {

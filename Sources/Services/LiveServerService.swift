@@ -283,7 +283,8 @@ public final class LiveServerService: ObservableObject {
             if let existing = silentAudioPlayer {
                 if !existing.isPlaying {
                     let session = AVAudioSession.sharedInstance()
-                    try? session.setCategory(.playback, options: [.mixWithOthers])
+                    // Not reset when already playback: PiP's movie mode must survive (changing it can end the window).
+                    if session.category != .playback { try? session.setCategory(.playback, options: [.mixWithOthers]) }
                     try? session.setActive(true)
                     existing.play()
                 }
@@ -292,7 +293,7 @@ public final class LiveServerService: ObservableObject {
             }
             do {
                 let session = AVAudioSession.sharedInstance()
-                try session.setCategory(.playback, options: [.mixWithOthers])
+                if session.category != .playback { try session.setCategory(.playback, options: [.mixWithOthers]) }
                 try session.setActive(true)
                 let wavData = Self.makeSilentWAVData()
                 let player = try AVAudioPlayer(data: wavData)

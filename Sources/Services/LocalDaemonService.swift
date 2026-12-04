@@ -213,7 +213,11 @@ public final class LocalDaemonService: ObservableObject {
         }
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, options: [.mixWithOthers])
+            // Any playback category plays the silent loop. PiP sets its own (movie mode): resetting it here could end
+            // an open PiP window.
+            if session.category != .playback {
+                try session.setCategory(.playback, options: [.mixWithOthers])
+            }
             try session.setActive(true)
             let wavData = Self.makeSilentWAVData()
             let player = try AVAudioPlayer(data: wavData)
@@ -1090,7 +1094,8 @@ public final class LocalDaemonService: ObservableObject {
     globalThis.TelegramBot = TelegramBot;
     """
 
-    private static func makeSilentWAVData() -> Data {
+    /// One second of silence (8 kHz mono WAV): the background keep-alive loops (also PiP's, while its window is open).
+    static func makeSilentWAVData() -> Data {
         let sampleRate: UInt32 = 8000
         let numSamples: UInt32 = 8000
         let dataSize: UInt32 = numSamples * 2

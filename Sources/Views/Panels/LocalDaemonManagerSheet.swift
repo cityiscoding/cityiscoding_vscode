@@ -146,6 +146,7 @@ public struct LocalDaemonManagerSheet: View {
                         Toggle(preferences.tr("Chỉ khi JIT đang bật", "Only while JIT is on"), isOn: $pip.requireJIT)
                             .disabled(!pip.autoEnabled)
                         Toggle(preferences.tr("Ưu tiên PiP (có thể tạm dừng nhạc đang phát)", "Prioritise PiP (may pause other audio)"), isOn: $pip.preferPiP)
+                        Toggle(preferences.tr("Đóng PiP khi quay lại app", "Close PiP when returning to the app"), isOn: $pip.closeOnReturn)
                         Button {
                             pip.toggleNow()
                         } label: {
@@ -154,8 +155,8 @@ public struct LocalDaemonManagerSheet: View {
                                   : preferences.tr("Bật PiP ngay (thử)", "Start PiP now (test)"),
                                   systemImage: pip.isActive ? "pip.exit" : "pip.enter")
                         }
-                        Text(preferences.tr("Cửa sổ PiP có 3 trang: Tiến trình (thiết lập máy ảo, cài gói, clone, agent kèm %), Terminal, Agent. Nút ⏮ / ⏭ trong PiP đổi trang, ⏸ giữ nguyên khung hình. Chỉ vẽ lại khi nội dung đổi, ngoài luồng chính.",
-                                            "The PiP window has 3 pages: Progress (VM setup, packages, clone, agent with %), Terminal, Agent. ⏮ / ⏭ in PiP switch pages, ⏸ freezes the frame. Redrawn only when something changes, off the main thread."))
+                        Text(preferences.tr("Cửa sổ PiP có các trang: Tiến trình (thiết lập máy ảo, cài gói, clone, agent kèm %), từng tab terminal, Agent. Trong PiP: ⏮ / ⏭ đổi trang, ⏯ dừng / tiếp tục cập nhật, nút về app mở đúng tab đang xem. iOS không cho chạm hay gõ vào cửa sổ PiP, nên chỉ điều khiển được bằng các nút đó. PiP đã mở sẽ ở lại khi chuyển qua lại giữa các app cho tới khi bạn đóng (trừ khi bật “Đóng PiP khi quay lại app”).",
+                                            "The PiP window has pages: Progress (VM setup, packages, clone, agent with %), every terminal tab, Agent. In PiP: ⏮ / ⏭ switch pages, ⏯ pauses / resumes updates, the back-to-app button opens the tab shown. iOS allows no touch or typing in a PiP window, so those buttons are the controls. An open PiP window stays while you switch apps until you close it (unless “Close PiP when returning to the app” is on)."))
                             .font(.system(size: 11.5))
                             .foregroundColor(.secondary)
                         HStack(spacing: 6) {
@@ -176,8 +177,8 @@ public struct LocalDaemonManagerSheet: View {
                     Text("Picture in Picture")
                 } footer: {
                     Text(preferences.tr(
-                        "PiP hiển thị cửa sổ nổi với phần đuôi output của terminal Alpine đang mở (kèm trạng thái JIT và số tiến trình), giống PiP của YouTube; chạm vào cửa sổ để quay lại app. iOS chỉ cho PiP với video nên Cityiscoding tự vẽ khung hình. Tính năng THỬ NGHIỆM: việc tự bật khi rời app do iOS quyết định và chưa được kiểm chứng trên máy thật; nếu không tự bật, hãy bật PiP bằng nút trên trước khi thoát app, hoặc thử bật “Ưu tiên PiP”.",
-                        "PiP shows a floating window with the tail of the open Alpine terminal's output (plus JIT state and process count), like YouTube's PiP; tap the window to return. iOS only allows PiP for video, so Cityiscoding draws the frames itself. EXPERIMENTAL: whether it starts by itself when you leave the app is up to iOS and was not verified on a real device; if it does not start, use the button above before leaving the app, or try “Prioritise PiP”."
+                        "PiP hiển thị cửa sổ nổi với output terminal (kèm trạng thái JIT và số tiến trình), giống PiP của YouTube. iOS chỉ cho PiP với video nên Cityiscoding tự vẽ khung hình, chỉ khi nội dung đổi. Việc tự bật khi rời app do iOS quyết định (không bảo đảm với nguồn tự vẽ); nếu không tự bật, bấm nút PiP trên thanh tab terminal hoặc nút trên trước khi rời app, hoặc thử “Ưu tiên PiP”. Mọi bước của PiP được ghi vào nhật ký chẩn đoán (mục pip).",
+                        "PiP shows a floating window with the terminal output (plus JIT state and process count), like YouTube's PiP. iOS only allows PiP for video, so Cityiscoding draws the frames itself, only when something changes. Starting by itself when you leave the app is up to iOS (not guaranteed for drawn sources); if it does not start, use the PiP button on the terminal tab bar or the button above before leaving, or try “Prioritise PiP”. Every PiP step is written to the diagnostic log (pip)."
                     ))
                 }
 

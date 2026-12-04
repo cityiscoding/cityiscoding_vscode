@@ -217,7 +217,7 @@ public enum AgentCommandCatalog {
             AgentCommand("/learn", "[chủ đề]", tr("Rút một skill dùng lại được từ phiên này", "Distil a reusable skill from this chat"), group: g, action: .app("learn")),
             AgentCommand("/autoskills", "", tr("Cài skill phù hợp stack dự án (npx autoskills)", "Install skills for the project's stack (npx autoskills)"), group: g, action: .app("autoskills")),
             AgentCommand("/find-skills", "<từ khoá>", tr("Tìm skill trên skills.sh (như npx skills find)", "Search skills.sh for skills (like npx skills find)"), group: g, action: .app("find-skills")),
-            AgentCommand("/add-skill", "<owner/repo@skill> [--global]", tr("Cài skill từ GitHub vào .claude/skills (như npx skills add)", "Install a skill from GitHub into .claude/skills (like npx skills add)"), group: g, action: .app("add-skill")),
+            AgentCommand("/add-skill", "<owner/repo@skill> [--global]", tr("Cài skill từ GitHub cho mọi agent (như npx skills add)", "Install a skill from GitHub for every agent (like npx skills add)"), group: g, action: .app("add-skill")),
             AgentCommand("/map", "[tìm]", tr("Bản đồ dự án / tìm file liên quan", "Project map / find related files"), group: g, action: .app("map")),
             AgentCommand("/graphify", "", tr("Dựng đồ thị tri thức dự án (graphify, máy ảo)", "Build the project knowledge graph (graphify, VM)"), group: g, action: .app("graphify")),
             AgentCommand("/status", "", tr("Model, nhà cung cấp, tuỳ chọn đang dùng", "Model, provider and options in use"), group: g, action: .app("status")),

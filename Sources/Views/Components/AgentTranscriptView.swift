@@ -281,6 +281,12 @@ enum AgentDiffParseCache {
         cache[key] = rows
         return rows
     }
+
+    /// After a memory warning; diffs are parsed again when drawn.
+    static func removeAll() {
+        cache.removeAll()
+        misses.removeAll()
+    }
 }
 
 /// A command's output: its last lines (or the error) until it is expanded; a diff is drawn as one.

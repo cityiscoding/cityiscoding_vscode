@@ -220,6 +220,11 @@ struct AgentKnowledgeSection: View {
 
     var body: some View {
         Section {
+            NavigationLink {
+                AgentSkillsManager(aiService: AIAgentService.current)
+            } label: {
+                Label("Quản lý skill (\(skills.skills.count))", systemImage: "books.vertical")
+            }
             Toggle("Tự chọn skill phù hợp cho mọi model", isOn: $skills.autoUse)
             Toggle("Tự cài skill chính thức cho stack dự án", isOn: $skills.autoInstall)
             Text(skillsSummary)
@@ -256,7 +261,7 @@ struct AgentKnowledgeSection: View {
         } header: {
             Text("Skill & bản đồ dự án")
         } footer: {
-            Text("Mỗi yêu cầu chỉ gửi mục lục skill, tối đa 3 skill khớp nhất (ưu tiên skill hợp stack dự án) và các file, symbol liên quan nhất kèm dòng trong đồ thị graphify, nên tiết kiệm token hơn gửi cả cây thư mục. Khi máy ảo đang chạy, đồ thị tự dựng lần đầu và tự cập nhật sau mỗi lần agent (Claude Code, Cursor, Copilot, model API) hoặc editor sửa code. Skill tự cài nằm ở .cityiscoding/auto-skills (git bỏ qua); skill dùng chung ở Tệp › Cityiscoding › root › .cityiscoding › skills.")
+            Text("Mỗi yêu cầu chỉ gửi mục lục skill, tối đa 3 skill khớp nhất (ưu tiên skill hợp stack dự án) và các file, symbol liên quan nhất kèm dòng trong đồ thị graphify, nên tiết kiệm token hơn gửi cả cây thư mục. Khi máy ảo đang chạy, đồ thị tự dựng lần đầu và tự cập nhật sau mỗi lần agent (Claude Code, Cursor, Copilot, model API) hoặc editor sửa code. Skill tự cài nằm ở .cityiscoding/auto-skills (git bỏ qua); skill dùng chung ở Tệp › Cityiscoding › root › .cityiscoding › skills, được nối vào thư mục của Claude Code, Codex, Copilot và Cursor trong máy ảo.")
         }
     }
 
@@ -278,7 +283,7 @@ struct AgentKnowledgeSection: View {
         Task {
             do {
                 try await skills.installSuggestion(hit, projectRoot: root)
-                message = "Đã cài \(hit.skill) vào .claude/skills."
+                message = "Đã cài \(hit.skill) cho dự án (Claude Code, Codex, Copilot, Cursor đều thấy)."
             } catch {
                 message = error.localizedDescription
             }

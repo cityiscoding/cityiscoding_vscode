@@ -35,6 +35,9 @@ public final class CodespacesService: ObservableObject {
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.timeoutInterval = 60
+        // GitHub answers with "Cache-Control: max-age=60": the shared cache then served a state up to a minute old
+        // ("Đã dừng" for a codespace that was already running again). Every call asks GitHub.
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
@@ -89,6 +92,7 @@ public final class CodespacesService: ObservableObject {
         if result.status == 200 {
             codespaces = GitHubCodespace.list(from: result.data)
             listError = ""
+            loadedOnce = true
         } else {
             listError = explain(result.status, result.data)
         }
@@ -97,6 +101,97 @@ public final class CodespacesService: ObservableObject {
     private func reload() async {
         let result = await request("GET", "/user/codespaces?per_page=100", label: "list")
         if result.status == 200 { codespaces = GitHubCodespace.list(from: result.data) }
+    }
+
+    /// The list was loaded at least once in this run (menus that list codespaces load it on first use).
+    public private(set) var loadedOnce = false
+
+    public func refreshIfNeeded() async {
+        guard !loadedOnce, !loading, GitHubAccountService.shared.isSignedIn else { return }
+        await refresh()
+    }
+
+    // MARK: - Codespaces in use (terminal tabs, the open project)
+
+    public enum Presence: Equatable {
+        case running
+        case notRunning(String)
+        case gone
+        case unknown
+    }
+
+    /// The codespace's state right now (asked from GitHub, never cached).
+    public func presence(of name: String) async -> Presence {
+        let result = await request("GET", "/user/codespaces/\(name)", label: "state")
+        if result.status == 404 {
+            codespaces.removeAll { $0.name == name }
+            return .gone
+        }
+        guard result.status == 200, let current = json(result.data).flatMap(GitHubCodespace.parse) else { return .unknown }
+        store(current)
+        return current.isRunning ? .running : .notRunning(current.stateLabel)
+    }
+
+    /// States in which a codespace's shells and files cannot be reached.
+    private static let stoppedStates: Set<String> = ["Shutdown", "ShuttingDown", "Archived", "Failed", "Deleted", "Unavailable"]
+
+    private var watchTask: Task<Void, Never>?
+    private var lastInUseCheck = Date.distantPast
+
+    private func namesInUse() -> Set<String> {
+        var names = Set(AlpineTerminalManager.shared.sessions.compactMap(\.codespace))
+        if let open = CodespaceWorkspaceService.shared.active?.name { names.insert(open) }
+        return names
+    }
+
+    /// Codespaces with a terminal tab or the open project are checked every minute (and when the app comes back): one
+    /// stopped elsewhere (idle timeout, github.com) frees its tabs and its project. Ends when none is in use.
+    public func watchInUse() {
+        guard watchTask == nil else { return }
+        watchTask = Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                if Task.isCancelled { break }
+                if namesInUse().isEmpty { break }
+                await checkInUse()
+            }
+            watchTask = nil
+        }
+    }
+
+    /// One list request; codespaces in use that stopped or disappeared are let go.
+    public func checkInUse() async {
+        let names = namesInUse()
+        guard !names.isEmpty, Date().timeIntervalSince(lastInUseCheck) > 10 else { return }
+        lastInUseCheck = Date()
+        let result = await request("GET", "/user/codespaces?per_page=100", label: "list")
+        guard result.status == 200 else { return }
+        codespaces = GitHubCodespace.list(from: result.data)
+        loadedOnce = true
+        for name in names {
+            if let current = codespaces.first(where: { $0.name == name }) {
+                if Self.stoppedStates.contains(current.state) { wentAway(name, deleted: false) }
+            } else {
+                wentAway(name, deleted: true)
+            }
+        }
+    }
+
+    /// Back in the app: a codespace may have stopped meanwhile.
+    public func appBecameActive() {
+        guard !namesInUse().isEmpty else { return }
+        Task { await checkInUse() }
+        watchInUse()
+    }
+
+    /// A codespace in use stopped or was deleted: the tabs in `closing` (those open when the user stopped it here) are
+    /// closed, any other tab of it becomes a VM shell again, and its project stops syncing.
+    private func wentAway(_ name: String, deleted: Bool, closing: Set<UUID> = []) {
+        let terminals = AlpineTerminalManager.shared
+        if !closing.isEmpty { terminals.close(ids: closing) }
+        terminals.releaseTabs(ofCodespace: name)
+        CodespaceWorkspaceService.shared.codespaceWentAway(name, deleted: deleted)
+        log(deleted ? "in use: deleted" : "in use: stopped")
     }
 
     /// While the sheet is open: codespaces that are starting, stopping or being built are followed every five
@@ -137,7 +232,7 @@ public final class CodespacesService: ObservableObject {
 
     /// Creates a codespace; with `machine` empty GitHub picks the default. Returns it once GitHub accepted it.
     @discardableResult
-    public func create(repository: String, branch: String, machine: String = "") async -> GitHubCodespace? {
+    public func create(repository: String, branch: String, machine: String = "", displayName: String = "") async -> GitHubCodespace? {
         guard let slug = GitHubCodespace.slug(repository) else {
             message = "Chọn một repo trong danh sách, hoặc nhập dạng chủ/tên hay link GitHub."
             return nil
@@ -152,6 +247,9 @@ public final class CodespacesService: ObservableObject {
         let ref = branch.trimmingCharacters(in: .whitespaces)
         if !ref.isEmpty { body["ref"] = ref }
         if !machine.isEmpty { body["machine"] = machine }
+        // Several codespaces of one repository are told apart by their names.
+        let label = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !label.isEmpty { body["display_name"] = String(label.prefix(48)) }
         let result = await request("POST", "/repos/\(slug)/codespaces", body: body, label: "create")
         guard result.status == 201 || result.status == 202, let created = json(result.data).flatMap(GitHubCodespace.parse) else {
             message = explain(result.status, result.data)
@@ -164,8 +262,8 @@ public final class CodespacesService: ObservableObject {
     }
 
     /// Creates the codespace, then opens its terminal as soon as it is up (the row shows each step).
-    public func createAndOpenTerminal(repository: String, branch: String, machine: String) async -> Bool {
-        guard let codespace = await create(repository: repository, branch: branch, machine: machine) else { return false }
+    public func createAndOpenTerminal(repository: String, branch: String, machine: String, displayName: String = "") async -> Bool {
+        guard let codespace = await create(repository: repository, branch: branch, machine: machine, displayName: displayName) else { return false }
         return await openTerminal(codespace)
     }
 
@@ -244,12 +342,15 @@ public final class CodespacesService: ObservableObject {
         rowError[name] = nil
         activity[name] = "Đang dừng…"
         defer { activity[name] = nil }
+        let tabs = Set(AlpineTerminalManager.shared.tabs(ofCodespace: name).map(\.id))
         let result = await request("POST", "/user/codespaces/\(name)/stop", label: "stop")
         guard (200...299).contains(result.status) || result.status == 304 else {
             rowError[name] = explain(result.status, result.data)
             return
         }
         if let item = json(result.data).flatMap(GitHubCodespace.parse) { store(item) }
+        // Its terminals and project are let go at once (the shells end with it anyway).
+        wentAway(name, deleted: false, closing: tabs)
         // Usually under half a minute; after one minute the list's own follow-up takes over.
         let started = Date()
         for _ in 0..<12 {
@@ -269,9 +370,11 @@ public final class CodespacesService: ObservableObject {
         rowError[name] = nil
         activity[name] = "Đang xoá…"
         defer { activity[name] = nil }
+        let tabs = Set(AlpineTerminalManager.shared.tabs(ofCodespace: name).map(\.id))
         let result = await request("DELETE", "/user/codespaces/\(name)", label: "delete")
         if (200...299).contains(result.status) || result.status == 404 {
             codespaces.removeAll { $0.name == name }
+            wentAway(name, deleted: true, closing: tabs)
             message = "Đã xoá codespace “\(codespace.displayName)”."
         } else {
             rowError[name] = explain(result.status, result.data)
@@ -292,47 +395,84 @@ public final class CodespacesService: ObservableObject {
             guard await startAndWait(codespace) else { return false }
         }
         guard let command = await terminalCommand(codespace) else { return false }
-        NotificationCenter.default.post(name: .cityiscodingRunInTerminal, object: nil, userInfo: ["command": command])
+        // The tab is that codespace's terminal (cloud icon, its name) until its shell ends.
+        NotificationCenter.default.post(name: .cityiscodingRunInTerminal, object: nil,
+                                        userInfo: ["command": command, "title": codespace.displayName, "codespace": name])
         let folder = codespace.repository.split(separator: "/").last.map(String.init) ?? ""
         message = "Đã mở terminal của “\(codespace.displayName)”" + (folder.isEmpty ? "." : " (dự án ở /workspaces/\(folder)).")
         log("terminal: opened after \(Int(Date().timeIntervalSince(started))) s")
         return true
     }
 
-    /// Installs `gh` if needed (starting the VM when it is off) and returns the line that opens a shell in the
-    /// codespace (a terminal tab runs it).
+    /// Prepares the VM (see `prepareGuest`) and returns the line a terminal tab runs to open a shell in the codespace.
     public func terminalCommand(_ codespace: GitHubCodespace) async -> String? {
         let name = codespace.name
         guard GitHubCodespace.isSafeName(name) else { return nil }
-        if !VMGuestSSH.shared.isConnected {
-            activity[name] = "Đang khởi động máy ảo…"
-            let ready = await AlpineRuntimeService.shared.prepare { [weak self] stage in
-                self?.activity[name] = "Máy ảo: " + stage
-            }
-            guard ready, VMGuestSSH.shared.isConnected else {
-                rowError[name] = "Máy ảo chưa chạy được: mở tab Terminal xem lỗi rồi thử lại."
-                log("terminal: the VM did not start", level: "warning")
-                return nil
-            }
+        if let failure = await prepareGuest(report: { [weak self] step in self?.activity[name] = step }) {
+            rowError[name] = failure
+            return nil
         }
-        activity[name] = "Đang chuẩn bị gh trong máy ảo (lần đầu có thể mất vài phút)…"
-        let secret = Data(GitHubAccountService.shared.activeToken.utf8).base64EncodedString()
+        return CodespaceScripts.shellCommand(name)
+    }
+
+    private var guestPrepared = false
+    private var preparedToken = 0
+
+    /// Starts the VM when it is off and makes sure it has `gh`, `ssh`, the `cityiscoding-cs` helper and the current
+    /// token (in a private file: never on the screen or in the history). nil when ready, else what went wrong.
+    public func prepareGuest(report: @escaping (String) -> Void) async -> String? {
+        if !VMGuestSSH.shared.isConnected {
+            report("Đang khởi động máy ảo…")
+            let ready = await AlpineRuntimeService.shared.prepare { stage in report("Máy ảo: " + stage) }
+            guard ready, VMGuestSSH.shared.isConnected else {
+                log("guest: the VM did not start", level: "warning")
+                return "Máy ảo chưa chạy được: mở tab Terminal xem lỗi rồi thử lại."
+            }
+            guestPrepared = false
+        }
+        let token = GitHubAccountService.shared.activeToken
+        guard !token.isEmpty else { return explain(0, Data()) }
+        if guestPrepared, preparedToken == token.hashValue { return nil }
+        report("Đang chuẩn bị gh trong máy ảo (lần đầu có thể mất vài phút)…")
+        let secret = Data(token.utf8).base64EncodedString()
+        // /root is the shared folder, where ssh refuses private keys: gh gets a home on the VM disk.
         let result = await VMGuestSSH.shared.run("""
-        command -v gh >/dev/null 2>&1 || apk --wait 300 add --no-cache github-cli openssh-client >/dev/null 2>&1 \
+        command -v gh >/dev/null 2>&1 || apk --wait 300 add --no-cache github-cli openssh-client >/dev/null 2>&1 \\
           || apt-get install -y gh openssh-client >/dev/null 2>&1
-        command -v ssh >/dev/null 2>&1 || apk --wait 300 add --no-cache openssh-client >/dev/null 2>&1
+        command -v ssh >/dev/null 2>&1 || apk --wait 300 add --no-cache openssh-client >/dev/null 2>&1 \\
+          || apt-get install -y openssh-client >/dev/null 2>&1
         command -v gh >/dev/null 2>&1 || { echo NOGH; exit 1; }
         D=/var/lib/cityiscoding-git; umask 077; mkdir -p "$D" /var/lib/cityiscoding-home; printf %s '\(secret)' | base64 -d > "$D/gh-token"
+        \(CodespaceScripts.installHelper)
         echo READY
         """, timeout: 360)
         guard result.output.contains("READY") else {
-            rowError[name] = "Không cài được gh trong máy ảo (kiểm tra mạng của máy ảo)."
-            log("terminal: gh install failed", level: "warning")
-            return nil
+            log("guest: gh install failed", level: "warning")
+            return "Không cài được gh trong máy ảo (kiểm tra mạng của máy ảo)."
         }
-        // The token is read from the private file: it never appears on the terminal's screen or history.
-        // /root is the shared folder, where ssh refuses private keys: gh gets a home on the VM disk.
-        return "HOME=/var/lib/cityiscoding-home GH_TOKEN=\"$(cat /var/lib/cityiscoding-git/gh-token)\" gh codespace ssh -c \(name)"
+        guestPrepared = true
+        preparedToken = token.hashValue
+        return nil
+    }
+
+    /// Runs `remoteCommand` (see `CodespaceScripts.remote`) in codespace `name` through the VM, reading `stdin` (a VM
+    /// path) and piping its output to `pipeTo` (a VM command) when given. The helper is installed again when it is
+    /// missing (another VM, a reset disk).
+    public func exec(_ name: String, _ remoteCommand: String, stdin: String? = nil, pipeTo: String? = nil,
+                     timeout: TimeInterval = 120, maxBytes: Int = 8 * 1024 * 1024,
+                     report: @escaping (String) -> Void = { _ in }) async -> (code: Int32, output: String) {
+        guard GitHubCodespace.isSafeName(name) else { return (2, "invalid codespace name") }
+        var line = CodespaceScripts.vm(name, remoteCommand)
+        line += stdin.map { " < " + CodespaceScripts.quote($0) } ?? " </dev/null"
+        if let pipeTo { line += " | " + pipeTo }
+        for attempt in 0..<2 {
+            if attempt == 1 { guestPrepared = false }
+            if let failure = await prepareGuest(report: report) { return (-1, failure) }
+            let result = await VMGuestSSH.shared.run(line, timeout: timeout, maxBytes: maxBytes)
+            if result.code == 127, result.output.contains("cityiscoding-cs"), attempt == 0 { continue }
+            return result
+        }
+        return (-1, "")
     }
 
     /// A real `git clone` into a folder of the user's choosing under the projects folder.

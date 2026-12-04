@@ -55,7 +55,7 @@ enum LinuxStorageLayout {
 
     /// Folders in the home that are not projects (tool folders, app internals). Hidden (dot) folders never are.
     static let nonProjectNames: Set<String> = [
-        "Alpine", "_ExternalFolders", "Inbox", "_RemoteVPS", "go", "snap", "perl5", "tu-may-ao-cu", "lost+found",
+        "Alpine", "_ExternalFolders", "Inbox", "_RemoteVPS", "_Codespaces", "go", "snap", "perl5", "tu-may-ao-cu", "lost+found",
     ]
 
     /// Where things this app moved out of the way are kept (hidden, recoverable from Files).
@@ -335,7 +335,7 @@ enum LinuxStorageLayout {
     }
 
     /// Top-level projects of the very old layout (folders directly in Documents) move into the workspace.
-    static let projectSkip: Set<String> = ["Alpine", "Linux", "VMs", "Inbox", "_RemoteVPS", "Extensions", "Skills",
+    static let projectSkip: Set<String> = ["Alpine", "Linux", "VMs", "Inbox", "_RemoteVPS", "_Codespaces", "Extensions", "Skills",
                                            "root", "home", "var", "www", "srv", "etc", "opt", "usr", "Debug.txt", "Debug.previous.txt"]
 
     @discardableResult

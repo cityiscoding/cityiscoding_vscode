@@ -74,8 +74,29 @@ public struct LibrarySkill: Identifiable, Hashable {
     public let modelInvocable: Bool
     /// A Claude-style custom command (`.claude/commands/*.md`): the body is a prompt template with `$ARGUMENTS`.
     public let isCommand: Bool
+    /// This project, every project (the app's and each agent's personal folders), or built into the app.
+    public var scope: LibrarySkillScope = .project
+    /// Where it was found, for display (".agents/skills", "~/.cityiscoding/skills").
+    public var folder: String = ""
+    /// Agent CLIs that find it by themselves, all its folders together (AgentSkillBridge). Personal skills reach
+    /// every agent in the terminal VM once `AgentSkillLibrary.syncAgents` has linked them.
+    public var readers: [SkillAgent] = []
 
     public var slash: String { "/" + name }
+}
+
+public enum LibrarySkillScope: String, Hashable {
+    case project, global, builtIn
+}
+
+/// Folders the library reads, with what the UI and the agent rules need to know about each.
+struct SkillFolder {
+    let url: URL
+    let source: String
+    let commands: Bool
+    let scope: LibrarySkillScope
+    let label: String
+    let readers: [SkillAgent]
 }
 
 /// Skills every model can use (AutoSkill-style): found in the project and the user's skill folders, the relevant ones
@@ -101,6 +122,12 @@ public final class AgentSkillLibrary: ObservableObject {
     @Published public private(set) var stack: [String] = []
     /// Well-used skills.sh skills for the stack that are not installed.
     @Published public private(set) var suggestions: [SkillRegistry.Hit] = []
+    /// What the last link of the skills into the VM's agent folders did (`syncAgents`).
+    @Published public private(set) var bridgeNote = ""
+    @Published public private(set) var bridgedAt: Date?
+    /// VM and personal skills the links were made for; empty after the VM was seen stopped.
+    private var bridgedKey = ""
+    private var bridging = false
     private var stackRoot: URL?
     private var stackAt = Date.distantPast
     /// Project + stack → when skills.sh was searched and what it suggested (searched again after a day).
@@ -114,10 +141,14 @@ public final class AgentSkillLibrary: ObservableObject {
 
     private init() {}
 
+    /// The VM's home: Files › Cityiscoding › root on the iPhone, /root in the terminal VM.
+    nonisolated static var homeFolder: URL {
+        LinuxStorageLayout.home(in: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
+    }
+
     /// Global skills: ~/.cityiscoding/skills (Files › Cityiscoding › root › .cityiscoding › skills, /root/... in the VM).
     nonisolated public static var globalSkillsFolder: URL {
-        LinuxStorageLayout.home(in: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
-            .appendingPathComponent(".cityiscoding/skills", isDirectory: true)
+        homeFolder.appendingPathComponent(".cityiscoding/skills", isDirectory: true)
     }
 
     /// Skills installed for the detected stack: app-managed, ignored by git, read by every agent through the prompt.
@@ -125,20 +156,56 @@ public final class AgentSkillLibrary: ObservableObject {
         projectRoot.appendingPathComponent(".cityiscoding/auto-skills", isDirectory: true)
     }
 
-    nonisolated static func folders(projectRoot: URL, vmHome: URL?) -> [(URL, String, Bool)] {
-        var list: [(URL, String, Bool)] = [
-            (projectRoot.appendingPathComponent(".claude/skills"), "project", false),
-            (projectRoot.appendingPathComponent(".cityiscoding/skills"), "project", false),
-            (projectRoot.appendingPathComponent(".agents/skills"), "project", false),
-            (autoSkillsFolder(projectRoot: projectRoot), "auto (stack)", false),
-            (projectRoot.appendingPathComponent(".claude/commands"), "project command", true),
-            (globalSkillsFolder, "global", false)
-        ]
-        if let vmHome {
-            list.append((vmHome.appendingPathComponent(".claude/skills"), "~/.claude", false))
-            list.append((vmHome.appendingPathComponent(".claude/commands"), "~/.claude command", true))
+    /// Every folder the library reads, first match of a name wins: the project's (each agent's folder, the app's,
+    /// the stack's auto skills, Claude commands), then the personal ones in the VM home (the app's global library,
+    /// then each agent's).
+    nonisolated static func folders(projectRoot: URL, home: URL?) -> [SkillFolder] {
+        var list = AgentSkillBridge.projectFolders.map {
+            SkillFolder(url: projectRoot.appendingPathComponent($0.path, isDirectory: true), source: "project",
+                        commands: false, scope: .project, label: $0.path, readers: $0.readers)
+        }
+        list.append(SkillFolder(url: projectRoot.appendingPathComponent(".cityiscoding/skills", isDirectory: true), source: "project",
+                                commands: false, scope: .project, label: ".cityiscoding/skills", readers: []))
+        list.append(SkillFolder(url: autoSkillsFolder(projectRoot: projectRoot), source: "auto (stack)",
+                                commands: false, scope: .project, label: ".cityiscoding/auto-skills", readers: []))
+        list.append(SkillFolder(url: projectRoot.appendingPathComponent(".claude/commands", isDirectory: true), source: "project command",
+                                commands: true, scope: .project, label: ".claude/commands", readers: [.claudeCode]))
+        list.append(SkillFolder(url: globalSkillsFolder, source: "global", commands: false, scope: .global,
+                                label: "~/.cityiscoding/skills", readers: []))
+        if let home {
+            for (path, readers) in AgentSkillBridge.homeFolders {
+                list.append(SkillFolder(url: home.appendingPathComponent(path, isDirectory: true),
+                                        source: "~/" + (path.split(separator: "/").first.map(String.init) ?? path),
+                                        commands: false, scope: .global, label: "~/" + path, readers: readers))
+            }
+            list.append(SkillFolder(url: home.appendingPathComponent(".claude/commands", isDirectory: true), source: "~/.claude command",
+                                    commands: true, scope: .global, label: "~/.claude/commands", readers: [.claudeCode]))
         }
         return list
+    }
+
+    /// Scans every folder; a name found again in the same scope (often a link to the same skill) only adds the
+    /// agents that read that folder.
+    nonisolated static func collect(projectRoot: URL, home: URL?) -> [LibrarySkill] {
+        var result: [LibrarySkill] = []
+        var index: [String: Int] = [:]
+        for folder in folders(projectRoot: projectRoot, home: home) {
+            for var skill in scan(folder: folder.url, source: folder.source, commands: folder.commands) {
+                if let i = index[skill.name] {
+                    if result[i].scope == folder.scope {
+                        let known = result[i].readers
+                        result[i].readers = SkillAgent.allCases.filter { known.contains($0) || folder.readers.contains($0) }
+                    }
+                    continue
+                }
+                skill.scope = folder.scope
+                skill.folder = folder.label
+                skill.readers = folder.readers
+                index[skill.name] = result.count
+                result.append(skill)
+            }
+        }
+        return result
     }
 
     /// Re-reads the skill folders (cheap; at most every 15 s unless forced).
@@ -146,21 +213,17 @@ public final class AgentSkillLibrary: ObservableObject {
         guard force || loadedRoot != projectRoot || Date().timeIntervalSince(loadedAt) > 15 else { return }
         loadedRoot = projectRoot
         loadedAt = Date()
-        let vmHome: URL? = VirtualMachineService.shared.primary == nil ? nil : VirtualMachineService.shared.linuxHomeDirectory
-        let found = await Task.detached(priority: .utility) { () -> [LibrarySkill] in
-            var result: [LibrarySkill] = []
-            var seen: Set<String> = []
-            for (folder, source, commands) in Self.folders(projectRoot: projectRoot, vmHome: vmHome) {
-                for skill in Self.scan(folder: folder, source: source, commands: commands) where !seen.contains(skill.name) {
-                    seen.insert(skill.name)
-                    result.append(skill)
-                }
-            }
-            return result
-        }.value
+        let home = Self.homeFolder
+        let found = await Task.detached(priority: .utility) { Self.collect(projectRoot: projectRoot, home: home) }.value
         // A find-skills installed from skills.sh replaces the built-in one.
         skills = found + (found.contains { $0.name == Self.findSkillsBuiltIn.name } ? [] : [Self.findSkillsBuiltIn])
         tokenCache = [:]
+        // Personal skills reach the VM's agent CLIs through links (once per VM, again when they change).
+        if VMGuestSSH.shared.isConnected {
+            Task { await self.syncAgents() }
+        } else {
+            bridgedKey = ""
+        }
         if stackRoot != projectRoot || Date().timeIntervalSince(stackAt) > 600 {
             stackRoot = projectRoot
             stackAt = Date()
@@ -168,6 +231,11 @@ public final class AgentSkillLibrary: ObservableObject {
             suggestions = lookups[Self.lookupKey(projectRoot, stack)]?.hits ?? []
             Task { await self.lookUpStackSkills(projectRoot: projectRoot) }
         }
+    }
+
+    /// After a memory warning: the ranking tokens are made again on the next request.
+    public func releaseMemory() {
+        tokenCache = [:]
     }
 
     // MARK: - Skills for the detected stack
@@ -262,7 +330,7 @@ public final class AgentSkillLibrary: ObservableObject {
         6. When nothing fits, say so and do the task directly; afterwards `/learn` can save the approach as a skill.
         """,
         source: "built-in", path: URL(fileURLWithPath: "/cityiscoding/built-in/find-skills/SKILL.md"),
-        modelInvocable: true, isCommand: false)
+        modelInvocable: true, isCommand: false, scope: .builtIn, folder: "Cityiscoding")
 
     /// `/find-skills`: skills.sh search, best match first.
     public func findSkills(_ query: String) async throws -> [SkillRegistry.Hit] {
@@ -271,16 +339,153 @@ public final class AgentSkillLibrary: ObservableObject {
         return try await SkillRegistry.find(query)
     }
 
-    /// `/add-skill`: copies the skill from GitHub into the project's `.claude/skills` (or the global folder, which every
-    /// project and the VM's Claude Code read) and reloads the library, so every model can use it right away.
+    /// `/add-skill`: copies the skill from GitHub into the project, laid out like `npx skills add` (the folder in
+    /// `.agents/skills`, a link in `.claude/skills`: Claude Code, Codex, Copilot and Cursor all read it), or into the
+    /// global folder, which `syncAgents` links into every agent's personal folders in the VM. A skill already in
+    /// `.claude/skills` is updated there. The library reloads, so every model can use it right away.
     public func installSkill(_ spec: SkillRegistry.Spec, projectRoot: URL, global: Bool) async throws -> LibrarySkill? {
-        let base = global ? Self.globalSkillsFolder : projectRoot.appendingPathComponent(".claude/skills", isDirectory: true)
+        let claudeFolder = projectRoot.appendingPathComponent(".claude/skills", isDirectory: true)
+        let base = global ? Self.globalSkillsFolder
+            : Self.isRealFolder(claudeFolder.appendingPathComponent(spec.skill)) ? claudeFolder
+            : projectRoot.appendingPathComponent(".agents/skills", isDirectory: true)
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         note = "Đang cài \(spec.owner)/\(spec.repo)@\(spec.skill)…"
         defer { note = "" }
         let folder = try await SkillRegistry.install(spec, into: base)
+        if !global { AgentSkillBridge.linkProjectSkill(folder, projectRoot: projectRoot) }
         await reload(projectRoot: projectRoot, force: true)
-        return skills.first { $0.path.deletingLastPathComponent().standardizedFileURL == folder.standardizedFileURL }
+        if global { await syncAgents(force: true) }
+        return skills.first { Self.realFolder(of: $0).path == folder.resolvingSymlinksInPath().standardizedFileURL.path }
+    }
+
+    // MARK: - Managing skills (AgentSkillsSheet)
+
+    public enum ManageError: LocalizedError {
+        case exists(String)
+        case notInLibrary
+
+        public var errorDescription: String? {
+            switch self {
+            case .exists(let name): return "Đã có skill tên \(name) ở đó."
+            case .notInLibrary: return "Skill này không nằm trong thư mục skill nào mà app quản lý."
+            }
+        }
+    }
+
+    /// A folder itself, not a link to one.
+    nonisolated static func isRealFolder(_ url: URL) -> Bool {
+        ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType) == .typeDirectory
+    }
+
+    /// The skill's own folder, links resolved.
+    nonisolated static func realFolder(of skill: LibrarySkill) -> URL {
+        skill.path.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+    }
+
+    /// Claude Code finds this skill by itself: the project's `.claude` folders, or a personal skill once
+    /// `syncAgents` linked them in this VM. On an SSH server the iPhone's personal skills are not there.
+    public func claudeCodeReads(_ skill: LibrarySkill, vm: Bool) -> Bool {
+        switch skill.scope {
+        case .project: return skill.readers.contains(.claudeCode)
+        case .global: return vm && !bridgedKey.isEmpty
+        case .builtIn: return false
+        }
+    }
+
+    /// Agent CLIs that see the skill by themselves now: personal skills reach all of them once linked in the VM.
+    public func agentsSeeing(_ skill: LibrarySkill) -> [SkillAgent] {
+        skill.scope == .global && !bridgedKey.isEmpty ? SkillAgent.allCases : skill.readers
+    }
+
+    /// Links every personal skill into the folders Claude Code, Codex, Copilot and Cursor read in the terminal VM,
+    /// for every account (AgentSkillBridge.script): once per VM and again when the personal skills change.
+    /// Never starts the VM. Returns whether the links are in place.
+    @discardableResult
+    public func syncAgents(force: Bool = false) async -> Bool {
+        let ssh = VMGuestSSH.shared
+        guard ssh.isConnected else {
+            bridgedKey = ""
+            if force { bridgeNote = "Máy ảo terminal chưa chạy: skill được nối cho các agent khi máy ảo chạy." }
+            return false
+        }
+        let key = VirtualMachineService.shared.terminalDistro.name + "|"
+            + skills.filter { $0.scope == .global }.map(\.name).sorted().joined(separator: ",")
+        guard !bridging else { return !bridgedKey.isEmpty }
+        guard force || key != bridgedKey else { return true }
+        bridging = true
+        defer { bridging = false }
+        let result = await ssh.run(AgentSkillBridge.script(), timeout: 90)
+        guard let counts = AgentSkillBridge.parse(result.output) else {
+            bridgeNote = "Chưa nối được skill cho các agent trong máy ảo (mã \(result.code))."
+            return false
+        }
+        bridgedKey = key
+        bridgedAt = Date()
+        bridgeNote = "\(counts.total) skill dùng chung: Claude Code, Codex, Copilot, Cursor trong máy ảo đều thấy"
+            + (counts.adopted > 0 ? "; \(counts.adopted) skill agent tạo trong máy ảo đã vào thư viện chung" : "")
+        // Skills that moved out of the VM disk are new personal skills for the library.
+        if counts.adopted > 0, let root = loadedRoot { await reload(projectRoot: root, force: true) }
+        return true
+    }
+
+    /// Removes a skill: its folder (or command file), and the links to it in the skill folders. Built-in ones stay.
+    public func delete(_ skill: LibrarySkill, projectRoot: URL) async throws {
+        guard skill.scope != .builtIn else { return }
+        let fm = FileManager.default
+        let folders = Self.folders(projectRoot: projectRoot, home: Self.homeFolder)
+        if skill.isCommand {
+            try fm.removeItem(at: skill.path)
+        } else {
+            let real = Self.realFolder(of: skill)
+            let bases = folders.filter { !$0.commands }.map { $0.url.resolvingSymlinksInPath().standardizedFileURL.path }
+            guard bases.contains(real.deletingLastPathComponent().path) else { throw ManageError.notInLibrary }
+            for folder in folders where !folder.commands {
+                for entry in (try? fm.contentsOfDirectory(at: folder.url, includingPropertiesForKeys: nil)) ?? []
+                where (try? fm.destinationOfSymbolicLink(atPath: entry.path)) != nil
+                    && entry.resolvingSymlinksInPath().standardizedFileURL.path == real.path {
+                    try? fm.removeItem(at: entry)
+                }
+            }
+            try fm.removeItem(at: real)
+        }
+        await reload(projectRoot: projectRoot, force: true)
+        // The VM's links to it are removed too.
+        if skill.scope == .global { await syncAgents(force: true) }
+    }
+
+    /// Copies a project skill into the global folder, for every project and every agent.
+    public func copyToGlobal(_ skill: LibrarySkill, projectRoot: URL) async throws {
+        let fm = FileManager.default
+        let source = Self.realFolder(of: skill)
+        let target = Self.globalSkillsFolder.appendingPathComponent(source.lastPathComponent, isDirectory: true)
+        guard !skills.contains(where: { $0.scope == .global && $0.name == skill.name }),
+              (try? fm.attributesOfItem(atPath: target.path)) == nil else { throw ManageError.exists(skill.name) }
+        try fm.createDirectory(at: Self.globalSkillsFolder, withIntermediateDirectories: true)
+        try fm.copyItem(at: source, to: target)
+        await reload(projectRoot: projectRoot, force: true)
+        await syncAgents(force: true)
+    }
+
+    /// Saves an edited SKILL.md (or command file); the previous text stays as `.bak`.
+    public func update(_ skill: LibrarySkill, text: String, projectRoot: URL) async throws {
+        let file = skill.path.resolvingSymlinksInPath()
+        let backup = file.deletingLastPathComponent().appendingPathComponent(file.lastPathComponent + ".bak")
+        try? FileManager.default.removeItem(at: backup)
+        try? FileManager.default.copyItem(at: file, to: backup)
+        try text.write(to: file, atomically: true, encoding: .utf8)
+        await reload(projectRoot: projectRoot, force: true)
+    }
+
+    /// An app quick command (`/fix`, or one the user made) saved as a SKILL.md, so the agent CLIs can use it too.
+    public func saveQuickCommand(_ command: AgentSkill, projectRoot: URL, global: Bool) async throws -> LibrarySkill? {
+        let name = String(command.slashCommand.drop { $0 == "/" })
+        let summary = command.title.isEmpty || command.title == command.slashCommand ? command.summary : command.title
+        let description = summary.replacingOccurrences(of: "\"", with: "'").replacingOccurrences(of: "\n", with: " ")
+        let markdown = "---\nname: \(name)\ndescription: \"\(description)\"\n---\n# \(command.title)\n\n\(command.instruction)\n"
+        let saved = try save(markdown: markdown, projectRoot: projectRoot, global: global)
+        await reload(projectRoot: projectRoot, force: true)
+        if global { await syncAgents(force: true) }
+        return saved
     }
 
     nonisolated static func scan(folder: URL, source: String, commands: Bool) -> [LibrarySkill] {
@@ -421,15 +626,21 @@ public final class AgentSkillLibrary: ObservableObject {
 
     // MARK: - Writing skills (/learn)
 
-    /// Saves (or merges into) `<folder>/<name>/SKILL.md`. An existing skill keeps a `.bak` of its previous text.
+    /// Saves (or merges into) the skill's SKILL.md. A skill of that name is updated where it is; a new project skill
+    /// goes to `.agents/skills/<name>` with a link in `.claude/skills` (every agent CLI reads one of them), a new
+    /// global one to the global folder. An existing skill keeps a `.bak` of its previous text.
     @discardableResult
     public func save(markdown: String, projectRoot: URL, global: Bool) throws -> LibrarySkill? {
         let (meta, _) = Self.parseFrontMatter(markdown)
         let raw = (meta["name"] ?? "skill-\(Int(Date().timeIntervalSince1970))").lowercased()
         let name = String(raw.map { $0.isLetter || $0.isNumber ? $0 : "-" }).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
         guard !name.isEmpty else { return nil }
-        let base = global ? Self.globalSkillsFolder : projectRoot.appendingPathComponent(".cityiscoding/skills")
-        let folder = base.appendingPathComponent(name, isDirectory: true)
+        let scope: LibrarySkillScope = global ? .global : .project
+        let existing = skills.first { $0.name == name && $0.scope == scope && !$0.isCommand && $0.source != "auto (stack)" }
+        let folder = existing.map(Self.realFolder(of:))
+            ?? (global ? Self.globalSkillsFolder : projectRoot.appendingPathComponent(".agents/skills", isDirectory: true))
+                .appendingPathComponent(name, isDirectory: true)
+        let base = folder.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let file = folder.appendingPathComponent("SKILL.md")
         if FileManager.default.fileExists(atPath: file.path) {
@@ -438,7 +649,9 @@ public final class AgentSkillLibrary: ObservableObject {
             try? FileManager.default.copyItem(at: file, to: backup)
         }
         try markdown.write(to: file, atomically: true, encoding: .utf8)
+        if !global { AgentSkillBridge.linkProjectSkill(folder, projectRoot: projectRoot) }
         loadedAt = .distantPast
+        if global { bridgedKey = "" }
         return Self.scan(folder: base, source: global ? "global" : "project", commands: false).first { $0.name == name }
     }
 

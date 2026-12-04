@@ -1,9 +1,10 @@
 import SwiftUI
 import UIKit
 
-/// GitHub Codespaces and git clone. Your codespaces come first: one tap starts a stopped one, waits for it, starts
-/// the VM if needed and opens its terminal, each step shown on its row. Below, your repositories are listed ready to
-/// pick (search, or paste owner/repo or a link) for a new codespace or a clone onto the iPhone.
+/// GitHub Codespaces and git clone. Your codespaces come first, grouped by repository (a repository can have several,
+/// each with its own name, branch and machine): one tap starts a stopped one, waits for it, starts the VM if needed
+/// and opens its terminal or copies its project into the Explorer, each step shown on its row. Below, your
+/// repositories are listed ready to pick (search, or paste owner/repo or a link) for a new codespace or a clone.
 struct CodespacesSheet: View {
     let suggestedRepository: String
     /// The projects folder a clone goes into.
@@ -12,6 +13,8 @@ struct CodespacesSheet: View {
     let onOpenProject: (URL) -> Void
 
     @ObservedObject private var service = CodespacesService.shared
+    @ObservedObject private var projects = CodespaceWorkspaceService.shared
+    @ObservedObject private var terminals = AlpineTerminalManager.shared
     @ObservedObject private var github = GitHubAccountService.shared
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
@@ -19,6 +22,8 @@ struct CodespacesSheet: View {
     @State private var branch = ""
     @State private var folder = ""
     @State private var machine = ""
+    /// Name of a new codespace (tells several codespaces of one repository apart).
+    @State private var newName = ""
     @State private var deleting: GitHubCodespace?
     @State private var showAllRepos = false
 
@@ -31,13 +36,15 @@ struct CodespacesSheet: View {
 
     var body: some View {
         CompatibleNavigationContainer {
-            List {
-                statusSection
-                codespacesSection
-                repositorySection
-                if !selected.isEmpty { actionsSection }
-                Section {} footer: {
-                    Text("Codespaces chạy trên máy chủ GitHub và tính vào hạn mức / chi phí của tài khoản bạn; codespace tự tắt sau 30 phút không dùng. Terminal dùng gh codespace ssh chính thức (image mặc định có sẵn SSH). Clone về iPhone dùng git thật, tải và ghi thẳng trên iPhone (không cần máy ảo).")
+            ScrollViewReader { proxy in
+                List {
+                    statusSection
+                    codespacesSection(proxy)
+                    repositorySection
+                    if !selected.isEmpty { actionsSection.id("actions") }
+                    Section {} footer: {
+                        Text("Codespaces chạy trên máy chủ GitHub và tính vào hạn mức / chi phí của tài khoản bạn; codespace tự tắt sau 30 phút không dùng. Một repo có thể có nhiều codespace (khác nhánh, cấu hình, tên). Terminal dùng gh codespace ssh chính thức (image mặc định có sẵn SSH). “Dự án” chép thư mục dự án của codespace về iPhone để xem và sửa trong Explorer: lưu là gửi lên codespace, thay đổi trong codespace được tải về khi kiểm tra. Clone về iPhone dùng git thật, tải và ghi thẳng trên iPhone (không cần máy ảo).")
+                    }
                 }
             }
             .navigationTitle("Codespaces & Clone")
@@ -83,6 +90,16 @@ struct CodespacesSheet: View {
                 }
             }
         }
+        if let failure = projects.openFailure, projects.opening == nil {
+            Section {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
+                    Text(failure).font(.footnote).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                    Button { projects.openFailure = nil } label: { Image(systemName: "xmark").font(.caption) }
+                        .buttonStyle(.borderless)
+                }
+            }
+        }
         if !service.creating.isEmpty || !service.message.isEmpty {
             Section {
                 HStack(alignment: .top, spacing: 8) {
@@ -106,14 +123,51 @@ struct CodespacesSheet: View {
 
     // MARK: - Codespaces
 
-    private var codespacesSection: some View {
-        Section {
-            if !github.isSignedIn {
-                Text("Đăng nhập GitHub (tab Git → Tài khoản GitHub) để dùng Codespaces.")
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
-            } else if service.codespaces.isEmpty {
-                if service.loading {
+    private struct RepositoryGroup: Identifiable {
+        var id: String { repository.lowercased() }
+        var repository: String
+        var items: [GitHubCodespace]
+    }
+
+    /// Codespaces by repository, the most recently used repository first.
+    private var groups: [RepositoryGroup] {
+        var order: [String] = []
+        var byKey: [String: RepositoryGroup] = [:]
+        let sorted = service.codespaces.sorted { ($0.lastUsed ?? .distantPast) > ($1.lastUsed ?? .distantPast) }
+        for codespace in sorted {
+            let key = codespace.repository.lowercased()
+            if byKey[key] == nil {
+                order.append(key)
+                byKey[key] = RepositoryGroup(repository: codespace.repository, items: [])
+            }
+            byKey[key]?.items.append(codespace)
+        }
+        return order.compactMap { byKey[$0] }
+    }
+
+    private var listHeader: some View {
+        HStack {
+            Text("Codespaces của bạn")
+            Spacer()
+            if service.loading {
+                ProgressView().scaleEffect(0.75)
+            } else {
+                Button { Task { await service.refresh() } } label: { Image(systemName: "arrow.clockwise") }
+                    .buttonStyle(.borderless)
+            }
+        }
+        .textCase(nil)
+    }
+
+    @ViewBuilder
+    private func codespacesSection(_ proxy: ScrollViewProxy) -> some View {
+        if !github.isSignedIn || service.codespaces.isEmpty {
+            Section {
+                if !github.isSignedIn {
+                    Text("Đăng nhập GitHub (tab Git → Tài khoản GitHub) để dùng Codespaces.")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                } else if service.loading {
                     HStack(spacing: 8) { ProgressView(); Text("Đang tải danh sách…").font(.footnote) }
                 } else if !service.listError.isEmpty {
                     Text(service.listError).font(.footnote).foregroundColor(.orange)
@@ -122,26 +176,43 @@ struct CodespacesSheet: View {
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
-            } else {
-                ForEach(service.codespaces) { codespace in
-                    row(codespace)
-                }
-                if !service.listError.isEmpty {
-                    Text(service.listError).font(.footnote).foregroundColor(.orange)
+            } header: {
+                listHeader
+            }
+        } else {
+            let all = groups
+            ForEach(all) { group in
+                Section {
+                    ForEach(group.items) { codespace in
+                        row(codespace)
+                    }
+                } header: {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if group.id == all.first?.id { listHeader }
+                        HStack(spacing: 6) {
+                            Image(systemName: "book.closed").font(.system(size: 11))
+                            Text(group.repository.isEmpty ? "Repo khác" : group.repository)
+                                .font(.system(size: 12, weight: .semibold))
+                                .lineLimit(1)
+                            Text("· \(group.items.count) codespace").font(.system(size: 11))
+                            Spacer(minLength: 4)
+                            if !group.repository.isEmpty {
+                                Button {
+                                    selected = group.repository
+                                    withAnimation { proxy.scrollTo("actions", anchor: .top) }
+                                } label: {
+                                    Label("Tạo thêm", systemImage: "plus.circle").font(.system(size: 11.5, weight: .semibold))
+                                }
+                                .buttonStyle(.borderless)
+                            }
+                        }
+                        .textCase(nil)
+                    }
                 }
             }
-        } header: {
-            HStack {
-                Text("Codespaces của bạn")
-                Spacer()
-                if service.loading {
-                    ProgressView().scaleEffect(0.75)
-                } else {
-                    Button { Task { await service.refresh() } } label: { Image(systemName: "arrow.clockwise") }
-                        .buttonStyle(.borderless)
-                }
+            if !service.listError.isEmpty {
+                Section { Text(service.listError).font(.footnote).foregroundColor(.orange) }
             }
-            .textCase(nil)
         }
     }
 
@@ -153,7 +224,13 @@ struct CodespacesSheet: View {
     }
 
     private func row(_ codespace: GitHubCodespace) -> some View {
-        let working = service.activity[codespace.name]
+        let opening = projects.opening == codespace.name
+        var working = service.activity[codespace.name]
+        if working == nil, opening {
+            if case .working(let step) = projects.phase { working = step } else { working = "Đang mở dự án…" }
+        }
+        let tabs = terminals.tabs(ofCodespace: codespace.name)
+        let isOpenProject = projects.active?.name == codespace.name
         let color = tint(codespace)
         return VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 8) {
@@ -177,6 +254,18 @@ struct CodespacesSheet: View {
             if let detail = detail(codespace) {
                 Text(detail).font(.caption2).foregroundColor(.secondary).lineLimit(1)
             }
+            if !tabs.isEmpty || isOpenProject {
+                HStack(spacing: 10) {
+                    if !tabs.isEmpty {
+                        Label("\(tabs.count) terminal đang mở", systemImage: "terminal")
+                    }
+                    if isOpenProject {
+                        Label("dự án đang mở trong Explorer", systemImage: "folder.fill")
+                    }
+                }
+                .font(.caption2)
+                .foregroundColor(.green)
+            }
             if let working {
                 HStack(spacing: 6) {
                     ProgressView().scaleEffect(0.8)
@@ -185,18 +274,42 @@ struct CodespacesSheet: View {
             } else if let failure = service.rowError[codespace.name] {
                 Text(failure).font(.footnote).foregroundColor(.orange).textSelection(.enabled)
             }
-            HStack(spacing: 16) {
+            HStack(spacing: 10) {
                 Button {
                     Task { if await service.openTerminal(codespace) { dismiss() } }
                 } label: {
-                    Label(codespace.isRunning ? "Mở terminal" : "Bật & mở terminal", systemImage: "terminal.fill")
+                    Label(codespace.isRunning ? (tabs.isEmpty ? "Mở terminal" : "Terminal mới") : "Bật & mở terminal",
+                          systemImage: "terminal.fill")
                         .font(.system(size: 12.5, weight: .bold))
+                        .lineLimit(1)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .background(Color.accentColor.opacity(working == nil ? 1 : 0.4))
                         .foregroundColor(.white)
                         .cornerRadius(7)
                 }
+                Button {
+                    Task {
+                        if let url = await projects.prepareProject(codespace) {
+                            onOpenProject(url)
+                            dismiss()
+                        }
+                    }
+                } label: {
+                    Label("Dự án", systemImage: "folder")
+                        .font(.system(size: 12.5, weight: .bold))
+                        .lineLimit(1)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Color.accentColor.opacity(0.15))
+                        .cornerRadius(7)
+                }
+                .accessibilityLabel("Mở dự án của codespace trong Explorer")
+                Spacer(minLength: 0)
+            }
+            .buttonStyle(.borderless)
+            .disabled(working != nil)
+            HStack(spacing: 16) {
                 if codespace.isRunning {
                     Button { Task { await service.stop(codespace) } } label: { Label("Dừng", systemImage: "stop.circle") }
                 } else if codespace.canStart {
@@ -325,7 +438,16 @@ struct CodespacesSheet: View {
     // MARK: - Actions on the chosen repository
 
     private var actionsSection: some View {
-        Section {
+        let existing = service.codespaces.filter { $0.repository.caseInsensitiveCompare(selected) == .orderedSame }.count
+        return Section {
+            if existing > 0 {
+                Text("Repo này đã có \(existing) codespace (danh sách ở trên). Tạo thêm codespace mới khi cần nhánh hay cấu hình khác: đặt tên để dễ phân biệt.")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            }
+            TextField("Tên codespace (tuỳ chọn, vd: fix-login)", text: $newName)
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
             TextField("Nhánh (bỏ trống = nhánh mặc định)", text: $branch)
                 .autocapitalization(.none)
                 .disableAutocorrection(true)
@@ -336,17 +458,24 @@ struct CodespacesSheet: View {
                 }
             }
             Button {
-                let repository = selected, ref = branch, kind = machine
-                Task { if await service.createAndOpenTerminal(repository: repository, branch: ref, machine: kind) { dismiss() } }
+                let repository = selected, ref = branch, kind = machine, label = newName
+                Task {
+                    if await service.createAndOpenTerminal(repository: repository, branch: ref, machine: kind, displayName: label) {
+                        newName = ""
+                        dismiss()
+                    }
+                }
             } label: {
-                Label("Tạo codespace và mở terminal", systemImage: "terminal.fill")
+                Label(existing > 0 ? "Tạo thêm codespace và mở terminal" : "Tạo codespace và mở terminal", systemImage: "terminal.fill")
             }
             .disabled(!service.creating.isEmpty || !github.isSignedIn)
             Button {
-                let repository = selected, ref = branch, kind = machine
-                Task { await service.create(repository: repository, branch: ref, machine: kind) }
+                let repository = selected, ref = branch, kind = machine, label = newName
+                Task {
+                    if await service.create(repository: repository, branch: ref, machine: kind, displayName: label) != nil { newName = "" }
+                }
             } label: {
-                Label("Chỉ tạo codespace", systemImage: "cloud")
+                Label(existing > 0 ? "Chỉ tạo thêm codespace" : "Chỉ tạo codespace", systemImage: "cloud")
             }
             .disabled(!service.creating.isEmpty || !github.isSignedIn)
             TextField("Thư mục trên iPhone (bỏ trống = tên repo)", text: $folder)

@@ -333,7 +333,7 @@ tree-sitter builds from source and the guest has no `cc`; Void builds it in 157 
 Node.js 20 (deprecated, forced to Node 24). alpine-tiny's PASS notice is past GitHub's 10-notices-per-step cap (step
 conclusion is the signal).
 
-## Request 13 (2026-12-04) — implemented, not committed: "hoàn thiện" the three open items + "graphify cần được tự động cài ở tất cả terminal linux"
+## Request 13 (2026-12-04) — done: 977a151 (8.4.0 / build 36) on main, CI passed: "hoàn thiện" the three open items + "graphify cần được tự động cài ở tất cả terminal linux"
 Items: (1) graphify must install (automatically) on every terminal Linux; (2) Auto RAM vs iOS background kills;
 (3) CI actions @v4 → versions on Node 24. Ask before commit/push. Version bumped to 8.4.0 / build 36 (project.yml).
 Evidence (1): CI run 47299493760 graphify: ok on dietpi (399 s), ubuntu-minimal (117 s), void (157 s); fails on
@@ -376,3 +376,89 @@ both scripts parse in dash, busybox sh, bash; skills regression passes; workflow
 all 6 guest fingerprints compute. Not run: iOS compile (CI IPA build), the arm64 wheel job, real musl guests.
 Next checks after push: graphify-wheels job (arm64) builds + publishes; linux-guests notices for alpine, alpine-tiny,
 openwrt say "installed from the prebuilt musl wheels"; IPA build passes.
+CI on 977a151 (2026-12-04): IPA build success → release v8.4.0-b162 (still "latest"); Build Server success; Linux guests
+run 47317619652 success. graphify-wheels job (arm64, 2.5 min) built all 13 → prerelease graphify-musl-wheels:
+manifest-aarch64.txt (graphifyy 0.9.126, tree-sitter 0.25.2 cp311-cp314, 12 grammars cp39-abi3 musllinux_1_2_aarch64,
+no excludes), 17 assets, 3.8 MB. Guests (all PASS): graphify installed from the prebuilt musl wheels on alpine 55 s,
+alpine-tiny 40 s, openwrt 56 s; void 108 s, ubuntu-minimal 51 s, dietpi 301 s (no python3 in the CI image: uv's CPython
+3.15; uv ignores graphifyy's <3.15 cap, still 0.9.126); second install run silent everywhere; build + update ok.
+Node.js 20 deprecation annotation gone. Pre-existing (also with checkout@v4, not changed): "git failed with exit code
+128" on every job — the index holds gitlink .claude/worktrees/improvements-8 (160000) without .gitmodules.
+Not observed: the app on an iPhone (automatic install after boot, Auto RAM limit in the log / settings).
+
+## Request 14 (2026-12-04) — 8.5.0 (build 37), in progress, not committed
+Request (verbatim summary): read the code with /graphify, then: (1) key bar "^V" → the word "dán"; (2) PiP is lost when
+the user switches apps: fix it, make it smooth/optimized and operable; (3) codespace project folder list in the explorer
+with updates; after a codespace connects, a list of its terminals that updates when the codespace is stopped; several
+codespaces per repo; (4) VS Code / Cursor desktop-like layout (file list + editor + terminal at once), better rotation,
+fit every iOS screen ratio. Debug.txt (build 36, iPhone15,3, iOS 26.2) was pasted: no PiP lines at all; ~10 quick
+foreground/background cycles 13:06–13:07; app never relaunched (no jetsam); footprint ~2.06 GB; codespace start 64 s.
+Findings (source):
+- PiP: `didBecomeActive` stops PiP on every activation (also Control Center / alerts / app switcher peek); after a
+  return, re-arming waits 2 s, so leaving within 2 s (log: "background after 1 s on screen") finds no fresh frames;
+  automatic start from inline is not guaranteed for sample-buffer sources (hidden 160x90 layer at alpha 0.01). No PiP
+  logging; the audio session is activated once and never again after an interruption; LocalDaemonService resets the
+  category (mode default) when it starts its silent loop.
+- Codespaces: "Đã dừng… 0:58" next to an "Đang chạy" badge = URLSession served GitHub's cached single-codespace GET
+  (GitHub sends Cache-Control max-age=60) while the list URL was fresher → cachePolicy must ignore the local cache.
+  Codespace tabs are titled "<distro> N" (runInNewTab → newSession). Explorer only shows local folders.
+- Layout: explorer is always an overlay drawer with a dim backdrop (LeftExplorerDrawer in a second GeometryReader in
+  MainIDEWorkspaceView.body), right AI panel docks at width >= 680, activity rail only for regular size class.
+Added mid-task (same day): (5) every agent must recognise every skill available in the system; improve the integrated
+skill management; (6) finally optimise the app's UI and the system. After all 6: push everything to GitHub `main`;
+the user allowed using the token without asking again (no confirmation needed for this commit/push). Reading: "hệ
+thống" = the app (same request series). Still never commit .agents/skills/*, .claude/mcp.json, .claude/worktrees/*,
+untracked .claude/skills/* links.
+Plan / status:
+- [x] 1 paste key (AlpineTerminalView: PASTE key, title DÁN, doc.on.clipboard, teal)
+- [x] 2 PiP: AppPiPService rewritten (window kept across app switches, closeOnReturn opt-in, arm at once, one-tap
+  PiP button on the terminal tab bar, silent keep-alive while open in background, pages per terminal tab + agent,
+  restore opens the shown tab via .cityiscodingPiPRestore, CVPixelBufferPool, full "pip" logging). Parse ok.
+- [x] 3 codespaces. New files: Services/CodespaceSync.swift (helper `cityiscoding-cs` shell|exec with OSC 777
+  begin/end markers wrapped for tmux passthrough, ControlMaster exec; list/fetch/push/rename/delete/mkdir scripts;
+  CodespaceListing/Manifest/SyncPlan/MarkerScanner), Services/CodespaceWorkspaceService.swift (copy in
+  Documents/_Codespaces/<name>/<repo>, serial chain, presence check before every send: never starts a stopped
+  codespace, localDeletes while stopped, conflicts kept local, periodic 20 s→300 s, stops 30 min after last use),
+  Views/Sidebar/CodespaceWorkspaceBanner.swift. CodespacesService: cachePolicy reloadIgnoringLocalCacheData,
+  prepareGuest/exec/presence/watchInUse/checkInUse/appBecameActive, stop/delete close the codespace's tabs,
+  create(displayName:). Terminal tabs: session.codespace/plainTitle, scanner in onOutput, cloud chip, "+" menu
+  Codespace section. CodespacesSheet: grouped by repo, "Tạo thêm", name field, "Dự án" button, tab count.
+  App: notifications cityiscodingShowTerminal / cityiscodingOpenCodespaceProject; mutation hook; root change;
+  scene active. LinuxStorageLayout: _Codespaces skipped.
+  Checks run: shell scripts in dash/busybox/bash (syntax + functional with stub gh/ssh, GNU and busybox find),
+  real tmux 3.5a passthrough of the markers (client attached), Swift plan/scanner unit checks, type-check of the
+  three services with stubs (swiftc 6.1.2 -swift-version 5: 0 errors/warnings), end-to-end harness 25/25
+  (scratchpad e2e/, Documents redirected via user-dirs.dirs; NOTE: corelibs ignores $HOME for documentDirectory —
+  an early run created /home/city/Documents, removed; harness now aborts unless Documents is in the sandbox).
+- [x] 4 layout: Views/Components/IDELayoutPlan.swift (pure: rail when regular or landscape; explorer docks from
+  700 pt; editor ≥ 300 pt; agent side-by-side only if it fits, else drawer; status bar only with rail and height
+  ≥ 500). CityiscodingApp: explorerDrawer(docked:canDock:) shared by the docked column and the drawer, resize handle
+  (12 pt, saved on drag end, double tap = 260), @AppStorage 3012.layout.dockExplorer, windowSize/windowWasWide closes
+  the docked explorer when rotating to a narrow window, rightAISplitSection(maxWidth:). LeftExplorerDrawer: isDocked
+  + onToggleDock (pin button), every close after an action → dismissIfFloating() (X still closes). Checks: layout
+  unit test over 320–1400 pt (scratchpad layout/), parse ok.
+- [x] 5 skills: Services/AgentSkillBridge.swift (SkillAgent, documented folders per CLI with sources, VM script:
+  prune dangling links → adopt real skills from the VM disk ($CLAUDE_CONFIG_DIR/skills, accounts/*) into
+  ~/.agents/skills → link every personal skill into ~/.agents/skills, ~/.claude/skills, /var/lib/cityiscoding-home/
+  .claude/skills, accounts/claude-*/skills, accounts/cursor-*/.agents/skills; linkProjectSkill = npx-skills layout).
+  AgentSkillLibrary: SkillFolder list (all agents' project + home folders), LibrarySkill scope/folder/readers,
+  collect(), syncAgents (once per VM + on change, never boots the VM), claudeCodeReads/agentsSeeing, project
+  installs/learn → .agents/skills + .claude/skills link, delete/copyToGlobal/update/saveQuickCommand.
+  Views/Panels/AgentSkillsSheet.swift (manager: agents status + relink, project/global/built-in lists, detail
+  editor, quick "/" commands with save-as-SKILL.md, skills.sh search/install, stack suggestions) replaces the old
+  "/" skill sheet; /skills opens it (.cityiscodingShowSkills); settings link. claudePrompt injects only skills
+  Claude Code cannot read; syncs before a VM run. Checks: bridge script in dash/busybox/bash (fake VM, 3 runs,
+  idempotent, prune), linkProjectSkill, type-check (stubs; the old bm25 idf line needs splitting on Linux only),
+  21 library checks in a sandbox (Documents redirected, guard refuses otherwise).
+- [x] 6 UI/system pass: evidence from Debug.txt: every "memory warning" came 5-60 s after "scene phase: background"
+  (builds 31-33), and later sessions start "previous session incomplete". On a memory warning the app now drops
+  rebuildable caches (URLCache, parsed graphify graph → re-read by the next ensureFresh, skill ranking tokens,
+  parsed diffs) and logs memory 1 s later ("caches released"). Docked explorer stays open when the rail opens
+  Extensions/Settings. Typing still republishes WorkspaceManager.openTabs per keystroke (pre-existing): the docked
+  explorer's FileTreeView re-flattens expanded rows each time (LazyVStack renders only visible rows) — noted, not
+  changed.
+- [x] version 8.5.0 / build 37 (project.yml), all 23 changed Swift files parse, graphify update (no diff left).
+- Not mine, left untouched and NOT staged: working-tree deletions of .cursor/rules/graphify.mdc and
+  .cursor/rules/skills.mdc (appeared during the session), .claude/mcp.json, .claude/worktrees/improvements-8.
+- [ ] commit + push main, CI watch, Telegram, final report
+checks, commit + push main, CI watch, Telegram.

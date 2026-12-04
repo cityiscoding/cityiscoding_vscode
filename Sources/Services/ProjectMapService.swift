@@ -61,6 +61,13 @@ public final class ProjectMapService: ObservableObject {
         return dir.appendingPathComponent(key + ".json")
     }
 
+    /// After a memory warning (iOS ends background apps for memory first): the parsed graph is dropped and read
+    /// again from graph.json by the next `ensureFresh`, before a request needs it.
+    public func releaseMemory() {
+        graph = nil
+        graphStamp = nil
+    }
+
     /// Brings the map up to date (cheap when nothing changed). `force` skips the 20 s throttle.
     public func ensureFresh(root newRoot: URL, force: Bool = false) async {
         if root != newRoot {

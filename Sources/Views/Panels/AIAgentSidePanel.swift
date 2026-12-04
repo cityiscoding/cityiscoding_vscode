@@ -39,9 +39,6 @@ public struct AIAgentSidePanel: View {
     @State private var showConfigSheet: Bool = false
     @State private var showModelPicker: Bool = false
     @State private var showSkillCreatorSheet: Bool = false
-    @State private var newSkillCmd: String = ""
-    @State private var newSkillTitle: String = ""
-    @State private var newSkillInstruction: String = ""
     /// Highlighted row of the `/` or `@` list (▲▼ / arrow keys, ↵ picks it).
     @State private var triggerSelection: Int = 0
     @State private var lastPromptInput: String = ""
@@ -663,8 +660,9 @@ public struct AIAgentSidePanel: View {
                 }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .cityiscodingShowSkills)) { _ in showSkillCreatorSheet = true }
         .sheet(isPresented: $showSkillCreatorSheet) {
-            skillCreatorSheet
+            AgentSkillsSheet(aiService: aiService)
         }
     }
 
@@ -936,61 +934,6 @@ public struct AIAgentSidePanel: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Custom Slash Skill Manager Sheet
-    private var skillCreatorSheet: some View {
-        CompatibleNavigationContainer {
-            Form {
-                Section(preferences.tr("Tạo '/' Skill mới cho AI Agent", "Create New '/' Agent Skill")) {
-                    TextField("/command (vd: /api, /clean)", text: $newSkillCmd)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
-                    TextField(preferences.tr("Tên ngắn gọn", "Short Title"), text: $newSkillTitle)
-                    TextField(preferences.tr("Chỉ dẫn chi tiết cho AI khi gọi skill này...", "Instruction injected when calling this skill..."), text: $newSkillInstruction)
-                    Button {
-                        aiService.addCustomSkill(slashCommand: newSkillCmd, title: newSkillTitle, instruction: newSkillInstruction)
-                        newSkillCmd = ""
-                        newSkillTitle = ""
-                        newSkillInstruction = ""
-                    } label: {
-                        Label(preferences.tr("Lưu Slash Skill", "Save Slash Skill"), systemImage: "checkmark.circle.fill")
-                    }
-                    .disabled(newSkillCmd.trimmingCharacters(in: .whitespaces).isEmpty || newSkillInstruction.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-
-                Section(preferences.tr("Tất cả Skills (/cmd)", "Available Slash Skills")) {
-                    ForEach(aiService.allSkills) { skill in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("\(skill.slashCommand) — \(skill.title)")
-                                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                                    .foregroundColor(.orange)
-                                Text(skill.summary)
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                            Spacer()
-                            if !skill.isBuiltIn {
-                                Button(role: .destructive) {
-                                    aiService.deleteCustomSkill(id: skill.id)
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .foregroundColor(.red)
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle(preferences.tr("Slash Skills (/)", "Agent '/' Skills"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(preferences.tr("Đóng", "Done")) { showSkillCreatorSheet = false }
-                }
-            }
-        }
-    }
 
     // MARK: - Helpers
     private func insertAtEnd(_ token: String) {
@@ -1830,12 +1773,13 @@ public struct AIAgentSidePanel: View {
                 parts.append("Trước đó trong Cityiscoding (model khác) đã làm:\n" + [digest, log].filter { !$0.isEmpty }.joined(separator: "\n"))
             }
         }
-        // Skills Claude Code cannot see itself (Cityiscoding's global library, the stack's auto skills) that match.
+        // Matching skills Claude Code does not find by itself (other agents' project folders, the app's own, the
+        // stack's auto skills; personal skills until they are linked in the VM, or on an SSH server).
         let picked = skillLibrary.relevant(for: text)
-        for skill in picked where !skill.path.path.contains("/.claude/") {
+        for skill in picked where !skillLibrary.claudeCodeReads(skill, vm: claudeVMActive) {
             parts.append("Skill /\(skill.name) (\(skill.source)) phù hợp yêu cầu này, hãy làm theo:\n" + String(skill.body.prefix(4000)))
         }
-        if let extra = skillLibrary.stackSkill(for: text, excluding: picked), !extra.path.path.contains("/.claude/") {
+        if let extra = skillLibrary.stackSkill(for: text, excluding: picked), !skillLibrary.claudeCodeReads(extra, vm: claudeVMActive) {
             parts.append("Skill /\(extra.name) dành cho stack của dự án (trích): làm theo khi sửa code thuộc stack này:\n" + String(extra.body.prefix(1500)))
         }
         if claude.messages.isEmpty, !skillLibrary.stack.isEmpty {
@@ -1862,10 +1806,13 @@ public struct AIAgentSidePanel: View {
         if claudeActive, let ssh = claudeHost {
             if claudeVMActive { claudeVM.workingDirectory = AlpineRuntimeService.shared.guestPath(for: workspace.rootURL) }
             attachmentNotice = images.isEmpty ? nil : preferences.tr("Claude Code (tài khoản) chưa nhận ảnh đính kèm.", "Claude Code (account) does not take image attachments yet.")
-            let prompt = claudePrompt(text)
             let root = workspace.rootURL
             let activeFile = workspace.activeTab.map { workspace.relativePath(for: $0.fileURL) }
+            let vm = claudeVMActive
             Task {
+                // Personal skills linked into Claude Code's folders first, so the prompt only carries the others.
+                if vm { await skillLibrary.syncAgents() }
+                let prompt = claudePrompt(text)
                 await ProjectMapService.shared.ensureFresh(root: root)
                 await ruleLibrary.reload(projectRoot: root)
                 var rules = ruleLibrary.selection(files: activeFile.map { [$0] } ?? [], request: text, role: aiService.roleName)

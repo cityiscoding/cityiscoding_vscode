@@ -24,6 +24,12 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
     public private(set) var lastKnownCwd: String = "/root"
     /// Bumped on every chunk of output: lets readers such as the PiP window skip re-reading an unchanged screen.
     public private(set) var outputRevision = 0
+    /// The codespace this tab's shell is connected to (`cityiscoding-cs shell`, which marks its start and end in the
+    /// output), nil for a shell of the VM.
+    @Published public private(set) var codespace: String?
+    /// The tab's own name, shown again (and saved) when its codespace shell ends.
+    public let plainTitle: String
+    private var codespaceScanner = CodespaceMarkerScanner()
     /// Output of the previous run, replayed (dimmed) when the tab is restored after the app was closed.
     var restoredTranscript: String?
     var restoredAt: Date?
@@ -39,6 +45,7 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
 
     public init(title: String, persistentName: String? = nil) {
         self.title = title
+        self.plainTitle = title
         self.persistentName = persistentName ?? ("t" + String(UUID().uuidString.prefix(8)).lowercased())
         self.terminalView = TerminalView(frame: .zero)
         super.init()
@@ -99,6 +106,7 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
                 guard let tv else { return }
                 guard let self else { tv.feed(byteArray: bytes[...]); return }
                 self.outputRevision &+= 1
+                for event in self.codespaceScanner.feed(bytes) { self.codespaceEvent(event) }
                 // A CLI asked to open a browser (xdg-open / $BROWSER shim in the VM): open Safari right away.
                 for url in self.linkHarvester.feed(bytes) {
                     TerminalLinkActions.open(url, from: tv, fromVM: AlpineRuntimeService.shared.usesVM)
@@ -277,7 +285,7 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
             stack.heightAnchor.constraint(equalTo: bar.frameLayoutGuide.heightAnchor)
         ])
         let keys: [(String, [UInt8])] = [
-            ("KB", []), ("COPY", []), ("^V", []), ("ESC", [0x1B]), ("TAB", [0x09]), ("CTRL", []),
+            ("KB", []), ("COPY", []), ("PASTE", []), ("ESC", [0x1B]), ("TAB", [0x09]), ("CTRL", []),
             ("↑", [0x1B, 0x5B, 0x41]), ("↓", [0x1B, 0x5B, 0x42]), ("←", [0x1B, 0x5B, 0x44]), ("→", [0x1B, 0x5B, 0x43]),
             ("^C", [0x03]), ("LINK", []), ("^D", [0x04]), ("^L", [0x0C]), ("^Z", [0x1A]),
             ("-", Array("-".utf8)), ("/", Array("/".utf8)), ("|", Array("|".utf8)), ("~", Array("~".utf8)),
@@ -312,8 +320,14 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
             } else if label == "CTRL" {
                 ctrlButton = button
                 button.addAction(UIAction { [weak self] _ in self?.setCtrlSticky(!(self?.ctrlSticky ?? false)) }, for: .touchUpInside)
-            } else if label == "^V" {
+            } else if label == "PASTE" {
+                // Pastes the clipboard (bracketed when the program asked for it), like CHÉP next to it.
                 button.accessibilityLabel = "Dán"
+                button.configuration?.image = UIImage(systemName: "doc.on.clipboard")
+                button.configuration?.preferredSymbolConfigurationForImage = UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+                button.configuration?.imagePadding = 4
+                button.configuration?.title = "DÁN"
+                button.configuration?.baseBackgroundColor = UIColor.systemTeal.withAlphaComponent(0.45)
                 button.addAction(UIAction { [weak self] _ in self?.pasteClipboard() }, for: .touchUpInside)
             } else if label == "LINK" {
                 button.accessibilityLabel = "Liên kết gần đây"
@@ -456,6 +470,31 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
         }
     }
 
+    /// Shows the tab as a terminal of codespace `name` (named `title`).
+    public func bindCodespace(_ name: String, title: String) {
+        codespace = name
+        self.title = title
+    }
+
+    /// The codespace shell ended (or the codespace stopped): the tab is a shell of the VM again.
+    public func releaseCodespace() {
+        guard codespace != nil else { return }
+        codespace = nil
+        title = plainTitle
+    }
+
+    private func codespaceEvent(_ event: CodespaceMarkerScanner.Event) {
+        switch event {
+        case .began(let name):
+            let display = CodespacesService.shared.codespaces.first { $0.name == name }?.displayName ?? name
+            bindCodespace(name, title: display)
+        case .ended(let name):
+            guard codespace == name else { return }
+            releaseCodespace()
+        }
+        AlpineTerminalManager.shared.codespaceTabsChanged()
+    }
+
     public func setTerminalTitle(source: TerminalView, title: String) {}
     public func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {
         guard let directory, !directory.isEmpty, let path = Self.path(fromOSC7: directory) else { return }
@@ -489,11 +528,13 @@ public final class AlpineTerminalManager: ObservableObject {
 
     private init() {}
 
+    /// `codespace`: the tab is that codespace's terminal (named `title`) from the start.
     @discardableResult
-    public func newSession(cwd: String) -> AlpineTerminalSession {
+    public func newSession(cwd: String, title: String? = nil, codespace: String? = nil) -> AlpineTerminalSession {
         counter += 1
         let name = AlpineRuntimeService.shared.usesVM ? VirtualMachineService.shared.terminalDistro.shortName : "Alpine"
         let session = AlpineTerminalSession(title: "\(name) \(counter)")
+        if let codespace { session.bindCodespace(codespace, title: title ?? codespace) }
         sessions.append(session)
         selectedID = session.id
         session.start(cwd: cwd)
@@ -504,10 +545,37 @@ public final class AlpineTerminalManager: ObservableObject {
 
     /// A new tab in `cwd` that runs `command` (the bottom panel is opened by the observer of `.cityiscodingRunInTerminal`).
     @discardableResult
-    public func runInNewTab(_ command: String, cwd: String) -> AlpineTerminalSession {
-        let session = newSession(cwd: cwd)
+    public func runInNewTab(_ command: String, cwd: String, title: String? = nil, codespace: String? = nil) -> AlpineTerminalSession {
+        let session = newSession(cwd: cwd, title: title, codespace: codespace)
         session.typeWhenReady(command)
+        if codespace != nil { codespaceTabsChanged() }
         return session
+    }
+
+    /// The tabs connected to codespace `name`, in tab order.
+    public func tabs(ofCodespace name: String) -> [AlpineTerminalSession] {
+        sessions.filter { $0.codespace == name }
+    }
+
+    /// Closes the tabs in `ids` (a codespace's terminals when the user stopped or deleted it in the app).
+    public func close(ids: Set<UUID>) {
+        for session in sessions where ids.contains(session.id) { close(session) }
+    }
+
+    /// The codespace stopped elsewhere (idle timeout, github.com): its tabs become VM shells and keep their output.
+    public func releaseTabs(ofCodespace name: String) {
+        let affected = tabs(ofCodespace: name)
+        guard !affected.isEmpty else { return }
+        affected.forEach { $0.releaseCodespace() }
+        codespaceTabsChanged()
+    }
+
+    /// A tab connected to or left a codespace: saved, and while codespace tabs exist their codespaces are watched.
+    func codespaceTabsChanged() {
+        // A tab's codespace is its own property: lists of codespace tabs observe the manager.
+        objectWillChange.send()
+        persistSessions()
+        if sessions.contains(where: { $0.codespace != nil }) { CodespacesService.shared.watchInUse() }
     }
 
     public func close(_ session: AlpineTerminalSession) {
@@ -564,7 +632,8 @@ public final class AlpineTerminalManager: ObservableObject {
     public func persistSessions() {
         guard hydrated, AlpinePersistenceService.shared.restoreSessions else { return }
         let slice = sessions.prefix(6)
-        let items = slice.map { SavedTerminalSession(title: $0.title, cwd: $0.lastKnownCwd, transcript: $0.transcriptTail(), tmux: $0.persistentName) }
+        // A codespace tab is saved under its own name: after a restart it is a shell of the VM until it connects again.
+        let items = slice.map { SavedTerminalSession(title: $0.plainTitle, cwd: $0.lastKnownCwd, transcript: $0.transcriptTail(), tmux: $0.persistentName) }
         let selected = slice.firstIndex(where: { $0.id == selectedID })
         AlpineTerminalStateStore.save(SavedTerminalState(savedAt: Date(), selected: selected, sessions: items))
     }
@@ -580,7 +649,7 @@ struct AlpineTerminalHost: UIViewRepresentable {
         let tv = session.terminalView
         tv.removeFromSuperview()
         wrapper.addSubview(tv)
-        // Key row (ESC, TAB, CTRL, arrows, ^C, ^V…) below the terminal, never on top of it: the terminal ends at the
+        // Key row (ESC, TAB, CTRL, arrows, ^C, CHÉP / DÁN…) below the terminal, never on top of it: the terminal ends at the
         // row's top, and the row sits on the panel bottom or right above the software keyboard, whichever is higher.
         let bar = session.makeKeyBar()
         bar.translatesAutoresizingMaskIntoConstraints = false
@@ -629,6 +698,8 @@ struct TerminalTabsHost<SSHView: View>: View {
     let sshView: SSHView
     @ObservedObject var provisioner = AlpineProvisioner.shared
     @ObservedObject var vms = VirtualMachineService.shared
+    @ObservedObject private var pip = AppPiPService.shared
+    @ObservedObject private var codespaces = CodespacesService.shared
     @State private var confirmJITSwitch = false
     @State private var showStorageSheet = false
     @State private var showProvisionSheet = false
@@ -730,6 +801,9 @@ struct TerminalTabsHost<SSHView: View>: View {
                             }
                             .disabled(!alpine.isAvailable)
                         }
+                        if GitHubAccountService.shared.isSignedIn {
+                            codespaceMenuSection
+                        }
                         Section(preferences.tr("Khác", "Other")) {
                             Button {
                                 showProvisionSheet = true
@@ -763,6 +837,17 @@ struct TerminalTabsHost<SSHView: View>: View {
                         .font(.system(size: 12, weight: .bold))
                         .padding(6)
                         .foregroundColor(Color(hex: palette.accent))
+                    }
+                    if pip.isSupported {
+                        // One tap before leaving the app: the floating window then stays while switching apps.
+                        Button { pip.toggleNow() } label: {
+                            Image(systemName: pip.isActive ? "pip.exit" : "pip.enter")
+                                .font(.system(size: 12, weight: .semibold))
+                                .padding(6)
+                                .foregroundColor(pip.isActive ? .green : Color(hex: palette.gutterForeground))
+                        }
+                        .accessibilityLabel(pip.isActive ? preferences.tr("Tắt PiP", "Stop PiP")
+                                                         : preferences.tr("Mở PiP (cửa sổ nổi terminal)", "Open PiP (floating terminal)"))
                     }
                     if !provisioner.isRunning, alpine.state == .ready, case .failed(let reason) = provisioner.phase {
                         Button { showProvisionSheet = true } label: {
@@ -849,6 +934,7 @@ struct TerminalTabsHost<SSHView: View>: View {
             }
         }
         .onAppear { ensureDefaultSession() }
+        .task { await codespaces.refreshIfNeeded() }
         .onChange(of: sshConnected) { connected in
             if connected { manager.selectedID = nil } else { ensureDefaultSession() }
         }
@@ -861,6 +947,47 @@ struct TerminalTabsHost<SSHView: View>: View {
         }
         .sheet(isPresented: $showVMSheet) {
             VirtualMachinesSheet(preferences: preferences)
+        }
+    }
+
+    /// Running codespaces: a new terminal in one, or its project in the Explorer. Their open tabs carry a cloud icon.
+    @ViewBuilder
+    private var codespaceMenuSection: some View {
+        let running = codespaces.codespaces.filter(\.isRunning)
+        Section("Codespace") {
+            ForEach(running) { codespace in
+                Menu {
+                    Button {
+                        Task { await codespaces.openTerminal(codespace) }
+                    } label: {
+                        Label(preferences.tr("Terminal mới", "New terminal"), systemImage: "terminal")
+                    }
+                    Button {
+                        NotificationCenter.default.post(name: .cityiscodingOpenCodespaceProject, object: nil,
+                                                        userInfo: ["codespace": codespace.name])
+                    } label: {
+                        Label(preferences.tr("Mở dự án trong Explorer", "Open project in Explorer"), systemImage: "folder")
+                    }
+                    let open = manager.tabs(ofCodespace: codespace.name)
+                    if !open.isEmpty {
+                        Section(preferences.tr("Đang mở", "Open")) {
+                            ForEach(open) { tab in
+                                Button { manager.selectedID = tab.id } label: { Label(tab.title, systemImage: "cloud") }
+                            }
+                        }
+                    }
+                } label: {
+                    Label(codespace.displayName, systemImage: "cloud")
+                }
+            }
+            Button {
+                Task { await codespaces.refresh() }
+            } label: {
+                Label(running.isEmpty
+                      ? preferences.tr("Tải codespace đang chạy", "Load running codespaces")
+                      : preferences.tr("Tải lại danh sách", "Reload list"),
+                      systemImage: "arrow.clockwise")
+            }
         }
     }
 
@@ -922,8 +1049,11 @@ private struct AlpineTabChip: View {
         HStack(spacing: 4) {
             Button(action: onSelect) {
                 HStack(spacing: 4) {
-                    Image(systemName: "shippingbox").font(.system(size: 10))
-                    Text(session.title).font(.system(size: 11.5, weight: selected ? .bold : .medium))
+                    Image(systemName: session.codespace == nil ? "shippingbox" : "cloud.fill").font(.system(size: 10))
+                    Text(session.title)
+                        .font(.system(size: 11.5, weight: selected ? .bold : .medium))
+                        .lineLimit(1)
+                        .frame(maxWidth: 160)
                 }
             }
             Button(action: onClose) {

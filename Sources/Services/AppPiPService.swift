@@ -4,14 +4,24 @@ import Combine
 import CoreText
 import UIKit
 
-/// Floating Picture-in-Picture window (like YouTube's on iOS) that keeps the live Alpine terminal output on screen
-/// while the user is in another app. iOS only allows PiP for video, so the window plays a "video" whose frames are
-/// drawn here (terminal tail + JIT / process status) through `AVSampleBufferDisplayLayer` (iOS 15+).
+extension Notification.Name {
+    /// The PiP window's "back to the app" button. userInfo: "terminal" (UUID) when it showed a terminal tab, "agent"
+    /// (true) when it showed the agent.
+    static let cityiscodingPiPRestore = Notification.Name("cityiscoding.pipRestore")
+}
+
+/// Floating Picture-in-Picture window (like YouTube's on iOS) that keeps the live terminal output on screen while the
+/// user is in another app. iOS only allows PiP for video, so the window plays a "video" whose frames are drawn here
+/// (progress, every terminal tab, the agent) through `AVSampleBufferDisplayLayer` (iOS 15+).
 ///
-/// EXPERIMENTAL and unverified on devices: starting PiP by itself when the app is left relies on
-/// `canStartPictureInPictureAutomaticallyFromInline`, which iOS may refuse for non-AVPlayer sources. The manual
-/// button always works while the app is in the foreground (a user gesture is mandatory for an explicit start) and
-/// the window then survives leaving the app. The frame/sample-buffer recipe follows UIPiPView (uakihir0).
+/// iOS gives a PiP window no touch or keyboard input; its own buttons drive it: ⏮ / ⏭ switch pages, ⏯ freezes or
+/// resumes the picture, "back to the app" opens the app on the page shown (that terminal tab, or the agent).
+///
+/// Once open, the window stays open across app switches until the user closes it (unless "close when returning" is on).
+/// It used to be closed on every return to the app, even for Control Center or an alert, and opening it again when the
+/// app was left relies on `canStartPictureInPictureAutomaticallyFromInline`, which iOS does not guarantee for sample
+/// buffer sources: that is how it got lost. While it is open with the app in the background a silent audio loop keeps
+/// the app running, so the frames keep coming. Every step is written to the diagnostic log ("pip").
 @MainActor
 public final class AppPiPService: NSObject, ObservableObject {
     public static let shared = AppPiPService()
@@ -42,11 +52,17 @@ public final class AppPiPService: NSObject, ObservableObject {
             if controller != nil { configureAudioSession() }
         }
     }
+    /// Close the window when the user comes back to the app from another one (YouTube-style). Off by default: then the
+    /// window is never lost by switching apps.
+    @Published public var closeOnReturn: Bool {
+        didSet { UserDefaults.standard.set(closeOnReturn, forKey: Keys.closeOnReturn) }
+    }
 
     private enum Keys {
         static let auto = "3012.pip.auto"
         static let requireJIT = "3012.pip.requireJIT"
         static let preferPiP = "3012.pip.preferPiP"
+        static let closeOnReturn = "3012.pip.closeOnReturn"
     }
 
     public var isSupported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
@@ -61,13 +77,40 @@ public final class AppPiPService: NSObject, ObservableObject {
     private var frameTimer: Timer?
     private var started = false
     private let frameSize = CGSize(width: 800, height: 450)
+    /// Frame timer while the window is open: changes show within half a second (frames are drawn only on changes).
+    private static let liveInterval: TimeInterval = 0.5
+
+    /// The app went to the background since it was last active (Control Center, alerts and the app switcher only make
+    /// it inactive).
+    private var inBackground = false
+    /// Between iOS's "will start" and "did start" / "failed".
+    private var starting = false
+    /// The next start comes from the PiP button, not from leaving the app.
+    private var manualStartRequested = false
+    private var startedAutomatically = false
+    private var activeSince: Date?
+    private var framesDrawn = 0
+    private var silentPlayer: AVAudioPlayer?
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var autoStartCheck: Task<Void, Never>?
+    private var pendingStart: Task<Void, Never>?
+    private var loggedPossible = false
+    private var layerFailureLogged = false
+    /// iOS not opening the window by itself is logged once, then at most every ten minutes with a count.
+    private var autoStartMisses = 0
+    private var lastAutoStartMissLog = Date.distantPast
 
     private override init() {
         let defaults = UserDefaults.standard
         autoEnabled = (defaults.object(forKey: Keys.auto) as? Bool) ?? true
         requireJIT = (defaults.object(forKey: Keys.requireJIT) as? Bool) ?? true
         preferPiP = (defaults.object(forKey: Keys.preferPiP) as? Bool) ?? false
+        closeOnReturn = (defaults.object(forKey: Keys.closeOnReturn) as? Bool) ?? false
         super.init()
+    }
+
+    private func log(_ text: String, level: String = "info") {
+        AppDiagnosticLog.shared.record("pip", text, level: level)
     }
 
     // MARK: - Lifecycle
@@ -87,6 +130,13 @@ public final class AppPiPService: NSObject, ObservableObject {
         center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.didEnterBackground() }
         }
+        center.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            Task { @MainActor in self?.audioInterrupted(raw) }
+        }
+        center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.mediaServicesReset() }
+        }
         // `@Published` emits before the value changes, so use the value that is passed along.
         jitSubscription = JITStatusService.shared.$state.sink { [weak self] state in
             let enabled = state == .debugged || state == .entitled
@@ -100,23 +150,69 @@ public final class AppPiPService: NSObject, ObservableObject {
     }
 
     private func didBecomeActive() {
-        if isActive { controller?.stopPictureInPicture() }
+        let returning = inBackground
+        inBackground = false
+        autoStartCheck?.cancel()
+        endBackgroundTask()
+        // In the foreground the app runs anyway.
+        stopKeepAlive()
+        if isActive, returning, closeOnReturn {
+            log("closed on return to the app (setting)")
+            controller?.stopPictureInPicture()
+        }
         guard shouldAutoStart else { return }
-        // Created a moment after launch: building the controller while the first screen is still loading can glitch.
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            self.armIfNeeded()
+        if controller != nil {
+            // Armed again at once: leaving a second later must still find fresh frames.
+            armIfNeeded()
+        } else {
+            // First creation a moment after launch: building the controller while the first screen is loading can glitch.
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                self.armIfNeeded()
+            }
         }
     }
 
     private func willResignActive() {
         guard controller != nil, shouldAutoStart || isActive else { return }
-        renderFrame()
-        startFrameTimer(interval: 1)
+        configureAudioSession()
+        renderFrame(force: true)
+        startFrameTimer(interval: isActive ? Self.liveInterval : 1)
     }
 
     private func didEnterBackground() {
-        if !isActive { stopFrameTimer() }
+        inBackground = true
+        if isActive || starting {
+            startKeepAlive()
+            return
+        }
+        guard controller != nil, shouldAutoStart else {
+            stopFrameTimer()
+            return
+        }
+        // iOS decides now whether to open the window by itself: keep the frames coming meanwhile, then report.
+        beginBackgroundTask()
+        let possible = controller?.isPictureInPicturePossible ?? false
+        autoStartCheck?.cancel()
+        autoStartCheck = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            if self.inBackground, !self.isActive, !self.starting {
+                self.autoStartMissed(possible: possible)
+                self.stopFrameTimer()
+            }
+            self.endBackgroundTask()
+        }
+    }
+
+    private func autoStartMissed(possible: Bool) {
+        autoStartMisses += 1
+        statusText = "iOS không tự mở PiP khi rời app: bấm nút PiP (thanh tab terminal) trước khi rời app, cửa sổ sẽ ở lại khi chuyển app."
+        guard Date().timeIntervalSince(lastAutoStartMissLog) > 600 else { return }
+        lastAutoStartMissLog = Date()
+        log("iOS did not open the window by itself on leaving the app (\(autoStartMisses)x since last report; possible=\(possible), \(Self.audioSummary()))",
+            level: "warning")
+        autoStartMisses = 0
     }
 
     private var shouldAutoStart: Bool {
@@ -135,9 +231,10 @@ public final class AppPiPService: NSObject, ObservableObject {
     private func armIfNeeded() {
         guard shouldAutoStart, isSupported, UIApplication.shared.applicationState == .active else { return }
         guard ensureController() != nil else { return }
+        configureAudioSession()
         // Armed only: one frame now and a slow keep-alive; frames are drawn only when something changed.
         renderFrame(force: true)
-        startFrameTimer(interval: 5)
+        if !isActive { startFrameTimer(interval: 5) }
     }
 
     // MARK: - Manual control
@@ -148,93 +245,260 @@ public final class AppPiPService: NSObject, ObservableObject {
             statusText = "Thiết bị/iOS này không hỗ trợ PiP."
             return
         }
-        guard let controller = ensureController() else { return }
+        guard let controller = ensureController() else {
+            statusText = "Chưa mở được PiP: cửa sổ app chưa sẵn sàng, thử lại."
+            log("no window to host the PiP layer", level: "warning")
+            return
+        }
         if controller.isPictureInPictureActive {
+            log("closed from the app")
             controller.stopPictureInPicture()
             return
         }
+        configureAudioSession()
         renderFrame(force: true)
         startFrameTimer(interval: 1)
+        manualStartRequested = true
         if controller.isPictureInPicturePossible {
             controller.startPictureInPicture()
             statusText = "Đang mở PiP…"
-        } else {
-            statusText = "PiP chưa sẵn sàng — thử lại sau vài giây."
+            return
+        }
+        // A new controller becomes possible once its first frame is on the layer (well under a second).
+        statusText = "Đang chuẩn bị PiP…"
+        pendingStart?.cancel()
+        pendingStart = Task { @MainActor in
+            for _ in 0..<15 {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled else { return }
+                if controller.isPictureInPicturePossible {
+                    controller.startPictureInPicture()
+                    self.statusText = "Đang mở PiP…"
+                    return
+                }
+            }
+            self.manualStartRequested = false
+            self.statusText = "PiP chưa sẵn sàng — thử lại sau vài giây."
+            self.log("not possible 3 s after the button (\(Self.audioSummary()))", level: "warning")
         }
     }
 
     // MARK: - Controller
 
     private func ensureController() -> AVPictureInPictureController? {
-        if let controller { return controller }
+        if let controller {
+            // The window the layer lived in can be replaced (scene reconnects): the layer must stay on screen.
+            if hostView.window == nil {
+                hostView.removeFromSuperview()
+                attachHostView()
+            }
+            return controller
+        }
         guard isSupported else { return nil }
         configureAudioSession()
         attachHostView()
+        guard hostView.window != nil else { return nil }
 
         let proxy = PiPProxy()
+        proxy.onWillStart = { [weak self] in Task { @MainActor in self?.pipWillStart() } }
         proxy.onStart = { [weak self] in Task { @MainActor in self?.pipDidStart() } }
         proxy.onStop = { [weak self] in Task { @MainActor in self?.pipDidStop() } }
-        proxy.onFail = { [weak self] message in Task { @MainActor in self?.statusText = "PiP lỗi: " + message } }
+        proxy.onFail = { [weak self] domain, code, message in Task { @MainActor in self?.pipFailed(domain: domain, code: code, message: message) } }
         proxy.onSkip = { [weak self] forward in Task { @MainActor in self?.turnPage(forward: forward) } }
         proxy.onPlaying = { [weak self] playing in Task { @MainActor in self?.setPaused(!playing) } }
+        proxy.onRestore = { [weak self] in Task { @MainActor in self?.restoreApp() } }
         self.proxy = proxy
 
         let source = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: displayLayer, playbackDelegate: proxy)
         let pip = AVPictureInPictureController(contentSource: source)
         pip.delegate = proxy
-        // Skip buttons on: they switch the window's pages (progress / terminal / agent).
+        // Skip buttons on: they switch the window's pages (progress / each terminal tab / agent).
         pip.requiresLinearPlayback = false
         pip.canStartPictureInPictureAutomaticallyFromInline = shouldAutoStart
         controller = pip
+        log("controller ready (auto start \(shouldAutoStart ? "on" : "off"), \(Self.audioSummary()))")
 
         possibleObservation = pip.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] _, change in
             let possible = change.newValue ?? false
-            Task { @MainActor in self?.isReady = possible }
+            Task { @MainActor in self?.possibleChanged(possible) }
         }
-        renderFrame()
+        renderFrame(force: true)
         return pip
+    }
+
+    private func possibleChanged(_ possible: Bool) {
+        isReady = possible
+        if possible, !loggedPossible {
+            loggedPossible = true
+            log("possible")
+        }
     }
 
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
         let options: AVAudioSession.CategoryOptions = preferPiP ? [] : [.mixWithOthers]
-        try? session.setCategory(.playback, mode: .moviePlayback, options: options)
-        try? session.setActive(true)
+        do {
+            // Unchanged values are not set again: a category change while the window is open can end it.
+            if session.category != .playback || session.mode != .moviePlayback || session.categoryOptions != options {
+                try session.setCategory(.playback, mode: .moviePlayback, options: options)
+            }
+            try session.setActive(true)
+        } catch {
+            log("audio session: \(error.localizedDescription)", level: "warning")
+        }
+    }
+
+    private static func audioSummary() -> String {
+        let session = AVAudioSession.sharedInstance()
+        return "audio \(session.category.rawValue.replacingOccurrences(of: "AVAudioSessionCategory", with: ""))/"
+            + session.mode.rawValue.replacingOccurrences(of: "AVAudioSessionMode", with: "")
+            + (session.categoryOptions.contains(.mixWithOthers) ? " mix" : "")
+            + (session.isOtherAudioPlaying ? ", other audio playing" : "")
+    }
+
+    private func audioInterrupted(_ raw: UInt?) {
+        guard let raw, let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        guard isActive || (controller != nil && shouldAutoStart) else { return }
+        switch type {
+        case .began:
+            log("audio session interrupted")
+        case .ended:
+            configureAudioSession()
+            silentPlayer?.play()
+            log("audio session back after the interruption")
+        @unknown default:
+            break
+        }
+    }
+
+    private func mediaServicesReset() {
+        guard controller != nil else { return }
+        log("media services were reset: audio session set up again", level: "warning")
+        configureAudioSession()
+        if silentPlayer != nil {
+            stopKeepAlive()
+            startKeepAlive()
+        }
     }
 
     /// The layer must live in the window hierarchy or iOS never reports PiP as possible; it is practically invisible.
     private func attachHostView() {
         guard hostView.superview == nil else { return }
-        let window = UIApplication.shared.connectedScenes
+        let windows = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
+            .sorted { ($0.activationState == .foregroundActive ? 0 : 1) < ($1.activationState == .foregroundActive ? 0 : 1) }
             .flatMap { $0.windows }
-            .first { $0.isKeyWindow }
-        guard let window else { return }
+        guard let window = windows.first(where: { $0.isKeyWindow }) ?? windows.first(where: { !$0.isHidden }) else { return }
         hostView.frame = CGRect(x: 0, y: 0, width: 160, height: 90)
         hostView.alpha = 0.01
         hostView.isUserInteractionEnabled = false
         displayLayer.frame = hostView.bounds
         displayLayer.videoGravity = .resizeAspect
-        hostView.layer.addSublayer(displayLayer)
+        if displayLayer.superlayer == nil { hostView.layer.addSublayer(displayLayer) }
         window.insertSubview(hostView, at: 0)
     }
 
-    private func pipDidStart() {
-        isActive = true
-        statusText = "PiP đang chạy."
-        startFrameTimer(interval: 1)
+    // MARK: - Window events
+
+    private func pipWillStart() {
+        starting = true
+        startedAutomatically = !manualStartRequested
+        manualStartRequested = false
+        pendingStart?.cancel()
+        startFrameTimer(interval: Self.liveInterval)
+        if inBackground { startKeepAlive() }
     }
 
-    private func pipDidStop() {
-        isActive = false
-        statusText = ""
-        paused = false
-        proxy?.paused = false
+    private func pipDidStart() {
+        starting = false
+        isActive = true
+        activeSince = Date()
+        framesDrawn = 0
+        autoStartCheck?.cancel()
+        statusText = "PiP đang chạy: ⏮ ⏭ đổi trang, ⏯ dừng / tiếp, nút về app mở đúng trang đang xem."
+        startFrameTimer(interval: Self.liveInterval)
+        renderFrame(force: true)
+        if inBackground || UIApplication.shared.applicationState == .background { startKeepAlive() }
+        endBackgroundTask()
+        log("started " + (startedAutomatically ? "by iOS on leaving the app" : "from the button") + " (\(pageName))")
+    }
+
+    private func pipFailed(domain: String, code: Int, message: String) {
+        starting = false
+        manualStartRequested = false
+        statusText = "PiP lỗi: " + message
+        log("failed to start: \(domain) \(code) \(message) (\(Self.audioSummary()))", level: "warning")
+        stopKeepAlive()
+        endBackgroundTask()
         if UIApplication.shared.applicationState == .active, shouldAutoStart {
             startFrameTimer(interval: 5)
         } else {
             stopFrameTimer()
         }
+    }
+
+    private func pipDidStop() {
+        let seconds = activeSince.map { Int(Date().timeIntervalSince($0)) } ?? 0
+        log("closed after \(seconds) s, \(framesDrawn) frames")
+        isActive = false
+        starting = false
+        activeSince = nil
+        statusText = ""
+        paused = false
+        proxy?.paused = false
+        stopKeepAlive()
+        if UIApplication.shared.applicationState == .active, shouldAutoStart {
+            startFrameTimer(interval: 5)
+        } else {
+            stopFrameTimer()
+        }
+    }
+
+    /// "Back to the app": the app opens on what the window showed.
+    private func restoreApp() {
+        var info: [String: Any] = [:]
+        switch currentPage {
+        case .terminal(let id): info["terminal"] = id
+        case .agent: info["agent"] = true
+        case .overview: break
+        }
+        log("back to the app from the window (\(pageName))")
+        NotificationCenter.default.post(name: .cityiscodingPiPRestore, object: nil, userInfo: info)
+    }
+
+    // MARK: - Keeping the app running while the window is open
+
+    private func startKeepAlive() {
+        guard silentPlayer == nil else { return }
+        configureAudioSession()
+        do {
+            let player = try AVAudioPlayer(data: LocalDaemonService.makeSilentWAVData())
+            player.numberOfLoops = -1
+            player.volume = 0
+            player.prepareToPlay()
+            player.play()
+            silentPlayer = player
+        } catch {
+            log("background keep-alive failed: \(error.localizedDescription)", level: "warning")
+        }
+    }
+
+    private func stopKeepAlive() {
+        silentPlayer?.stop()
+        silentPlayer = nil
+    }
+
+    private func beginBackgroundTask() {
+        guard backgroundTask == .invalid else { return }
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "3012.PiPAutoStart") { [weak self] in
+            Task { @MainActor in self?.endBackgroundTask() }
+        }
+    }
+
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
     }
 
     // MARK: - Frames
@@ -245,7 +509,11 @@ public final class AppPiPService: NSObject, ObservableObject {
     struct Snapshot: Equatable {
         var header = ""
         var jitOn = false
-        var page = 0
+        var pageTitle = ""
+        var pageNumber = 1
+        var pageCount = 1
+        /// 0 progress, 1 a terminal tab, 2 the agent.
+        var kind = 0
         var paused = false
         var tasks: [Item] = []
         var lines: [String] = []
@@ -258,17 +526,38 @@ public final class AppPiPService: NSObject, ObservableObject {
         }
     }
 
-    /// Pages switched with the PiP window's skip buttons: what is running, the terminal, the agent.
-    nonisolated private static let pageTitles = ["Tiến trình", "Terminal", "Agent"]
-    private var page = 0
+    /// Pages switched with the window's skip buttons: what is running, every terminal tab, the agent.
+    enum Page: Equatable {
+        case overview
+        case terminal(UUID)
+        case agent
+    }
+
+    private var currentPage: Page = .overview
     private var paused = false
     private var lastSnapshot: Snapshot?
     private var lastEnqueue = Date.distantPast
     private var transcriptCache: (session: UUID?, revision: Int, lines: [String]) = (nil, -1, [])
     private let renderQueue = DispatchQueue(label: "3012.pip.render", qos: .userInitiated)
+    /// Used on `renderQueue` only.
+    private let frameFactory = PiPFrameFactory()
     private var rendering = false
 
+    private func pages() -> [Page] {
+        let tabs: [Page] = AlpineTerminalManager.shared.sessions.prefix(6).map { Page.terminal($0.id) }
+        return [Page.overview] + tabs + [Page.agent]
+    }
+
+    private var pageName: String {
+        switch currentPage {
+        case .overview: return "progress page"
+        case .terminal: return "terminal page"
+        case .agent: return "agent page"
+        }
+    }
+
     private func startFrameTimer(interval: TimeInterval) {
+        if let frameTimer, frameTimer.isValid, frameTimer.timeInterval == interval { return }
         frameTimer?.invalidate()
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.renderFrame() }
@@ -285,8 +574,9 @@ public final class AppPiPService: NSObject, ObservableObject {
 
     /// Next / previous page (the window's skip buttons).
     fileprivate func turnPage(forward: Bool) {
-        let count = Self.pageTitles.count
-        page = (page + (forward ? 1 : count - 1)) % count
+        let all = pages()
+        let index = all.firstIndex(of: currentPage) ?? 0
+        currentPage = all[(index + (forward ? 1 : all.count - 1)) % all.count]
         renderFrame(force: true)
     }
 
@@ -299,7 +589,7 @@ public final class AppPiPService: NSObject, ObservableObject {
     private func renderFrame(force: Bool = false) {
         let snapshot = makeSnapshot()
         // Unchanged: nothing to draw, except a frame every few seconds so iOS keeps the "video" alive.
-        if !force, snapshot == lastSnapshot, Date().timeIntervalSince(lastEnqueue) < 5 { return }
+        if !force, snapshot == lastSnapshot, Date().timeIntervalSince(lastEnqueue) < 4 { return }
         if paused, !force, lastSnapshot != nil { return }
         // Never queue frames behind a slow one.
         guard !rendering || force else { return }
@@ -308,32 +598,75 @@ public final class AppPiPService: NSObject, ObservableObject {
         rendering = true
         let layer = displayLayer
         let size = frameSize
+        let factory = frameFactory
         renderQueue.async { [weak self] in
-            if layer.status == .failed { layer.flush() }
-            if let buffer = PiPFrameFactory.makeSampleBuffer(size: size, draw: { canvas in Self.drawHUD(snapshot, on: canvas) }) {
-                layer.enqueue(buffer)
+            var failure: String?
+            if let buffer = factory.makeSampleBuffer(size: size, draw: { canvas in Self.drawHUD(snapshot, on: canvas) }) {
+                failure = Self.enqueue(buffer, on: layer)
             }
-            Task { @MainActor in self?.rendering = false }
+            Task { @MainActor in
+                guard let self else { return }
+                self.rendering = false
+                self.framesDrawn += 1
+                if let failure, !self.layerFailureLogged {
+                    self.layerFailureLogged = true
+                    self.log("display layer failed, flushed: \(failure)", level: "warning")
+                } else if failure == nil {
+                    self.layerFailureLogged = false
+                }
+            }
         }
+    }
+
+    /// Enqueues on the layer's renderer (iOS 17+) or the layer; a failed renderer is flushed first. Returns the
+    /// failure that was cleared, if any. Runs on the render queue.
+    nonisolated private static func enqueue(_ buffer: CMSampleBuffer, on layer: AVSampleBufferDisplayLayer) -> String? {
+        var failure: String?
+        if #available(iOS 17.0, *) {
+            let renderer = layer.sampleBufferRenderer
+            if renderer.status == .failed {
+                failure = renderer.error?.localizedDescription ?? "unknown"
+                renderer.flush()
+            }
+            renderer.enqueue(buffer)
+        } else {
+            if layer.status == .failed {
+                failure = layer.error?.localizedDescription ?? "unknown"
+                layer.flush()
+            }
+            layer.enqueue(buffer)
+        }
+        return failure
     }
 
     private func makeSnapshot() -> Snapshot {
         var snapshot = Snapshot()
         snapshot.jitOn = JITStatusService.shared.isEnabled
-        snapshot.page = page
         snapshot.paused = paused
         let processes = AlpineRuntimeService.shared.activeProcessCount
         // Minutes only: a seconds clock made every frame different.
         snapshot.header = (snapshot.jitOn ? "JIT ON" : "JIT OFF") + "   " + String(processes) + " proc   " + Self.clockFormatter.string(from: Date())
-        snapshot.tasks = currentTasks()
-        switch page {
-        case 1:
-            snapshot.lines = terminalLines(limit: 15)
-        case 2:
-            snapshot.lines = agentLines(limit: 15)
-        default:
-            // The overview: every task with its progress, then the last lines of the terminal underneath.
-            snapshot.lines = terminalLines(limit: max(0, 12 - snapshot.tasks.count * 2))
+        let all = pages()
+        if !all.contains(currentPage) { currentPage = .overview }
+        snapshot.pageCount = all.count
+        snapshot.pageNumber = (all.firstIndex(of: currentPage) ?? 0) + 1
+        let manager = AlpineTerminalManager.shared
+        switch currentPage {
+        case .overview:
+            snapshot.kind = 0
+            snapshot.pageTitle = "Tiến trình"
+            snapshot.tasks = currentTasks()
+            // Every task with its progress, then the last lines of the selected terminal underneath.
+            snapshot.lines = terminalLines(manager.selectedSession, limit: max(0, 11 - snapshot.tasks.count * 2))
+        case .terminal(let id):
+            snapshot.kind = 1
+            let session = manager.sessions.first { $0.id == id }
+            snapshot.pageTitle = "Terminal · " + (session?.title ?? "")
+            snapshot.lines = terminalLines(session, limit: 15)
+        case .agent:
+            snapshot.kind = 2
+            snapshot.pageTitle = "Agent"
+            snapshot.lines = agentLines(limit: 13)
         }
         return snapshot
     }
@@ -367,16 +700,15 @@ public final class AppPiPService: NSObject, ObservableObject {
         return Array(tasks.prefix(5))
     }
 
-    /// The selected terminal's last lines, re-read only when that terminal printed something.
-    private func terminalLines(limit: Int) -> [String] {
+    /// A terminal tab's last lines, re-read only when that tab printed something.
+    private func terminalLines(_ session: AlpineTerminalSession?, limit: Int) -> [String] {
         guard limit > 0 else { return [] }
-        let manager = AlpineTerminalManager.shared
-        guard let session = manager.sessions.first(where: { $0.id == manager.selectedID }) ?? manager.sessions.last else {
+        guard let session else {
             return ["Chưa mở terminal.", "Mở tab Terminal để xem output tại đây."]
         }
         if transcriptCache.session != session.id || transcriptCache.revision != session.outputRevision {
-            let lines = session.transcriptTail(maxLines: 16, maxChars: 4000).components(separatedBy: "\n")
-            transcriptCache = (session: Optional(session.id), revision: session.outputRevision, lines: Array(lines.suffix(16)))
+            let lines = session.transcriptTail(maxLines: 18, maxChars: 4000).components(separatedBy: "\n")
+            transcriptCache = (session: Optional(session.id), revision: session.outputRevision, lines: Array(lines.suffix(18)))
         }
         return Array(transcriptCache.lines.suffix(limit))
     }
@@ -394,13 +726,14 @@ public final class AppPiPService: NSObject, ObservableObject {
             : String(format: "%d:%02d", total / 60, total % 60)
     }
 
-    /// The frame: header, page tabs, task rows with progress bars, then text lines. Runs on the render queue, so it
-    /// draws with CoreGraphics / CoreText only.
+    /// The frame: header, page row, task rows with progress bars, text lines, the controls hint. Runs on the render
+    /// queue, so it draws with CoreGraphics / CoreText only.
     nonisolated private static func drawHUD(_ snapshot: Snapshot, on canvas: PiPCanvas) {
         let rect = canvas.bounds
         canvas.fill(rect, PiPCanvas.rgb(0.055, 0.063, 0.09))
         let white = PiPCanvas.rgb(1, 1, 1)
         let dim = PiPCanvas.rgb(0.75, 0.75, 0.75)
+        let faint = PiPCanvas.rgb(0.5, 0.52, 0.56)
         let accent = PiPCanvas.rgb(0.25, 0.6, 1)
         let orange = PiPCanvas.rgb(1, 0.6, 0.1)
 
@@ -409,21 +742,21 @@ public final class AppPiPService: NSObject, ObservableObject {
         let badgeWidth = canvas.width(of: snapshot.header, size: 18, bold: true)
         canvas.text(snapshot.header, x: rect.width - badgeWidth - 20, y: 15, size: 18, bold: true, color: badgeColor, width: badgeWidth + 4)
 
-        // Page tabs (⏮ / ⏭ switch them).
-        var x: CGFloat = 20
-        for (index, title) in pageTitles.enumerated() {
-            let selected = index == snapshot.page
-            let label = (selected ? "● " : "○ ") + title
-            canvas.text(label, x: x, y: 50, size: 16, color: selected ? white : PiPCanvas.rgb(0.55, 0.55, 0.55), width: 200)
-            x += canvas.width(of: label, size: 16) + 22
-        }
-        if snapshot.paused {
-            canvas.text("⏸ đã tạm dừng cập nhật", x: x, y: 50, size: 16, color: orange, width: rect.width - x - 20)
+        // Page row: "‹ 2/5 ›  Terminal · Alpine 1" (⏮ / ⏭ switch pages).
+        let counter = "‹ \(snapshot.pageNumber)/\(snapshot.pageCount) ›"
+        canvas.text(counter, x: 20, y: 50, size: 16, bold: true, color: accent, width: 120)
+        let titleX = 20 + canvas.width(of: counter, size: 16, bold: true) + 14
+        let pausedLabel = snapshot.paused ? "⏸ đã dừng cập nhật" : ""
+        let pausedWidth = pausedLabel.isEmpty ? 0 : canvas.width(of: pausedLabel, size: 16) + 16
+        canvas.text(snapshot.pageTitle, x: titleX, y: 50, size: 16, bold: true, color: white, width: rect.width - titleX - pausedWidth - 20)
+        if !pausedLabel.isEmpty {
+            canvas.text(pausedLabel, x: rect.width - pausedWidth - 4, y: 50, size: 16, color: orange, width: pausedWidth)
         }
         canvas.fill(CGRect(x: 0, y: 76, width: rect.width, height: 1), PiPCanvas.rgb(0.2, 0.2, 0.22))
 
+        let footerY = rect.height - 24
         var y: CGFloat = 84
-        if snapshot.page == 0 {
+        if snapshot.kind == 0 {
             if snapshot.tasks.isEmpty {
                 canvas.text("Không có việc nào đang chạy.", x: 20, y: y, size: 19, color: dim, width: rect.width - 40)
                 y += 30
@@ -447,11 +780,17 @@ public final class AppPiPService: NSObject, ObservableObject {
                 y += 6
             }
         }
+        // The terminal page uses a smaller font: more rows fit.
+        let size: CGFloat = snapshot.kind == 1 ? 17 : 19
+        let step: CGFloat = snapshot.kind == 1 ? 21.5 : 24.5
         for line in snapshot.lines {
-            if y > rect.height - 24 { break }
-            canvas.text(line, x: 20, y: y, size: 19, color: PiPCanvas.rgb(0.9, 0.9, 0.9), width: rect.width - 40)
-            y += 24.5
+            if y > footerY - step + 2 { break }
+            canvas.text(line, x: 20, y: y, size: size, color: PiPCanvas.rgb(0.9, 0.9, 0.9), width: rect.width - 40)
+            y += step
         }
+        canvas.fill(CGRect(x: 0, y: footerY - 3, width: rect.width, height: 1), PiPCanvas.rgb(0.15, 0.15, 0.17))
+        canvas.text("⏮ ⏭ đổi trang   ⏯ dừng / tiếp   ⤢ mở trang này trong app", x: 20, y: footerY + 2, size: 13,
+                    color: faint, width: rect.width - 40)
     }
 
     private static let clockFormatter: DateFormatter = {
@@ -464,18 +803,24 @@ public final class AppPiPService: NSObject, ObservableObject {
 // MARK: - AVKit delegates (kept out of the MainActor class, AVKit calls them on its own queues)
 
 final class PiPProxy: NSObject, AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate {
+    var onWillStart: (() -> Void)?
     var onStart: (() -> Void)?
     var onStop: (() -> Void)?
-    var onFail: ((String) -> Void)?
+    var onFail: ((String, Int, String) -> Void)?
     /// ⏭ (true) / ⏮ (false): next / previous page.
     var onSkip: ((Bool) -> Void)?
     var onPlaying: ((Bool) -> Void)?
+    var onRestore: (() -> Void)?
     private let lock = NSLock()
     private var _paused = false
     /// Read by AVKit on its own queue.
     var paused: Bool {
         get { lock.lock(); defer { lock.unlock() }; return _paused }
         set { lock.lock(); _paused = newValue; lock.unlock() }
+    }
+
+    func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        onWillStart?()
     }
 
     func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
@@ -488,11 +833,13 @@ final class PiPProxy: NSObject, AVPictureInPictureControllerDelegate, AVPictureI
 
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
                                     failedToStartPictureInPictureWithError error: Error) {
-        onFail?(error.localizedDescription)
+        let ns = error as NSError
+        onFail?(ns.domain, ns.code, ns.localizedDescription)
     }
 
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
                                     restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+        onRestore?()
         completionHandler(true)
     }
 
@@ -526,21 +873,17 @@ final class PiPProxy: NSObject, AVPictureInPictureControllerDelegate, AVPictureI
 
 // MARK: - Frame → CMSampleBuffer
 
-enum PiPFrameFactory {
-    /// Draws one frame (`draw` gets a top-left-origin canvas of `size` points) and wraps it in a sample buffer
-    /// timestamped "now", the way UIPiPView does it. Safe on any thread.
-    static func makeSampleBuffer(size: CGSize, draw: (PiPCanvas) -> Void) -> CMSampleBuffer? {
+/// Draws frames into pixel buffers taken from a pool (a 1.4 MB buffer used to be allocated for every frame) and wraps
+/// them in sample buffers timestamped "now", the way UIPiPView does it. Used on the PiP render queue only.
+final class PiPFrameFactory: @unchecked Sendable {
+    private var pool: CVPixelBufferPool?
+    private var poolSize = CGSize.zero
+
+    /// `draw` gets a top-left-origin canvas of `size` points.
+    func makeSampleBuffer(size: CGSize, draw: (PiPCanvas) -> Void) -> CMSampleBuffer? {
         let width = Int(size.width)
         let height = Int(size.height)
-        var pixelBuffer: CVPixelBuffer?
-        let attributes: [CFString: Any] = [
-            kCVPixelBufferCGImageCompatibilityKey: kCFBooleanTrue as Any,
-            kCVPixelBufferCGBitmapContextCompatibilityKey: kCFBooleanTrue as Any,
-            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
-        ]
-        let created = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32ARGB,
-                                          attributes as CFDictionary, &pixelBuffer)
-        guard created == kCVReturnSuccess, let buffer = pixelBuffer else { return nil }
+        guard let buffer = pixelBuffer(width: width, height: height, size: size) else { return nil }
 
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
@@ -570,6 +913,32 @@ enum PiPFrameFactory {
             presentationTimeStamp: now,
             decodeTimeStamp: now)
         return try? CMSampleBuffer(imageBuffer: buffer, formatDescription: format, sampleTiming: timing)
+    }
+
+    private func pixelBuffer(width: Int, height: Int, size: CGSize) -> CVPixelBuffer? {
+        let attributes: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32ARGB,
+            kCVPixelBufferWidthKey: width,
+            kCVPixelBufferHeightKey: height,
+            kCVPixelBufferCGImageCompatibilityKey: kCFBooleanTrue as Any,
+            kCVPixelBufferCGBitmapContextCompatibilityKey: kCFBooleanTrue as Any,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+        ]
+        if pool == nil || poolSize != size {
+            var created: CVPixelBufferPool?
+            let poolAttributes: [CFString: Any] = [kCVPixelBufferPoolMinimumBufferCountKey: 3]
+            CVPixelBufferPoolCreate(kCFAllocatorDefault, poolAttributes as CFDictionary, attributes as CFDictionary, &created)
+            pool = created
+            poolSize = size
+        }
+        var buffer: CVPixelBuffer?
+        if let pool, CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &buffer) == kCVReturnSuccess, let buffer {
+            return buffer
+        }
+        // No pool (or it is exhausted): a one-off buffer, as before.
+        let created = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32ARGB,
+                                          attributes as CFDictionary, &buffer)
+        return created == kCVReturnSuccess ? buffer : nil
     }
 }
 

@@ -179,6 +179,17 @@ public struct MainIDEWorkspaceView: View {
         return (v >= 0.22 && v <= 0.72) ? v : 0.38
     }()
     @State private var dragStartRightAIWidth: CGFloat? = nil
+    /// The window's content size, for what is laid out outside its GeometryReader.
+    @State private var windowSize: CGSize = .zero
+    /// The explorer sits beside the editor on wide windows (Cursor / VS Code); off = always a drawer.
+    @AppStorage("3012.layout.dockExplorer") private var dockExplorer = true
+    @State private var explorerPreferredWidth: CGFloat = {
+        let v = UserDefaults.standard.double(forKey: "3012.layout.explorerWidth")
+        return v >= Double(IDELayoutPlan.explorerMinWidth) ? CGFloat(v) : IDELayoutPlan.explorerDefaultWidth
+    }()
+    @State private var dragStartExplorerWidth: CGFloat? = nil
+    /// The window was wide enough to dock the explorer (see the rotation handling on `windowSize`).
+    @State private var windowWasWide = false
 
     public var body: some View {
         let palette = preferences.activePalette
@@ -192,6 +203,7 @@ public struct MainIDEWorkspaceView: View {
 
             GeometryReader { geo in
                 let isWideLayout = geo.size.width >= 680
+                let plan = layoutPlan(geo.size)
 
                 ZStack(alignment: .topTrailing) {
                     VStack(spacing: 0) {
@@ -219,9 +231,16 @@ public struct MainIDEWorkspaceView: View {
 
                         // 4. Central Workspace Area (Editor / Markdown Preview + Optional Side-by-Side Agent)
                         HStack(spacing: 0) {
-                            // VS Code activity rail (iPad / wide windows)
-                            if !isFullScreenZenMode && horizontalSizeClass == .regular {
+                            // VS Code activity rail (iPad, wide windows, any phone in landscape)
+                            if !isFullScreenZenMode && plan.usesRail {
                                 activityBar(vertical: true, palette: palette)
+                            }
+                            // Explorer beside the editor (wide windows): open files keep it open.
+                            if !isFullScreenZenMode && plan.explorerDocks && showLeftExplorer {
+                                explorerDrawer(docked: true, canDock: true)
+                                    .frame(width: plan.explorerWidth)
+                                    .transition(.move(edge: .leading).combined(with: .opacity))
+                                explorerResizeHandle(plan: plan, palette: palette)
                             }
                             VStack(spacing: 0) {
                                 Group {
@@ -244,13 +263,13 @@ public struct MainIDEWorkspaceView: View {
                                 }
                             }
 
-                            // Side-by-side Coding Agent Panel when screen is wide (Landscape iPhone / iPad)
-                            if !isFullScreenZenMode && showRightAIPanel && isWideLayout {
-                                rightAISplitSection(totalWidth: geo.size.width, palette: palette)
+                            // Side-by-side Coding Agent Panel when the editor keeps its minimum width beside it
+                            if !isFullScreenZenMode && plan.agentSideBySide {
+                                rightAISplitSection(totalWidth: geo.size.width, maxWidth: plan.agentWidth, palette: palette)
                             }
                         }
 
-                        if !isFullScreenZenMode && horizontalSizeClass == .regular && !editorTakesOver {
+                        if !isFullScreenZenMode && plan.showsStatusBar && !editorTakesOver {
                             statusBar(palette: palette)
                         }
 
@@ -259,7 +278,7 @@ public struct MainIDEWorkspaceView: View {
                         if editorTakesOver {
                             // Only the keyboard's space: the code stays visible above it.
                             Color.clear.frame(height: max(0, terminalFocus.keyboardHeight - geo.safeAreaInsets.bottom))
-                        } else if !isFullScreenZenMode && horizontalSizeClass != .regular {
+                        } else if !isFullScreenZenMode && !plan.usesRail {
                             activityBar(
                                 vertical: false,
                                 palette: palette,
@@ -315,110 +334,46 @@ public struct MainIDEWorkspaceView: View {
                             }
                         }
                 )
+                // Rotation, Split View and Stage Manager resizes re-plan the panels (see windowSize's onChange).
+                .onAppear { windowSize = geo.size }
+                .onChange(of: geo.size) { windowSize = $0 }
             }
             .ignoresSafeArea(
                 .container,
-                edges: (!isFullScreenZenMode && (showBottomPanel || horizontalSizeClass != .regular)) ? [] : .bottom
+                edges: (!isFullScreenZenMode && (showBottomPanel || !layoutPlan(windowSize).usesRail)) ? [] : .bottom
             )
             // Keyboard space is laid out by hand (activity bar padding / editor spacer).
             .ignoresSafeArea(.keyboard, edges: .bottom)
 
             // Portrait Overlay Drawers Layer (Respects Safe Area & Keyboard)
             GeometryReader { overlayGeo in
-                let isWideLayout = overlayGeo.size.width >= 680
+                let plan = layoutPlan(overlayGeo.size)
+                let floatingExplorer = showLeftExplorer && (isFullScreenZenMode || !plan.explorerDocks)
+                let floatingAgent = showRightAIPanel && (isFullScreenZenMode || !plan.agentSideBySide)
 
                 ZStack(alignment: .leading) {
-                    // Dimming Backdrop for Portrait Drawers
-                    if showLeftExplorer || (showRightAIPanel && !isWideLayout) {
+                    // Dimming backdrop behind a drawer (docked panels have none)
+                    if floatingExplorer || floatingAgent {
                         Color.black.opacity(0.42)
                             .ignoresSafeArea()
                             .onTapGesture {
                                 withAnimation(.easeInOut(duration: 0.2)) {
-                                    showLeftExplorer = false
-                                    if !isWideLayout { showRightAIPanel = false }
+                                    if floatingExplorer { showLeftExplorer = false }
+                                    if floatingAgent { showRightAIPanel = false }
                                 }
                             }
                     }
 
                     // Full 5-Tab VS Code Activity Sidebar Drawer (Explorer, Search, Git, SSH/SFTP, OpenVSX)
-                    if showLeftExplorer {
-                        LeftExplorerDrawer(
-                            workspace: workspace,
-                            preferences: preferences,
-                            liveServer: liveServer,
-                            gitService: gitService,
-                            sshService: sshService,
-                            extStore: extStore,
-                            timelineService: timelineService,
-                            pcSync: pcSyncService,
-                            onInsertSnippet: { snippetBody in
-                                insertTextIntoActiveTab(snippetBody)
-                            },
-                            onOpenExtensionsManager: {
-                                showLeftExplorer = false
-                                showExtensionsSheet = true
-                            },
-                            onOpenTheosBuilder: {
-                                showLeftExplorer = false
-                                showTheosBuilderSheet = true
-                            },
-                            onOpenXtoolBuilder: {
-                                showLeftExplorer = false
-                                showXtoolBuilderSheet = true
-                            },
-                            onRequestOpenSingleFile: {
-                                presentWorkspaceDocumentPicker(.singleFile)
-                            },
-                            onRequestOpenFolder: {
-                                showLeftExplorer = false
-                                showOpenFolderHubSheet = true
-                            },
-                            onRequestImportZip: {
-                                presentWorkspaceDocumentPicker(.zip)
-                            },
-                            onOpenPCSyncSheet: {
-                                showLeftExplorer = false
-                                showPCSyncSheet = true
-                            },
-                            onOpenLiveShareSheet: {
-                                showLeftExplorer = false
-                                liveServer.updateBackgroundKeepAlive(enabled: preferences.keepServerInBackground)
-                                showLiveShareSheet = true
-                            },
-                            onOpenPowerToolsSheet: {
-                                showLeftExplorer = false
-                                showPowerToolsSheet = true
-                            },
-                            onOpenGitHubSheet: { tab in
-                                showLeftExplorer = false
-                                githubSheetInitialTab = tab
-                                showGitHubSheet = true
-                            },
-                            onJumpToSearchHit: { url, line in
-                                workspace.openFile(at: url)
-                                showLeftExplorer = false
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                                    triggerJumpToLine(line)
-                                }
-                            },
-                            onOpenSettings: {
-                                showLeftExplorer = false
-                                showSettingsSheet = true
-                            },
-                            onCloseDrawer: {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    showLeftExplorer = false
-                                }
-                            },
-                            initialActivity: explorerActivity
-                        )
+                    if floatingExplorer {
+                        explorerDrawer(docked: false, canDock: plan.explorerDocks || overlayGeo.size.width >= IDELayoutPlan.dockMinWidth)
                         .frame(width: min(overlayGeo.size.width * 0.86, 350))
                         .transition(.move(edge: .leading))
                         .zIndex(10)
                     }
 
                     // Right Coding Agent Drawer (Portrait Overlay mode)
-                    if showRightAIPanel && !isWideLayout {
+                    if floatingAgent {
                         HStack(spacing: 0) {
                             Spacer()
                             rightSecondarySidebar(palette: preferences.activePalette)
@@ -430,6 +385,14 @@ public struct MainIDEWorkspaceView: View {
                     }
                 }
             }
+        }
+        .onChange(of: windowSize) { size in
+            // Rotating to a window too narrow to dock: the docked explorer would now cover the editor, so it closes.
+            let wide = size.width >= IDELayoutPlan.dockMinWidth
+            if windowWasWide && !wide && dockExplorer && showLeftExplorer {
+                withAnimation(IDEMotion.panel) { showLeftExplorer = false }
+            }
+            windowWasWide = wide
         }
         .onAppear {
             workspace.onFileSavedOrChanged = { [weak liveServer] in
@@ -447,8 +410,11 @@ public struct MainIDEWorkspaceView: View {
                 flushPendingSaveSideEffects()
             }
             sshService.refreshActiveMountedStatus(for: workspace.rootURL)
+            CodespaceWorkspaceService.shared.attach(workspace)
             workspace.onWorkspaceMutation = { [weak pcSyncService, weak sshService, weak workspace] event in
                 pcSyncService?.handleWorkspaceMutation(event)
+                // A codespace's project sends the change to the codespace (no-op for other folders).
+                CodespaceWorkspaceService.shared.handle(event, root: workspace?.rootURL)
                 if case .upsertFile(let rel, let content) = event,
                    let root = workspace?.rootURL {
                     sshService?.syncSavedLocalMirrorIfNeeded(
@@ -497,6 +463,15 @@ public struct MainIDEWorkspaceView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             AppDiagnosticLog.shared.record("app", "memory warning" + AppDiagnosticLog.memoryText(), level: "warning")
+            // The warnings come in the background (Debug.txt, builds 31-33), where iOS ends apps for memory first:
+            // give back what is cheap to rebuild; each is read or computed again when next needed.
+            URLCache.shared.removeAllCachedResponses()
+            ProjectMapService.shared.releaseMemory()
+            AgentSkillLibrary.shared.releaseMemory()
+            AgentDiffParseCache.removeAll()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                AppDiagnosticLog.shared.record("app", "caches released" + AppDiagnosticLog.memoryText())
+            }
         }
         .onChange(of: sshService.isConnected) { connected in
             // Claude Code runs on the SSH host: read its status (and install it when missing) as soon as we connect.
@@ -511,6 +486,9 @@ public struct MainIDEWorkspaceView: View {
             case .active:
                 AppHealthMonitor.shared.sceneMoved(toForeground: true)
                 pcSyncService.autoConnectIfConfigured()
+                // A codespace in use may have stopped, or changed, meanwhile.
+                CodespacesService.shared.appBecameActive()
+                CodespaceWorkspaceService.shared.appBecameActive()
             case .inactive, .background:
                 if newPhase == .background { AppHealthMonitor.shared.sceneMoved(toForeground: false) }
                 AppDiagnosticLog.shared.flush()
@@ -526,6 +504,7 @@ public struct MainIDEWorkspaceView: View {
             intelligence.reindexWorkspaceFiles(workspace.flattenFiles(in: updatedTree))
         }
         .onChange(of: workspace.rootURL) { newRoot in
+            CodespaceWorkspaceService.shared.workspaceRootChanged(newRoot)
             liveServer.updateRootDirectory(newRoot)
             pcSyncService.handleWorkspaceRootChanged(to: newRoot)
             sshService.refreshActiveMountedStatus(for: newRoot)
@@ -782,12 +761,44 @@ public struct MainIDEWorkspaceView: View {
             }
         }
         // Agent commands that only work interactively (e.g. Claude Code's /agents) run in a new terminal tab.
+        .onReceive(NotificationCenter.default.publisher(for: .cityiscodingPiPRestore)) { note in
+            // Back from the PiP window: open what it showed (a terminal tab, or the agent).
+            if let id = note.userInfo?["terminal"] as? UUID {
+                AlpineTerminalManager.shared.selectedID = id
+                bottomTab = .terminal
+                withAnimation { showBottomPanel = true }
+            } else if note.userInfo?["agent"] as? Bool == true {
+                withAnimation(IDEMotion.panel) { showRightAIPanel = true }
+            }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .cityiscodingRunInTerminal)) { note in
             guard let command = note.userInfo?["command"] as? String else { return }
             let cwd = (note.userInfo?["cwd"] as? String) ?? AlpineRuntimeService.shared.guestPath(for: workspace.rootURL)
             bottomTab = .terminal
             withAnimation { showBottomPanel = true }
-            AlpineTerminalManager.shared.runInNewTab(command, cwd: cwd)
+            // "codespace": the tab is that codespace's terminal (named "title").
+            AlpineTerminalManager.shared.runInNewTab(command, cwd: cwd, title: note.userInfo?["title"] as? String,
+                                                     codespace: note.userInfo?["codespace"] as? String)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .cityiscodingShowTerminal)) { note in
+            guard let id = note.userInfo?["terminal"] as? UUID else { return }
+            AlpineTerminalManager.shared.selectedID = id
+            bottomTab = .terminal
+            withAnimation { showBottomPanel = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .cityiscodingOpenCodespaceProject)) { note in
+            guard let name = note.userInfo?["codespace"] as? String else { return }
+            // The progress shows above the Explorer's file tree.
+            explorerActivity = .explorer
+            withAnimation(IDEMotion.panel) { showLeftExplorer = true }
+            Task { @MainActor in
+                let service = CodespacesService.shared
+                if !service.codespaces.contains(where: { $0.name == name }) { await service.refresh() }
+                guard let codespace = service.codespaces.first(where: { $0.name == name }),
+                      let url = await CodespaceWorkspaceService.shared.prepareProject(codespace) else { return }
+                workspace.switchWorkspaceFolder(to: url)
+                liveServer.updateRootDirectory(workspace.rootURL)
+            }
         }
         .sheet(isPresented: $showSSHQuickSheet) {
             SSHQuickTerminalSheet(
@@ -1050,8 +1061,9 @@ public struct MainIDEWorkspaceView: View {
     }
 
     @ViewBuilder
-    private func rightAISplitSection(totalWidth: CGFloat, palette: IDEColorPalette) -> some View {
-        let maxAIW = max(280, totalWidth * 0.65)
+    private func rightAISplitSection(totalWidth: CGFloat, maxWidth: CGFloat, palette: IDEColorPalette) -> some View {
+        // `maxWidth` keeps the editor at its minimum width beside the docked explorer (IDELayoutPlan).
+        let maxAIW = max(240, min(max(280, totalWidth * 0.65), maxWidth))
         let activeAIW = min(max(totalWidth * rightAIPanelRatio, 240), maxAIW)
         resizableSplitBar(
             isHorizontal: false,
@@ -2045,10 +2057,11 @@ public struct MainIDEWorkspaceView: View {
         case .agent:
             showRightAIPanel.toggle()
         case .extensions:
-            showLeftExplorer = false
+            // A docked explorer stays beside the editor (VS Code); a drawer gets out of the sheet's way.
+            if !layoutPlan(windowSize).explorerDocks { showLeftExplorer = false }
             showExtensionsSheet = true
         case .settings:
-            showLeftExplorer = false
+            if !layoutPlan(windowSize).explorerDocks { showLeftExplorer = false }
             showSettingsSheet = true
         }
     }
@@ -2949,6 +2962,121 @@ public struct MainIDEWorkspaceView: View {
             guard !Task.isCancelled else { return }
             flushPendingSaveSideEffects()
         }
+    }
+
+    /// The sidebar (Explorer, Search, Git, SSH, extensions): beside the editor when docked, else a drawer over it.
+    /// Docked, opening a file or a sheet leaves it open (VS Code's side bar); floating, it gets out of the way.
+    private func explorerDrawer(docked: Bool, canDock: Bool) -> some View {
+        let hide: () -> Void = { if !docked { showLeftExplorer = false } }
+        return LeftExplorerDrawer(
+            workspace: workspace,
+            preferences: preferences,
+            liveServer: liveServer,
+            gitService: gitService,
+            sshService: sshService,
+            extStore: extStore,
+            timelineService: timelineService,
+            pcSync: pcSyncService,
+            onInsertSnippet: { snippetBody in
+                insertTextIntoActiveTab(snippetBody)
+            },
+            onOpenExtensionsManager: {
+                hide()
+                showExtensionsSheet = true
+            },
+            onOpenTheosBuilder: {
+                hide()
+                showTheosBuilderSheet = true
+            },
+            onOpenXtoolBuilder: {
+                hide()
+                showXtoolBuilderSheet = true
+            },
+            onRequestOpenSingleFile: {
+                presentWorkspaceDocumentPicker(.singleFile)
+            },
+            onRequestOpenFolder: {
+                hide()
+                showOpenFolderHubSheet = true
+            },
+            onRequestImportZip: {
+                presentWorkspaceDocumentPicker(.zip)
+            },
+            onOpenPCSyncSheet: {
+                hide()
+                showPCSyncSheet = true
+            },
+            onOpenLiveShareSheet: {
+                hide()
+                liveServer.updateBackgroundKeepAlive(enabled: preferences.keepServerInBackground)
+                showLiveShareSheet = true
+            },
+            onOpenPowerToolsSheet: {
+                hide()
+                showPowerToolsSheet = true
+            },
+            onOpenGitHubSheet: { tab in
+                hide()
+                githubSheetInitialTab = tab
+                showGitHubSheet = true
+            },
+            onJumpToSearchHit: { url, line in
+                workspace.openFile(at: url)
+                hide()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    triggerJumpToLine(line)
+                }
+            },
+            onOpenSettings: {
+                hide()
+                showSettingsSheet = true
+            },
+            onCloseDrawer: {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showLeftExplorer = false
+                }
+            },
+            initialActivity: explorerActivity,
+            isDocked: docked,
+            onToggleDock: canDock ? { withAnimation(IDEMotion.panel) { dockExplorer.toggle() } } : nil
+        )
+    }
+
+    /// The window split for `size` (see IDELayoutPlan).
+    private func layoutPlan(_ size: CGSize) -> IDELayoutPlan {
+        IDELayoutPlan(size: size, regularWidth: horizontalSizeClass == .regular, dockExplorer: dockExplorer,
+                      explorerOpen: showLeftExplorer, explorerPreferredWidth: explorerPreferredWidth,
+                      agentOpen: showRightAIPanel, agentRatio: rightAIPanelRatio)
+    }
+
+    /// Drag to resize the docked explorer; double tap for the default width.
+    private func explorerResizeHandle(plan: IDELayoutPlan, palette: IDEColorPalette) -> some View {
+        Rectangle()
+            .fill(Color(hex: palette.headerBackground))
+            .frame(width: IDELayoutPlan.explorerHandleWidth)
+            .overlay(Capsule().fill(Color(hex: palette.gutterForeground).opacity(0.55)).frame(width: 3, height: 34))
+            .overlay(Rectangle().fill(Color.white.opacity(0.07)).frame(width: 1), alignment: .leading)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                    .onChanged { value in
+                        if dragStartExplorerWidth == nil { dragStartExplorerWidth = plan.explorerWidth }
+                        let base = dragStartExplorerWidth ?? plan.explorerWidth
+                        // Whole points, and only when it moved (each change re-lays out the editor).
+                        let next = min(max(base + value.translation.width, IDELayoutPlan.explorerMinWidth),
+                                       IDELayoutPlan.explorerMaxWidth).rounded()
+                        if next != explorerPreferredWidth { explorerPreferredWidth = next }
+                    }
+                    .onEnded { _ in
+                        dragStartExplorerWidth = nil
+                        UserDefaults.standard.set(Double(explorerPreferredWidth), forKey: "3012.layout.explorerWidth")
+                    }
+            )
+            .onTapGesture(count: 2) {
+                withAnimation(.easeInOut(duration: 0.18)) { explorerPreferredWidth = IDELayoutPlan.explorerDefaultWidth }
+                UserDefaults.standard.removeObject(forKey: "3012.layout.explorerWidth")
+            }
+            .accessibilityLabel(preferences.tr("Đổi độ rộng Explorer", "Resize the explorer"))
     }
 
     private func flushPendingSaveSideEffects() {

@@ -56,6 +56,10 @@ public struct LeftExplorerDrawer: View {
     var onCloseDrawer: () -> Void
     /// View chosen in the activity bar (Explorer / Search / Source Control).
     var initialActivity: SidebarActivityTab = .explorer
+    /// Beside the editor (wide windows): opening a file or a sheet leaves it open, like VS Code's side bar.
+    var isDocked: Bool = false
+    /// Pins / unpins the explorer beside the editor; nil where the window is too narrow to dock.
+    var onToggleDock: (() -> Void)? = nil
 
     @ObservedObject private var githubAuth = GitHubAccountService.shared
 
@@ -125,9 +129,13 @@ public struct LeftExplorerDrawer: View {
         onJumpToSearchHit: ((URL, Int) -> Void)? = nil,
         onOpenSettings: @escaping () -> Void,
         onCloseDrawer: @escaping () -> Void,
-        initialActivity: SidebarActivityTab = .explorer
+        initialActivity: SidebarActivityTab = .explorer,
+        isDocked: Bool = false,
+        onToggleDock: (() -> Void)? = nil
     ) {
         self.initialActivity = initialActivity
+        self.isDocked = isDocked
+        self.onToggleDock = onToggleDock
         self.workspace = workspace
         self.preferences = preferences
         self.liveServer = liveServer
@@ -152,8 +160,13 @@ public struct LeftExplorerDrawer: View {
         self.onCloseDrawer = onCloseDrawer
     }
 
+    /// After opening a file, a sheet or a picker: the floating drawer gets out of the way; the docked one stays.
+    private func dismissIfFloating() {
+        if !isDocked { onCloseDrawer() }
+    }
+
     private func presentLocalPicker(_ mode: WorkspaceDocumentPickerMode) {
-        onCloseDrawer()
+        dismissIfFloating()
         NativeDocumentPickerPresenter.shared.presentResourcePicker(
             mode: mode,
             initialDelay: 0.28,
@@ -180,7 +193,7 @@ public struct LeftExplorerDrawer: View {
     }
 
     private func triggerOpenSingleFile() {
-        onCloseDrawer()
+        dismissIfFloating()
         if let onRequestOpenSingleFile {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
                 onRequestOpenSingleFile()
@@ -191,7 +204,7 @@ public struct LeftExplorerDrawer: View {
     }
 
     private func triggerOpenFolder() {
-        onCloseDrawer()
+        dismissIfFloating()
         if let onRequestOpenFolder {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
                 onRequestOpenFolder()
@@ -202,7 +215,7 @@ public struct LeftExplorerDrawer: View {
     }
 
     private func triggerImportZip() {
-        onCloseDrawer()
+        dismissIfFloating()
         if let onRequestImportZip {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) {
                 onRequestImportZip()
@@ -323,6 +336,14 @@ public struct LeftExplorerDrawer: View {
                         .font(.system(size: 10.5, weight: .bold))
                         .foregroundColor(Color(hex: palette.gutterForeground))
                     Spacer()
+                    if let onToggleDock {
+                        IDEIconButton(icon: isDocked ? "pin.fill" : "pin",
+                                      label: isDocked ? preferences.tr("Bỏ ghim (Explorer nổi trên trình soạn thảo)", "Unpin (explorer floats over the editor)")
+                                                      : preferences.tr("Ghim Explorer cạnh trình soạn thảo", "Pin the explorer beside the editor"),
+                                      color: Color(hex: isDocked ? palette.accent : palette.gutterForeground), size: 12) {
+                            onToggleDock()
+                        }
+                    }
                     IDEIconButton(icon: "xmark", label: "Đóng sidebar", color: Color(hex: palette.gutterForeground), size: 13) {
                         onCloseDrawer()
                     }
@@ -444,7 +465,7 @@ public struct LeftExplorerDrawer: View {
             newItemName = ""
             targetParentDir = nil
             if created != nil {
-                onCloseDrawer()
+                dismissIfFloating()
             }
         }
         .compatibleTextInputAlert(
@@ -493,7 +514,7 @@ public struct LeftExplorerDrawer: View {
             Task {
                 if let localMirror = await sshService.createRemoteFile(named: name) {
                     workspace.openFile(at: localMirror)
-                    onCloseDrawer()
+                    dismissIfFloating()
                 }
             }
         }
@@ -648,6 +669,8 @@ public struct LeftExplorerDrawer: View {
                 headerIcon("arrow.clockwise", preferences.tr("Tải lại", "Reload"), palette) {
                     workspace.reloadTree()
                     workspace.refreshAvailableWorkspaces()
+                    // A codespace's project also asks the codespace for its changes.
+                    if CodespaceWorkspaceService.shared.active != nil { CodespaceWorkspaceService.shared.syncNow() }
                 }
                 headerIcon("arrow.down.right.and.arrow.up.left", preferences.tr("Thu gọn tất cả", "Collapse all"), palette) {
                     ExplorerStateStore.shared.collapseAll()
@@ -659,11 +682,11 @@ public struct LeftExplorerDrawer: View {
                         Button { triggerImportZip() } label: { Label(preferences.tr("Nhập .zip…", "Import .zip…"), systemImage: "doc.zipper") }
                     }
                     Section {
-                        Button { onCloseDrawer(); onOpenPCSyncSheet() } label: { Label("PC Sync", systemImage: "desktopcomputer") }
-                        Button { onCloseDrawer(); onOpenLiveShareSheet() } label: {
+                        Button { dismissIfFloating(); onOpenPCSyncSheet() } label: { Label("PC Sync", systemImage: "desktopcomputer") }
+                        Button { dismissIfFloating(); onOpenLiveShareSheet() } label: {
                             Label(preferences.tr("Chia sẻ Live :\(liveServer.port)", "Share Live :\(liveServer.port)"), systemImage: "dot.radiowaves.left.and.right")
                         }
-                        Button { onCloseDrawer(); onOpenPowerToolsSheet() } label: { Label("Tools", systemImage: "wrench.and.screwdriver") }
+                        Button { dismissIfFloating(); onOpenPowerToolsSheet() } label: { Label("Tools", systemImage: "wrench.and.screwdriver") }
                         Button { onOpenTheosBuilder() } label: { Label("Theos", systemImage: "hammer") }
                         Button { onOpenXtoolBuilder() } label: { Label("xtool", systemImage: "cube.transparent") }
                     }
@@ -687,13 +710,13 @@ public struct LeftExplorerDrawer: View {
                 HStack(spacing: 6) {
                     if pcSync?.isConnected == true {
                         statusPill("desktopcomputer", pcSync?.transportMode == .wifiLAN ? "PC Sync · Wi-Fi" : "PC Sync · 4G/5G") {
-                            onCloseDrawer()
+                            dismissIfFloating()
                             onOpenPCSyncSheet()
                         }
                     }
                     if liveServer.isShareLinkEnabled {
                         statusPill("dot.radiowaves.left.and.right", "Share (\(liveServer.sharedViewerCount))") {
-                            onCloseDrawer()
+                            dismissIfFloating()
                             onOpenLiveShareSheet()
                         }
                     }
@@ -729,6 +752,8 @@ public struct LeftExplorerDrawer: View {
                 .padding(.bottom, 6)
             }
 
+            CodespaceWorkspaceBanner(preferences: preferences, palette: palette, onShowTerminal: { dismissIfFloating() })
+
             FileTreeView(
                 workspace: workspace,
                 palette: palette,
@@ -737,7 +762,7 @@ public struct LeftExplorerDrawer: View {
                         workspace.extractZipAtURL(url)
                     } else {
                         workspace.openFile(at: url)
-                        onCloseDrawer()
+                        dismissIfFloating()
                     }
                 },
                 onExtractZip: { workspace.extractZipAtURL($0) },
@@ -758,7 +783,7 @@ public struct LeftExplorerDrawer: View {
                 },
                 onOpenTerminal: { dir in
                     let guest = AlpineRuntimeService.shared.guestPath(for: dir)
-                    onCloseDrawer()
+                    dismissIfFloating()
                     NotificationCenter.default.post(name: .cityiscodingRunInTerminal, object: nil,
                                                     userInfo: ["command": "cd " + SSHWorkspaceService.shellQuote(guest)])
                 }
@@ -856,7 +881,7 @@ public struct LeftExplorerDrawer: View {
                                 onJumpToSearchHit(hit.url, hit.line)
                             } else {
                                 workspace.openFile(at: hit.url)
-                                onCloseDrawer()
+                                dismissIfFloating()
                             }
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
@@ -1710,7 +1735,7 @@ public struct LeftExplorerDrawer: View {
                                 remotePath: sshService.currentRemoteDirectory,
                                 into: workspace
                             ) != nil {
-                                onCloseDrawer()
+                                dismissIfFloating()
                             }
                         }
                     } label: {
@@ -1760,7 +1785,7 @@ public struct LeftExplorerDrawer: View {
                                 Task {
                                     if let localMirror = await sshService.downloadRemoteFileToLocalCache(remotePath: entry.fullPath) {
                                         workspace.openFile(at: localMirror)
-                                        onCloseDrawer()
+                                        dismissIfFloating()
                                     }
                                 }
                             }
@@ -1853,7 +1878,7 @@ public struct LeftExplorerDrawer: View {
                             ForEach(extStore.snippets.prefix(16)) { snip in
                                 Button {
                                     onInsertSnippet(snip.body)
-                                    onCloseDrawer()
+                                    dismissIfFloating()
                                 } label: {
                                     Text(snip.prefix)
                                         .font(.system(size: 11, weight: .bold, design: .monospaced))
