@@ -249,7 +249,7 @@ struct AgentKnowledgeSection: View {
                     .font(.footnote)
                     .foregroundColor(.secondary)
             }
-            Toggle("Tự dựng & cập nhật đồ thị graphify (máy ảo)", isOn: $map.autoGraphify)
+            Toggle("Tự cài graphify, dựng & cập nhật đồ thị (máy ảo)", isOn: $map.autoGraphify)
             Text("Bản đồ dự án: \(map.fileCount) file" + (map.building ? " · đang quét…" : "") + (map.note.isEmpty ? "" : " · " + map.note) + " · /map, /graphify.")
                 .font(.footnote)
                 .foregroundColor(.secondary)

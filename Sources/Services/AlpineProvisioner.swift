@@ -113,8 +113,11 @@ public final class AlpineProvisioner: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 let cameOnline = satisfied && !self.hasNetwork
+                let couldDownload = self.mayDownload
                 self.hasNetwork = satisfied
                 self.isExpensive = expensive
+                // A network to download over again: graphify may still be missing in the running VM.
+                if self.mayDownload && !couldDownload { self.installGraphifyInBackground() }
                 guard satisfied, !(expensive && self.wifiOnly), self.autoProvision, !self.isRunning else { return }
                 // The moment a usable network appears: resume a wait, retry a failure, or do the first check.
                 var shouldRun = self.phase == .waitingForWiFi || (cameOnline && self.lastCheck == nil)
@@ -129,10 +132,22 @@ public final class AlpineProvisioner: ObservableObject {
 
     /// Called after Alpine has booted: installs whatever is missing, silently does nothing when complete.
     public func runIfNeeded() async {
-        guard autoProvision else { return }
-        // Without JIT the install still runs (a fresh VM without node/python is useless), but at the lowest CPU
-        // priority (`nice` in `install`), so the shell stays responsive while apk works in the background.
-        await run(force: false)
+        if autoProvision {
+            // Without JIT the install still runs (a fresh VM without node/python is useless), but at the lowest CPU
+            // priority (`nice` in `install`), so the shell stays responsive while apk works in the background.
+            await run(force: false)
+        }
+        installGraphifyInBackground()
+    }
+
+    /// A network the packages may be downloaded over: any, but not a metered one while "Wi-Fi only" is on.
+    private var mayDownload: Bool { hasNetwork && !(isExpensive && wifiOnly) }
+
+    /// graphify in every terminal VM (ProjectMapService.installGraphifyIfNeeded, its own "auto graphify" setting): after
+    /// the packages (it uses their python3), in the background, under the same network rule as the packages.
+    private func installGraphifyInBackground() {
+        guard !isRunning, mayDownload else { return }
+        Task { @MainActor in await ProjectMapService.shared.installGraphifyIfNeeded() }
     }
 
     /// Re-checks right now (also used by the "Install now" button).

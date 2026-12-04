@@ -122,14 +122,23 @@ public enum GraphContext {
 
     // MARK: - graphify in the terminal VM
 
-    /// Installs graphify once (uv + `graphifyy`) and brings `graphify-out/` of the project at `guestPath` up to date.
-    /// `graphify update` is AST only (no LLM, no key) and re-reads only the files that changed, and builds the graph
-    /// from scratch when there is none yet. graphify needs Python ≥ 3.11.5: the distribution's own is used when it is
-    /// recent enough (Alpine, Ubuntu 24.04, Void), otherwise uv downloads one (Debian 12 / DietPi, Ubuntu 22.04).
-    /// uv is its static musl build from GitHub, checked against its published SHA-256, so it runs on every guest.
-    public static func vmScript(guestPath: String) -> String {
-        let quoted = "'" + guestPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        return """
+    /// Where musl VMs (Alpine, Alpine Tiny, OpenWrt) get graphify's compiled tree-sitter packages: PyPI has no
+    /// musllinux aarch64 wheels for them and their source packages lack tree_sitter/parser.h, so this project's CI
+    /// builds them (.github/workflows/graphify-wheels.yml) and publishes them with a manifest of their SHA-256 sums and
+    /// the graphifyy version they belong to.
+    public static let muslWheelsURL = "https://github.com/cityiscoding/cityiscoding_vscode/releases/download/graphify-musl-wheels"
+
+    /// Installs graphify once (uv + `graphifyy`) and prints nothing when it is there. Runs on its own as soon as a
+    /// terminal VM is ready (ProjectMapService.installGraphifyIfNeeded) and first in every `vmScript`. graphify needs
+    /// Python ≥ 3.11.5: the distribution's own is used when it is recent enough (Alpine, Ubuntu 24.04, Void), otherwise
+    /// uv downloads one (Debian 12 / DietPi, Ubuntu 22.04). uv is its static musl build from GitHub, checked against its
+    /// published SHA-256, so it runs on every guest.
+    /// musl (Alpine, Alpine Tiny, OpenWrt): wheels only (`--no-build`), from PyPI and the `muslWheelsURL` manifest (each
+    /// file checked against its SHA-256), with graphifyy pinned to the version they were built for. A package the CI
+    /// could not build is dropped (an override no platform matches), and graphify then skips files in that language.
+    /// Building there is never tried: the parsers' source packages lack tree_sitter/parser.h.
+    public static var installScript: String {
+        """
         export PATH="$HOME/.local/bin:$PATH"
         get() { curl -fsSL --retry 3 -o "$1" "$2" 2>/dev/null || wget -q -O "$1" "$2"; }
         devtools() {
@@ -138,6 +147,36 @@ public enum GraphContext {
           elif command -v xbps-install >/dev/null 2>&1; then xbps-install -Sy base-devel python3-devel
           elif command -v apk >/dev/null 2>&1; then apk --wait 600 add --no-progress build-base python3-dev
           fi >/dev/null 2>&1
+        }
+        uvtool() { nice -n 10 uv tool install --python-preference system "$@" 2>&1 | tail -n 6; }
+        # Fails (1) when the manifest or one of its wheels cannot be had.
+        muslwheels() {
+          W=$(mktemp -d) || return 1
+          R=\(muslWheelsURL)
+          V=""
+          if get "$W/manifest" "$R/manifest-$(uname -m).txt"; then
+            : > "$W/overrides.txt"
+            while read -r kind a b c; do
+              case "$kind" in
+                graphifyy) V=$a ;;
+                wheel)
+                  case "$b" in *.whl) ;; *) V=""; break ;; esac
+                  case "$b" in */* | .*) V=""; break ;; esac
+                  if ! get "$W/$b" "$R/$b" || [ "$(sha256sum "$W/$b" | cut -d ' ' -f 1)" != "$a" ]; then
+                    echo "graphify: gói dựng sẵn lỗi / prebuilt wheel failed: $b"; V=""; break
+                  fi ;;
+                exclude) echo "$a ; sys_platform == 'never'" >> "$W/overrides.txt" ;;
+              esac
+            done < "$W/manifest"
+          fi
+          [ -n "$V" ] || { rm -rf "$W"; return 1; }
+          echo "graphify: gói dựng sẵn cho musl / prebuilt musl wheels (graphifyy $V)"
+          if [ -s "$W/overrides.txt" ]; then
+            uvtool --no-build --find-links "$W" --overrides "$W/overrides.txt" "graphifyy==$V"
+          else
+            uvtool --no-build --find-links "$W" "graphifyy==$V"
+          fi
+          rm -rf "$W"
         }
         if ! command -v graphify >/dev/null 2>&1; then
           echo "graphify: cài lần đầu / first install (uv + graphifyy)"
@@ -155,15 +194,30 @@ public enum GraphContext {
             rm -rf "$T"
           fi
           command -v uv >/dev/null 2>&1 || { echo "graphify: không tải được uv / could not download uv"; exit 3; }
-          nice -n 10 uv tool install --python-preference system graphifyy 2>&1 | tail -n 6
-          # No prebuilt wheel for a grammar on this system: build it from source.
-          if ! command -v graphify >/dev/null 2>&1; then
-            echo "graphify: cần trình biên dịch / building from source"
-            devtools
-            nice -n 10 uv tool install --python-preference system graphifyy 2>&1 | tail -n 6
+          if ls /lib/ld-musl-*.so.1 >/dev/null 2>&1; then
+            # Straight from PyPI only when the prebuilt set cannot be had (it works once PyPI has musl wheels).
+            muslwheels || uvtool --no-build graphifyy
+          else
+            uvtool graphifyy
+            # No prebuilt wheel for a grammar on this system: build it from source.
+            if ! command -v graphify >/dev/null 2>&1; then
+              echo "graphify: cần trình biên dịch / building from source"
+              devtools
+              uvtool graphifyy
+            fi
           fi
           command -v graphify >/dev/null 2>&1 || { echo "graphify: cài không thành công / install failed"; exit 4; }
         fi
+        """
+    }
+
+    /// Installs graphify if needed (`installScript`) and brings `graphify-out/` of the project at `guestPath` up to
+    /// date. `graphify update` is AST only (no LLM, no key) and re-reads only the files that changed, and builds the
+    /// graph from scratch when there is none yet.
+    public static func vmScript(guestPath: String) -> String {
+        let quoted = "'" + guestPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        return installScript + """
+
         cd \(quoted) || exit 2
         OUT=$(PYTHONHASHSEED=0 nice -n 15 graphify update . 2>&1); RC=$?
         printf '%s\\n' "$OUT" | grep -v -i -E 'gemini|^$' | tail -n 4

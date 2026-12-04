@@ -35,6 +35,9 @@ case "toolchain-launch":
 case "graphify":
     // graphify PATH: install graphify if needed and build / update the graph of the project at PATH (ProjectMapService).
     print(GraphContext.vmScript(guestPath: argument(1, "guest path")), terminator: "")
+case "graphify-install":
+    // What the app runs on its own once a terminal VM is ready: install graphify if it is missing (ProjectMapService).
+    print(GraphContext.installScript, terminator: "")
 case "toolchain-poll":
     print(ToolchainJob.pollScript(offset: Int(argument(1, "offset")) ?? 0), terminator: "")
 case "distro":

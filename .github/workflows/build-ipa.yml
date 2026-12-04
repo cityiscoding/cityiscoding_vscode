@@ -7,9 +7,10 @@ on:
     paths-ignore:
       - 'BuildServer/**'
       - '.github/workflows/build-server.yml'
-      # Guest boot tests (Linux runner) do not change the IPA.
+      # Guest boot tests (Linux runner) and the musl wheels for graphify do not change the IPA.
       - 'Tools/ci/**'
       - '.github/workflows/linux-guests.yml'
+      - '.github/workflows/graphify-wheels.yml'
       - '**.md'
   pull_request:
     branches: [ main, master ]
@@ -32,7 +33,7 @@ jobs:
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # Full history (small repo) so every file can get its last-commit time below.
           fetch-depth: 0
@@ -68,7 +69,7 @@ jobs:
 
       - name: Cache XcodeGen binary
         id: xcodegen-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .tools/xcodegen
           key: xcodegen-2.43.0-${{ runner.os }}-${{ runner.arch }}
@@ -89,7 +90,7 @@ jobs:
 
       - name: Restore prebuilt Alpine runtime (iSH core + rootfs)
         id: runtime-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: Runtime/dist
           key: alpine-runtime-${{ hashFiles('Runtime/ish.lock', 'Runtime/alpine.lock', 'Runtime/bridge/**', 'Runtime/scripts/**', 'Runtime/overlay/**') }}
@@ -100,7 +101,7 @@ jobs:
 
       - name: Save Alpine runtime cache (so later runs skip the build)
         if: steps.runtime-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: Runtime/dist
           key: ${{ steps.runtime-cache.outputs.cache-primary-key }}
@@ -163,7 +164,7 @@ jobs:
         run: xcodegen generate
 
       - name: Cache Swift Package Manager
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/Library/Caches/org.swift.swiftpm
@@ -178,7 +179,7 @@ jobs:
 
       - name: Restore DerivedData (compiled packages + app objects)
         id: dd-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             build/Build
@@ -252,7 +253,7 @@ jobs:
 
       - name: Save DerivedData (next build only recompiles what changed)
         if: always() && steps.build.outcome != 'cancelled' && steps.build.outcome != 'skipped'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             build/Build
@@ -260,7 +261,7 @@ jobs:
           key: ${{ steps.dd-cache.outputs.cache-primary-key }}
 
       - name: Cache QEMU engine download
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/qemu-engine-cache
           key: qemu-engine-${{ hashFiles('Engine/qemu/utm.lock', 'Engine/qemu/embed.sh') }}
@@ -290,7 +291,7 @@ jobs:
           ls -lh cityiscoding-vscode-sync.vsix
 
       - name: Upload Cityiscoding-Unsigned.ipa Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Cityiscoding-Unsigned-IPA
           path: Cityiscoding-Unsigned.ipa
@@ -298,7 +299,7 @@ jobs:
           retention-days: 30
 
       - name: Upload Cityiscoding-VSCode-Sync-VSIX Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Cityiscoding-VSCode-Sync-VSIX
           path: cityiscoding-vscode-sync.vsix

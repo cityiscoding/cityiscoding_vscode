@@ -252,6 +252,14 @@ private struct VirtualMachineDetail: View {
             if vm.mode == .terminal {
                 Toggle(preferences.tr("RAM tự động theo bộ nhớ còn trống", "Auto RAM from free memory"), isOn: $autoMemory)
                     .disabled(locked)
+                if autoMemory {
+                    let limit = VirtualMachineService.autoMemoryGrowthLimitMB
+                    Text(preferences.tr(
+                        "Tự giảm khi iPhone thiếu bộ nhớ; tự tăng tối đa \(limit) MB để app ít bị iOS đóng khi chạy nền (máy ảo càng lớn, app càng dễ bị đóng).",
+                        "Shrinks when the iPhone runs short; grows to \(limit) MB at most so iOS is less likely to end the app in the background (the bigger the VM, the sooner it does)."))
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
             }
             Stepper(value: $memoryMB, in: 256...VirtualMachineService.maximumMemoryMB, step: 256) {
                 Text(verbatim: (vm.mode == .terminal && autoMemory ? preferences.tr("RAM tối thiểu: ", "Minimum RAM: ") : "RAM: ") + "\(memoryMB) MB")

@@ -29,7 +29,7 @@ jobs:
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download pinned UTM release
         run: |
@@ -101,7 +101,7 @@ jobs:
           (cd "$RUNNER_TEMP/engine" && du -sh . && ls)
 
       - name: Upload engine candidate
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: qemu-engine-${{ matrix.variant }}
           path: ${{ runner.temp }}/engine

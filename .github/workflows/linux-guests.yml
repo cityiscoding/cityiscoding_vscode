@@ -29,6 +29,7 @@ on:
       - 'Sources/Services/NativeGitClone.swift'
       - 'Tools/ci/**'
       - '.github/workflows/linux-guests.yml'
+      - '.github/workflows/graphify-wheels.yml'
   workflow_dispatch:
 
 permissions:
@@ -44,7 +45,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Swift when unavailable
         run: |
           if ! command -v swiftc >/dev/null 2>&1; then
@@ -58,6 +59,10 @@ jobs:
         run: |
           swiftc -swift-version 5 -parse-as-library Sources/Services/QMPClient.swift Tools/ci/qmp-regression/main.swift -o "$RUNNER_TEMP/qmp-test"
           "$RUNNER_TEMP/qmp-test"
+      - name: Check the graphify wheel tools (musl VMs)
+        run: |
+          python3 -m py_compile Tools/ci/graphify_wheels.py
+          sh -n Tools/ci/graphify-wheels-build.sh
       - name: Check log persistence, capture and privacy
         run: |
           swiftc -swift-version 5 -D DIAGNOSTIC_TESTING Sources/Services/AppDiagnosticLog.swift Tools/ci/log-regression/main.swift -o "$RUNNER_TEMP/log-test"
@@ -92,8 +97,18 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-system-arm
           python3 -I Tools/ci/qmp_device_smoke.py
 
+  # graphify's compiled packages for the musl guests (Alpine, Alpine Tiny, OpenWrt): published before they boot, so the
+  # graphify check below installs what the app installs. Built only when graphifyy changed; boots run even if it fails.
+  graphify-wheels:
+    name: graphify wheels for musl
+    uses: ./.github/workflows/graphify-wheels.yml
+    permissions:
+      contents: write
+
   boot:
     name: Boot ${{ matrix.guest }}
+    needs: graphify-wheels
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     strategy:
@@ -106,7 +121,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Swift (for the script generator)
         run: |
@@ -126,6 +141,7 @@ jobs:
           echo "SCRIPTGEN=$RUNNER_TEMP/scriptgen" >> "$GITHUB_ENV"
           "$RUNNER_TEMP/scriptgen" hooks CI | sh -n && echo "hooks parse"
           "$RUNNER_TEMP/scriptgen" graphify "/root/it's a project" | sh -n && echo "graphify script parses"
+          "$RUNNER_TEMP/scriptgen" graphify-install | sh -n && echo "graphify install script parses"
 
       # An hour-long emulated install is not repeated for scripts that already passed: listed in
       # Tools/ci/verified.txt, or recorded in the cache by an earlier successful run.
@@ -141,7 +157,7 @@ jobs:
       - name: Look for an earlier pass of these scripts
         id: passed
         if: steps.scripts.outputs.listed != 'true'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: guest-passed.txt
           key: guest-passed-${{ matrix.guest }}-${{ steps.scripts.outputs.value }}
@@ -168,14 +184,14 @@ jobs:
 
       - name: Record the pass for later runs
         if: steps.note.outcome == 'success'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: guest-passed.txt
           key: guest-passed-${{ matrix.guest }}-${{ steps.scripts.outputs.value }}
 
       - name: Keep the serial console
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: console-${{ matrix.guest }}
           path: ${{ runner.temp }}/guest/console.log

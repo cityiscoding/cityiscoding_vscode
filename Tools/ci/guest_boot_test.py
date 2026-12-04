@@ -412,9 +412,10 @@ def check_toolchain(work, port):
 
 
 def check_graphify(work, port):
-    """graphify as the app runs it after edits (GraphContext.vmScript, the real text): the first run installs uv +
-    graphifyy and builds the graph, a second run after an edit updates it. Reported, never fails the boot test: it
-    downloads from GitHub and PyPI, and a guest without prebuilt wheels compiles the grammars for a long time."""
+    """graphify as the app runs it: installed on its own once the VM is ready (GraphContext.installScript, started by
+    AlpineProvisioner; a second run must do nothing), then the graph is built and, after an edit, updated
+    (GraphContext.vmScript, the real text). Reported, never fails the boot test: it downloads from GitHub and PyPI
+    (musl guests: the wheels graphify-wheels.yml publishes)."""
     project = "/root/graphify-ci"
     code, output = ssh(work, port, f"rm -rf {project} && mkdir -p {project}/Sources && cd {project} && "
                        "printf 'struct Engine {\\n  func start() { Helper().run() }\\n}\\n' > Sources/Engine.swift && "
@@ -424,15 +425,32 @@ def check_graphify(work, port):
         annotate("warning", f"graphify: could not create the sample project:\n{output[-600:]}")
         return
     began = time.time()
-    code, output = ssh(work, port, gen("graphify", project), timeout=25 * 60)
+    code, output = ssh(work, port, gen("graphify-install"), timeout=25 * 60)
+    install = int(time.time() - began)
+    if code == 124:
+        annotate("warning", "graphify: install still running after 25 minutes")
+        return
+    if code != 0:
+        annotate("warning", f"graphify: install failed (exit {code}) after {install} s:\n{output[-1500:]}")
+        return
+    how = " from the prebuilt musl wheels" if "prebuilt musl wheels" in output else ""
+    # The app runs it at every boot: once installed it must be quick and silent.
+    began = time.time()
+    code, again = ssh(work, port, gen("graphify-install"), timeout=5 * 60)
+    recheck = int(time.time() - began)
+    if code != 0 or again.strip():
+        annotate("warning", f"graphify: the install script did not stay quiet once installed (exit {code}):\n{again[-600:]}")
+        return
+    began = time.time()
+    code, output = ssh(work, port, gen("graphify", project), timeout=15 * 60)
     first = int(time.time() - began)
     if code == 124:
-        annotate("warning", "graphify: install + first build still running after 25 minutes")
+        annotate("warning", "graphify: first build still running after 15 minutes")
         return
     # graph.json is compact JSON: "label":"Engine".
     _, found = ssh(work, port, f"grep -q -E '\"label\": ?\"Engine\"' {project}/graphify-out/graph.json && echo label-found", timeout=60)
     if code != 0 or "label-found" not in found:
-        annotate("warning", f"graphify: install / first build failed (exit {code}) after {first} s:\n{output[-1500:]}")
+        annotate("warning", f"graphify: first build failed (exit {code}) after {first} s:\n{output[-1500:]}")
         return
     ssh(work, port, f"printf 'struct Extra {{ func go() {{}} }}\\n' > {project}/Sources/Extra.swift", timeout=60)
     began = time.time()
@@ -443,7 +461,8 @@ def check_graphify(work, port):
     if code != 0 or "label-found" not in found:
         annotate("warning", f"graphify: update after an edit failed (exit {code}) after {second} s:\n{output[-1500:]}")
         return
-    annotate("notice", f"graphify: installed and built in {first} s, updated after an edit in {second} s\n{found.strip()}")
+    annotate("notice", f"graphify: installed{how} in {install} s (checked again in {recheck} s), built in {first} s, "
+                       f"updated after an edit in {second} s\n{found.strip()}")
 
 
 def verify(work, port, checks=CHECKS):
@@ -829,6 +848,8 @@ def fingerprint(guest):
     else:
         parts = [gen("distro", CLOUD_IDS[guest]), gen("cloud-user-data", "KEY", distro_info(CLOUD_IDS[guest]).get("FAMILY", "debian"))]
     parts.append(gen("hooks", "CI"))
+    # Sent to every terminal VM once it is ready (AlpineProvisioner → ProjectMapService.installGraphifyIfNeeded).
+    parts.append(gen("graphify-install"))
     parts += [gen("toolchain-launch", system, "jq") for system in ("alpine", "debian", "ubuntu")]
     parts.append(upstream_identity(guest))
     # Cover host-side boot logic and helper-image configuration, not just generated text.

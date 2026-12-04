@@ -20,9 +20,9 @@ jobs:
       matrix:
         branch: [ v3.19, v3.21, v3.23 ]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Cache emulator build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: Runtime/.work/${{ matrix.branch }}
           key: compat-${{ matrix.branch }}-${{ hashFiles('Runtime/ish.lock', 'Runtime/alpine.lock', 'Runtime/bridge/**', 'Runtime/scripts/**', 'Runtime/overlay/**') }}

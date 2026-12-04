@@ -34,6 +34,8 @@ public final class ProjectMapService: ObservableObject {
     private var lastCheck = Date.distantPast
     private var graphifyWork: Task<Void, Never>?
     private var graphifyRunning = false
+    /// The run going on is `installGraphifyIfNeeded` installing graphify (minutes on a new VM).
+    private var graphifyInstalling = false
     /// Last failed automatic graphify run: automatic runs wait 6 h after it (the /graphify command does not).
     private var graphifyFailedAt = Date.distantPast
     private var graph: GraphContext.Graph?
@@ -329,7 +331,9 @@ public final class ProjectMapService: ObservableObject {
     /// `automatic`: started by an edit, so it only uses a VM that is already connected.
     public func runGraphify(automatic: Bool = false) async -> String {
         guard let root else { return "Chưa mở dự án." }
-        guard !graphifyRunning else { return "graphify đang chạy." }
+        guard !graphifyRunning else {
+            return graphifyInstalling ? "graphify đang được cài trong máy ảo, thử lại sau ít phút." : "graphify đang chạy."
+        }
         if automatic {
             guard VMGuestSSH.shared.isConnected else { return "" }
         } else {
@@ -351,6 +355,39 @@ public final class ProjectMapService: ObservableObject {
         }
         await refreshGraph()
         return ClaudeCodeSSHService.stripANSI(result.output)
+    }
+
+    /// Installs graphify in the connected terminal VM when it is missing (`GraphContext.installScript`), with no project
+    /// or edit needed: AlpineProvisioner calls this whenever a terminal VM is ready, so every terminal Linux has it.
+    /// Off together with "auto graphify"; after a failed install, automatic tries wait 6 h, as graph updates do.
+    public func installGraphifyIfNeeded() async {
+        guard autoGraphify, !graphifyRunning, VMGuestSSH.shared.isConnected,
+              Date().timeIntervalSince(graphifyFailedAt) > 6 * 3600 else { return }
+        graphifyRunning = true
+        defer {
+            graphifyRunning = false
+            graphifyInstalling = false
+        }
+        // One quick look first: installed (exit 0) is the usual answer; anything but "missing" (exit 1) is a VM problem.
+        // `|| exit 1`: busybox ash and dash answer 127 for a missing command, bash 1.
+        let check = await VMGuestSSH.shared.run(#"export PATH="$HOME/.local/bin:$PATH"; command -v graphify >/dev/null 2>&1 || exit 1"#, timeout: 60)
+        guard check.code == 1 else { return }
+        graphifyInstalling = true
+        note = "graphify: đang cài trong máy ảo…"
+        AppDiagnosticLog.shared.record("graphify", "missing in the VM: installing")
+        let started = Date()
+        let result = await VMGuestSSH.shared.run(GraphContext.installScript, timeout: 40 * 60)
+        let seconds = Int(Date().timeIntervalSince(started))
+        if result.code == 0 {
+            note = "graphify: đã cài trong máy ảo."
+            graphifyFailedAt = .distantPast
+            AppDiagnosticLog.shared.record("graphify", "installed in \(seconds) s")
+        } else {
+            note = "graphify: cài không thành công (mã \(result.code)), sẽ thử lại sau."
+            graphifyFailedAt = Date()
+            let output = ClaudeCodeSSHService.stripANSI(result.output).trimmingCharacters(in: .whitespacesAndNewlines)
+            AppDiagnosticLog.shared.record("graphify", "install failed (exit \(result.code)) after \(seconds) s: \(output.suffix(600))", level: "warning")
+        }
     }
 }
 

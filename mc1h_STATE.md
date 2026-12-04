@@ -325,3 +325,54 @@ User approved: apply the prepared fix, bump to 8.3.1 / 35, commit, push to main,
 Checks: pattern check on the real 3.25 + 3.24 index pages (3.25.0 tiny/cloudinit; 3.24.4 over 3.24.1 in a mixed folder;
 old pattern finds nothing on 3.25) passed; scriptgen hooks/graphify parse; fingerprints of alpine, dietpi,
 ubuntu-minimal, alpine-tiny, openwrt, void computed. VirtualMachineService.swift not compiled here (iOS-only).
+Result: committed 1fa4d28, pushed to main. Build IPA run 47299493777 success (DerivedData restored, app build 2 min) →
+release v8.3.1-b161. Linux guests run 47299493760 success: regressions + real boots of dietpi, ubuntu-minimal, openwrt,
+alpine, alpine-tiny (alpine-3.25.0 tiny, configured in 1 min, Alpine Linux v3.25 checks-ok), void.
+Seen, not fixed (pre-existing, also in run 47155942136 on 3.24.1): graphify install fails on Alpine guests (tiny and ISO):
+tree-sitter builds from source and the guest has no `cc`; Void builds it in 157 s. CI warns that actions/*@v4 run on
+Node.js 20 (deprecated, forced to Node 24). alpine-tiny's PASS notice is past GitHub's 10-notices-per-step cap (step
+conclusion is the signal).
+
+## Request 13 (2026-12-04) — implemented, not committed: "hoàn thiện" the three open items + "graphify cần được tự động cài ở tất cả terminal linux"
+Items: (1) graphify must install (automatically) on every terminal Linux; (2) Auto RAM vs iOS background kills;
+(3) CI actions @v4 → versions on Node 24. Ask before commit/push. Version bumped to 8.4.0 / build 36 (project.yml).
+Evidence (1): CI run 47299493760 graphify: ok on dietpi (399 s), ubuntu-minimal (117 s), void (157 s); fails on
+musl guests alpine, alpine-tiny, openwrt. graphifyy 0.9.126 (requires >=3.11.5,<3.15) on aarch64-musl: 13 pins have
+no musllinux aarch64 wheel on PyPI: tree-sitter 0.25.2 (per-Python) and grammars cpp 0.23.4, groovy 0.1.2, java 0.23.5,
+json 0.24.8, julia 0.23.1, kotlin 1.1.0, objc 3.0.2, php 0.23.11, ruby 0.23.1, typescript 0.23.2, verilog 1.0.3,
+zig 1.1.2. Grammar sdists lack src/tree_sitter/parser.h (compiling in the guest cannot work); tags v<version> exist
+(groovy: amaanq/tree-sitter-groovy). uv reads --python-version 3.11 as 3.11.0 (picks graphifyy 0.9.112): resolve per
+CPython at the lowest accepted patch (3.11.5, 3.12.0, 3.13.0, 3.14.0); numpy/networkx pins differ 3.11 vs 3.14.
+Done (1):
+- Tools/ci/graphify_wheels.py: `plan` (uv pip compile per CPython 3.11-3.14, per-Python musl wheel coverage, sources =
+  sdist then GitHub tag archive, compares with the published manifest → build=true|false) and `manifest`
+  (`graphifyy V` / `wheel sha256 file name==ver` / `exclude name ver` / `failed name ver`).
+- Tools/ci/graphify-wheels-build.sh: in quay.io/pypa/musllinux_1_2_aarch64, sdist then tag archive, version must equal
+  the pin, non-abi3 wheels for every CPython 3.11-3.14, auditwheel repair, a package lands whole or not at all.
+- .github/workflows/graphify-wheels.yml: workflow_call + dispatch(force) + weekly; ubuntu-24.04-arm; publishes (main
+  only) to prerelease `graphify-musl-wheels` (--latest=false): wheels first, manifest last, stale assets deleted.
+  linux-guests.yml calls it (job permissions contents: write); boot `needs` it with `if: !cancelled()`.
+  build-ipa ignores the new workflow file. Repo is public (API 200 without auth) → VMs download without a token.
+- GraphContext: `installScript` (install only, silent when installed) + `vmScript` = installScript + update.
+  musl: manifest + SHA-256-checked wheels, `uv tool install --no-build --find-links W [--overrides never-marker
+  excludes] graphifyy==V`; without the manifest `uv tool install --no-build graphifyy`; never builds on musl.
+  glibc: unchanged (PyPI, then devtools + build). scriptgen `graphify-install` prints installScript.
+- Automatic install: ProjectMapService.installGraphifyIfNeeded (autoGraphify setting, VM connected, quick
+  `command -v graphify || exit 1` check — ash/dash answer 127 — then installScript, 40 min, note + diagnostics log,
+  6 h backoff after failure); AlpineProvisioner.runIfNeeded → installGraphifyInBackground (after the packages, not
+  while a run is going, same Wi-Fi-only rule) and again when a usable network returns. Toggle label now says it installs.
+- guest_boot_test.check_graphify: graphify-install (as the app after boot), again (must be silent, exit 0), then build +
+  update; notice says "from the prebuilt musl wheels". Fingerprint includes the graphify-install script.
+Done (2): Auto RAM grows at most to backgroundSafeMB (35 % of physical RAM − reserve, 256-aligned); Debug.txt case
+(5636 MiB phone, 1536 configured) stays 1536 instead of 2304; preflight log + settings footnote show the limit.
+Done (3): checkout@v7, cache@v6 (+restore/save), upload-artifact@v7 in all workflows.
+Local checks (2026-12-04): plan run → 13 to build, all with sdist + tag archive; build script run locally (glibc x86_64,
+fake auditwheel, cc wrapper for uv's clang-built CPython flag): tree-sitter from sdist (cp312, cp313), groovy/zig fail on
+parser.h from sdist then build abi3 from the tag; manifest ok; uv pip compile --no-build --find-links (fake musl
+aarch64 wheels) resolves on 3.11.5 and 3.14, fails without them, drops zig with the override; install script against a
+local stand-in release (musl branch forced): exit 0 in 176 s, verilog excluded, `failed` line ignored, second run
+silent; update script builds the graph (verilog file skipped with graphify's warning). scriptgen (Swift 6.1.2) builds;
+both scripts parse in dash, busybox sh, bash; skills regression passes; workflows parse (PyYAML) with the new wiring;
+all 6 guest fingerprints compute. Not run: iOS compile (CI IPA build), the arm64 wheel job, real musl guests.
+Next checks after push: graphify-wheels job (arm64) builds + publishes; linux-guests notices for alpine, alpine-tiny,
+openwrt say "installed from the prebuilt musl wheels"; IPA build passes.
