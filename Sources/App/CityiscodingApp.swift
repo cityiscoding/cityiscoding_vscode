@@ -851,7 +851,6 @@ public struct MainIDEWorkspaceView: View {
         )
     }
 
-    @MainActor
     /// Loads the QEMU engine ahead of the VM start, only when the start will certainly use it: one process can hold
     /// just one of them, and the JIT engine is not certain until JIT is on (on iOS 26 not until StikDebug attaches).
     /// Called once the first screen is up: loading a framework of that size while it is built slowed it down.
@@ -868,6 +867,7 @@ public struct MainIDEWorkspaceView: View {
         }
     }
 
+    @MainActor
     private func openInitialVM() async {
         let vms = VirtualMachineService.shared
         let runtime = AlpineRuntimeService.shared
