@@ -507,7 +507,8 @@ struct VMSetupView: View {
                 Text(preferences.tr("Chưa thấy StikDebug hay StosDebug trên máy.", "Neither StikDebug nor StosDebug is installed."))
                     .font(.system(size: 12)).foregroundColor(.orange)
             }
-            if !jit.isEnabled || (jit.usesScript && !jit.debuggerAttached) {
+            // iOS 26 (TXM): once JIT is on, each VM start asks StikDebug / StosDebug by itself.
+            if !jit.isEnabled {
                 Button(preferences.tr("Bật JIT bằng \(jit.activeEnabler?.title ?? "StikDebug") ngay", "Enable JIT with \(jit.activeEnabler?.title ?? "StikDebug") now")) {
                     jit.requestForVirtualMachine()
                 }

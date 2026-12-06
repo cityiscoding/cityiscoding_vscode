@@ -200,7 +200,9 @@ public final class VirtualMachineService: ObservableObject {
             UserDefaults.standard.set(true, forKey: Self.jitStartingKey)
         } else {
             UserDefaults.standard.removeObject(forKey: Self.jitStartingKey)
-            // The JIT script detached at QEMU's brk #0x69 (or the start ended): log what it reported.
+            // The JIT script detached at QEMU's brk #0x69 (or the start ended): log what it reported. Nothing is
+            // released here: a line QEMU prints on stderr lands here too, and that can come before its brk #0x69,
+            // while the script must still be attached to prepare the code buffer (engineDidExit releases it).
             JITStatusService.shared.collectScriptReport()
         }
         // The point is to survive a crash a moment later.
@@ -291,7 +293,8 @@ public final class VirtualMachineService: ObservableObject {
         jitUpgradeAvailable = runState.isActive && runningWithoutJIT
         if jitUpgradeAvailable {
             // The no-JIT engine already runs in this process (one engine per process): the debugger that just
-            // attached cannot serve it. Let it go once its script has marked the app; the upgrade relaunches anyway.
+            // attached cannot serve it. Let it go if it answers the detach call (Cityiscoding's script, or a
+            // universal.js that took its handler); the upgrade relaunches anyway.
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 4_000_000_000)
                 guard self.runState.isActive, self.runningWithoutJIT else { return }
@@ -320,12 +323,17 @@ public final class VirtualMachineService: ObservableObject {
         }
         busyMessage = ""
         if mode == .jit {
-            JITStatusService.shared.requestForVirtualMachine()
+            // iOS 26 (TXM): the relaunch request carries the script; a second request here would race it.
+            if !JITStatusService.shared.usesScript { JITStatusService.shared.requestForVirtualMachine() }
             busyMessage = "Đang mở lại Cityiscoding với JIT…"
             JITStatusService.shared.relaunchWithJIT()
             return
         }
-        if mode == .automatic { JITStatusService.shared.refresh(); if !JITStatusService.shared.isEnabled { JITStatusService.shared.requestForVirtualMachine() } }
+        // iOS 26 (TXM): the start below asks StikDebug / StosDebug by itself, with the script that serves QEMU.
+        if mode == .automatic, !JITStatusService.shared.usesScript {
+            JITStatusService.shared.refresh()
+            if !JITStatusService.shared.isEnabled { JITStatusService.shared.requestForVirtualMachine() }
+        }
         guard let vm = primary, vm.installed else { return }
         do {
             try await start(vm, bootInstaller: false)
@@ -1394,6 +1402,13 @@ public final class VirtualMachineService: ObservableObject {
                 UserDefaults.standard.removeObject(forKey: Self.jitFailedKey)
             }
         }
+        // Cityiscoding's script stays attached until QEMU's brk #0x69. A start that ends before QEMU runs lets it go
+        // now, while StikDebug / StosDebug still answer: later, in the background, iOS may have suspended them, and
+        // every stop of the app would wait for them.
+        var engineStarted = false
+        defer {
+            if !interpreter, !engineStarted { jit.releaseDebuggerIfUnneeded(reason: "the VM start ended before QEMU ran") }
+        }
         if Task.isCancelled {
             busyMessage = ""
             throw CancellationError()
@@ -1454,6 +1469,7 @@ public final class VirtualMachineService: ObservableObject {
             runningID = nil
             throw error
         }
+        engineStarted = true
         AppDiagnosticLog.shared.record("vm", "Engine started; mode=\(vm.mode.rawValue), RAM=\(vm.memoryMB) MiB, interpreter=\(interpreter)")
         if !startedProcessCount {
             startedProcessCount = true
@@ -1536,6 +1552,8 @@ public final class VirtualMachineService: ObservableObject {
     private func engineDidExit(_ report: QEMUEngine.ExitReport) {
         // QEMU ended and the app is still here: whatever went wrong did not take the app with it.
         if jitStartUnproven { setJITStartPending(false) }
+        // QEMU ended before its brk #0x69: Cityiscoding's script is still attached and waits for nothing.
+        JITStatusService.shared.releaseDebuggerIfUnneeded(reason: "QEMU ended")
         socketTask?.cancel()
         socketTask = nil
         connectionGeneration = UUID()

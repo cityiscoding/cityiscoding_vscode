@@ -112,32 +112,40 @@ public final class JITStatusService: ObservableObject {
     /// Cityiscoding sends its own JIT script with the StikDebug request.
     public var usesScript: Bool { forceScript || Self.txmLikely }
 
-    /// When Cityiscoding last asked StikDebug / StosDebug to attach with its script (this process).
+    /// When Cityiscoding last asked StikDebug / StosDebug to attach with its script for a VM start (this process).
     private var scriptRequestedAt: Date?
     private var lastRequestAt: Date?
-    /// The nonce Cityiscoding's script of the latest request writes into the app once it is attached (0: none).
-    private var requestNonce: UInt64 = 0
+    /// The debugger attached now is the first one seen while a VM start of this process waited for its own request:
+    /// the script that request carried (StikDebug and StosDebug run the script a request brings instead of one of
+    /// their own). Cleared when that debugger goes, or when the script's report shows it went.
+    private var attachFollowsRequest = false
+    /// How long a VM start waits for StikDebug / StosDebug to attach after asking.
+    private static let scriptAttachWait: Double = 180
+    /// How long an attach still counts as the one a VM-start request brought. Past `scriptAttachWait` the start has
+    /// given up, and Cityiscoding's script is let go as soon as it is seen (`noteDebuggerState`).
+    private static let scriptAttachWindow: Double = 600
     /// universal.js (attached by StikDebug / StosDebug on its own) accepted Cityiscoding's handler during this attach.
     private var adoptedScript = false
     private var releasing = false
     /// Whether `refresh()` last saw a debugger attached (its changes are logged).
     private var sawDebugger = false
-    /// Asks Cityiscoding's script to detach once it has stayed attached `idleAttachLimit` seconds with no VM start.
-    private var idleRelease: Task<Void, Never>?
-    /// How long Cityiscoding's script may stay attached with no VM start using it. While a debugger is attached, every
-    /// stop of the app waits for StikDebug / StosDebug, which run in the background then, where iOS may suspend or end
-    /// them (and a debugger that goes away takes the app with it). A VM start asks again when it needs one.
-    private static let idleAttachLimit: UInt64 = 60
 
     private func log(_ text: String, level: String = "info") {
         AppDiagnosticLog.shared.record("jit", text, level: level)
     }
 
-    /// Cityiscoding's own script (of the latest request) is attached right now: it marked the app after attaching
-    /// and clears the mark before it detaches. Any other attached debugger may run a script that answers QEMU's
-    /// `brk #0x69` with an error (StikDebug's universal.js) or not at all.
+    /// Cityiscoding's own script is attached right now: the first attach seen while a VM start waited for its own
+    /// request (`scriptAttachWindow`). Nothing is written into the app to prove it: the app stays stopped from the
+    /// script's `vAttach` until its first `c`, and 8.6.0-8.6.1's marker write in that window is the leading suspect
+    /// for the black screen after a request (StikDebugJITScript). Any other attached debugger may run a script that answers QEMU's `brk #0x69` with an error
+    /// (StikDebug's universal.js) or not at all, and is asked which script it runs (`attachedScriptServesQEMU`).
     public var ownScriptAttached: Bool {
-        requestNonce != 0 && debuggerAttached && a3012_jit_marker_read() == requestNonce
+        attachFollowsRequest && debuggerAttached
+    }
+
+    /// A VM-start request of this process has not been answered by an attach yet (`scriptAttachWindow`).
+    private var scriptRequestOpen: Bool {
+        scriptRequestedAt.map { Date().timeIntervalSince($0) < Self.scriptAttachWindow } ?? false
     }
 
     /// JIT enablers Cityiscoding can ask (both open source, both run Cityiscoding's script on TXM devices).
@@ -170,16 +178,17 @@ public final class JITStatusService: ObservableObject {
         return URL(string: "\(scheme)://\(host)?\(q)")
     }
 
-    /// The script for a request from this process: it marks the app with `nonce` once attached.
-    private func scriptData(nonce: UInt64) -> String {
-        StikDebugJITScript.base64(markerAddress: a3012_jit_marker_address(), reportAddress: a3012_jit_report_address(),
-                                  nonce: nonce, pid: getpid())
+    /// The script for a request from this process: it serves QEMU for a VM start, otherwise it attaches and detaches.
+    private func scriptData(forVMStart: Bool) -> String {
+        StikDebugJITScript.base64(mode: forVMStart ? .serveQEMU : .attachOnly,
+                                  reportAddress: a3012_jit_report_address(), pid: getpid())
     }
 
     /// StikDebug (StikJIT INTEGRATION.md): stikdebug://enable-jit?bundle-id=<id>&pid=<pid>[&script-data=<base64>].
-    private func stikDebugURL(nonce: UInt64) -> URL? {
+    /// With a pid, StikDebug brings Cityiscoding back on screen right before it runs the script.
+    private func stikDebugURL(forVMStart: Bool) -> URL? {
         var query = [("bundle-id", bundleID), ("pid", String(getpid()))]
-        if usesScript { query.append(("script-data", scriptData(nonce: nonce))) }
+        if usesScript { query.append(("script-data", scriptData(forVMStart: forVMStart))) }
         return Self.url(scheme: "stikdebug", host: "enable-jit", query: query)
     }
 
@@ -187,32 +196,34 @@ public final class JITStatusService: ObservableObject {
     /// stosdebug://enableJIT?bundleId=<id>&appName=<name>&pid=<pid>&relaunchApp=false[&script=<base64>].
     /// `relaunchApp=false` keeps this process (StosDebug would otherwise relaunch Cityiscoding); StosDebug runs the script
     /// only where it detects TXM, like StikDebug.
-    private func stosDebugURL(nonce: UInt64) -> URL? {
+    private func stosDebugURL(forVMStart: Bool) -> URL? {
         var query = [("bundleId", bundleID), ("appName", AppBrand.name), ("pid", String(getpid())), ("relaunchApp", "false")]
-        if usesScript { query.append(("script", scriptData(nonce: nonce))) }
+        if usesScript { query.append(("script", scriptData(forVMStart: forVMStart))) }
         return Self.url(scheme: "stosdebug", host: "enableJIT", query: query)
     }
 
-    /// The script for the relaunched process: no mark (another process, another address). The new process finds it
-    /// attached without its mark and asks it through `brk #0xf00d` (x16 = 2), which this script answers.
-    private static var relaunchScriptData: String {
-        StikDebugJITScript.base64(markerAddress: 0, reportAddress: 0, nonce: 0, pid: 0)
+    /// The script for the relaunched process: no report (another process, another address). For a VM start the new
+    /// process finds it attached without having asked and asks it through `brk #0xf00d` (x16 = 2), which this script
+    /// answers; otherwise it attaches and detaches.
+    private static func relaunchScriptData(forVMStart: Bool) -> String {
+        StikDebugJITScript.base64(mode: forVMStart ? .serveQEMU : .attachOnly, reportAddress: 0, pid: 0)
     }
 
-    /// Starts Cityiscoding again with JIT (used to move a running no-JIT VM to the JIT engine). StosDebug relaunches
-    /// the app itself (`relaunchApp=true`); StikDebug launches it by bundle id once this process has ended. Without
-    /// an enabler (TrollStore JIT) the app just closes and the user opens it again.
-    public func relaunchWithJIT() {
+    /// Starts Cityiscoding again with JIT. `forVMStart`: the new process starts a VM at once (a running no-JIT VM
+    /// moves to the JIT engine), so the script stays attached for QEMU; otherwise (an extension patch) it attaches
+    /// and detaches. StosDebug relaunches the app itself (`relaunchApp=true`); StikDebug launches it by bundle id once
+    /// this process has ended. Without an enabler (TrollStore JIT) the app just closes and the user opens it again.
+    public func relaunchWithJIT(forVMStart: Bool = true) {
         var url: URL?
         switch activeEnabler {
         case .stosDebug?:
             var query = [("bundleId", bundleID), ("appName", AppBrand.name), ("relaunchApp", "true")]
-            if usesScript { query.append(("script", Self.relaunchScriptData)) }
+            if usesScript { query.append(("script", Self.relaunchScriptData(forVMStart: forVMStart))) }
             url = Self.url(scheme: "stosdebug", host: "enableJIT", query: query)
         case .some:
             var query = [("bundle-id", bundleID)]
             // The relaunched process gets a debugger it did not ask for: make sure it runs Cityiscoding's script.
-            if usesScript { query.append(("script-data", Self.relaunchScriptData)) }
+            if usesScript { query.append(("script-data", Self.relaunchScriptData(forVMStart: forVMStart))) }
             url = Self.url(scheme: "stikdebug", host: "enable-jit", query: query)
         case nil:
             url = nil
@@ -253,12 +264,13 @@ public final class JITStatusService: ObservableObject {
     /// Makes JIT usable for one QEMU start. Returns nil when QEMU may start, or what is wrong.
     ///
     /// - TXM (script mode): QEMU executes `brk #0x69` only while a debugger is attached, and only a script that
-    ///   prepares that region may be attached then: Cityiscoding's own (it marks the app, `ownScriptAttached`), or a
-    ///   universal.js that took Cityiscoding's handler. StikDebug's universal.js on its own (2026-03-29) answers 0x69
-    ///   with 0xE0000069 and leaves the region unprepared, so QEMU's translated code cannot run, and under it a Swift
-    ///   trap freezes the app (it never steps over a `brk` it does not know). Until 8.5.0 any debugger attached
-    ///   after a request was taken for Cityiscoding's script: the likely cause of the freeze, then the crash, after
-    ///   connecting from StikDebug / StosDebug. An attached debugger is no longer taken on trust.
+    ///   prepares that region may be attached then: Cityiscoding's own, or a universal.js that took Cityiscoding's
+    ///   handler. StikDebug's universal.js on its own (2026-03-29) answers 0x69 with 0xE0000069 and leaves the region
+    ///   unprepared, so QEMU's translated code cannot run, and under it a Swift trap freezes the app (it never steps
+    ///   over a `brk` it does not know). Until 8.5.0 any debugger attached after any earlier request was taken for
+    ///   Cityiscoding's script, with no time limit (a process StikDebug launched with universal.js, then a request,
+    ///   counted as Cityiscoding's script). Now only the first attach seen while this start waits for its own request
+    ///   is (`ownScriptAttached`); a debugger found attached otherwise is asked which script it runs.
     /// - Otherwise: JIT must be on (CS_DEBUGGED or the entitlement) and no debugger may still be attached: QEMU's
     ///   `brk` would stop the whole app under a debugger that has no script (Xcode, a plain attach).
     public func prepareForQEMU(status: @escaping (String) -> Void) async -> String? {
@@ -272,17 +284,17 @@ public final class JITStatusService: ObservableObject {
             let pending = scriptRequestedAt.map { Date().timeIntervalSince($0) < 60 } ?? false
             if !pending {
                 status("Đang mở \(activeEnabler?.title ?? "StikDebug") để bật JIT (kèm script iOS 26 của Cityiscoding)…")
-                guard requestEnable() else {
+                guard requestEnable(forVMStart: true) else {
                     return "Không thấy StikDebug hay StosDebug. Trên iOS 26 cần một trong hai (mã nguồn mở) để bật JIT cho máy ảo."
                 }
             }
             status("Chờ \(enabler.isEmpty ? "StikDebug" : enabler) gắn vào Cityiscoding… (quay lại Cityiscoding sau khi nó báo xong)")
-            guard await waitUntil(seconds: 180, { self.debuggerAttached }) else {
-                scriptRequestedAt = nil
+            guard await waitUntil(seconds: Self.scriptAttachWait, { self.debuggerAttached }) else {
+                // The request stays open: if the script attaches later, it is known as Cityiscoding's and let go.
                 log("no debugger attached within 3 min", level: "warning")
                 return "\(enabler.isEmpty ? "StikDebug" : enabler) chưa gắn vào Cityiscoding sau 3 phút. Kiểm tra file pairing, VPN (LocalDevVPN) rồi thử lại."
             }
-            scriptRequestedAt = nil
+            // Seen while this start's request is open: the attach is the script it carried (noteDebuggerState).
             return await attachedScriptServesQEMU(status: status)
         }
         if !isEnabled {
@@ -306,10 +318,9 @@ public final class JITStatusService: ObservableObject {
     /// TXM, a debugger is attached: nil when its script will prepare QEMU's code buffer, otherwise why the JIT engine
     /// must not start under it (the caller runs the VM without JIT in automatic mode).
     private func attachedScriptServesQEMU(status: @escaping (String) -> Void) async -> String? {
-        // Cityiscoding's script marks the app right after `vAttach`, a moment after P_TRACED appears. Without a
-        // request from this process (StikDebug relaunched it) there is no mark to wait for.
-        if requestNonce != 0, await waitUntil(seconds: 3, interval: 0.1, { self.ownScriptAttached }) {
-            log("Cityiscoding's script is attached")
+        noteDebuggerState()
+        if ownScriptAttached {
+            log("Cityiscoding's script is attached (it came with this start's request)")
             return nil
         }
         if adoptedScript { return nil }
@@ -339,6 +350,9 @@ public final class JITStatusService: ObservableObject {
             refresh()
         case .noAnswer:
             log("the attached script did not answer within 5 s", level: "warning")
+        case .detached:
+            log("the debugger detached before Cityiscoding's call", level: "warning")
+            refresh()
         }
         return "Debugger đang gắn vào Cityiscoding chạy script khác (thường là universal.js khi kết nối từ trong StikDebug / StosDebug), script đó không chuẩn bị được vùng JIT của QEMU nên lần này máy ảo không dùng JIT. Để có JIT: đóng hẳn Cityiscoding, mở lại từ màn hình chính rồi khởi động máy ảo; Cityiscoding sẽ tự mở StikDebug / StosDebug kèm script của mình."
     }
@@ -360,41 +374,49 @@ public final class JITStatusService: ObservableObject {
         }
     }
 
-    /// Logs a debugger that came or went since the last look; one that came is released when idle.
+    /// Logs a debugger that came or went since the last look. The first one after a VM-start request of this process
+    /// is the script that request carried.
+    ///
+    /// Nothing asks the script to detach on a timer (8.6.1 did after 60 s): that call is a `brk`, which stops the whole
+    /// app until the enabler answers, and by then StikDebug / StosDebug have been in the background long enough for
+    /// iOS to suspend them. A VM start ends the attach at QEMU's `brk #0x69`, a start that stops before it releases the
+    /// script at once (VirtualMachineService), and a request without a VM start leaves no script attached
+    /// (`StikDebugJITScript.Mode.attachOnly`).
     private func noteDebuggerState() {
+        // A report means Cityiscoding's script detached since the last look, even if a debugger is attached again.
+        collectScriptReport()
         let attached = debuggerAttached
         guard attached != sawDebugger else { return }
         sawDebugger = attached
         if attached {
-            log("debugger attached" + (ownScriptAttached ? " (Cityiscoding's script)" : ""))
-            if usesScript { releaseWhenIdle() }
+            // Set by a VM-start request, used up by the first attach after it.
+            if scriptRequestOpen {
+                attachFollowsRequest = true
+                scriptRequestedAt = nil
+            }
+            let after = lastRequestAt.map { ", \(AppHealthMonitor.duration(Date().timeIntervalSince($0))) after asking" } ?? ""
+            log("debugger attached" + (ownScriptAttached ? " (Cityiscoding's script for a VM start)" : "") + after)
+            // The start that asked is over (it waits `scriptAttachWait`): the script would wait for a QEMU that never
+            // comes, and the app would stop at every signal until it went.
+            if attachFollowsRequest, !VirtualMachineService.shared.startInFlight {
+                releaseDebuggerIfUnneeded(reason: "the VM start that asked for it is over")
+            }
         } else {
-            idleRelease?.cancel()
-            idleRelease = nil
+            attachFollowsRequest = false
             log("debugger detached")
         }
     }
 
-    /// Cityiscoding's script was seen attached: unless a VM start uses it, it is asked to detach after
-    /// `idleAttachLimit` seconds.
-    private func releaseWhenIdle() {
-        idleRelease?.cancel()
-        idleRelease = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: Self.idleAttachLimit * 1_000_000_000)
-            guard let self, !Task.isCancelled, self.debuggerAttached else { return }
-            if VirtualMachineService.shared.startInFlight {
-                // A start is preparing QEMU with it right now: look again later.
-                self.releaseWhenIdle()
-                return
-            }
-            self.releaseDebuggerIfUnneeded(reason: "no VM start used it within \(Self.idleAttachLimit) s")
-        }
-    }
-
-    /// Logs the report Cityiscoding's script left when it detached (once per detach).
+    /// Logs the report Cityiscoding's script left when it detached (once per detach). The script writes it right before
+    /// its `D`, so the attach it belonged to is over: a debugger attached by now is another one.
     func collectScriptReport() {
         let raw = a3012_jit_report_take()
         guard raw != 0 else { return }
+        attachFollowsRequest = false
+        if sawDebugger {
+            sawDebugger = false
+            log("debugger detached")
+        }
         guard let report = StikDebugJITScript.Report(raw: raw) else {
             log(String(format: "unreadable report from the JIT script: 0x%016llx", raw), level: "warning")
             return
@@ -405,6 +427,7 @@ public final class JITStatusService: ObservableObject {
     /// Back in Cityiscoding (willEnterForeground) soon after a request, or with a debugger attached: logs how far the
     /// attach got. A Debug.txt that ends right after this line shows the app was stopped from here on.
     private func noteReturn() {
+        noteDebuggerState()
         let attached = debuggerAttached
         let sinceRequest = lastRequestAt.map { Date().timeIntervalSince($0) }
         guard attached || (sinceRequest ?? .infinity) < 600 else { return }
@@ -412,12 +435,14 @@ public final class JITStatusService: ObservableObject {
         let state: String
         if !attached {
             state = "no debugger attached"
-        } else if ownScriptAttached {
-            state = "Cityiscoding's script attached"
         } else {
-            state = requestNonce != 0 ? "a debugger attached, no mark from Cityiscoding's script yet" : "a debugger attached"
+            state = ownScriptAttached ? "Cityiscoding's script attached" : "a debugger attached"
         }
         log("back in Cityiscoding\(after): \(state)")
+        // On disk before anything else runs: if the app stops for good from here on, Debug.txt and the next launch's
+        // "previous session" line still show it came back.
+        AppDiagnosticLog.shared.remember("back from \(enabler.isEmpty ? "the JIT enabler" : enabler) (\(state))")
+        AppDiagnosticLog.shared.flush()
     }
 
     private func waitUntil(seconds: Double, interval: Double = 0.5, _ condition: @escaping () -> Bool) async -> Bool {
@@ -450,11 +475,11 @@ public final class JITStatusService: ObservableObject {
         requestEnable()
     }
 
-    /// Asked by the VM screens right before a start; not limited by the automatic-attempt counter.
+    /// The "turn JIT on" buttons of the VM screens; not limited by the automatic-attempt counter. On iOS 26 (TXM) a VM
+    /// start asks again by itself with the script that serves QEMU, so this request only attaches and detaches.
     public func requestForVirtualMachine() {
         refresh()
-        // TXM: each QEMU start needs StikDebug attached with the script, even when CS_DEBUGGED is already set.
-        if usesScript ? debuggerAttached : isEnabled { return }
+        if isEnabled { return }
         if !requestEnable() {
             detail = "Không thấy StikDebug / StosDebug. Hãy bật JIT cho Cityiscoding bằng StikDebug, StosDebug, SideStore, AltStore hoặc cài bằng TrollStore."
         }
@@ -470,25 +495,27 @@ public final class JITStatusService: ObservableObject {
         return (info.kp_proc.p_flag & P_TRACED) != 0
     }
 
+    /// Opens StikDebug / StosDebug. `forVMStart` (iOS 26, TXM): a VM start waits for the script to serve QEMU's
+    /// `brk #0x69`; without one the script attaches and detaches at once, so no debugger stays attached for nothing.
     @discardableResult
-    public func requestEnable() -> Bool {
-        // Seen detached now, so the attach this request brings is noticed (and released when idle).
+    public func requestEnable(forVMStart: Bool = false) -> Bool {
+        // Seen detached now, so the attach this request brings is noticed.
         noteDebuggerState()
+        // A VM start still waits for the attach its own request brings: a button pressed meanwhile must not swap in
+        // a script that detaches at once, so it asks again for the one that serves QEMU.
+        let servesQEMU = usesScript && (forVMStart || (scriptRequestOpen && VirtualMachineService.shared.startInFlight))
         let target = activeEnabler
-        let nonce = UInt64.random(in: 1...UInt64.max)
-        guard let target, let url = (target == .stosDebug ? stosDebugURL(nonce: nonce) : stikDebugURL(nonce: nonce)) else {
+        guard let target, let url = (target == .stosDebug ? stosDebugURL(forVMStart: servesQEMU) : stikDebugURL(forVMStart: servesQEMU)) else {
             enabler = ""
             return false
         }
         attempts += 1
         enabler = target.title
-        if usesScript {
-            scriptRequestedAt = Date()
-            // A mark left by an earlier request's script must not count for this one.
-            requestNonce = nonce
-        }
+        // Only a VM-start request leaves a script attached that the next attach is taken for.
+        scriptRequestedAt = servesQEMU ? Date() : nil
         lastRequestAt = Date()
-        log("asking \(target.title) to attach" + (usesScript ? " with Cityiscoding's script" : ""))
+        let script = !usesScript ? "" : servesQEMU ? " with Cityiscoding's script for a VM start" : " and detach at once (no VM start waiting)"
+        log("asking \(target.title) to attach" + script)
         UIApplication.shared.open(url)
         // StikDebug attaches while Cityiscoding is in the background; re-check shortly after returning.
         for delay in [2.0, 5.0, 10.0] {
@@ -499,7 +526,6 @@ public final class JITStatusService: ObservableObject {
 
     public func refresh() {
         noteDebuggerState()
-        collectScriptReport()
         var flags: UInt32 = 0
         typealias CsopsFn = @convention(c) (pid_t, UInt32, UnsafeMutableRawPointer?, Int) -> Int32
         var debugged = false

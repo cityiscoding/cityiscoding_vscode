@@ -1,6 +1,9 @@
 // Runs Cityiscoding's iOS 26 JIT script, as the app's Swift code generates it, against a fake debugserver and checks
-// how it answers every kind of stop: the app must never be left with threads stopped, and every detach must be one
-// the app can explain from the report the script writes into it.
+// how it answers every kind of stop: the app must never be left with threads stopped, nothing may be sent between
+// `vAttach` and the first continue (StikDebug brings the app on screen right before the script runs; 8.6.0-8.6.1's
+// marker write in that window is the leading suspect for the app never running again), and every detach must be one
+// the app can explain from the report the script writes into it. The fake checks the packet order only: it cannot
+// reproduce the device freeze itself.
 //
 // Usage: node test.mjs <binary built from main.swift and Sources/Services/StikDebugJITScript.swift>
 //
@@ -20,16 +23,13 @@ if (!tool) {
 }
 
 const PID = 4242;
-const MARKER_ADDR = 0x100c4c000n;
 const REPORT_ADDR = 0x100c4c008n;
-const NONCE = 0x5eed1234abcd9876n;
 const MAIN = 0x100, WORKER = 0x101, QEMU = 0x102;
 const NOP = 0xd503201f;
 const brk = (imm) => (0xd4200000 | (imm << 5)) >>> 0;
 
-function scriptFor(marker, report, nonce, pid) {
-    return execFileSync(tool, ['source', marker.toString(16), report.toString(16), nonce.toString(16), String(pid)],
-                        { encoding: 'utf8' });
+function scriptFor(mode, report, pid) {
+    return execFileSync(tool, ['source', mode, report.toString(16), String(pid)], { encoding: 'utf8' });
 }
 
 function hex64(n) {
@@ -241,10 +241,9 @@ function report(server) {
     };
 }
 
-const own = scriptFor(MARKER_ADDR, REPORT_ADDR, NONCE, PID);
+const own = scriptFor('qemu', REPORT_ADDR, PID);
 const pc = (n) => 0x1a0000000n + BigInt(n) * 0x100n;
 const qemuBrk = { tid: QEMU, kind: 'brk', imm: 0x69, pc: 0x1b0000000n, x0: 0x2c8000000n, x1: 0x8000000n };
-const markerWrites = (s) => s.memoryWrites.filter((w) => w.address === MARKER_ADDR).map((w) => w.value);
 
 const scenarios = [
     {
@@ -256,7 +255,9 @@ const scenarios = [
             expect('the region was prepared', s.prepared.length === 1 && s.prepared[0].address === 0x2c8000000n && s.prepared[0].size === 0x8000000n);
             expect('QEMU\'s thread got the region in x0 and resumes after the brk',
                    s.threads.get(QEMU).regs[0] === 0x2c8000000n && s.threads.get(QEMU).regs[0x20] === 0x1b0000004n);
-            expect('the marker was set, then cleared', JSON.stringify(markerWrites(s).map(String)) === JSON.stringify([String(NONCE), '0']));
+            expect('only the report was written into the app, at the detach', s.memoryWrites.length === 1
+                   && s.memoryWrites[0].address === REPORT_ADDR && s.packets.indexOf('D') === s.packets.findIndex((p) => p.startsWith('M')) + 1,
+                   s.packets.filter((p) => /^[MD]/.test(p)).join(' '));
             expect('detached', s.detached && !out.idle);
             expect('report: QEMU ready, 2 signals (last 30), 1 region', r && r.tag === 0xc1 && r.reason === 1 && r.signals === 2
                    && r.lastSignal === 30 && r.prepared === 1 && r.continued === 0, r && r.summary);
@@ -331,12 +332,12 @@ const scenarios = [
         name: 'nothing stops after the attach: the script waits while every thread runs',
         events: [],
         check(s, r, out, expect) {
-            expect('waiting, still attached, marker set', out.idle && !s.detached && s.word(MARKER_ADDR) === NONCE);
+            expect('waiting, still attached, nothing written into the app', out.idle && !s.detached && s.memoryWrites.length === 0);
         },
     },
     {
-        name: 'a relaunch (no marker): nothing is written into the app, QEMU is still served',
-        script: () => scriptFor(0n, 0n, 0n, 0),
+        name: 'a relaunch (no report address): nothing is written into the app, QEMU is still served',
+        script: () => scriptFor('qemu', 0n, 0),
         events: [qemuBrk],
         check(s, r, out, expect) {
             expect('no memory written', s.memoryWrites.length === 0);
@@ -344,12 +345,31 @@ const scenarios = [
         },
     },
     {
-        name: 'another process than the one that asked: no marker, no report',
-        script: () => scriptFor(MARKER_ADDR, REPORT_ADDR, NONCE, PID + 1),
+        name: 'the right process but no report address: nothing is written into the app',
+        script: () => scriptFor('qemu', 0n, PID),
         events: [qemuBrk],
         check(s, r, out, expect) {
             expect('no memory written', s.memoryWrites.length === 0);
             expect('prepared and detached', s.prepared.length === 1 && s.detached);
+        },
+    },
+    {
+        name: 'another process than the one that asked: no report',
+        script: () => scriptFor('qemu', REPORT_ADDR, PID + 1),
+        events: [qemuBrk],
+        check(s, r, out, expect) {
+            expect('no memory written', s.memoryWrites.length === 0);
+            expect('prepared and detached', s.prepared.length === 1 && s.detached);
+        },
+    },
+    {
+        name: 'a request with no VM start waiting: attach, then detach at once',
+        script: () => scriptFor('attach-only', REPORT_ADDR, PID),
+        firstAfterAttach: 'D',
+        events: [qemuBrk],
+        check(s, r, out, expect) {
+            expect('vAttach then D, nothing else', JSON.stringify(s.packets) === JSON.stringify([`vAttach;${PID.toString(16)}`, 'D']), s.packets.join(' '));
+            expect('detached, nothing written, nothing prepared', s.detached && !out.idle && s.memoryWrites.length === 0 && s.prepared.length === 0);
         },
     },
 ];
@@ -366,6 +386,11 @@ for (const scenario of scenarios) {
         const stepPacket = (p) => /^[sS]/.test(p) || (p.startsWith('vCont;') && p.slice(6).split(';').some((a) => /^[sS]/.test(a)));
         expect('never a single step', server.steps === 0 && !server.packets.some(stepPacket), `${server.steps} step(s)`);
         expect('never a thread left stopped', server.leftSuspended === 0, `${server.leftSuspended} time(s)`);
+        const attach = server.packets.findIndex((p) => p.startsWith('vAttach;'));
+        const next = server.packets[attach + 1];
+        const wanted = scenario.firstAfterAttach ?? 'c';
+        expect(`the packet right after vAttach is ${wanted} (the app stays stopped until then)`,
+               attach === 0 && next === wanted, server.packets.slice(0, 3).join(" "));
         scenario.check(server, report(server), out, expect);
     } catch (error) {
         problems.push(`script failed: ${error.message}`);

@@ -1,19 +1,25 @@
 #include "a3012_jit.h"
 
-/// Written only by the debugger (Cityiscoding's script), read by the app.
-static volatile uint64_t a3012_jit_script_marker = 0;
+#if defined(__APPLE__)
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
 
-uint64_t a3012_jit_marker_address(void) {
-    return (uint64_t)(uintptr_t)&a3012_jit_script_marker;
+int a3012_jit_traced(void) {
+    struct kinfo_proc info;
+    size_t size = sizeof(info);
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid() };
+    info.kp_proc.p_flag = 0;
+    if (sysctl(mib, 4, &info, &size, NULL, 0) != 0) {
+        return 0;
+    }
+    return (info.kp_proc.p_flag & P_TRACED) != 0;
 }
-
-uint64_t a3012_jit_marker_read(void) {
-    return __atomic_load_n(&a3012_jit_script_marker, __ATOMIC_SEQ_CST);
+#else
+int a3012_jit_traced(void) {
+    return 0;
 }
-
-void a3012_jit_marker_clear(void) {
-    __atomic_store_n(&a3012_jit_script_marker, 0, __ATOMIC_SEQ_CST);
-}
+#endif
 
 /// Written only by the debugger (Cityiscoding's script, right before it detaches), taken by the app.
 static volatile uint64_t a3012_jit_script_report = 0;

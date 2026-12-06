@@ -1173,7 +1173,8 @@ public final class ExtensionManagerService: ObservableObject {
         log("↻ Mở lại app để áp dụng thay đổi extension (patch mode).")
         _ = await AlpinePersistenceService.shared.saveNow(reason: "extension-workbench-patch")
         AlpineTerminalManager.shared.persistSessions()
-        JITStatusService.shared.relaunchWithJIT()
+        // No VM start waits in the relaunched app: the script attaches and detaches.
+        JITStatusService.shared.relaunchWithJIT(forVMStart: false)
     }
 
     // MARK: - Native prompts (showInputBox / showQuickPick / message buttons)

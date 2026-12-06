@@ -11,11 +11,18 @@ import Foundation
 /// trips). It also understands the universal calls (`brk #0xf00d`, x16 = 0 detach, 1 prepare region). Any other
 /// `brk` (for example a Swift runtime trap) makes it detach so the app crashes normally instead of hanging.
 ///
-/// Right after attaching, while the app is stopped, it writes the request's nonce into the app's marker
-/// (`a3012_jit_marker_address()`, an `M` packet) and clears it again before detaching: that is how the app tells this script from another one (StikDebug's
-/// own `universal.js` when the user connects from StikDebug, which answers QEMU's `brk #0x69` with 0xE0000069 and
-/// leaves the region unprepared) without executing a `brk` to ask. Right before detaching it also writes a `Report`
-/// (`a3012_jit_report_address()`), which the app logs.
+/// Nothing is sent between `vAttach` and the first `c`. With a pid in the request, StikDebug brings the app back on
+/// screen right before it runs the script (RunJSView `resumeTargetApp`), so `vAttach` stops it in the middle of that
+/// return, and it stays stopped until `c`. 5.5.0 to 8.5.0 sent `c` as the very next packet; 8.6.0 and 8.6.1 first wrote
+/// a marker into the app (`M`) to tell this script from another one, and after a request from the app itself those two
+/// builds never ran again (black screen, no log line after "asking StikDebug to attach"; 8.4.0 came back fine the same
+/// day). The marker was the only difference in the script, and in the request, inside the window where the app is
+/// stopped. How it kept the app stopped is not known (a write to a data page is routine for debugserver), so this is
+/// the leading cause by elimination, not a proven one. It is gone; the app takes the first attach after its own
+/// VM-start request for this script, as 8.4.0 did. Right before detaching (the app is then stopped at
+/// QEMU's `brk` anyway) the script writes a `Report` (`a3012_jit_report_address()`), which the app logs.
+///
+/// A request with nothing waiting for the debugger (a "turn JIT on" button) gets `Mode.attachOnly`: attach, detach.
 ///
 /// Every other stop goes back to the app at once and every thread runs again (`c`, or `vCont;C<sig>:<tid>;c` to hand
 /// a signal back). Until 8.6.1 a signal went back with `vCont;S<sig>:<tid>`: `S` is a single *step* of that one thread
@@ -25,34 +32,51 @@ import Foundation
 /// even an ignored one such as SIGPIPE. (StikDebug's universal.js also sends `S`, but it drops the step's stop and
 /// continues with `c`.)
 enum StikDebugJITScript {
-    /// The script for one request. `markerAddress` 0 (a relaunch: another process, another address) skips the marker
-    /// and the report; they are also written only into the process `pid` names.
-    static func source(markerAddress: UInt64, reportAddress: UInt64, nonce: UInt64, pid: Int32) -> String {
-        let header = "const MARKER_ADDR = 0x\(String(markerAddress, radix: 16))n;\n"
-            + "const REPORT_ADDR = 0x\(String(reportAddress, radix: 16))n;\n"
-            + "const MARKER = 0x\(String(nonce, radix: 16))n;\n"
-            + "const EXPECTED_PID = \(pid);\n"
-        return header + body
+    /// What one request needs from the debugger.
+    enum Mode {
+        /// A VM start waits for it: stay attached until QEMU's `brk #0x69`, prepare its code buffer, detach.
+        case serveQEMU
+        /// Nothing waits for it: attach and detach at once, as StikDebug does without a script. CS_DEBUGGED stays
+        /// set, and no debugger stays attached to stop the app at every signal while the enabler runs in the
+        /// background, where iOS may suspend it.
+        case attachOnly
     }
+
+    /// The script for one request. `reportAddress` 0 (a relaunch: another process, another address) skips the
+    /// report; it is also written only into the process `pid` names.
+    static func source(mode: Mode = .serveQEMU, reportAddress: UInt64, pid: Int32) -> String {
+        switch mode {
+        case .attachOnly:
+            return attachOnlyBody
+        case .serveQEMU:
+            return "const REPORT_ADDR = 0x\(String(reportAddress, radix: 16))n;\n"
+                + "const EXPECTED_PID = \(pid);\n" + body
+        }
+    }
+
+    private static let attachOnlyBody = #"""
+// Cityiscoding (iOS 26 JIT, no VM start waiting): attach and detach at once, as StikDebug does without a script.
+// CS_DEBUGGED stays set; nothing stays attached to stop the app while this enabler runs in the background.
+const pid = get_pid();
+log(`Cityiscoding: attaching to ${pid}`);
+log(`Cityiscoding: ${send_command(`vAttach;${pid.toString(16)}`)}`);
+log(`Cityiscoding: detach -> ${send_command('D')}`);
+"""#
 
     private static let body = #"""
 // Cityiscoding JIT script (QEMU TCG, split-wx). brk #0x69: x0 = RX address, x1 = size -> prepare, skip, detach.
 // brk #0xf00d: x16 = 0 detach, 1 prepare region (x0 = address or 0 to allocate, x1 = size), 2 "which script".
 // Any other stop goes straight back and every thread runs again. Never `S` (step): it runs one instruction of one
-// thread while all the others stay stopped.
+// thread while all the others stay stopped. No packet between `vAttach` and the first `c`: the enabler has just
+// brought the app back on screen, and it stays stopped until `c`.
 const pid = get_pid();
 log(`Cityiscoding: attaching to ${pid}`);
 log(`Cityiscoding: ${send_command(`vAttach;${pid.toString(16)}`)}`);
-// The app reads the marker and the report only for the process the request came from.
-const marks = MARKER_ADDR !== 0n && MARKER !== 0n && Number(pid) === EXPECTED_PID;
+// The app reads the report only for the process the request came from.
+const reports = REPORT_ADDR !== 0n && Number(pid) === EXPECTED_PID;
 function writeWord(addr, value) {
     return send_command(`M${addr.toString(16)},8:${toLE(value)}`);
 }
-function writeMarker(value) {
-    if (!marks) { return; }
-    log(`Cityiscoding: marker ${value === 0n ? 'cleared' : 'set'} -> ${writeWord(MARKER_ADDR, value)}`);
-}
-writeMarker(MARKER);
 
 function le(hex, bytes) {
     let n = 0n;
@@ -102,13 +126,12 @@ let continued = 0;
 let stops = 0;
 let rounds = 0;
 function detach(reason, code, cause) {
-    if (marks && REPORT_ADDR !== 0n) {
+    if (reports) {
         const sat = (n, max) => BigInt(Math.min(n, max));
         writeWord(REPORT_ADDR, (0xC1n << 56n) | (BigInt(code) << 48n) | (BigInt(cause & 0xFF) << 40n)
             | (BigInt(lastPassed) << 32n) | (sat(passed, 0xFFFF) << 16n) | (sat(continued, 0xFF) << 8n)
             | sat(prepared, 0xFF));
     }
-    writeMarker(0n);
     log(`Cityiscoding: detach (${reason}) -> ${send_command('D')}`);
     detached = true;
 }
@@ -203,8 +226,8 @@ while (!detached) {
 log(`Cityiscoding: done, prepared ${prepared} region(s), handed back ${passed} signal(s)`);
 """#
 
-    static func base64(markerAddress: UInt64, reportAddress: UInt64, nonce: UInt64, pid: Int32) -> String {
-        Data(source(markerAddress: markerAddress, reportAddress: reportAddress, nonce: nonce, pid: pid).utf8).base64EncodedString()
+    static func base64(mode: Mode = .serveQEMU, reportAddress: UInt64, pid: Int32) -> String {
+        Data(source(mode: mode, reportAddress: reportAddress, pid: pid).utf8).base64EncodedString()
     }
 
     /// What the script did during one attach, written into the app right before it detaches
@@ -270,6 +293,8 @@ log(`Cityiscoding: done, prepared ${prepared} region(s), handed back ${passed} s
 
     /// Value a script leaves in x0 after Cityiscoding's `brk #0xf00d` / x16 = 2 call when it can serve QEMU.
     static let adoptedMarker: UInt64 = 0x3012F00D
+    /// What `adoptAttachedScript`'s thread returns when it found no debugger attached and made no call.
+    private static let notTraced: UInt64 = .max
 
     /// Sent to an already attached StikDebug `universal.js` (it evaluates it with its own globals: x0, x1, tid,
     /// legacyCommands, JIT26Detach, numberToLittleEndianHexString). It teaches universal.js QEMU's `brk #0x69`:
@@ -299,6 +324,8 @@ log(`Cityiscoding: done, prepared ${prepared} region(s), handed back ${passed} s
         case refused
         /// Not back within the deadline.
         case noAnswer
+        /// No debugger was attached any more when the call was due, so it was not made.
+        case detached
     }
 
     static func adoptAttachedScript(timeout: TimeInterval = 5) async -> AdoptAnswer {
@@ -310,12 +337,18 @@ log(`Cityiscoding: done, prepared ${prepared} region(s), handed back ${passed} s
         for (index, byte) in bytes.enumerated() { buffer[index] = CChar(bitPattern: byte) }
         let address = UInt(bitPattern: buffer)
         let result = await onOwnThread(name: "3012.jit.adopt", timeout: timeout) {
+            // Looked at again right before the brk (see requestDetach).
+            guard a3012_jit_traced() != 0 else {
+                UnsafeMutablePointer<CChar>(bitPattern: address)?.deallocate()
+                return notTraced
+            }
             let value = a3012_jit26_send_script(UnsafePointer<CChar>(bitPattern: address), length)
             // Freed only once the call returned: a script may still read it until then.
             UnsafeMutablePointer<CChar>(bitPattern: address)?.deallocate()
             return value
         }
         guard let result else { return .noAnswer }
+        if result == notTraced { return .detached }
         return result == adoptedMarker ? .adopted : .refused
     }
 
@@ -329,6 +362,9 @@ log(`Cityiscoding: done, prepared ${prepared} region(s), handed back ${passed} s
     /// handler), for the reasons on `adoptAttachedScript`. Returns false when the call did not come back in time.
     static func requestDetach(timeout: TimeInterval = 5) async -> Bool {
         await onOwnThread(name: "3012.jit.detach", timeout: timeout) {
+            // Looked at again right before the brk: a debugger that left since the caller checked would turn it
+            // into a SIGTRAP that ends the app. Nothing attached means nothing to detach.
+            guard a3012_jit_traced() != 0 else { return 0 }
             a3012_jit26_detach()
             return 1
         } != nil
