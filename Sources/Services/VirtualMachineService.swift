@@ -1445,6 +1445,8 @@ public final class VirtualMachineService: ObservableObject {
             throw failure(7, "Bản build này thiếu tệp bàn phím của QEMU (keymaps), nên không mở được màn hình đồ hoạ.")
         }
         consoleBuffer.removeAll()
+        heldConsole.removeAll()
+        heldConsoleSkipped = 0
         consoleTail = ""
         jit.refresh()
         var args = qemuArguments(vm, bootInstaller: bootInstaller, jitFromDebugger: jit.state == .debugged, shares: shares, interpreter: interpreter)
@@ -1491,7 +1493,8 @@ public final class VirtualMachineService: ObservableObject {
         while Date() < deadline {
             guard !Task.isCancelled, generation == connectionGeneration, runState.isActive else { return }
             if console == nil, FileManager.default.fileExists(atPath: socketPath(kind: "s")) {
-                let stream = UnixSocketStream()
+                // The console is for display: past 1 MiB not yet shown, the oldest bytes go.
+                let stream = UnixSocketStream(pendingLimit: 1 << 20)
                 stream.onData = { [weak self] bytes in
                     guard self?.connectionGeneration == generation else { return }
                     self?.consoleReceived(bytes)
@@ -1725,7 +1728,82 @@ public final class VirtualMachineService: ObservableObject {
 
     // MARK: - Serial console
 
+    /// Console bytes waiting to be drawn: printed while the app was in the background (only the newest
+    /// `heldConsoleLimit` kept), or arrived while those are still being drawn. Order is kept: one queue.
+    private var heldConsole: [UInt8] = []
+    private var heldConsoleSkipped = 0
+    private var drainingConsole = false
+    private var consoleForegroundObserver: NSObjectProtocol?
+    private static let heldConsoleLimit = 128 * 1024
+    private static let consoleSlice = 16 * 1024
+
+    /// Feeds the console views (SwiftTerm). In the background nothing is drawn anyway, and parsing every byte there
+    /// kept the main thread busy behind the PiP window: the bytes wait, and once the app is back only the newest
+    /// 128 KB are drawn, 16 KB per main-loop turn, so the way back from PiP stays responsive.
+    private func deliverToConsoleViews(_ bytes: [UInt8]) {
+        guard !consoleListeners.isEmpty else {
+            heldConsole.removeAll()
+            heldConsoleSkipped = 0
+            return
+        }
+        let background = UIApplication.shared.applicationState == .background
+        guard background || drainingConsole || !heldConsole.isEmpty else {
+            for listener in consoleListeners.values { listener(bytes) }
+            return
+        }
+        heldConsole.append(contentsOf: bytes)
+        if heldConsole.count > Self.heldConsoleLimit {
+            let excess = heldConsole.count - Self.heldConsoleLimit
+            heldConsole.removeFirst(excess)
+            heldConsoleSkipped += excess
+        }
+        if background { drawHeldConsoleOnReturn() } else { startDrawingHeldConsole() }
+    }
+
+    private func drawHeldConsoleOnReturn() {
+        guard consoleForegroundObserver == nil else { return }
+        consoleForegroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            Task { @MainActor in VirtualMachineService.shared.startDrawingHeldConsole() }
+        }
+    }
+
+    private func startDrawingHeldConsole() {
+        if let observer = consoleForegroundObserver {
+            NotificationCenter.default.removeObserver(observer)
+            consoleForegroundObserver = nil
+        }
+        guard !drainingConsole, !heldConsole.isEmpty else { return }
+        if heldConsoleSkipped > 0 {
+            AppDiagnosticLog.shared.record("vm", "console: \(heldConsoleSkipped / 1024) KiB printed in the background not drawn, newest \(heldConsole.count / 1024) KiB drawn")
+            heldConsole = Array("\r\n\u{1B}[0;2m[… bỏ qua \(heldConsoleSkipped / 1024) KB console in ra lúc app ở nền]\u{1B}[0m\r\n".utf8) + heldConsole
+            heldConsoleSkipped = 0
+        }
+        drainingConsole = true
+        drawHeldConsoleSlice()
+    }
+
+    private func drawHeldConsoleSlice() {
+        guard UIApplication.shared.applicationState != .background else {
+            drainingConsole = false
+            drawHeldConsoleOnReturn()
+            return
+        }
+        let count = min(Self.consoleSlice, heldConsole.count)
+        let chunk = Array(heldConsole.prefix(count))
+        heldConsole.removeFirst(count)
+        for listener in consoleListeners.values { listener(chunk) }
+        guard !heldConsole.isEmpty, !consoleListeners.isEmpty else {
+            drainingConsole = false
+            heldConsole.removeAll()
+            return
+        }
+        DispatchQueue.main.async { [weak self] in self?.drawHeldConsoleSlice() }
+    }
+
     public func addConsoleListener(_ listener: @escaping ([UInt8]) -> Void) -> UUID {
+        // A new view starts from `consoleBuffer`, which already holds what was waiting.
+        if consoleListeners.isEmpty { heldConsole.removeAll(); heldConsoleSkipped = 0 }
         let id = UUID()
         consoleListeners[id] = listener
         return id
@@ -1874,9 +1952,10 @@ public final class VirtualMachineService: ObservableObject {
         if jitStartUnproven { setJITStartPending(false) }
         consoleBuffer.append(contentsOf: bytes)
         if consoleBuffer.count > 512 * 1024 { consoleBuffer.removeFirst(consoleBuffer.count - 384 * 1024) }
-        let text = ClaudeCodeSSHService.stripANSI(String(decoding: bytes, as: UTF8.self)).replacingOccurrences(of: "\r", with: "")
+        // Only the end matters for the tail (a coalesced read can be a megabyte).
+        let text = ClaudeCodeSSHService.stripANSI(String(decoding: bytes.suffix(4096), as: UTF8.self)).replacingOccurrences(of: "\r", with: "")
         consoleTail = String((consoleTail + text).suffix(2000))
-        for listener in consoleListeners.values { listener(bytes) }
+        deliverToConsoleViews(bytes)
         // A slow emulated boot can make systemd give up on a partition and stop at an emergency prompt nobody can
         // answer (root is locked): press Enter so the boot continues.
         if let vm = runningMachine, vm.linuxDistro.family != .alpine, consoleTail.hasSuffix("Press Enter to continue.\n"),
@@ -1937,6 +2016,12 @@ private final class DownloadProgress: NSObject, URLSessionDownloadDelegate {
 }
 
 /// A unix-domain stream socket client (QEMU's serial console and QMP). Callbacks run on the main thread.
+///
+/// Reads are coalesced: bytes collect off the main thread and at most one hop to the main queue is pending at a time,
+/// which takes everything read so far. Until 8.6.3 every read (up to 16 KB) was its own `DispatchQueue.main.async`
+/// block. During a terminal setup the serial console prints without pause; with the app in the background behind the
+/// PiP window (QEMU's threads busy, the phone hot) the main thread fell behind and those blocks piled up without limit,
+/// so the tap on the PiP window's "back to the app" button met a main queue that first had to work through all of them.
 final class UnixSocketStream {
     var onData: (([UInt8]) -> Void)?
     var onClose: (() -> Void)?
@@ -1944,6 +2029,44 @@ final class UnixSocketStream {
     private var source: DispatchSourceRead?
     private let queue = DispatchQueue(label: "3012.vm.socket")
     private let lock = NSLock()
+    /// Most bytes kept while the main thread has not taken them; older ones are dropped (nil: keep all, for QMP,
+    /// whose messages must arrive whole).
+    private let pendingLimit: Int?
+    /// Read but not yet handed to the main thread, and whether a hop to take them is queued. Guarded by `lock`.
+    private var pending: [UInt8] = []
+    private var deliveryQueued = false
+    private var droppedBytes = 0
+
+    init(pendingLimit: Int? = nil) {
+        self.pendingLimit = pendingLimit
+    }
+
+    /// Bytes dropped so far because the main thread fell behind (console only).
+    var dropped: Int { lock.lock(); defer { lock.unlock() }; return droppedBytes }
+
+    /// Runs on the socket queue.
+    private func enqueue(_ chunk: ArraySlice<UInt8>) {
+        lock.lock()
+        pending.append(contentsOf: chunk)
+        if let limit = pendingLimit, pending.count > limit {
+            let excess = pending.count - limit
+            pending.removeFirst(excess)
+            droppedBytes += excess
+        }
+        let schedule = !deliveryQueued
+        deliveryQueued = true
+        lock.unlock()
+        guard schedule else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let bytes = self.pending
+            self.pending.removeAll(keepingCapacity: true)
+            self.deliveryQueued = false
+            self.lock.unlock()
+            if !bytes.isEmpty { self.onData?(bytes) }
+        }
+    }
 
     func connect(path: String) -> Bool {
         let sock = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -1978,11 +2101,10 @@ final class UnixSocketStream {
         let source = DispatchSource.makeReadSource(fileDescriptor: sock, queue: queue)
         source.setEventHandler { [weak self] in
             guard let self else { return }
-            var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+            var buffer = [UInt8](repeating: 0, count: 64 * 1024)
             let n = read(sock, &buffer, buffer.count)
             if n > 0 {
-                let chunk = Array(buffer[0..<n])
-                DispatchQueue.main.async { self.onData?(chunk) }
+                self.enqueue(buffer[0..<n])
             } else if n == 0 || (errno != EAGAIN && errno != EINTR) {
                 self.source?.cancel()
             }

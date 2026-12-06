@@ -90,7 +90,16 @@ public final class AppPiPService: NSObject, ObservableObject {
     private var startedAutomatically = false
     private var activeSince: Date?
     private var framesDrawn = 0
-    private var silentPlayer: AVAudioPlayer?
+    /// Audio session + silent keep-alive player, worked on off the main thread (`PiPAudio`).
+    private lazy var audio: PiPAudio = {
+        let audio = PiPAudio()
+        audio.onError = { [weak self] text in Task { @MainActor in self?.log(text, level: "warning") } }
+        return audio
+    }()
+    private lazy var silentWAV = LocalDaemonService.makeSilentWAVData()
+    private var keepAliveOn = false
+    /// When the window's "back to the app" button was tapped (for the time it took to be back, in the log).
+    private var restoreTappedAt: Date?
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var autoStartCheck: Task<Void, Never>?
     private var pendingStart: Task<Void, Never>?
@@ -150,6 +159,13 @@ public final class AppPiPService: NSObject, ObservableObject {
     }
 
     private func didBecomeActive() {
+        if let tapped = restoreTappedAt {
+            restoreTappedAt = nil
+            let seconds = Date().timeIntervalSince(tapped)
+            if seconds < 30 {
+                log(String(format: "app active %.2f s after the window's back button", seconds), level: seconds > 2 ? "warning" : "info")
+            }
+        }
         let returning = inBackground
         inBackground = false
         autoStartCheck?.cancel()
@@ -334,18 +350,11 @@ public final class AppPiPService: NSObject, ObservableObject {
         }
     }
 
+    /// Playback / movie playback (what iOS wants before it calls a sample-buffer PiP "possible"), set on the audio
+    /// queue: `setCategory` / `setActive` block until the media server answers, which on the way back from the PiP
+    /// window (the window closing, the app coming back, keep-alive stopping, all at once) held the main thread.
     private func configureAudioSession() {
-        let session = AVAudioSession.sharedInstance()
-        let options: AVAudioSession.CategoryOptions = preferPiP ? [] : [.mixWithOthers]
-        do {
-            // Unchanged values are not set again: a category change while the window is open can end it.
-            if session.category != .playback || session.mode != .moviePlayback || session.categoryOptions != options {
-                try session.setCategory(.playback, mode: .moviePlayback, options: options)
-            }
-            try session.setActive(true)
-        } catch {
-            log("audio session: \(error.localizedDescription)", level: "warning")
-        }
+        audio.configure(mixWithOthers: !preferPiP)
     }
 
     private static func audioSummary() -> String {
@@ -363,8 +372,7 @@ public final class AppPiPService: NSObject, ObservableObject {
         case .began:
             log("audio session interrupted")
         case .ended:
-            configureAudioSession()
-            silentPlayer?.play()
+            if keepAliveOn { audio.resumeKeepAlive(mixWithOthers: !preferPiP) } else { configureAudioSession() }
             log("audio session back after the interruption")
         @unknown default:
             break
@@ -375,7 +383,7 @@ public final class AppPiPService: NSObject, ObservableObject {
         guard controller != nil else { return }
         log("media services were reset: audio session set up again", level: "warning")
         configureAudioSession()
-        if silentPlayer != nil {
+        if keepAliveOn {
             stopKeepAlive()
             startKeepAlive()
         }
@@ -462,6 +470,7 @@ public final class AppPiPService: NSObject, ObservableObject {
         case .agent: info["agent"] = true
         case .overview: break
         }
+        restoreTappedAt = Date()
         log("back to the app from the window (\(pageName))")
         NotificationCenter.default.post(name: .cityiscodingPiPRestore, object: nil, userInfo: info)
     }
@@ -469,23 +478,15 @@ public final class AppPiPService: NSObject, ObservableObject {
     // MARK: - Keeping the app running while the window is open
 
     private func startKeepAlive() {
-        guard silentPlayer == nil else { return }
-        configureAudioSession()
-        do {
-            let player = try AVAudioPlayer(data: LocalDaemonService.makeSilentWAVData())
-            player.numberOfLoops = -1
-            player.volume = 0
-            player.prepareToPlay()
-            player.play()
-            silentPlayer = player
-        } catch {
-            log("background keep-alive failed: \(error.localizedDescription)", level: "warning")
-        }
+        guard !keepAliveOn else { return }
+        keepAliveOn = true
+        audio.startKeepAlive(wav: silentWAV, mixWithOthers: !preferPiP)
     }
 
     private func stopKeepAlive() {
-        silentPlayer?.stop()
-        silentPlayer = nil
+        guard keepAliveOn else { return }
+        keepAliveOn = false
+        audio.stopKeepAlive()
     }
 
     private func beginBackgroundTask() {
@@ -798,6 +799,84 @@ public final class AppPiPService: NSObject, ObservableObject {
         formatter.dateFormat = "HH:mm"
         return formatter
     }()
+}
+
+// MARK: - Audio off the main thread
+
+/// The PiP window's audio session and silent keep-alive loop. Apple's AVAudioSession notes say activation is a
+/// synchronous call that can take a noticeable time (it waits for the media server) and should not run on the main
+/// thread; AVAudioPlayer's `play()` activates the session too. Everything here runs on one serial queue, in order.
+final class PiPAudio: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "3012.pip.audio", qos: .userInitiated)
+    /// Used on `queue` only.
+    private var player: AVAudioPlayer?
+    /// Called (on the audio queue) with a line for the log when a call fails. Set once, before first use.
+    var onError: ((String) -> Void)?
+
+    func configure(mixWithOthers: Bool) {
+        queue.async { self.configureNow(mixWithOthers: mixWithOthers) }
+    }
+
+    /// `anyPlayback`: a session already in the playback category is left as it is (the terminal keep-alive must not
+    /// reset PiP's movie mode, which can end an open window); otherwise PiP's playback / movie playback is set.
+    func startKeepAlive(wav: Data, mixWithOthers: Bool, anyPlayback: Bool = false) {
+        queue.async {
+            guard self.player == nil else { return }
+            if anyPlayback {
+                let session = AVAudioSession.sharedInstance()
+                do {
+                    if session.category != .playback { try session.setCategory(.playback, options: [.mixWithOthers]) }
+                    try session.setActive(true)
+                } catch {
+                    self.onError?("audio session: \(error.localizedDescription)")
+                }
+            } else {
+                self.configureNow(mixWithOthers: mixWithOthers)
+            }
+            self.makePlayer(wav)
+        }
+    }
+
+    func stopKeepAlive() {
+        queue.async {
+            self.player?.stop()
+            self.player = nil
+        }
+    }
+
+    func resumeKeepAlive(mixWithOthers: Bool) {
+        queue.async {
+            self.configureNow(mixWithOthers: mixWithOthers)
+            self.player?.play()
+        }
+    }
+
+    private func makePlayer(_ wav: Data) {
+        do {
+            let player = try AVAudioPlayer(data: wav)
+            player.numberOfLoops = -1
+            player.volume = 0
+            player.prepareToPlay()
+            player.play()
+            self.player = player
+        } catch {
+            onError?("background keep-alive failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func configureNow(mixWithOthers: Bool) {
+        let session = AVAudioSession.sharedInstance()
+        let options: AVAudioSession.CategoryOptions = mixWithOthers ? [.mixWithOthers] : []
+        do {
+            // Unchanged values are not set again: a category change while the window is open can end it.
+            if session.category != .playback || session.mode != .moviePlayback || session.categoryOptions != options {
+                try session.setCategory(.playback, mode: .moviePlayback, options: options)
+            }
+            try session.setActive(true)
+        } catch {
+            onError?("audio session: \(error.localizedDescription)")
+        }
+    }
 }
 
 // MARK: - AVKit delegates (kept out of the MainActor class, AVKit calls them on its own queues)

@@ -78,7 +78,12 @@ final class AgentAutoUpdater: ObservableObject {
         }
         monitor.start(queue: DispatchQueue(label: "3012.agent.update.network"))
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
-            Task { @MainActor in await AgentAutoUpdater.shared.run() }
+            // After the return has settled on screen (the way back from PiP included), and only if still active.
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard UIApplication.shared.applicationState == .active else { return }
+                await AgentAutoUpdater.shared.run()
+            }
         }
         mirrorServices()
         retryWhenPossible()

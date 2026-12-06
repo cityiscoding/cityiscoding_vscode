@@ -833,8 +833,9 @@ struct VMConsoleView: UIViewRepresentable {
         tv.nativeBackgroundColor = .black
         tv.nativeForegroundColor = UIColor(white: 0.9, alpha: 1)
         let service = VirtualMachineService.shared
-        let history = service.consoleBuffer
-        if !history.isEmpty { tv.feed(byteArray: history[...]) }
+        // The newest 128 KB are enough on screen; parsing all 512 KB kept the main thread busy when the view appeared.
+        let history = service.consoleBuffer.suffix(128 * 1024)
+        if !history.isEmpty { tv.feed(byteArray: history) }
         context.coordinator.listener = service.addConsoleListener { [weak tv] bytes in
             tv?.feed(byteArray: bytes[...])
         }

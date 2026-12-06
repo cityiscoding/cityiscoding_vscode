@@ -488,10 +488,15 @@ public struct MainIDEWorkspaceView: View {
             case .active:
                 LaunchTiming.becameActive(debuggerAttached: JITStatusService.shared.debuggerAttached)
                 AppHealthMonitor.shared.sceneMoved(toForeground: true)
-                pcSyncService.autoConnectIfConfigured()
-                // A codespace in use may have stopped, or changed, meanwhile.
-                CodespacesService.shared.appBecameActive()
-                CodespaceWorkspaceService.shared.appBecameActive()
+                // Not urgent: run once the return (from PiP, another app) has settled on screen, if still active.
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    guard UIApplication.shared.applicationState == .active else { return }
+                    pcSyncService.autoConnectIfConfigured()
+                    // A codespace in use may have stopped, or changed, meanwhile.
+                    CodespacesService.shared.appBecameActive()
+                    CodespaceWorkspaceService.shared.appBecameActive()
+                }
             case .inactive, .background:
                 if newPhase == .background { AppHealthMonitor.shared.sceneMoved(toForeground: false) }
                 AppDiagnosticLog.shared.flush()

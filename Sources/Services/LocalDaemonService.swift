@@ -95,7 +95,6 @@ public final class LocalDaemonService: ObservableObject {
     }
 
     private var nextPID: Int = 101
-    private var silentAudioPlayer: AVAudioPlayer?
     private let pathMonitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "com.dev.app3012.daemon.network")
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -206,38 +205,29 @@ public final class LocalDaemonService: ObservableObject {
         )
     }
 
+    /// The session and the player are worked on off the main thread (`PiPAudio`): activating an audio session blocks
+    /// until the media server answers, and this ran on every return to the app (willEnterForeground), the way back
+    /// from the PiP window included.
+    private lazy var silentAudio: PiPAudio = {
+        let audio = PiPAudio()
+        audio.onError = { [weak self] _ in Task { @MainActor in self?.isKeepAliveActive = false } }
+        return audio
+    }()
+    private var silentLoopOn = false
+
     private func startSilentAudioLoopIfNeeded() {
-        if let player = silentAudioPlayer, player.isPlaying {
-            isKeepAliveActive = true
-            return
-        }
-        do {
-            let session = AVAudioSession.sharedInstance()
-            // Any playback category plays the silent loop. PiP sets its own (movie mode): resetting it here could end
-            // an open PiP window.
-            if session.category != .playback {
-                try session.setCategory(.playback, options: [.mixWithOthers])
-            }
-            try session.setActive(true)
-            let wavData = Self.makeSilentWAVData()
-            let player = try AVAudioPlayer(data: wavData)
-            player.numberOfLoops = -1
-            player.volume = 0.0
-            player.prepareToPlay()
-            player.play()
-            self.silentAudioPlayer = player
-            self.isKeepAliveActive = true
-            if self.keepAliveStartedAt == nil {
-                self.keepAliveStartedAt = Date()
-            }
-        } catch {
-            self.isKeepAliveActive = false
-        }
+        isKeepAliveActive = true
+        if keepAliveStartedAt == nil { keepAliveStartedAt = Date() }
+        guard !silentLoopOn else { return }
+        silentLoopOn = true
+        silentAudio.startKeepAlive(wav: Self.makeSilentWAVData(), mixWithOthers: true, anyPlayback: true)
     }
 
     private func stopSilentAudioLoop() {
-        silentAudioPlayer?.stop()
-        silentAudioPlayer = nil
+        if silentLoopOn {
+            silentLoopOn = false
+            silentAudio.stopKeepAlive()
+        }
         isKeepAliveActive = false
         keepAliveStartedAt = nil
     }
@@ -312,6 +302,8 @@ public final class LocalDaemonService: ObservableObject {
                 guard let self else { return }
                 if rawType == AVAudioSession.InterruptionType.ended.rawValue,
                    self.runningJobsCount > 0 && self.keepTerminalAliveInBackground {
+                    // The interruption stopped the player: a new one (queued after the stop, in order).
+                    self.stopSilentAudioLoop()
                     self.startSilentAudioLoopIfNeeded()
                 }
             }
