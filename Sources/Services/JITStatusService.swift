@@ -59,6 +59,7 @@ public final class JITStatusService: ObservableObject {
 
     /// Call once at launch: detects JIT now, on every return to foreground, and requests it when missing.
     public func start() {
+        adoptLaunchIntent()
         refresh()
         if !observing {
             observing = true
@@ -66,11 +67,15 @@ public final class JITStatusService: ObservableObject {
                 Task { @MainActor in
                     guard let self else { return }
                     self.refresh()
+                    self.releaseIfNoStartCame()
                     self.autoRequestIfNeeded()
                 }
             }
             NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in self?.noteReturn() }
+            }
+            NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.noteLeaving() }
             }
         }
         // Not before the first screen is up: the app would leave for StikDebug while it is still launching.
@@ -83,6 +88,189 @@ public final class JITStatusService: ObservableObject {
 
     /// Set 1.5 s after `start()`; the first `didBecomeActive` of a launch comes before it.
     private var launchSettled = false
+
+    // MARK: - JIT from the first instruction (UTM's model)
+    //
+    // UTM (v5.0.9-2, the release whose QEMU this app embeds) settles JIT once, in `Main.main()` before any UI, and never
+    // asks StikDebug from a running process: StikDebug launches UTM itself (`debugApp(withBundleID:)`: a new process,
+    // started suspended) with `legacy.js` attached, which waits for QEMU's `brk #0x69`, prepares the region and
+    // detaches. Cityiscoding asked StikDebug to attach to the *running* process instead (`pid` in the URL; StikDebug
+    // first brings the app back on screen, then `vAttach`). Debug.txt of 8.6.2 (2026-12-06, iPhone15,3, iOS 26.2):
+    // every such StikDebug request ended with the process never heard from again (sessions 9BBF4A2C, 472922D8,
+    // A03857CA, attach-only and VM-start scripts alike), while StosDebug, which always launches a new suspended
+    // process (DeviceManager.startDebugApp `else if let bundleID` branch), produced the only working JIT start
+    // (session DB24BB8F: "debugger attached at launch", QEMU and QMP up). So on TXM a request now launches
+    // Cityiscoding anew through the enabler, as UTM is launched; this process saves its state and ends first.
+
+    /// What a JIT request asked for, kept across the launch it causes.
+    private struct LaunchIntent: Codable {
+        let at: Date
+        let forVMStart: Bool
+        let enabler: String
+    }
+    private static let launchIntentKey = "3012.jit.launchIntent"
+    /// A launch this long after the request is not the one it asked for (the enabler waits up to 20 s for its tunnel,
+    /// and may ask the user to confirm).
+    private static let launchIntentWindow: Double = 300
+    /// How long a script attached at launch waits for the VM start that the launch was for before it is let go.
+    private static let launchGrace: Double = 30
+
+    /// This launch came from a JIT request of the previous process, for a VM start.
+    private(set) var launchedForJIT = false
+    /// Set once the first start of such a launch was told that no debugger came: a later start may ask again.
+    private var launchRetryAllowed = false
+    /// This process asked for a JIT launch and is about to end.
+    private var launchRequested = false
+    /// A debugger attached at launch for a VM start stays until this time even with no start in flight yet.
+    private var launchGraceUntil: Date?
+    /// What the VM start that asks for JIT was doing, so the new process carries on with it (`openInitialVM`).
+    var resumeAfterRelaunch: VMOpenRequest?
+
+    /// At launch: the request the previous process left. The debugger attached now (P_TRACED from the first
+    /// instruction: the enabler launched this process suspended and attached before it ran) is the script it carried.
+    private func adoptLaunchIntent() {
+        let defaults = UserDefaults.standard
+        guard let data = defaults.data(forKey: Self.launchIntentKey) else { return }
+        defaults.removeObject(forKey: Self.launchIntentKey)
+        guard let intent = try? JSONDecoder().decode(LaunchIntent.self, from: data) else { return }
+        let age = Date().timeIntervalSince(intent.at)
+        guard age >= 0, age < Self.launchIntentWindow else { return }
+        launchedForJIT = intent.forVMStart
+        enabler = intent.enabler
+        lastRequestAt = intent.at
+        let attached = debuggerAttached
+        if attached, intent.forVMStart {
+            // Taken by noteDebuggerState (from refresh) as the script this request carried.
+            scriptRequestedAt = intent.at
+            launchGraceUntil = Date().addingTimeInterval(Self.launchGrace)
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64((Self.launchGrace + 1) * 1_000_000_000))
+                self.releaseIfNoStartCame()
+            }
+        }
+        log("launched by \(intent.enabler) \(AppHealthMonitor.duration(age)) after asking"
+            + (intent.forVMStart ? " for a VM start" : "")
+            + (attached ? ": debugger attached at launch" : ": no debugger attached (the enabler did not attach, or the app was opened by hand)"),
+            level: attached ? "info" : "warning")
+    }
+
+    /// Cityiscoding's script attached at launch, and the VM start it was for never came (no VM installed, the start
+    /// failed before asking): it is let go once the app is on screen, where StikDebug / StosDebug still answer.
+    private func releaseIfNoStartCame() {
+        guard let until = launchGraceUntil, Date() >= until else { return }
+        guard UIApplication.shared.applicationState == .active else { return }
+        launchGraceUntil = nil
+        guard !VirtualMachineService.shared.startInFlight else { return }
+        releaseDebuggerIfUnneeded(reason: "no VM start came \(Int(Self.launchGrace)) s after the JIT launch")
+    }
+
+    /// The app is leaving the screen. A debugger still attached then is what can stop the whole app in the background
+    /// (every signal waits for StikDebug / StosDebug, which iOS may suspend): the PiP window and the way back freeze.
+    /// Cityiscoding's script (or a universal.js that took its handler) is let go now, unless a VM start is about to
+    /// reach QEMU's `brk #0x69`; any attached debugger is written down for the next Debug.txt.
+    private func noteLeaving() {
+        guard debuggerAttached else { return }
+        let start = VirtualMachineService.shared.startInFlight
+        let script = ownScriptAttached ? "Cityiscoding's script" : adoptedScript ? "a script with Cityiscoding's handler" : "an unknown script"
+        log("leaving the app with a debugger attached (\(script)\(start ? ", VM start in flight" : ""))", level: "warning")
+        AppDiagnosticLog.shared.remember("left the app with a debugger attached (\(script))")
+        // Right after a JIT launch the VM start is still to come (a Control Center pull also lands here).
+        let inLaunchGrace = launchGraceUntil.map { Date() < $0 } ?? false
+        if !start, !inLaunchGrace { releaseDebuggerIfUnneeded(reason: "the app left the screen") }
+    }
+
+    /// After QEMU started under Cityiscoding's script: the script must be gone once QEMU's code buffer is prepared.
+    /// One still attached a few seconds later is asked to go while the app is on screen (the PiP / background freeze).
+    public func confirmDetachedAfterQEMU() {
+        guard usesScript, state != .entitled else { return }
+        Task { @MainActor in
+            let gone = await self.waitUntil(seconds: 8) { !self.debuggerAttached }
+            self.noteDebuggerState()
+            if gone { return }
+            let script = self.ownScriptAttached ? "Cityiscoding's script" : self.adoptedScript ? "a script with Cityiscoding's handler" : "an unknown script"
+            self.log("debugger still attached 8 s after QEMU started (\(script))", level: "warning")
+            self.releaseDebuggerIfUnneeded(reason: "QEMU's code buffer is ready")
+        }
+    }
+
+    /// The enabler's URL for a JIT launch (no pid): StikDebug `debugApp(withBundleID:)`, StosDebug's bundle branch.
+    /// Both start a new, suspended process and attach before it runs, then run the script. No report address: the
+    /// new process has its own.
+    private func launchURL(for target: Enabler, forVMStart: Bool) -> URL? {
+        let script = Self.relaunchScriptData(forVMStart: forVMStart)
+        switch target {
+        case .stosDebug:
+            var query = [("bundleId", bundleID), ("appName", AppBrand.name)]
+            if usesScript { query.append(("script", script)) }
+            return Self.url(scheme: "stosdebug", host: "enableJIT", query: query)
+        case .stikDebug, .automatic:
+            var query = [("bundle-id", bundleID)]
+            if usesScript { query.append(("script-data", script)) }
+            return Self.url(scheme: "stikdebug", host: "enable-jit", query: query)
+        }
+    }
+
+    /// Opens the enabler for a JIT launch and ends this process once iOS has handed the URL over. Returns false when
+    /// no enabler is installed. `forVMStart`: the script stays attached for QEMU, and the new process starts the VM.
+    @discardableResult
+    private func launchWithJIT(forVMStart: Bool, reason: String) -> Bool {
+        // The new process starts the primary VM by itself (openInitialVM), so on TXM its script stays for QEMU
+        // whenever there is a VM to start; otherwise that start would find no debugger and ask for another launch.
+        let forVMStart = forVMStart || (usesScript && AlpineRuntimeService.shared.usesVM
+            && VirtualMachineService.shared.primary?.installed == true)
+        guard let target = activeEnabler, let url = launchURL(for: target, forVMStart: forVMStart) else {
+            enabler = ""
+            return false
+        }
+        // Already on its way out for an earlier request: one launch is enough.
+        if launchRequested { return true }
+        launchRequested = true
+        attempts += 1
+        enabler = target.title
+        lastRequestAt = Date()
+        let intent = LaunchIntent(at: Date(), forVMStart: forVMStart, enabler: target.title)
+        if let data = try? JSONEncoder().encode(intent) {
+            UserDefaults.standard.set(data, forKey: Self.launchIntentKey)
+        }
+        if forVMStart, VMOpenRequest.load() == nil, let resume = resumeAfterRelaunch { resume.save() }
+        AlpineTerminalManager.shared.persistSessions()
+        UserDefaults.standard.synchronize()
+        log("asking \(target.title) to launch Cityiscoding with JIT" + (forVMStart ? " and its script for a VM start" : " (attach and detach)") + ": \(reason)")
+        UIApplication.shared.open(url, options: [:]) { [weak self] opened in
+            Task { @MainActor in
+                guard let self else { return }
+                guard opened else {
+                    self.launchRequested = false
+                    UserDefaults.standard.removeObject(forKey: Self.launchIntentKey)
+                    self.log("iOS did not open \(target.title)", level: "warning")
+                    self.detail = "Không mở được \(target.title). Mở \(target.title) một lần, kiểm tra VPN / pairing rồi thử lại."
+                    return
+                }
+                // The enabler launches a new process; this one goes first, so nothing ever attaches to it. A save that
+                // hangs must not keep it: the exit comes after 4 s at the latest.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) { Self.endProcess(for: target.title) }
+                _ = await AlpinePersistenceService.shared.saveNow(reason: "jit-launch")
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                Self.endProcess(for: target.title)
+            }
+        }
+        return true
+    }
+
+    private static var ending = false
+
+    /// Ends this process for a JIT launch (once), with the session closed so the next launch does not report it as
+    /// incomplete.
+    private static func endProcess(for enabler: String) {
+        guard !ending else { return }
+        ending = true
+        AppDiagnosticLog.shared.record("app", "ending this process: \(enabler) launches Cityiscoding with JIT")
+        AppDiagnosticLog.shared.endSession()
+        AppDiagnosticLog.shared.flush()
+        UserDefaults.standard.synchronize()
+        // `_exit`, not `exit`: the loaded QEMU libraries register exit handlers that are not safe to run from here.
+        _exit(0)
+    }
 
     private var bundleID: String { Bundle.main.bundleIdentifier ?? "com.cityiscoding.vscode" }
 
@@ -214,23 +402,9 @@ public final class JITStatusService: ObservableObject {
     /// and detaches. StosDebug relaunches the app itself (`relaunchApp=true`); StikDebug launches it by bundle id once
     /// this process has ended. Without an enabler (TrollStore JIT) the app just closes and the user opens it again.
     public func relaunchWithJIT(forVMStart: Bool = true) {
-        var url: URL?
-        switch activeEnabler {
-        case .stosDebug?:
-            var query = [("bundleId", bundleID), ("appName", AppBrand.name), ("relaunchApp", "true")]
-            if usesScript { query.append(("script", Self.relaunchScriptData(forVMStart: forVMStart))) }
-            url = Self.url(scheme: "stosdebug", host: "enableJIT", query: query)
-        case .some:
-            var query = [("bundle-id", bundleID)]
-            // The relaunched process gets a debugger it did not ask for: make sure it runs Cityiscoding's script.
-            if usesScript { query.append(("script-data", Self.relaunchScriptData(forVMStart: forVMStart))) }
-            url = Self.url(scheme: "stikdebug", host: "enable-jit", query: query)
-        case nil:
-            url = nil
-        }
-        if let url { UIApplication.shared.open(url) }
-        log("relaunch with JIT via \(activeEnabler?.title ?? "none")")
-        DispatchQueue.main.asyncAfter(deadline: .now() + (url == nil ? 0.3 : 1.5)) {
+        if launchWithJIT(forVMStart: forVMStart, reason: "relaunch") { return }
+        log("relaunch with JIT: no enabler installed")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             AppDiagnosticLog.shared.record("app", "intentional JIT relaunch")
             AppDiagnosticLog.shared.endSession()
             AppDiagnosticLog.shared.flush()
@@ -281,14 +455,23 @@ public final class JITStatusService: ObservableObject {
                 return await attachedScriptServesQEMU(status: status)
             }
             adoptedScript = false
+            // This process is the launch an earlier request asked for, and nothing attached: asking again would only
+            // relaunch it once more. The caller runs the VM without JIT (automatic mode) or shows this.
+            if launchedForJIT, !launchRetryAllowed {
+                launchRetryAllowed = true
+                return "\(enabler.isEmpty ? "StikDebug" : enabler) đã mở lại Cityiscoding nhưng không gắn debugger (VPN / pairing chưa sẵn sàng, hoặc yêu cầu bị từ chối). Lần này máy ảo không dùng JIT; khởi động lại máy ảo để thử lại."
+            }
             let pending = scriptRequestedAt.map { Date().timeIntervalSince($0) < 60 } ?? false
             if !pending {
-                status("Đang mở \(activeEnabler?.title ?? "StikDebug") để bật JIT (kèm script iOS 26 của Cityiscoding)…")
+                status("Đang mở \(activeEnabler?.title ?? "StikDebug") để mở lại Cityiscoding với JIT (kèm script iOS 26 của Cityiscoding)…")
                 guard requestEnable(forVMStart: true) else {
                     return "Không thấy StikDebug hay StosDebug. Trên iOS 26 cần một trong hai (mã nguồn mở) để bật JIT cho máy ảo."
                 }
+                // This process ends in a moment; the enabler launches Cityiscoding again, which starts this VM.
+                status("\(enabler.isEmpty ? "StikDebug" : enabler) sẽ mở lại Cityiscoding với JIT; máy ảo tự khởi động sau đó.")
+            } else {
+                status("Chờ \(enabler.isEmpty ? "StikDebug" : enabler) gắn vào Cityiscoding…")
             }
-            status("Chờ \(enabler.isEmpty ? "StikDebug" : enabler) gắn vào Cityiscoding… (quay lại Cityiscoding sau khi nó báo xong)")
             guard await waitUntil(seconds: Self.scriptAttachWait, { self.debuggerAttached }) else {
                 // The request stays open: if the script attaches later, it is known as Cityiscoding's and let go.
                 log("no debugger attached within 3 min", level: "warning")
@@ -398,7 +581,9 @@ public final class JITStatusService: ObservableObject {
             log("debugger attached" + (ownScriptAttached ? " (Cityiscoding's script for a VM start)" : "") + after)
             // The start that asked is over (it waits `scriptAttachWait`): the script would wait for a QEMU that never
             // comes, and the app would stop at every signal until it went.
-            if attachFollowsRequest, !VirtualMachineService.shared.startInFlight {
+            // A launch for a VM start is attached before the app runs: its start comes a moment later (launchGrace).
+            let inLaunchGrace = launchGraceUntil.map { Date() < $0 } ?? false
+            if attachFollowsRequest, !inLaunchGrace, !VirtualMachineService.shared.startInFlight {
                 releaseDebuggerIfUnneeded(reason: "the VM start that asked for it is over")
             }
         } else {
@@ -480,7 +665,9 @@ public final class JITStatusService: ObservableObject {
     public func requestForVirtualMachine() {
         refresh()
         if isEnabled { return }
-        if !requestEnable() {
+        // TXM: the launch this causes starts the VM by itself, so its script stays for QEMU.
+        let vmWaits = usesScript && VirtualMachineService.shared.primary?.installed == true
+        if !requestEnable(forVMStart: vmWaits) {
             detail = "Không thấy StikDebug / StosDebug. Hãy bật JIT cho Cityiscoding bằng StikDebug, StosDebug, SideStore, AltStore hoặc cài bằng TrollStore."
         }
     }
@@ -504,6 +691,10 @@ public final class JITStatusService: ObservableObject {
         // A VM start still waits for the attach its own request brings: a button pressed meanwhile must not swap in
         // a script that detaches at once, so it asks again for the one that serves QEMU.
         let servesQEMU = usesScript && (forVMStart || (scriptRequestOpen && VirtualMachineService.shared.startInFlight))
+        // iOS 26 (TXM): never attach to this running process; the enabler launches Cityiscoding anew (UTM's model).
+        if usesScript {
+            return launchWithJIT(forVMStart: servesQEMU, reason: servesQEMU ? "VM start" : "JIT button")
+        }
         let target = activeEnabler
         guard let target, let url = (target == .stosDebug ? stosDebugURL(forVMStart: servesQEMU) : stikDebugURL(forVMStart: servesQEMU)) else {
             enabler = ""

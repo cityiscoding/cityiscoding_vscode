@@ -1388,6 +1388,9 @@ public final class VirtualMachineService: ObservableObject {
         var interpreter = plannedInterpreter(for: vm.architecture)
         if !interpreter {
             busyMessage = "Đang chuẩn bị JIT…"
+            // If JIT needs a new launch (iOS 26), the new process carries on with this start.
+            jit.resumeAfterRelaunch = VMOpenRequest(target: vm.id,
+                                                    action: bootInstaller ? .install : (vm.mode == .desktop ? .desktop : .terminal))
             if let problem = await jit.prepareForQEMU(status: { [weak self] note in self?.busyMessage = note }) {
                 // Automatic mode: no JIT now → run the same VM with the interpreter instead of failing.
                 if cpuMode == .automatic, interpreterAvailable(vm.architecture), !Task.isCancelled {
@@ -1471,6 +1474,9 @@ public final class VirtualMachineService: ObservableObject {
         }
         engineStarted = true
         AppDiagnosticLog.shared.record("vm", "Engine started; mode=\(vm.mode.rawValue), RAM=\(vm.memoryMB) MiB, interpreter=\(interpreter)")
+        // The script must be gone once QEMU's code buffer is prepared: one left attached freezes the app in the
+        // background (PiP, the way back).
+        if !interpreter { jit.confirmDetachedAfterQEMU() }
         if !startedProcessCount {
             startedProcessCount = true
             AlpineRuntimeService.shared.processStarted()
