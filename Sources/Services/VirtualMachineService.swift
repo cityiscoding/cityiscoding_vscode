@@ -1088,25 +1088,94 @@ public final class VirtualMachineService: ObservableObject {
             try? fm.removeItem(at: target.appendingPathExtension("sha256"))
         }
         progress("Đang tải \(file)…")
-        let delegate = DownloadProgress { fraction in
-            progress(String(format: "Đang tải %@… %.0f%%", file, fraction * 100))
-        }
-        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-        let downloaded = try await delegate.download(base.appendingPathComponent(file), session: session)
         let partial = isoCacheDirectory.appendingPathComponent(local + ".part")
-        try? fm.removeItem(at: partial)
-        try fm.moveItem(at: downloaded, to: partial)
-        progress("Đang kiểm tra mã băm…")
-        let actual = try await Task.detached(priority: .userInitiated) { try Self.fileDigest(of: partial, like: expected) }.value
+        var outcome = try await segmentedDownload(file, from: base.appendingPathComponent(file), into: partial,
+                                                  expected: expected, progress: progress)
+        if outcome.digest != expected, outcome.resumedBytes > 0 {
+            // Pieces from an earlier run did not belong to this file after all: once more from nothing.
+            AppDiagnosticLog.shared.record("download", "\(file): checksum mismatch after resuming, downloading again", level: "warning")
+            SegmentedDownloader(source: base, partial: partial, makeDigest: { CryptoStreamingDigest(long: false) }, onProgress: { _ in }).discard()
+            outcome = try await segmentedDownload(file, from: base.appendingPathComponent(file), into: partial,
+                                                  expected: expected, progress: progress)
+        }
+        let actual = outcome.digest
         guard actual == expected else {
             try? fm.removeItem(at: partial)
+            try? fm.removeItem(at: partial.appendingPathExtension("state"))
             throw NSError(domain: "VM", code: 11, userInfo: [NSLocalizedDescriptionKey: "File tải về sai mã kiểm tra, đã xoá."])
         }
         try fm.moveItem(at: partial, to: target)
         let size = (try? target.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1
         try? "\(actual) \(size)".write(to: target.appendingPathExtension("sha256"), atomically: true, encoding: .utf8)
         return target
+    }
+
+    /// One download through `SegmentedDownloader`: 8 connections in front, iOS's background transfer while the app is
+    /// away (hand-off on didEnterBackground, taken back on willEnterForeground), checksum computed as it arrives.
+    private func segmentedDownload(_ file: String, from url: URL, into partial: URL, expected: String,
+                                   progress: @escaping (String) -> Void) async throws -> SegmentedDownloader.Outcome {
+        let long = expected.count == 128
+        let downloader = SegmentedDownloader(
+            source: url, partial: partial, handoff: BackgroundPieceService.shared,
+            makeDigest: { CryptoStreamingDigest(long: long) },
+            onProgress: { p in
+                let mb = Double(p.received) / 1_048_576
+                var text: String
+                if p.total > 0 {
+                    text = String(format: "Đang tải %@… %.0f%% (%.0f/%.0f MB)", file, Double(p.received) * 100 / Double(p.total),
+                                  mb, Double(p.total) / 1_048_576)
+                } else {
+                    text = String(format: "Đang tải %@… %.0f MB", file, mb)
+                }
+                if p.bytesPerSecond > 0 {
+                    text += String(format: " · %.1f MB/s · %d kết nối", p.bytesPerSecond / 1_048_576, p.connections)
+                    if p.total > p.received {
+                        let left = Double(p.total - p.received) / p.bytesPerSecond
+                        text += left < 90 ? String(format: " · còn ~%.0f s", left) : String(format: " · còn ~%.0f phút", left / 60)
+                    }
+                }
+                let line = text
+                DispatchQueue.main.async { progress(line) }
+            })
+        let center = NotificationCenter.default
+        let leaving = center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
+            Task { @MainActor in Self.handOffInBackground(downloader) }
+        }
+        let returning = center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
+            downloader.enterForeground()
+        }
+        defer {
+            center.removeObserver(leaving)
+            center.removeObserver(returning)
+        }
+        // Started in the background (a woken setup): the pieces go to the background transfer at once.
+        if UIApplication.shared.applicationState == .background {
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                Self.handOffInBackground(downloader)
+            }
+        }
+        let outcome = try await downloader.run()
+        AppDiagnosticLog.shared.record("download", String(
+            format: "%@: %.1f MB in %.1f s (%.1f MB/s), %d connection(s)%@%@, from %@",
+            file, Double(outcome.bytes) / 1_048_576, outcome.seconds,
+            Double(outcome.bytes - outcome.resumedBytes) / 1_048_576 / max(outcome.seconds, 0.001), outcome.connections,
+            outcome.segmented ? "" : " (server without ranges)",
+            outcome.resumedBytes > 0 ? String(format: ", %.1f MB resumed", Double(outcome.resumedBytes) / 1_048_576) : "",
+            outcome.finalURL.host ?? "?"))
+        return outcome
+    }
+
+    /// A few seconds of runtime (a UIKit background task) to stop the connections and hand the pieces to iOS's
+    /// background transfer; it needs well under a second.
+    private static func handOffInBackground(_ downloader: SegmentedDownloader) {
+        let task = UIApplication.shared.beginBackgroundTask(withName: "3012.download.handoff", expirationHandler: nil)
+        DispatchQueue.global(qos: .userInitiated).async {
+            downloader.enterBackground()
+            DispatchQueue.main.async {
+                if task != .invalid { UIApplication.shared.endBackgroundTask(task) }
+            }
+        }
     }
 
     private func checksumList(_ url: URL) async throws -> String {
@@ -1966,52 +2035,21 @@ public final class VirtualMachineService: ObservableObject {
     }
 }
 
-/// URLSession download with progress, bridged to async.
-private final class DownloadProgress: NSObject, URLSessionDownloadDelegate {
-    private let onProgress: (Double) -> Void
-    private var continuation: CheckedContinuation<URL, Error>?
-    private var lastReported = -1.0
+/// SHA-256 / SHA-512 (by the expected digest's length) fed in file order by `SegmentedDownloader`'s hasher thread.
+final class CryptoStreamingDigest: StreamingDigest {
+    private let long: Bool
+    private var sha256 = SHA256()
+    private var sha512 = SHA512()
 
-    init(onProgress: @escaping (Double) -> Void) {
-        self.onProgress = onProgress
+    init(long: Bool) { self.long = long }
+
+    func update(_ bytes: UnsafeRawBufferPointer) {
+        if long { sha512.update(bufferPointer: bytes) } else { sha256.update(bufferPointer: bytes) }
     }
 
-    func download(_ url: URL, session: URLSession) async throws -> URL {
-        try await withCheckedThrowingContinuation { cont in
-            continuation = cont
-            session.downloadTask(with: url).resume()
-        }
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
-                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        guard totalBytesExpectedToWrite > 0 else { return }
-        let fraction = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
-        guard fraction - lastReported >= 0.01 else { return }
-        lastReported = fraction
-        DispatchQueue.main.async { self.onProgress(fraction) }
-    }
-
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        // The file at `location` is deleted when this returns: move it somewhere stable first.
-        let kept = FileManager.default.temporaryDirectory.appendingPathComponent("dl-" + UUID().uuidString)
-        do {
-            try FileManager.default.moveItem(at: location, to: kept)
-            continuation?.resume(returning: kept)
-        } catch {
-            continuation?.resume(throwing: error)
-        }
-        continuation = nil
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if let error {
-            continuation?.resume(throwing: error)
-            continuation = nil
-        } else if let http = task.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            continuation?.resume(throwing: NSError(domain: "VM", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(http.statusCode)"]))
-            continuation = nil
-        }
+    func hexDigest() -> String {
+        let bytes: [UInt8] = long ? Array(sha512.finalize()) : Array(sha256.finalize())
+        return bytes.map { String(format: "%02x", $0) }.joined()
     }
 }
 

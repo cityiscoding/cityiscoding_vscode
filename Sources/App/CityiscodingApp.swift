@@ -10,8 +10,26 @@ public enum MarkdownDisplayMode: String, CaseIterable, Identifiable {
     public var id: String { rawValue }
 }
 
+/// iOS wakes or relaunches the app for its background download session (VM images, `BackgroundPieceService`).
+@MainActor
+final class CityiscodingAppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
+                     completionHandler: @escaping () -> Void) {
+        guard identifier == BackgroundPieceService.identifier else {
+            completionHandler()
+            return
+        }
+        // Opens the VM storage folder (a folder picked in Files needs its security scope) before pieces are written.
+        _ = VirtualMachineService.shared
+        AppDiagnosticLog.shared.record("download", "woken by iOS for finished background pieces")
+        BackgroundPieceService.shared.handleEvents(completion: completionHandler)
+    }
+}
+
 @main
 struct CityiscodingApp: App {
+    @UIApplicationDelegateAdaptor(CityiscodingAppDelegate.self) private var appDelegate
+
     init() {
         LaunchTiming.appInitStarted()
         // A write to a socket or pipe whose reader is gone (a closed connection, the output a debugger opened when it
@@ -25,6 +43,10 @@ struct CityiscodingApp: App {
         LaunchTiming.step("storage migration", since: migration)
         FilePickerFix.install()
         Task { @MainActor in
+            // Pieces of a VM image iOS kept downloading while the app was away: collected once the VM storage folder
+            // (maybe a security-scoped folder from Files) is open.
+            _ = VirtualMachineService.shared
+            BackgroundPieceService.shared.activateIfPending()
             TerminalTrackpad.install()
             JITStatusService.shared.start()
             AppPiPService.shared.start()
