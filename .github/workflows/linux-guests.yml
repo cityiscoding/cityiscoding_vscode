@@ -68,6 +68,9 @@ jobs:
         run: |
           swiftc -swift-version 5 -D DIAGNOSTIC_TESTING Sources/Services/AppDiagnosticLog.swift Tools/ci/log-regression/main.swift -o "$RUNNER_TEMP/log-test"
           DIAGNOSTIC_TEST_DIRECTORY=$(mktemp -d) "$RUNNER_TEMP/log-test" >/dev/null 2>/dev/null
+          # The log queue must never write UserDefaults: SwiftUI's @AppStorage observer then needs SwiftUI's update lock,
+          # which the main thread holds while it waits for the log queue (0x8BADF00D on leaving the screen, 8.3-8.6.9).
+          ! grep -nE 'UserDefaults\.standard\.(set|removeObject|setValue)' Sources/Services/AppDiagnosticLog.swift
       - name: Check the app's own git clone against git (packs with deltas, index, checkout, protocol v2 answer)
         run: |
           [ -f /usr/include/zlib.h ] || { sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends zlib1g-dev; }

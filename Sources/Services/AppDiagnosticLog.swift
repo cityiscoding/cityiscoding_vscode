@@ -38,26 +38,50 @@ final class AppDiagnosticLog {
     }
     private var current: URL { directory.appendingPathComponent("Debug.txt") }
     private var previous: URL { directory.appendingPathComponent("Debug.previous.txt") }
-    private let marker = "AppDiagnosticLog.sessionActive"
-    private let lastSeenKey = "AppDiagnosticLog.lastSeen"
+    /// Until 8.6.9 these two lived in UserDefaults and were written on the log queue. A UserDefaults write posts
+    /// NSUserDefaultsDidChangeNotification on the writing thread, and SwiftUI's @AppStorage observer then waits for
+    /// SwiftUI's update lock; the main thread held that lock while it waited for the log queue (`flush()` in the
+    /// scenePhase onChange on leaving the screen). Deadlock: the app froze in the background, PiP stopped updating,
+    /// the log went silent, and iOS ended it on the way back (0x8BADF00D scene-update, crash reports of 2026-12-06).
+    /// Now they are a small file next to the log, and the log queue never touches UserDefaults.
+    private let legacyMarker = "AppDiagnosticLog.sessionActive"
+    private let legacyLastSeenKey = "AppDiagnosticLog.lastSeen"
+    private var stateFile: URL { directory.appendingPathComponent("Debug.state") }
+
+    /// "active" or "ended" on the first line, what the app last did on the second. Log queue only.
+    private func readState() -> (active: Bool, lastSeen: String?)? {
+        guard let text = try? String(contentsOf: stateFile, encoding: .utf8) else { return nil }
+        let lines = text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        let seen = lines.count > 1 ? lines[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        return (lines.first == "active", seen.isEmpty ? nil : seen)
+    }
+
+    private func writeState(active: Bool, lastSeen: String?) {
+        let text = (active ? "active" : "ended") + "\n" + (lastSeen ?? "") + "\n"
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try? Data(text.utf8).write(to: stateFile, options: .atomic)
+    }
+
+    private var lastSeen: String?
 
     func start() {
         ProcessDiagnosticCapture.shared.install()
         queue.sync {
             guard !started else { return }
             started = true
-            let defaults = UserDefaults.standard
-            let incomplete = defaults.bool(forKey: marker)
-            defaults.set(true, forKey: marker)
+            // Read only: the first launch of 8.7 takes over the state an older build left in UserDefaults.
+            let saved = readState() ?? (UserDefaults.standard.bool(forKey: legacyMarker),
+                                        UserDefaults.standard.string(forKey: legacyLastSeenKey))
             var opening = "session started"
-            if incomplete {
+            if saved.active {
                 // iOS ends a suspended app, or one over its memory limit, without a last line: what it last saw.
                 opening += "; previous session incomplete"
-                if let seen = defaults.string(forKey: lastSeenKey), !seen.isEmpty { opening += " (last seen \(seen))" }
+                if let seen = saved.lastSeen, !seen.isEmpty { opening += " (last seen \(seen))" }
             }
             let now = Date()
             // Replaced as the app runs; a session that ends while starting up says so.
-            defaults.set(stamp.string(from: now) + " starting up", forKey: lastSeenKey)
+            lastSeen = stamp.string(from: now) + " starting up"
+            writeState(active: true, lastSeen: lastSeen)
             write("session", opening, "info", at: now)
             write("session", Self.deviceSummary(), "info", at: now)
         }
@@ -83,13 +107,16 @@ final class AppDiagnosticLog {
     }
 
     /// Writes what is pending (the count of a repeated line) and syncs the file: on leaving the screen and on exit.
-    func flush() {
-        queue.sync {
+    /// `wait: false` from SwiftUI / UIKit callbacks on the main thread: the main thread then never waits for the log
+    /// queue while it holds SwiftUI's update lock.
+    func flush(wait: Bool = true) {
+        let work = { [self] in
             writeRepeats()
             guard let handle = try? FileHandle(forWritingTo: current) else { return }
             try? handle.synchronize()
             try? handle.close()
         }
+        if wait { queue.sync(execute: work) } else { queue.async(execute: work) }
     }
 
     func endSession() {
@@ -97,8 +124,8 @@ final class AppDiagnosticLog {
             guard started else { return }
             writeRepeats()
             write("session", "session ended", "info", at: Date())
-            UserDefaults.standard.set(false, forKey: marker)
-            UserDefaults.standard.removeObject(forKey: lastSeenKey)
+            lastSeen = nil
+            writeState(active: false, lastSeen: nil)
             started = false
         }
     }
@@ -108,7 +135,8 @@ final class AppDiagnosticLog {
         let now = Date()
         queue.async { [self] in
             guard started else { return }
-            UserDefaults.standard.set(stamp.string(from: now) + " " + state, forKey: lastSeenKey)
+            lastSeen = stamp.string(from: now) + " " + state
+            writeState(active: true, lastSeen: lastSeen)
         }
     }
 

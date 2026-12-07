@@ -525,7 +525,8 @@ public struct MainIDEWorkspaceView: View {
                     AppHealthMonitor.shared.sceneMoved(toForeground: false)
                     logBackgroundState()
                 }
-                AppDiagnosticLog.shared.flush()
+                // Never wait here: this runs inside SwiftUI's update (see AppDiagnosticLog.legacyMarker).
+                AppDiagnosticLog.shared.flush(wait: false)
                 flushPendingSaveSideEffects()
                 if preferences.enableAutoSave {
                     workspace.saveAllTabs()
