@@ -223,6 +223,11 @@ public final class LocalDaemonService: ObservableObject {
         silentAudio.startKeepAlive(wav: Self.makeSilentWAVData(), mixWithOthers: true, anyPlayback: true)
     }
 
+    /// The keep-alive player's state, for the log ("playing" / "stopped" / "none").
+    public func keepAliveReport(_ done: @escaping (String) -> Void) {
+        silentAudio.report(done)
+    }
+
     private func stopSilentAudioLoop() {
         if silentLoopOn {
             silentLoopOn = false

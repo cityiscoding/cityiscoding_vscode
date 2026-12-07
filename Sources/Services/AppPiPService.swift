@@ -805,6 +805,11 @@ final class PiPAudio: @unchecked Sendable {
         }
     }
 
+    /// "playing" / "stopped" / "none", read on the audio queue (for the log).
+    func report(_ done: @escaping (String) -> Void) {
+        queue.async { done(self.player == nil ? "none" : (self.player!.isPlaying ? "playing" : "stopped")) }
+    }
+
     func stopKeepAlive() {
         queue.async {
             self.player?.stop()

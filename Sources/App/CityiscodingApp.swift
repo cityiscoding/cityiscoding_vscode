@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import AVFoundation
 import Runestone
 
 public enum MarkdownDisplayMode: String, CaseIterable, Identifiable {
@@ -520,7 +521,10 @@ public struct MainIDEWorkspaceView: View {
                     CodespaceWorkspaceService.shared.appBecameActive()
                 }
             case .inactive, .background:
-                if newPhase == .background { AppHealthMonitor.shared.sceneMoved(toForeground: false) }
+                if newPhase == .background {
+                    AppHealthMonitor.shared.sceneMoved(toForeground: false)
+                    logBackgroundState()
+                }
                 AppDiagnosticLog.shared.flush()
                 flushPendingSaveSideEffects()
                 if preferences.enableAutoSave {
@@ -3992,4 +3996,30 @@ struct ActivityTreeTarget: Identifiable {
     let ext: InstalledExtension
     let view: ExtensionWebviewView
     var id: String { ext.id + "/" + view.id }
+}
+
+extension MainIDEWorkspaceView {
+    /// Two seconds after leaving the screen: what keeps the process running in the background (or not). The freeze on
+    /// the way back from PiP / the app switcher came with a process that stopped running within seconds of leaving.
+    @MainActor
+    func logBackgroundState() {
+        let daemon = daemonService
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            let app = UIApplication.shared
+            guard app.applicationState == .background else { return }
+            let remaining = app.backgroundTimeRemaining
+            let granted = remaining > 1_000_000 ? "unlimited" : String(format: "%.0f s", remaining)
+            let session = AVAudioSession.sharedInstance()
+            let audio = session.category.rawValue.replacingOccurrences(of: "AVAudioSessionCategory", with: "")
+                + (session.categoryOptions.contains(.mixWithOthers) ? " mix" : "")
+                + (session.isOtherAudioPlaying ? ", other audio playing" : "")
+            let pip = AppPiPService.shared.isActive ? "PiP open" : "PiP closed"
+            let processes = AlpineRuntimeService.shared.activeProcessCount
+            let keepAliveWanted = daemon.isKeepAliveActive
+            daemon.keepAliveReport { player in
+                AppDiagnosticLog.shared.record("app", "in the background 2 s: background time \(granted); keep-alive "
+                    + (keepAliveWanted ? "on" : "off") + ", player \(player); audio \(audio); \(pip); \(processes) process(es)")
+            }
+        }
+    }
 }

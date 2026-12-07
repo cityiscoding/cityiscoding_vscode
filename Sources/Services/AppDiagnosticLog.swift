@@ -277,6 +277,10 @@ final class AppHealthMonitor {
     private var ticks = 0
     private var loggedFootprint = -1
     private var lastMemoryLog = Date.distantPast
+    /// Wall clock of the last tick: a jump means the whole process did not run (iOS suspended or stopped it).
+    private var lastTickWall = Date()
+    /// Reads the main thread's stack (the C bridge on the device; nil in tests).
+    var mainStack: (() -> String)?
 
     func start() {
         let first: Bool = queue.sync {
@@ -291,6 +295,12 @@ final class AppHealthMonitor {
         }
         guard first else { return }
         #if os(iOS)
+        a3012_stack_note_main_thread()
+        mainStack = {
+            var buffer = [CChar](repeating: 0, count: 4096)
+            let frames = a3012_stack_main(&buffer, buffer.count)
+            return frames > 0 ? String(cString: buffer) : ""
+        }
         _ = NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: nil) { _ in
             let state = ProcessInfo.processInfo.thermalState
             AppDiagnosticLog.shared.record("device", "thermal state \(AppDiagnosticLog.thermalName(state))",
@@ -323,7 +333,22 @@ final class AppHealthMonitor {
 
     private func tick() {
         ticks &+= 1
-        if foreground {
+        let now = Date()
+        let gap = now.timeIntervalSince(lastTickWall)
+        lastTickWall = now
+        if gap > 3 {
+            // A ping sent before the gap says nothing about the main thread.
+            generation &+= 1
+            waiting = false
+            hangReported = false
+            let text = String(format: "process did not run for %.0f s (suspended or stopped), running again %@",
+                              gap, foreground ? "on screen" : "in the background")
+            AppDiagnosticLog.shared.record("app", text + AppDiagnosticLog.memoryText(), level: "warning")
+            AppDiagnosticLog.shared.remember((foreground ? "on screen" : "in background") + ", resumed after \(Int(gap)) s")
+        }
+        // The main thread is checked on screen and in the background alike: until 8.6.8 only on screen, so a main
+        // thread stuck on the way back (before the scene reported "active") left no trace in the log.
+        do {
             if !waiting {
                 waiting = true
                 sentAt = .now()
@@ -335,9 +360,15 @@ final class AppHealthMonitor {
                 let waited = Self.seconds(since: sentAt)
                 if waited >= 2 {
                     hangReported = true
-                    AppDiagnosticLog.shared.record("hang", String(format: "main thread blocked for %.1f s and counting", waited) + AppDiagnosticLog.memoryText(),
-                                                   level: "warning")
-                    AppDiagnosticLog.shared.remember("on screen, main thread blocked")
+                    let place = foreground ? "on screen" : "in the background"
+                    AppDiagnosticLog.shared.record("hang", String(format: "main thread blocked for %.1f s and counting (%@)", waited, place)
+                                                   + AppDiagnosticLog.memoryText(), level: "warning")
+                    // Where it is stuck, written to disk at once: iOS may end the app any moment now.
+                    if let stack = mainStack?(), !stack.isEmpty {
+                        AppDiagnosticLog.shared.record("hang", "main thread: " + stack, level: "warning")
+                    }
+                    AppDiagnosticLog.shared.remember(place + ", main thread blocked")
+                    AppDiagnosticLog.shared.flush()
                 }
             }
         }
