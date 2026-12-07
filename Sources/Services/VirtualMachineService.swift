@@ -133,6 +133,7 @@ public final class VirtualMachineService: ObservableObject {
     /// Raw serial console output since the VM started (bounded), so a console view opened late can replay it.
     public private(set) var consoleBuffer: [UInt8] = []
     private var consoleListeners: [UUID: ([UInt8]) -> Void] = [:]
+    private var consoleControlListeners: [UUID: ([UInt8]) -> Void] = [:]
     private var console: UnixSocketStream?
     private var qmp: UnixSocketStream?
     private var qmpClient: QMPClient?
@@ -1804,19 +1805,21 @@ public final class VirtualMachineService: ObservableObject {
     private var drainingConsole = false
     private var consoleForegroundObserver: NSObjectProtocol?
     private static let heldConsoleLimit = 128 * 1024
-    private static let consoleSlice = 16 * 1024
+    private static let consoleSlice = 4 * 1024
 
     /// Feeds the console views (SwiftTerm). In the background nothing is drawn anyway, and parsing every byte there
     /// kept the main thread busy behind the PiP window: the bytes wait, and once the app is back only the newest
-    /// 128 KB are drawn, 16 KB per main-loop turn, so the way back from PiP stays responsive.
+    /// 128 KB are drawn, 4 KB per display refresh, so the way back from PiP stays responsive.
     private func deliverToConsoleViews(_ bytes: [UInt8]) {
+        // Installer expect/control must see every byte even while PiP is in the background. Only drawing is held.
+        for listener in Array(consoleControlListeners.values) { listener(bytes) }
         guard !consoleListeners.isEmpty else {
             heldConsole.removeAll()
             heldConsoleSkipped = 0
             return
         }
-        let background = UIApplication.shared.applicationState == .background
-        guard background || drainingConsole || !heldConsole.isEmpty else {
+        let background = UIApplication.shared.applicationState != .active
+        guard background || drainingConsole || !heldConsole.isEmpty || bytes.count > Self.consoleSlice else {
             for listener in consoleListeners.values { listener(bytes) }
             return
         }
@@ -1838,6 +1841,7 @@ public final class VirtualMachineService: ObservableObject {
     }
 
     private func startDrawingHeldConsole() {
+        guard UIApplication.shared.applicationState == .active else { drawHeldConsoleOnReturn(); return }
         if let observer = consoleForegroundObserver {
             NotificationCenter.default.removeObserver(observer)
             consoleForegroundObserver = nil
@@ -1853,7 +1857,7 @@ public final class VirtualMachineService: ObservableObject {
     }
 
     private func drawHeldConsoleSlice() {
-        guard UIApplication.shared.applicationState != .background else {
+        guard UIApplication.shared.applicationState == .active else {
             drainingConsole = false
             drawHeldConsoleOnReturn()
             return
@@ -1867,19 +1871,25 @@ public final class VirtualMachineService: ObservableObject {
             heldConsole.removeAll()
             return
         }
-        DispatchQueue.main.async { [weak self] in self?.drawHeldConsoleSlice() }
+        // Leave a display refresh between slices, rather than filling every main-queue turn during PiP restore.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16)) { [weak self] in self?.drawHeldConsoleSlice() }
     }
 
-    public func addConsoleListener(_ listener: @escaping ([UInt8]) -> Void) -> UUID {
+    public func addConsoleListener(rendering: Bool = true, _ listener: @escaping ([UInt8]) -> Void) -> UUID {
+        let id = UUID()
+        if !rendering {
+            consoleControlListeners[id] = listener
+            return id
+        }
         // A new view starts from `consoleBuffer`, which already holds what was waiting.
         if consoleListeners.isEmpty { heldConsole.removeAll(); heldConsoleSkipped = 0 }
-        let id = UUID()
         consoleListeners[id] = listener
         return id
     }
 
     public func removeConsoleListener(_ id: UUID) {
         consoleListeners[id] = nil
+        consoleControlListeners[id] = nil
     }
 
     public func sendToConsole(_ bytes: [UInt8]) {

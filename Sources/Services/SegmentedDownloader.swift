@@ -389,16 +389,9 @@ final class SegmentedDownloader: @unchecked Sendable {
         request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
         request.timeoutInterval = 30
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        let session = URLSession(configuration: .ephemeral)
-        defer { session.finishTasksAndInvalidate() }
-        let response: URLResponse = try await withCheckedThrowingContinuation { cont in
-            session.dataTask(with: request) { _, response, error in
-                if let error { cont.resume(throwing: error) } else if let response { cont.resume(returning: response) } else {
-                    cont.resume(throwing: Failure.http(0))
-                }
-            }.resume()
-        }
-        guard let http = response as? HTTPURLResponse else { throw Failure.http(0) }
+        // Inspect headers only: a server that ignores Range may send the entire image.
+        let probe = HeaderProbe()
+        let http = try await probe.fetch(request)
         let finalURL = http.url ?? url
         let validator = (http.value(forHTTPHeaderField: "ETag") ?? http.value(forHTTPHeaderField: "Last-Modified"))
         if http.statusCode == 206, let range = http.value(forHTTPHeaderField: "Content-Range"),
@@ -594,7 +587,62 @@ private final class HashFollower: @unchecked Sendable {
     func join() { finished.wait() }
 }
 
-/// One connection's worth of requests (its own session), writing what arrives straight into the file.
+/// A one-shot request that stops at headers, including when the server ignores Range.
+private final class HeaderProbe: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<HTTPURLResponse, Error>?
+    private var task: URLSessionDataTask?
+    private var cancelled = false
+
+    func fetch(_ request: URLRequest) async throws -> HTTPURLResponse {
+        let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                lock.lock()
+                if cancelled || Task.isCancelled {
+                    lock.unlock()
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                continuation = cont
+                let task = session.dataTask(with: request)
+                self.task = task
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            lock.lock()
+            cancelled = true
+            let task = self.task
+            lock.unlock()
+            task?.cancel()
+        }
+    }
+
+    private func finish(_ result: Result<HTTPURLResponse, Error>) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        let cancelled = self.cancelled
+        lock.unlock()
+        if cancelled { cont?.resume(throwing: CancellationError()) }
+        else { cont?.resume(with: result) }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        completionHandler(.cancel)
+        if let http = response as? HTTPURLResponse { finish(.success(http)) }
+        else { finish(.failure(SegmentedDownloader.Failure.http(0))) }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        finish(.failure(error ?? SegmentedDownloader.Failure.http(0)))
+    }
+}
+
+/// One connection's worth of requests (its own session), batching small callbacks into disk writes.
 private final class PieceFetcher: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let fd: Int32
     private let onWritten: (Int64) -> Void
@@ -606,6 +654,9 @@ private final class PieceFetcher: NSObject, URLSessionDataDelegate, @unchecked S
     private var failure: Error?
     private var continuation: CheckedContinuation<Int64, Error>?
     private var task: URLSessionDataTask?
+    // Accessed only on the serial delegate queue. Unflushed bytes are never published to the board/hasher.
+    private let writeBufferSize = 256 << 10
+    private var pending = Data()
 
     /// Bytes written by the last (possibly failed) fetch.
     var lastWritten: Int64 { lock.lock(); defer { lock.unlock() }; return written }
@@ -648,7 +699,9 @@ private final class PieceFetcher: NSObject, URLSessionDataDelegate, @unchecked S
                 continuation = cont
                 let task = session.dataTask(with: request)
                 self.task = task
+                let cancelled = Task.isCancelled
                 lock.unlock()
+                if cancelled { task.cancel() }
                 task.resume()
             }
         } onCancel: {
@@ -687,33 +740,55 @@ private final class PieceFetcher: NSObject, URLSessionDataDelegate, @unchecked S
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        lock.lock()
-        var at = offset + written
-        lock.unlock()
-        var ok = true
-        data.withUnsafeBytes { raw in
-            var done = 0
-            while done < raw.count {
-                let n = pwrite(fd, raw.baseAddress! + done, raw.count - done, off_t(at))
-                if n <= 0 {
-                    if errno == EINTR { continue }
-                    ok = false
-                    return
+        do {
+            try data.withUnsafeBytes { raw in
+                var consumed = 0
+                while consumed < raw.count {
+                    let count = min(writeBufferSize - pending.count, raw.count - consumed)
+                    pending.append(contentsOf: raw.bindMemory(to: UInt8.self)[consumed..<(consumed + count)])
+                    consumed += count
+                    if pending.count == writeBufferSize { try flushPending() }
                 }
-                done += n
-                at += Int64(n)
+            }
+        } catch {
+            pending.removeAll(keepingCapacity: true)
+            lock.lock(); failure = error; lock.unlock()
+            dataTask.cancel()
+        }
+    }
+
+    /// Publishes only bytes actually written, including a partial write before an I/O failure.
+    private func flushPending() throws {
+        guard !pending.isEmpty else { return }
+        lock.lock(); let at = offset + written; lock.unlock()
+        var done = 0
+        defer {
+            if done > 0 {
+                lock.lock(); written += Int64(done); lock.unlock()
+                onWritten(Int64(done))
             }
         }
-        guard ok else {
-            lock.lock(); failure = SegmentedDownloader.Failure.file(String(cString: strerror(errno))); lock.unlock()
-            dataTask.cancel()
-            return
+        try pending.withUnsafeBytes { raw in
+            while done < raw.count {
+                let n = pwrite(fd, raw.baseAddress! + done, raw.count - done, off_t(at + Int64(done)))
+                if n <= 0 {
+                    if errno == EINTR { continue }
+                    throw SegmentedDownloader.Failure.file(String(cString: strerror(errno)))
+                }
+                done += n
+            }
         }
-        lock.lock(); written += Int64(data.count); lock.unlock()
-        onWritten(Int64(data.count))
+        pending.removeAll(keepingCapacity: true)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        // Flush the final short block only on success; failed/cancelled pieces are retried from their start.
+        lock.lock(); let failed = failure != nil; lock.unlock()
+        if error == nil && !failed {
+            do { try flushPending() }
+            catch { lock.lock(); failure = error; lock.unlock() }
+        }
+        pending.removeAll(keepingCapacity: true)
         lock.lock()
         let cont = continuation
         continuation = nil

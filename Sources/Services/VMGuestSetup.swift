@@ -86,7 +86,7 @@ public final class VMGuestSetup: ObservableObject {
         transcript = ""
         dropped = 0
         if let listener { VirtualMachineService.shared.removeConsoleListener(listener) }
-        listener = VirtualMachineService.shared.addConsoleListener { [weak self] bytes in
+        listener = VirtualMachineService.shared.addConsoleListener(rendering: false) { [weak self] bytes in
             guard let self else { return }
             let text = ClaudeCodeSSHService.stripANSI(String(decoding: bytes, as: UTF8.self))
             if !text.isEmpty { self.lastActivityAt = Date() }

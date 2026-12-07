@@ -100,6 +100,8 @@ public final class AppPiPService: NSObject, ObservableObject {
     private var keepAliveOn = false
     /// When the window's "back to the app" button was tapped (for the time it took to be back, in the log).
     private var restoreTappedAt: Date?
+    private var restoring = false
+    private var rearmTask: Task<Void, Never>?
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var autoStartCheck: Task<Void, Never>?
     private var pendingStart: Task<Void, Never>?
@@ -132,6 +134,9 @@ public final class AppPiPService: NSObject, ObservableObject {
         let center = NotificationCenter.default
         center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.didBecomeActive() }
+        }
+        center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.log("foreground transition began") }
         }
         center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.willResignActive() }
@@ -177,20 +182,18 @@ public final class AppPiPService: NSObject, ObservableObject {
             controller?.stopPictureInPicture()
         }
         guard shouldAutoStart else { return }
-        if controller != nil {
-            // Armed again at once: leaving a second later must still find fresh frames.
-            armIfNeeded()
-        } else {
-            // First creation a moment after launch: building the controller while the first screen is loading can glitch.
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                self.armIfNeeded()
-            }
+        // Let AVKit finish its return transition before touching its source or audio session again.
+        rearmTask?.cancel()
+        rearmTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled, !self.restoring else { return }
+            self.armIfNeeded()
         }
     }
 
     private func willResignActive() {
-        guard controller != nil, shouldAutoStart || isActive else { return }
+        rearmTask?.cancel()
+        guard !restoring, controller != nil, shouldAutoStart || isActive else { return }
         configureAudioSession()
         renderFrame(force: true)
         startFrameTimer(interval: isActive ? Self.liveInterval : 1)
@@ -245,7 +248,7 @@ public final class AppPiPService: NSObject, ObservableObject {
     /// Only while the automatic start is wanted (switch on, and JIT active when "only with JIT" is set), so users
     /// who never use PiP pay nothing for it. The manual button builds everything on demand.
     private func armIfNeeded() {
-        guard shouldAutoStart, isSupported, UIApplication.shared.applicationState == .active else { return }
+        guard !restoring, shouldAutoStart, isSupported, UIApplication.shared.applicationState == .active else { return }
         guard ensureController() != nil else { return }
         configureAudioSession()
         // Armed only: one frame now and a slow keep-alive; frames are drawn only when something changed.
@@ -322,7 +325,12 @@ public final class AppPiPService: NSObject, ObservableObject {
         proxy.onFail = { [weak self] domain, code, message in Task { @MainActor in self?.pipFailed(domain: domain, code: code, message: message) } }
         proxy.onSkip = { [weak self] forward in Task { @MainActor in self?.turnPage(forward: forward) } }
         proxy.onPlaying = { [weak self] playing in Task { @MainActor in self?.setPaused(!playing) } }
-        proxy.onRestore = { [weak self] in Task { @MainActor in self?.restoreApp() } }
+        proxy.onRestore = { [weak self] completion in
+            Task { @MainActor in
+                guard let self else { completion(false); return }
+                self.restoreApp(completion: completion)
+            }
+        }
         self.proxy = proxy
 
         let source = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: displayLayer, playbackDelegate: proxy)
@@ -449,6 +457,7 @@ public final class AppPiPService: NSObject, ObservableObject {
         let seconds = activeSince.map { Int(Date().timeIntervalSince($0)) } ?? 0
         log("closed after \(seconds) s, \(framesDrawn) frames")
         isActive = false
+        restoring = false
         starting = false
         activeSince = nil
         statusText = ""
@@ -463,7 +472,10 @@ public final class AppPiPService: NSObject, ObservableObject {
     }
 
     /// "Back to the app": the app opens on what the window showed.
-    private func restoreApp() {
+    private func restoreApp(completion: @escaping (Bool) -> Void) {
+        restoring = true
+        stopFrameTimer()
+        rearmTask?.cancel()
         var info: [String: Any] = [:]
         switch currentPage {
         case .terminal(let id): info["terminal"] = id
@@ -473,6 +485,12 @@ public final class AppPiPService: NSObject, ObservableObject {
         restoreTappedAt = Date()
         log("back to the app from the window (\(pageName))")
         NotificationCenter.default.post(name: .cityiscodingPiPRestore, object: nil, userInfo: info)
+        // The notification's UI mutations must run before AVKit tears down PiP. Never wait synchronously for
+        // scene activation here: AVKit needs this completion to finish the transition that activates the scene.
+        DispatchQueue.main.async { [weak self] in
+            self?.log("restore UI prepared; completing AVKit handoff")
+            completion(true)
+        }
     }
 
     // MARK: - Keeping the app running while the window is open
@@ -543,6 +561,7 @@ public final class AppPiPService: NSObject, ObservableObject {
     /// Used on `renderQueue` only.
     private let frameFactory = PiPFrameFactory()
     private var rendering = false
+    private var pendingForcedFrame = false
 
     private func pages() -> [Page] {
         let tabs: [Page] = AlpineTerminalManager.shared.sessions.prefix(6).map { Page.terminal($0.id) }
@@ -588,12 +607,18 @@ public final class AppPiPService: NSObject, ObservableObject {
     }
 
     private func renderFrame(force: Bool = false) {
+        // Even forced frames must respect the single in-flight limit. A transition may stall the renderer;
+        // accumulating forced frames behind it retains pixel buffers and competes with UI restoration.
+        guard !restoring else { return }
+        guard !rendering else {
+            pendingForcedFrame = pendingForcedFrame || force
+            return
+        }
         let snapshot = makeSnapshot()
         // Unchanged: nothing to draw, except a frame every few seconds so iOS keeps the "video" alive.
         if !force, snapshot == lastSnapshot, Date().timeIntervalSince(lastEnqueue) < 4 { return }
         if paused, !force, lastSnapshot != nil { return }
         // Never queue frames behind a slow one.
-        guard !rendering || force else { return }
         lastSnapshot = snapshot
         lastEnqueue = Date()
         rendering = true
@@ -609,6 +634,10 @@ public final class AppPiPService: NSObject, ObservableObject {
                 guard let self else { return }
                 self.rendering = false
                 self.framesDrawn += 1
+                if self.pendingForcedFrame {
+                    self.pendingForcedFrame = false
+                    self.renderFrame(force: true)
+                }
                 if let failure, !self.layerFailureLogged {
                     self.layerFailureLogged = true
                     self.log("display layer failed, flushed: \(failure)", level: "warning")
@@ -629,13 +658,13 @@ public final class AppPiPService: NSObject, ObservableObject {
                 failure = renderer.error?.localizedDescription ?? "unknown"
                 renderer.flush()
             }
-            renderer.enqueue(buffer)
+            if renderer.isReadyForMoreMediaData { renderer.enqueue(buffer) }
         } else {
             if layer.status == .failed {
                 failure = layer.error?.localizedDescription ?? "unknown"
                 layer.flush()
             }
-            layer.enqueue(buffer)
+            if layer.isReadyForMoreMediaData { layer.enqueue(buffer) }
         }
         return failure
     }
@@ -889,7 +918,7 @@ final class PiPProxy: NSObject, AVPictureInPictureControllerDelegate, AVPictureI
     /// ⏭ (true) / ⏮ (false): next / previous page.
     var onSkip: ((Bool) -> Void)?
     var onPlaying: ((Bool) -> Void)?
-    var onRestore: (() -> Void)?
+    var onRestore: ((@escaping (Bool) -> Void) -> Void)?
     private let lock = NSLock()
     private var _paused = false
     /// Read by AVKit on its own queue.
@@ -918,8 +947,8 @@ final class PiPProxy: NSObject, AVPictureInPictureControllerDelegate, AVPictureI
 
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
                                     restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
-        onRestore?()
-        completionHandler(true)
+        guard let onRestore else { completionHandler(false); return }
+        onRestore(completionHandler)
     }
 
     // AVPictureInPictureSampleBufferPlaybackDelegate
