@@ -803,3 +803,36 @@ code. Not run: iOS compile (CI), real background URLSession on device, real-netw
    remove the broken npm copy.
 - Pre-existing failure (unchanged by this work): Tools/tests/claude_login_regression.py test_poll_invariants
   ('now - $0 > 180' not in ClaudeCodeSSHService.swift).
+
+## 8.7.2 / build 50 (2026-12-07) — on-device test of 8.7.1 (iPhone15,3, iOS 26.2, ESign install, team 9HNSVWNF5E)
+Device access: pymobiledevice3 (screenshot, syslog, house_arrest of com.cityiscoding.vscode: Documents/Debug.txt,
+Library/Application Support/3012AIAgent/sessions.json, .VMs/*). Accessibility perform_press has NO effect on this
+device (tabs in ESign did not switch) → the user taps, Claude observes. USB/IP drops the ZLP after 512-multiple bulk
+packets (usbmuxd: "handleMuxInput expected 49152 bytes, received 49224") → AFC writes in 7919-byte chunks; recovery:
+usbipd.exe detach/attach --busid 1-2. Signing profile in "Chứng chỉ/" is explicit App ID com.Azor211548.Azor
+(LiveContainer's) — never install Cityiscoding under it natively (would replace LiveContainer); folder excluded via
+.git/info/exclude.
+Observed (Debug.txt session after JIT relaunch): DietPi 288.7 MB in 76 s (3.8 MB/s, 8 conn); StikDebug relaunch 9 s;
+first boot → SSH 2 m 29 s; DietPi configure 2 m 46 s; provisioning (Gọn, 135 pkgs) > 6 min; background/PiP twice OK
+("in the background 2 s" logged → 8.7.0 deadlock fix confirmed on device). sysmon: app CPU 217–327 %, footprint 1.9 GB
+(guest 1536 MB), device free ≈33 MB, swap 146 MB, thermal serious from 11:35.
+Fixed in 8.7.2:
+- JIT: "back in Cityiscoding … no debugger attached" logged on every return for 10 min after a fulfilled request
+  (`requestAnswered`).
+- DietPi first boot: raw SSH error shown as progress while Dropbear was not up yet → waiting text; error only ≥10 min.
+- Setup progress line: split apt output on \r too (was cut mid-word).
+- Agent: question about skills dropped the app quick commands (model answered "1 skill: /find-skills"); the compact
+  index (with /fix /ui /refactor /test /explain /security + titles) is always included.
+- Toolchain profile: a run recorded the profile selected at its END as complete (changed Gọn→Đầy đủ mid-run ⇒ marked
+  complete, nothing installed for 24 h). Records `runProfile`, re-runs after a mid-run change, installs at once when
+  the profile changes while idle.
+- Provisioning: per-wave timing in Debug.txt.
+Plan (next, with measurements first):
+P1 memory: virtio-balloon free-page-reporting is in the bundled QEMU 10.0.12 — test whether Darwin madvise lowers
+   phys_footprint (sysmon before/after) before enabling; Auto RAM floor for first boot.
+P2 provisioning speed: read the new wave timings; candidates — skip python3-dev/build-essential from "Gọn" until asked,
+   py3compile cost, apt download parallelism (Acquire::Queue-Mode host).
+P3 TB cache: tb-size 128 under the TXM script; measure TB flushes (HMP `info jit`) before changing.
+P4 thermal: lower vCPU priority/threads while the app is in the background or thermal ≥ serious.
+Remaining user steps to verify on device: 3 (agent skills, after 8.7.2), 4 (git commit/push speed + index.lock),
+5 (Claude sign-in with the official installer), 6 (background/PiP during VM use).

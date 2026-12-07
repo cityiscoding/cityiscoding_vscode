@@ -47,8 +47,8 @@ struct AlpineProvisionSheet: View {
                     Text(preferences.tr("Cài đặt", "Settings"))
                 } footer: {
                     Text(preferences.tr(
-                        "Chỉ những gói còn thiếu mới được cài; nếu đã đủ thì không làm gì. “Đầy đủ” gồm cả Rust và Java (nặng, có thể mất rất lâu vì Alpine chạy trên bộ giả lập).",
-                        "Only missing packages are installed; nothing happens when everything is present. “Full” also installs Rust and Java (heavy, can take very long because Alpine runs in an emulator)."
+                        "Đổi bộ công cụ bất cứ lúc nào: các gói còn thiếu được cài ngay (đang cài thì cài tiếp sau lượt hiện tại). Gói đã có giữ nguyên. “Đầy đủ” gồm cả Rust và Java (nặng, có thể mất rất lâu vì máy ảo chạy trên bộ giả lập).",
+                        "Change the toolchain at any time: missing packages are installed right away (after the current run if one is going). Installed packages stay. “Full” also installs Rust and Java (heavy, can take very long because the VM runs in an emulator)."
                     ))
                 }
 

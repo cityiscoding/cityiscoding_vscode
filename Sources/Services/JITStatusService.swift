@@ -139,6 +139,7 @@ public final class JITStatusService: ObservableObject {
         enabler = intent.enabler
         lastRequestAt = intent.at
         let attached = debuggerAttached
+        requestAnswered = attached
         if attached, intent.forVMStart {
             // Taken by noteDebuggerState (from refresh) as the script this request carried.
             scriptRequestedAt = intent.at
@@ -224,6 +225,7 @@ public final class JITStatusService: ObservableObject {
         attempts += 1
         enabler = target.title
         lastRequestAt = Date()
+        requestAnswered = false
         let intent = LaunchIntent(at: Date(), forVMStart: forVMStart, enabler: target.title)
         if let data = try? JSONEncoder().encode(intent) {
             UserDefaults.standard.set(data, forKey: Self.launchIntentKey)
@@ -299,6 +301,10 @@ public final class JITStatusService: ObservableObject {
     /// When Cityiscoding last asked StikDebug / StosDebug to attach with its script for a VM start (this process).
     private var scriptRequestedAt: Date?
     private var lastRequestAt: Date?
+    /// The last request was answered (the debugger attached at launch, or the script reported and detached): returning
+    /// to the app after that is not "back from the enabler". Until 8.7.1 every return within 10 min of a JIT launch was
+    /// logged as "back in Cityiscoding … no debugger attached" (Debug.txt 2026-12-07 11:35).
+    private var requestAnswered = false
     /// The debugger attached now is the first one seen while a VM start of this process waited for its own request:
     /// the script that request carried (StikDebug and StosDebug run the script a request brings instead of one of
     /// their own). Cleared when that debugger goes, or when the script's report shows it went.
@@ -594,6 +600,7 @@ public final class JITStatusService: ObservableObject {
         let raw = a3012_jit_report_take()
         guard raw != 0 else { return }
         attachFollowsRequest = false
+        requestAnswered = true
         if sawDebugger {
             sawDebugger = false
             log("debugger detached")
@@ -611,7 +618,7 @@ public final class JITStatusService: ObservableObject {
         noteDebuggerState()
         let attached = debuggerAttached
         let sinceRequest = lastRequestAt.map { Date().timeIntervalSince($0) }
-        guard attached || (sinceRequest ?? .infinity) < 600 else { return }
+        guard attached || (!requestAnswered && (sinceRequest ?? .infinity) < 600) else { return }
         let after = sinceRequest.map { " \(AppHealthMonitor.duration($0)) after asking \(enabler.isEmpty ? "the JIT enabler" : enabler)" } ?? ""
         let state: String
         if !attached {
@@ -701,6 +708,7 @@ public final class JITStatusService: ObservableObject {
         // Only a VM-start request leaves a script attached that the next attach is taken for.
         scriptRequestedAt = servesQEMU ? Date() : nil
         lastRequestAt = Date()
+        requestAnswered = false
         let script = !usesScript ? "" : servesQEMU ? " with Cityiscoding's script for a VM start" : " and detach at once (no VM start waiting)"
         log("asking \(target.title) to attach" + script)
         UIApplication.shared.open(url)

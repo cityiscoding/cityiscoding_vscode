@@ -597,13 +597,15 @@ public final class AgentSkillLibrary: ObservableObject {
     public func compactIndex(quickCommands: [String], bytes: Int = 900) -> String {
         guard !skills.isEmpty || !quickCommands.isEmpty else { return "" }
         let grouped = Dictionary(grouping: skills, by: \.scope)
-        var lines = ["Skills installed in Cityiscoding (this is the system's skill list; when asked what skills exist, list these, never say none are provided). The user calls one with /name, matching ones are applied automatically:"]
+        var lines = ["Skills in Cityiscoding (the system's complete skill list; when asked what skills exist, list every group below with its count, the quick commands included, and never say none are provided). The user calls one with /name, matching ones are applied automatically:"]
         let scopes: [(LibrarySkillScope, String)] = [(.project, "project"), (.global, "personal, every project"), (.builtIn, "built in")]
         for (scope, label) in scopes {
             let names = (grouped[scope] ?? []).map { "/" + $0.name }
             if !names.isEmpty { lines.append("- \(label) (\(names.count)): " + names.joined(separator: " ")) }
         }
-        if !quickCommands.isEmpty { lines.append("- app quick commands: " + quickCommands.joined(separator: " ")) }
+        if !quickCommands.isEmpty {
+            lines.append("- app quick commands, built into Cityiscoding (\(quickCommands.count), count them as skills): " + quickCommands.joined(separator: ", "))
+        }
         if !stack.isEmpty { lines.append("- project stack: " + stack.joined(separator: ", ")) }
         lines.append("Search and install more: /find-skills <keywords>, /add-skill owner/repo@skill.")
         let text = lines.joined(separator: "\n")

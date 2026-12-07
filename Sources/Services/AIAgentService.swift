@@ -2672,12 +2672,15 @@ public final class AIAgentService: ObservableObject {
         let library = AgentSkillLibrary.shared
         let aboutSkills = AgentSkillLibrary.asksAboutSkills(ctx.requestText)
         var extraSections = ctx.extraSections
+        // The app's quick commands (/fix, /ui, /refactor…) are skills to the user (the welcome message calls them so):
+        // the index always names them. Until 8.7.2 a question about skills got only the SKILL.md library section, and
+        // on a fresh install the model answered "1 skill: /find-skills" (sessions.json, 2026-12-07 11:41).
+        let index = library.compactIndex(quickCommands: allSkills.map { "\($0.slashCommand) (\($0.title))" },
+                                         bytes: max(300, min(aboutSkills ? 2000 : 900, budget / (aboutSkills ? 4 : 6))))
+        if !index.isEmpty { sections.append(index) }
         if aboutSkills, let i = extraSections.firstIndex(where: { $0.hasPrefix(AgentSkillLibrary.sectionTitle) }) {
             let section = extraSections.remove(at: i)
-            sections.append(AIContextBudget.clipped(section, bytes: max(1200, min(12_000, budget * 35 / 100))))
-        } else {
-            let index = library.compactIndex(quickCommands: allSkills.map(\.slashCommand), bytes: max(300, min(900, budget / 6)))
-            if !index.isEmpty { sections.append(index) }
+            sections.append(AIContextBudget.clipped(section, bytes: max(1200, min(12_000, budget * 30 / 100))))
         }
         let references = ctx.requestText + "\n" + ctx.screenshotText + "\n" + ctx.diagnosticsSummary + "\n" + ctx.lastConsoleOutput + "\n" + ctx.terminalTail
         let fileBudget = max(0, (budget - sections.joined(separator: "\n\n").utf8.count - 300) * 60 / 100)

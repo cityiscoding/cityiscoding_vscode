@@ -357,6 +357,8 @@ public final class VMGuestSetup: ObservableObject {
         echo cityiscoding-started
         """
         let deadline = Date().addingTimeInterval(90 * 60)
+        let waitingSince = Date()
+        var loggedSSHWait = false
         var started = false
         while true {
             if Task.isCancelled { return }
@@ -373,7 +375,19 @@ public final class VMGuestSetup: ObservableObject {
                     // The app's key already works: an earlier attempt had finished the switch to OpenSSH.
                     break
                 } else {
-                    step = "\(name): \(ssh.status)"
+                    // Normal for the first minutes: DietPi is still booting and its SSH server is not up yet. Until
+                    // 8.7.1 the raw SSH error was the progress line ("Không SSH được vào máy ảo: The operation…"),
+                    // which read as a failure. The error is shown only after a long wait, and logged once.
+                    let waited = Int(Date().timeIntervalSince(waitingSince))
+                    if waited >= 600 {
+                        step = "\(name): vẫn chưa mở được SSH sau \(waited / 60) phút (\(ssh.status)). Xem console bên dưới."
+                        if !loggedSSHWait {
+                            loggedSSHWait = true
+                            AppDiagnosticLog.shared.record("setup", "\(name) first boot: no SSH after \(waited) s: \(ssh.status)", level: "warning")
+                        }
+                    } else {
+                        step = "\(name): đang chờ máy ảo mở SSH để cấu hình (đã \(waited) giây, lần đầu thường 1–5 phút)…"
+                    }
                 }
             } else if let log = await ssh.runWithPassword(["tail -c 4000 /root/cityiscoding-setup.log"], user: "root",
                                                           password: "dietpi", port: port) {
@@ -383,7 +397,10 @@ public final class VMGuestSetup: ObservableObject {
                     fail("\(name): cấu hình lỗi. \(tail)")
                     return
                 }
-                if let line = log.split(separator: "\n").last(where: { !$0.isEmpty }) {
+                // apt without a terminal separates its messages with \r: only the last one is the current step (the
+                // whole run of them was cut at 160 characters, mid-word, until 8.7.2).
+                if let line = log.split(whereSeparator: { $0 == "\n" || $0 == "\r" })
+                    .last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
                     step = "\(name): " + String(line.replacingOccurrences(of: "Cityiscoding: ", with: "").prefix(160))
                 }
             } else if await ssh.connect(timeout: 5) != nil {

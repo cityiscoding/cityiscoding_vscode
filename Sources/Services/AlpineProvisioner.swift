@@ -39,7 +39,12 @@ public final class AlpineProvisioner: ObservableObject {
         didSet { UserDefaults.standard.set(autoProvision, forKey: Keys.auto) }
     }
     @Published public var profile: AlpineProvisionProfile {
-        didSet { UserDefaults.standard.set(profile.rawValue, forKey: Keys.profile) }
+        didSet {
+            UserDefaults.standard.set(profile.rawValue, forKey: Keys.profile)
+            guard profile != oldValue else { return }
+            // A larger set is installed as soon as it is chosen; during a run it follows that run (see `run`).
+            if !isRunning { Task { @MainActor in await self.run(force: true) } }
+        }
     }
     @Published public var wifiOnly: Bool {
         didSet { UserDefaults.standard.set(wifiOnly, forKey: Keys.wifiOnly) }
@@ -196,10 +201,18 @@ public final class AlpineProvisioner: ObservableObject {
         startedAt = Date()
         packageProgress = PackageProgress()
         let runStarted = Date()
+        // What this run installs. Until 8.7.2 the end of a run recorded `profile` as it was then: a profile changed
+        // during the run ("Gọn" → "Đầy đủ") was recorded as complete without its groups, and nothing installed them
+        // for 24 h.
+        let runProfile = profile
         AppDiagnosticLog.shared.record("provisioning", force ? "check started (asked by the user)" : "check started")
         defer {
             isRunning = false
             startedAt = nil
+            if profile != runProfile {
+                AppDiagnosticLog.shared.record("provisioning", "toolchain changed to \(profile.rawValue) during the run: installing its groups")
+                Task { @MainActor in await self.run(force: true) }
+            }
             let seconds = Int(Date().timeIntervalSince(runStarted))
             switch phase {
             case .finished: AppDiagnosticLog.shared.record("provisioning", "finished in \(seconds) s")
@@ -226,7 +239,7 @@ public final class AlpineProvisioner: ObservableObject {
         }
 
         let missing = await missingByGroup(alpine: alpine, nodeReady: nodeReady)
-        let groups = activeGroups
+        let groups = ToolchainCatalog.groups(for: system, profile: runProfile)
         let pending = groups.filter { !(missing[$0.id] ?? []).isEmpty }
         for group in groups {
             groupStates[group.id] = (missing[group.id] ?? []).isEmpty ? .ok : .pending
@@ -242,7 +255,7 @@ public final class AlpineProvisioner: ObservableObject {
             lastCheck = Date()
             if nodeReady {
                 UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastOKKey)
-                UserDefaults.standard.set(profile.rawValue, forKey: Keys.lastProfile)
+                UserDefaults.standard.set(runProfile.rawValue, forKey: Keys.lastProfile)
             }
             progress = 1
             return
@@ -278,7 +291,13 @@ public final class AlpineProvisioner: ObservableObject {
             let step = waves.count > 1 ? "Bước \(index + 1)/\(waves.count) · " : ""
             phase = .installing(step + (isFirst ? "Công cụ chính (git, python, trình biên dịch…)" : "Công cụ bổ sung"))
             progress = Double(index) / Double(waves.count)
+            let waveStarted = Date()
             let outcome = await install(wave, alpine: alpine, groupIndex: index, groupCount: waves.count)
+            // Which wave costs the time (Debug.txt had only the total): packages asked for, seconds, result.
+            AppDiagnosticLog.shared.record("provisioning", String(format: "wave %d/%d (%@): %d packages in %.0f s%@",
+                                                                  index + 1, waves.count, isFirst ? "main" : "extra", wave.count,
+                                                                  Date().timeIntervalSince(waveStarted),
+                                                                  outcome.error == nil ? "" : ", failed"))
             all.unavailable += outcome.unavailable
             if let error = outcome.error {
                 all.error = error
@@ -340,7 +359,7 @@ public final class AlpineProvisioner: ObservableObject {
         } else {
             phase = .finished
             UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastOKKey)
-            UserDefaults.standard.set(profile.rawValue, forKey: Keys.lastProfile)
+            UserDefaults.standard.set(runProfile.rawValue, forKey: Keys.lastProfile)
         }
         await alpine.refreshEnvironmentSummary(force: true)
     }

@@ -48,8 +48,8 @@ targets:
         PRODUCT_NAME: "Cityiscoding"
         PRODUCT_MODULE_NAME: Cityiscoding
         PRODUCT_BUNDLE_IDENTIFIER: com.cityiscoding.vscode
-        MARKETING_VERSION: "8.7.1"
-        CURRENT_PROJECT_VERSION: "49"
+        MARKETING_VERSION: "8.7.2"
+        CURRENT_PROJECT_VERSION: "50"
         SWIFT_VERSION: "5.10"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridge/Cityiscoding-Bridging-Header.h
         LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)/Runtime/dist/ios"
