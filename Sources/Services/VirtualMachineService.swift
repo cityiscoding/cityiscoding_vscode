@@ -1767,7 +1767,7 @@ public final class VirtualMachineService: ObservableObject {
         updateThermalGovernor()
     }
 
-    static func thermalDuty(for state: ProcessInfo.ThermalState, enabled: Bool) -> Double {
+    static func dutyCycle(for state: ProcessInfo.ThermalState, enabled: Bool) -> Double {
         guard enabled else { return 1 }
         switch state {
         case .critical: return 0.4
@@ -1777,7 +1777,7 @@ public final class VirtualMachineService: ObservableObject {
     }
 
     private func updateThermalGovernor() {
-        let duty = Self.thermalDuty(for: ProcessInfo.processInfo.thermalState, enabled: thermalGovernor)
+        let duty = Self.dutyCycle(for: ProcessInfo.processInfo.thermalState, enabled: thermalGovernor)
         guard duty != thermalDuty else { return }
         thermalDuty = duty
         thermalTask?.cancel()
