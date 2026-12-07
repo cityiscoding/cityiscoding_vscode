@@ -141,6 +141,14 @@ final class VMScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     private var dragging = false
     private var lastPan = CGPoint.zero
     private var scrollRemainder: CGFloat = 0
+    /// Direct mode, zoomed in: the guest point kept in the middle of the view (moved by two fingers). A tap no
+    /// longer re-centres the zoomed view on the touched point, which made the picture jump on every click.
+    private var viewFocus: CGPoint?
+    /// Direct mode long press: where it started; moving from there turns it into a drag, lifting in place into a
+    /// right click (like a long press on iOS).
+    private var holdStart: CGPoint?
+    /// The last tap, so a double tap lands on the same guest pixel (X11 / Windows reject a double click that moved).
+    private var lastTap: (time: Date, view: CGPoint, guest: CGPoint)?
 
     init(session: VMDisplaySession) {
         self.session = session
@@ -225,15 +233,17 @@ final class VMScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         let scale = fit * zoom
         let size = CGSize(width: guestSize.width * scale, height: guestSize.height * scale)
         var origin = CGPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2)
-        // When zoomed, keep the pointer in view.
+        // When zoomed, keep the pointer (trackpad) or the chosen area (direct touch) in view.
+        let focus = session.pointerMode == .direct ? (viewFocus ?? cursor) : cursor
         if size.width > bounds.width {
-            origin.x = min(0, max(bounds.width - size.width, bounds.width / 2 - cursor.x * scale))
+            origin.x = min(0, max(bounds.width - size.width, bounds.width / 2 - focus.x * scale))
         }
         if size.height > bounds.height {
-            origin.y = min(0, max(bounds.height - size.height, bounds.height / 2 - cursor.y * scale))
+            origin.y = min(0, max(bounds.height - size.height, bounds.height / 2 - focus.y * scale))
         }
         screenLayer.frame = CGRect(origin: origin, size: size)
-        cursorLayer.isHidden = false
+        // A finger is the pointer in direct mode, as on a phone; the arrow is for trackpad mode.
+        cursorLayer.isHidden = session.pointerMode == .direct
         cursorLayer.position = CGPoint(x: origin.x + cursor.x * scale, y: origin.y + cursor.y * scale)
     }
 
@@ -283,7 +293,15 @@ final class VMScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     }
 
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
-        if session.pointerMode == .direct { cursor = guestPoint(gesture.location(in: self)) }
+        if session.pointerMode == .direct {
+            let point = gesture.location(in: self)
+            if let last = lastTap, Date().timeIntervalSince(last.time) < 0.45, hypot(point.x - last.view.x, point.y - last.view.y) < 24 {
+                cursor = last.guest
+            } else {
+                cursor = guestPoint(point)
+            }
+            lastTap = (Date(), point, cursor)
+        }
         click(1)
         if !isFirstResponder { becomeFirstResponder() }
     }
@@ -303,11 +321,23 @@ final class VMScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         case .began:
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             if session.pointerMode == .direct {
+                holdStart = gesture.location(in: self)
                 cursor = guestPoint(gesture.location(in: self))
-                click(4)
+                send(buttons: 0)
             } else {
                 dragging = true
                 lastPan = gesture.location(in: self)
+                send(buttons: 1)
+            }
+        case .changed where session.pointerMode == .direct:
+            let point = gesture.location(in: self)
+            if !dragging, let start = holdStart, hypot(point.x - start.x, point.y - start.y) > 10 {
+                // Hold, then move: press at the start point and drag (windows, selections, icons).
+                dragging = true
+                send(buttons: 1)
+            }
+            if dragging {
+                cursor = guestPoint(point)
                 send(buttons: 1)
             }
         case .changed where dragging:
@@ -319,7 +349,11 @@ final class VMScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
             if dragging {
                 dragging = false
                 send(buttons: 0)
+            } else if session.pointerMode == .direct, holdStart != nil, gesture.state == .ended {
+                // Held in place: right click (context menu).
+                click(4)
             }
+            holdStart = nil
         default:
             break
         }
@@ -337,19 +371,14 @@ final class VMScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
         let point = gesture.location(in: self)
         if session.pointerMode == .direct {
-            switch gesture.state {
-            case .began:
+            // A one-finger swipe scrolls, as on a phone; it used to press the left button and select or drag
+            // instead. Dragging is hold-then-move (long press).
+            if gesture.state == .began {
                 let start = CGPoint(x: point.x - gesture.translation(in: self).x, y: point.y - gesture.translation(in: self).y)
                 cursor = guestPoint(start)
-                send(buttons: 1)
-            case .changed:
-                cursor = guestPoint(point)
-                send(buttons: 1)
-            case .ended, .cancelled:
                 send(buttons: 0)
-            default:
-                break
             }
+            scroll(gesture)
             return
         }
         switch gesture.state {
@@ -365,23 +394,43 @@ final class VMScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
     }
 
     @objc private func handleScroll(_ gesture: UIPanGestureRecognizer) {
+        if session.pointerMode == .direct, zoom > 1, screenLayer.frame.width > 0 {
+            let delta = gesture.translation(in: self)
+            gesture.setTranslation(.zero, in: self)
+            let scale = guestSize.width / screenLayer.frame.width
+            var focus = viewFocus ?? cursor
+            focus.x = max(0, min(guestSize.width, focus.x - delta.x * scale))
+            focus.y = max(0, min(guestSize.height, focus.y - delta.y * scale))
+            viewFocus = focus
+            layoutScreen()
+            return
+        }
+        scroll(gesture)
+    }
+
+    /// Wheel clicks from a pan: one per 20 points, the content follows the finger.
+    private func scroll(_ gesture: UIPanGestureRecognizer) {
         if gesture.state == .began { scrollRemainder = 0 }
         scrollRemainder += gesture.translation(in: self).y
         gesture.setTranslation(.zero, in: self)
-        while abs(scrollRemainder) >= 24 {
+        while abs(scrollRemainder) >= 20 {
             click(scrollRemainder > 0 ? 8 : 16)
-            scrollRemainder += scrollRemainder > 0 ? -24 : 24
+            scrollRemainder += scrollRemainder > 0 ? -20 : 20
         }
     }
 
     @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
-        if gesture.state == .began { zoomAtStart = zoom }
+        if gesture.state == .began {
+            zoomAtStart = zoom
+            if session.pointerMode == .direct, viewFocus == nil || zoom <= 1 { viewFocus = guestPoint(gesture.location(in: self)) }
+        }
         zoom = max(1, min(5, zoomAtStart * gesture.scale))
         layoutScreen()
     }
 
     func resetZoom() {
         zoom = 1
+        viewFocus = nil
         layoutScreen()
     }
 
@@ -531,13 +580,52 @@ struct VMDisplayScreen: View {
     @AppStorage("3012.vm.gestureHelpSeen") private var helpSeen = false
     @State private var showHelp = false
     @State private var dragLocked = false
+    /// Landscape on a phone: the controls move to a narrow rail at the side, so the screen keeps the full height.
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    private var landscape: Bool { verticalSizeClass == .compact }
 
     private var current: VirtualMachineConfig { vms.machines.first { $0.id == machine.id } ?? machine }
     private var running: Bool { vms.runningID == machine.id }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if showBars { topBar }
+        Group {
+            if landscape {
+                HStack(spacing: 0) {
+                    VStack(spacing: 0) {
+                        screenArea
+                        if showBars && session.keyboardVisible { keyBar }
+                    }
+                    if showBars { sideRail }
+                }
+            } else {
+                VStack(spacing: 0) {
+                    if showBars { topBar }
+                    screenArea
+                    if showBars && showMouseBar && running { mouseBar.frame(maxWidth: .infinity).background(Color(white: 0.08)) }
+                    if showBars { keyBar }
+                }
+            }
+        }
+        .background(Color.black.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
+            if running { session.connect(to: current) }
+            if !helpSeen { showHelp = true }
+        }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
+            session.keyboardVisible = false
+            session.disconnect()
+        }
+        .onChange(of: vms.runState) { state in
+            if state == .running, running { session.connect(to: current) }
+            if !state.isActive { session.disconnect() }
+        }
+    }
+
+    /// The guest screen with its overlays (status, help, install progress, the button that brings the bars back).
+    private var screenArea: some View {
             ZStack {
                 VMScreenRepresentable(session: session, handle: handle)
                 if !running {
@@ -546,12 +634,6 @@ struct VMDisplayScreen: View {
                     Text(session.status)
                         .font(.system(size: 13)).foregroundColor(.white)
                         .padding(10).background(Color.black.opacity(0.7)).cornerRadius(8)
-                }
-                if showMouseBar && running && showBars {
-                    VStack {
-                        Spacer()
-                        mouseBar
-                    }
                 }
                 if showHelp {
                     gestureHelp
@@ -572,24 +654,6 @@ struct VMDisplayScreen: View {
                     }
                 }
             }
-            if showBars { keyBar }
-        }
-        .background(Color.black.ignoresSafeArea())
-        .preferredColorScheme(.dark)
-        .onAppear {
-            UIApplication.shared.isIdleTimerDisabled = true
-            if running { session.connect(to: current) }
-            if !helpSeen { showHelp = true }
-        }
-        .onDisappear {
-            UIApplication.shared.isIdleTimerDisabled = false
-            session.keyboardVisible = false
-            session.disconnect()
-        }
-        .onChange(of: vms.runState) { state in
-            if state == .running, running { session.connect(to: current) }
-            if !state.isActive { session.disconnect() }
-        }
     }
 
     private var topBar: some View {
@@ -601,28 +665,86 @@ struct VMDisplayScreen: View {
                     .font(.system(size: 10)).foregroundColor(.secondary).lineLimit(1)
             }
             Spacer(minLength: 4)
-            Button {
-                session.pointerMode = session.pointerMode == .direct ? .trackpad : .direct
-                note = session.pointerMode == .direct
-                    ? preferences.tr("Cảm ứng trực tiếp: chạm = nhấp, giữ = chuột phải", "Direct touch: tap = click, hold = right click")
-                    : preferences.tr("Trackpad: kéo = di chuột, giữ rồi kéo = kéo thả", "Trackpad: pan = move, hold then pan = drag")
-            } label: {
-                Image(systemName: session.pointerMode == .direct ? "hand.tap" : "rectangle.and.hand.point.up.left")
-            }
-            Button { showMouseBar.toggle() } label: {
-                Image(systemName: showMouseBar ? "computermouse.fill" : "computermouse")
-            }
-            Button { showHelp.toggle() } label: { Image(systemName: "questionmark.circle") }
-            Button { session.keyboardVisible.toggle() } label: {
-                Image(systemName: session.keyboardVisible ? "keyboard.chevron.compact.down" : "keyboard")
-            }
+            keyboardButton
+            pointerModeButton
             shortcutMenu
             powerMenu
-            Button { showBars = false } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
+            moreMenu
         }
         .font(.system(size: 16))
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+        .background(Color(white: 0.08))
+    }
+
+    private var keyboardButton: some View {
+        Button { session.keyboardVisible.toggle() } label: {
+            Image(systemName: session.keyboardVisible ? "keyboard.chevron.compact.down" : "keyboard")
+        }
+    }
+
+    private var pointerModeButton: some View {
+        Button {
+            session.pointerMode = session.pointerMode == .direct ? .trackpad : .direct
+            handle.view?.setNeedsLayout()
+            note = session.pointerMode == .direct
+                ? preferences.tr("Cảm ứng: chạm = nhấp, vuốt = cuộn, giữ = chuột phải, giữ rồi kéo = kéo thả",
+                                 "Touch: tap = click, swipe = scroll, hold = right click, hold then move = drag")
+                : preferences.tr("Trackpad: kéo = di chuột, giữ rồi kéo = kéo thả", "Trackpad: pan = move, hold then pan = drag")
+        } label: {
+            Image(systemName: session.pointerMode == .direct ? "hand.tap" : "rectangle.and.hand.point.up.left")
+        }
+    }
+
+    /// The less used controls, in one menu so the bar fits a phone in portrait.
+    private var moreMenu: some View {
+        Menu {
+            Button {
+                showMouseBar.toggle()
+            } label: {
+                Label(showMouseBar ? preferences.tr("Ẩn nút chuột", "Hide mouse buttons") : preferences.tr("Hiện nút chuột", "Show mouse buttons"),
+                      systemImage: "computermouse")
+            }
+            Button { handle.view?.resetZoom() } label: {
+                Label(preferences.tr("Vừa khít màn hình", "Fit to screen"), systemImage: "arrow.down.right.and.arrow.up.left")
+            }
+            Button { showBars = false } label: {
+                Label(preferences.tr("Toàn màn hình", "Full screen"), systemImage: "arrow.up.left.and.arrow.down.right")
+            }
+            Button { showHelp = true } label: {
+                Label(preferences.tr("Cách điều khiển", "Touch controls"), systemImage: "questionmark.circle")
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+    }
+
+    /// Landscape: every control in one column at the trailing edge (mouse buttons included).
+    private var sideRail: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 14) {
+                Button(action: onClose) { Image(systemName: "chevron.backward") }
+                keyboardButton
+                pointerModeButton
+                shortcutMenu
+                powerMenu
+                moreMenu
+                if showMouseBar && running {
+                    Divider().frame(width: 28)
+                    mouseKey("cursorarrow.click", nil) { handle.view?.pressButton(1) }
+                    mouseKey("contextualmenu.and.cursorarrow", nil) { handle.view?.pressButton(4) }
+                    mouseKey(dragLocked ? "lock.fill" : "hand.draw", nil, active: dragLocked) {
+                        dragLocked.toggle()
+                        handle.view?.setDragLock(dragLocked)
+                    }
+                    mouseKey("plus.magnifyingglass", nil) { handle.view?.zoomBy(1.35) }
+                    mouseKey("minus.magnifyingglass", nil) { handle.view?.zoomBy(1 / 1.35) }
+                }
+            }
+            .font(.system(size: 17))
+            .padding(.vertical, 10)
+        }
+        .frame(width: 52)
         .background(Color(white: 0.08))
     }
 
@@ -640,10 +762,7 @@ struct VMDisplayScreen: View {
             mouseKey("plus.magnifyingglass", nil) { handle.view?.zoomBy(1.35) }
             mouseKey("minus.magnifyingglass", nil) { handle.view?.zoomBy(1 / 1.35) }
         }
-        .padding(6)
-        .background(Color.black.opacity(0.55))
-        .cornerRadius(12)
-        .padding(.bottom, 6)
+        .padding(.vertical, 5)
     }
 
     private func mouseKey(_ icon: String, _ title: String?, active: Bool = false, action: @escaping () -> Void) -> some View {
@@ -663,10 +782,11 @@ struct VMDisplayScreen: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(preferences.tr("Điều khiển bằng cảm ứng", "Touch controls")).font(.system(size: 15, weight: .bold))
             ForEach([
-                preferences.tr("Chạm: nhấp trái · 2 ngón chạm: nhấp phải · 3 ngón: nút giữa", "Tap: left click · two fingers: right click · three: middle"),
-                preferences.tr("Chế độ trực tiếp: kéo 1 ngón = kéo thả, giữ = chuột phải", "Direct mode: one-finger drag = drag, hold = right click"),
+                preferences.tr("Chạm: nhấp trái (chạm 2 lần: nhấp đúp) · 2 ngón chạm: nhấp phải · 3 ngón: nút giữa", "Tap: left click (tap twice: double click) · two fingers: right click · three: middle"),
+                preferences.tr("Cảm ứng (✋): vuốt 1 ngón = cuộn, giữ yên = chuột phải, giữ rồi kéo = kéo thả", "Touch (✋): one-finger swipe = scroll, hold = right click, hold then move = drag"),
                 preferences.tr("Chế độ trackpad (nút ✋): kéo = di chuột, giữ rồi kéo = kéo thả", "Trackpad mode (✋ button): pan = move, hold then pan = drag"),
-                preferences.tr("2 ngón kéo: cuộn · chụm / mở: thu phóng", "Two-finger pan: scroll · pinch: zoom"),
+                preferences.tr("Chụm / mở: thu phóng · 2 ngón kéo khi phóng to: di chuyển vùng xem · ⋯ › Vừa khít", "Pinch: zoom · two-finger pan when zoomed: move the view · ⋯ › Fit"),
+                preferences.tr("Xoay ngang: các nút chuyển sang cột bên phải, màn hình dùng hết chiều cao", "Landscape: the controls move to a column on the right, the screen keeps the full height"),
                 preferences.tr("⌨︎ bàn phím iPhone; hàng phím dưới có Ctrl, Alt, ⊞, F1–F12; menu ⌘ có phím tắt", "⌨︎ iPhone keyboard; the key row has Ctrl, Alt, ⊞, F1–F12; ⌘ has shortcuts")
             ], id: \.self) { line in
                 Text("• " + line).font(.system(size: 12.5))
@@ -778,7 +898,7 @@ struct VMDisplayScreen: View {
                 default: ProgressView().tint(.white)
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(preferences.tr("Tự cài Debian + Xfce (không cần thao tác)", "Installing Debian + Xfce unattended"))
+                    Text(preferences.tr("Tự cài Linux + Xfce (không cần thao tác)", "Installing Linux + Xfce unattended"))
                         .font(.system(size: 13, weight: .semibold))
                     Text(setup.step).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
                     if setup.phase.isWorking, let started = setup.startedAt {

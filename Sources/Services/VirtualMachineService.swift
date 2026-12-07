@@ -408,6 +408,7 @@ public final class VirtualMachineService: ObservableObject {
     private static let primaryKey = "3012.vm.primary"
 
     private init() {
+        defer { startThermalGovernor() }
         resolveStorage()
         if let scopedStorage {
             // Older builds kept the guest's /root and /home next to the disks in the picked folder.
@@ -1742,6 +1743,82 @@ public final class VirtualMachineService: ObservableObject {
         return true
     }
 
+    // MARK: - Thermal governor
+
+    private static let thermalGovernorKey = "3012.vm.thermalGovernor"
+    /// Slows the guest while the iPhone is hot. The emulated CPUs ran flat out with the phone at "serious" for over an
+    /// hour while Claude worked (Debug.txt 2026-12-07 11:35–12:41) and the app froze; iOS only lowers clock speed.
+    @Published public var thermalGovernor: Bool = UserDefaults.standard.object(forKey: "3012.vm.thermalGovernor") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(thermalGovernor, forKey: Self.thermalGovernorKey)
+            updateThermalGovernor()
+        }
+    }
+    /// Share of each second the guest CPUs run (1 = full speed).
+    @Published public private(set) var thermalDuty: Double = 1
+    private var thermalTask: Task<Void, Never>?
+    /// The governor holds the guest stopped right now (QMP `stop` sent, `cont` not yet).
+    private var thermalPaused = false
+
+    private func startThermalGovernor() {
+        _ = NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.updateThermalGovernor() }
+        }
+        updateThermalGovernor()
+    }
+
+    static func thermalDuty(for state: ProcessInfo.ThermalState, enabled: Bool) -> Double {
+        guard enabled else { return 1 }
+        switch state {
+        case .critical: return 0.4
+        case .serious: return 0.65
+        default: return 1
+        }
+    }
+
+    private func updateThermalGovernor() {
+        let duty = Self.thermalDuty(for: ProcessInfo.processInfo.thermalState, enabled: thermalGovernor)
+        guard duty != thermalDuty else { return }
+        thermalDuty = duty
+        thermalTask?.cancel()
+        thermalTask = nil
+        AppDiagnosticLog.shared.record("vm", duty < 1 ? "thermal: guest CPUs run \(Int(duty * 100)) % of the time" : "thermal: guest at full speed")
+        guard duty < 1 else { return }
+        thermalTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                // Not while starting, stopping or resizing (they wait on the guest's own progress), nor while an
+                // install types into the serial console: input sent while the guest is stopped can overflow the
+                // UART's 16-byte FIFO and GRUB / the shell would get a garbled command.
+                guard self.runState == .running, !self.startInFlight, self.pendingResize == nil,
+                      !VMGuestSetup.shared.phase.isWorking, let client = self.qmpClient else {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    continue
+                }
+                let pause = UInt64((1 - duty) * 1_000_000_000)
+                if (try? await client.request("stop", timeout: 3)) != nil {
+                    self.thermalPaused = true
+                    try? await Task.sleep(nanoseconds: pause)
+                    // Always resumed, also when cancelled during the pause.
+                    _ = try? await client.request("cont", timeout: 3)
+                    self.thermalPaused = false
+                }
+                try? await Task.sleep(nanoseconds: 1_000_000_000 - pause)
+            }
+        }
+    }
+
+    /// Before a shutdown: the guest must run to see the power button.
+    private func releaseThermalPause() async {
+        thermalTask?.cancel()
+        thermalTask = nil
+        thermalDuty = 1
+        if thermalPaused, let client = qmpClient {
+            _ = try? await client.request("cont", timeout: 3)
+            thermalPaused = false
+        }
+    }
+
     /// Stops the running VM so another one can start (in a new process): abandons a running install, then
     /// `sync` + a short power-button wait (terminal), a short wait (installed desktop) or nothing (live installer),
     /// then `quit`. The 45 s power-button wait of a normal stop made every switch take up to a minute; QEMU's
@@ -1776,6 +1853,8 @@ public final class VirtualMachineService: ObservableObject {
         guard runState.isActive else { return }
         let began = Date()
         let name = runningMachine?.name ?? "?"
+        await releaseThermalPause()
+        defer { updateThermalGovernor() }
         runState = .stopping
         // A live installer (Alpine's ISO has no acpid) ignores the power button: switching VMs waited the full 45 s,
         // ~60 s with the SSH sync (on-device test, 2026-12-07). It keeps nothing worth a clean shutdown.

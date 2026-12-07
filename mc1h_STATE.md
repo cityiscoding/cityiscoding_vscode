@@ -930,3 +930,14 @@ Round 6 → release 8.7.3 (51):
   sync, 10/15 s power-button grace, quit) + relaunchForPendingRequest; used by VMSetupView and VirtualMachinesSheet.
   Device log 13:01–13:16: switching away from the Debian installer VM took minutes / did nothing in 8.7.1.
 - Not done (next): desktop touch/toolbar redesign; Alpine GUI unattended; thermal throttling of the VM.
+Release 8.7.4 (52), the gaps left in 8.7.3:
+- Alpine GUI unattended: GuestScripts.alpineDesktopInstall (setup-alpine + chroot apk: Xorg/eudev, LightDM autologin
+  Xfce, sudo user cityiscoding, no compositor, local.d shares hook); VMGuestSetup.runDesktopAlpineInstall.
+  desktopShares binds a 9p tag already mounted elsewhere (Alpine /documents). Test: desktop_autoinstall_regression.py
+  (caught alpineInstall's missing final newline).
+- Thermal governor: VirtualMachineService QMP stop/cont duty 65 % (serious) / 40 % (critical), toggle in
+  JITSettingsControls; skipped during installs (serial typing) and released before every stop.
+- VM screen: one-finger swipe scrolls, hold = right click, hold+move = drag, double tap snaps, zoomed view moves
+  with two fingers, arrow hidden in touch mode; portrait compact top bar + inline mouse row; landscape side rail;
+  virtio-gpu 1280×720.
+- Unknown until device test: Alpine package set in chroot; LightDM autologin on Alpine; QMP stop/cont side effects.

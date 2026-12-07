@@ -522,18 +522,44 @@ public final class VMGuestSetup: ObservableObject {
     /// The last failure came from a desktop install: the terminal VM's setup gate must not open for it.
     @Published public private(set) var desktopFailed = false
 
-    /// A graphical Linux VM that still boots the Debian netinst CD: the app installs it without questions.
-    public static func canAutoInstallDesktop(_ vm: VirtualMachineConfig) -> Bool {
+    /// The installer discs the app installs unattended as a desktop.
+    enum DesktopInstaller { case debianNetinst, alpine }
+
+    static func desktopInstaller(_ vm: VirtualMachineConfig) -> DesktopInstaller? {
+        guard vm.mode == .desktop, vm.desktopOS == .linux, !vm.installed, vm.hasInstaller else { return nil }
         let name = (vm.installerName ?? "").lowercased()
-        return vm.mode == .desktop && vm.desktopOS == .linux && !vm.installed && vm.hasInstaller
-            && name.hasPrefix("debian-") && name.contains("netinst")
+        if name.hasPrefix("debian-") && name.contains("netinst") { return .debianNetinst }
+        if name.hasPrefix("alpine-") && name.hasSuffix(".iso") { return .alpine }
+        return nil
     }
+
+    /// A graphical Linux VM that still boots a Debian netinst or Alpine disc: the app installs it without questions.
+    public static func canAutoInstallDesktop(_ vm: VirtualMachineConfig) -> Bool { desktopInstaller(vm) != nil }
 
     /// Starts `vm` from its Debian CD and installs a light Xfce desktop unattended (user, auto-login, the iPhone
     /// shares), then boots it from the disk. Returns once QEMU runs (the caller opens the screen) or failed to start.
     public func installDesktop(_ vm: VirtualMachineConfig) async -> Bool {
-        guard !phase.isWorking, task == nil else { return false }
+        guard !phase.isWorking, task == nil, let kind = Self.desktopInstaller(vm) else { return false }
         let vms = VirtualMachineService.shared
+        if kind == .alpine {
+            startedAt = Date()
+            lastActivityAt = startedAt
+            desktopInstallID = vm.id
+            desktopFailed = false
+            startListening()
+            phase = .booting
+            step = "Đang boot ISO Alpine (máy ảo giao diện)…"
+            do {
+                try await vms.start(vm, bootInstaller: true)
+            } catch {
+                fail(error.localizedDescription)
+                desktopInstallID = nil
+                desktopFailed = true
+                return false
+            }
+            task = Task { await self.runDesktopAlpineInstall(vm); self.finishDesktopTask(vm) }
+            return true
+        }
         let server = PreseedServer()
         let base: String
         do {
@@ -566,15 +592,82 @@ public final class VMGuestSetup: ObservableObject {
         task = Task {
             await self.runDesktopNetInstall(vm, server: base)
             server.stop()
-            if !Task.isCancelled { self.task = nil }
-            if case .failed = self.phase { self.desktopFailed = true }
-            if self.phase != .done { self.desktopInstallID = nil; return }
-            // The "done" card stays over the new desktop for a short while only.
-            try? await Task.sleep(nanoseconds: 20_000_000_000)
-            if self.desktopInstallID == vm.id, self.phase == .done { self.desktopInstallID = nil }
+            self.finishDesktopTask(vm)
         }
         return true
     }
+
+    private func finishDesktopTask(_ vm: VirtualMachineConfig) {
+        if !Task.isCancelled { task = nil }
+        if case .failed = phase { desktopFailed = true }
+        guard phase == .done else { desktopInstallID = nil; return }
+        // The "done" card stays over the new desktop for a short while only.
+        Task {
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            if self.desktopInstallID == vm.id, self.phase == .done { self.desktopInstallID = nil }
+        }
+    }
+
+    /// Alpine ISO: the terminal install (setup-alpine) plus Xfce, written over the serial console like the terminal
+    /// VM's install; the desktop needs no SSH, so the end is a reset into the installed system.
+    private func runDesktopAlpineInstall(_ vm: VirtualMachineConfig) async {
+        let vms = VirtualMachineService.shared
+        guard await waitFor(["login:"], timeout: 25 * 60) != nil else {
+            fail(vms.runState.isActive ? "Không thấy dấu nhắc đăng nhập trên console sau 25 phút." : stopped("Máy ảo đã dừng khi đang boot ISO."))
+            return
+        }
+        phase = .loggingIn
+        step = "Đăng nhập root trên console…"
+        let mark = position
+        type("root\n")
+        guard await waitFor(["# "], timeout: 120, from: mark) != nil else { fail("Không đăng nhập được root trên ISO."); return }
+        type("stty -echo\n")
+        try? await Task.sleep(nanoseconds: 500_000_000)
+        phase = .installing
+        step = "Đang cài Alpine + Xfce vào ổ đĩa (tải gói từ mạng, có thể mất 1–2 giờ)…"
+        guard await upload(GuestScripts.alpineDesktopInstall(publicKey: VMGuestSSH.shared.publicKeyLine), to: "/tmp/3012-install.sh") else {
+            fail(vms.runState.isActive ? "Không chép được script cài đặt qua console (xem console)." : stopped("Máy ảo đã dừng khi đang cài."))
+            return
+        }
+        let runMark = position
+        let installStart = Date()
+        type("sh /tmp/3012-install.sh; echo 3012-DO\"\"NE-$?\n")
+        var desktopStage = false
+        var done: String?
+        while done == nil {
+            if Task.isCancelled { return }
+            if let error = vms.startupFailure { fail(error); return }
+            guard vms.runState.isActive else { fail(stopped("Máy ảo đã dừng khi đang cài.")); return }
+            let output = text(since: runMark)
+            if output.contains("3012-DONE-0") { done = "3012-DONE-0" } else if output.contains("3012-DONE-") { done = "failed" }
+            if !desktopStage, output.contains("[2/2]") { desktopStage = true }
+            let minutes = Int(Date().timeIntervalSince(installStart) / 60)
+            step = (desktopStage ? "Bước 2/2: cài giao diện Xfce" : "Bước 1/2: cài Alpine vào ổ đĩa") + " · \(minutes) phút"
+            guard Date().timeIntervalSince(installStart) < 4 * 3600 else { fail("Cài đặt chưa xong sau 4 giờ (xem console)."); return }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        guard done == "3012-DONE-0" else {
+            fail(desktopStage ? "Cài giao diện Xfce thất bại (dòng \"Cityiscoding: LỖI\" trên console). Hệ thống cơ bản đã nằm trên ổ đĩa."
+                              : "setup-alpine báo lỗi (xem console).")
+            return
+        }
+        phase = .rebooting
+        step = "Đã cài xong, đang khởi động Xfce từ ổ đĩa…"
+        var installed = vms.machines.first { $0.id == vm.id } ?? vm
+        installed.installed = true
+        vms.update(installed)
+        guard !Task.isCancelled else { return }
+        guard await vms.rebootFromDisk() else {
+            if !Task.isCancelled { fail("Đã cài xong nhưng không khởi động lại được từ ổ đĩa: bấm nút nguồn › Khởi động lại.") }
+            return
+        }
+        stopListening()
+        step = "Xong: Alpine Xfce tự đăng nhập (người dùng \(GuestScripts.desktopUser), không mật khẩu); dự án ở ~/Cityiscoding."
+        phase = .done
+        AppDiagnosticLog.shared.record("setup", "desktop Alpine installed in \(minutes(since: installStart)) min")
+    }
+
+    private func minutes(since date: Date) -> Int { Int(Date().timeIntervalSince(date) / 60) }
 
     private func runDesktopNetInstall(_ vm: VirtualMachineConfig, server: String) async {
         let vms = VirtualMachineService.shared

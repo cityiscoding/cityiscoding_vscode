@@ -28,6 +28,14 @@ struct JITSettingsControls: View {
                 }
                 Text(vms.cpuSummary).font(.system(size: 12)).foregroundColor(.secondary)
             }
+            Toggle(preferences.tr("Giảm tốc máy ảo khi iPhone nóng", "Slow the VM down when the iPhone is hot"), isOn: $vms.thermalGovernor)
+                .font(.system(size: 13))
+            Text(vms.thermalDuty < 1
+                 ? preferences.tr("iPhone đang nóng: máy ảo chạy \(Int(vms.thermalDuty * 100)) % thời gian để hạ nhiệt.",
+                                  "The iPhone is hot: the VM runs \(Int(vms.thermalDuty * 100)) % of the time to cool down.")
+                 : preferences.tr("Khi iPhone nóng (mức serious / critical), CPU máy ảo tạm dừng một phần mỗi giây.",
+                                  "When the iPhone is hot (serious / critical), the VM's CPUs pause part of each second."))
+                .font(.system(size: 12)).foregroundColor(.secondary)
             Label(jit.isEnabled ? preferences.tr("JIT đang bật", "JIT is on") : preferences.tr("JIT đang tắt", "JIT is off"),
                   systemImage: jit.isEnabled ? "bolt.fill" : "bolt.slash")
                 .foregroundColor(jit.isEnabled ? .green : .orange)

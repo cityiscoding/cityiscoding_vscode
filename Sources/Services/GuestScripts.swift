@@ -39,6 +39,14 @@ public enum GuestScripts {
       tag=${pair%%:*}; dir=/mnt/3012/${pair#*:}
       printf '%s\n' "$tags" | grep -qx "$tag" || { echo "thiếu / missing: $tag"; continue; }
       mkdir -p "$dir"
+      # A tag already mounted elsewhere (Alpine's /documents) is shown here by a bind mount: virtio-9p refuses a
+      # second mount of the same tag.
+      prev=$(awk -v t="$tag" '$1==t && $3=="9p" {print $2; exit}' /proc/mounts)
+      if [ -n "$prev" ] && [ "$prev" != "$dir" ]; then
+        mountpoint -q "$dir" || mount --bind "$prev" "$dir" || { echo "lỗi gắn / mount failed: $tag"; continue; }
+        ok="$ok ${pair#*:}"
+        continue
+      fi
       grep -q "^$tag " /etc/fstab || echo "$tag $dir 9p trans=virtio,version=9p2000.L,msize=262144,cache=mmap,nofail$extra 0 0" >> /etc/fstab
       mountpoint -q "$dir" || mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=mmap "$tag" "$dir" ||
         mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 "$tag" "$dir" || { echo "lỗi gắn / mount failed: $tag"; continue; }
@@ -1232,6 +1240,68 @@ public enum GuestScripts {
     sed -i -E 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=0/' /etc/default/grub
     update-grub >/dev/null 2>&1
     exit 0
+    """#
+
+    /// The terminal Alpine install (setup-alpine onto /dev/vda), then a light graphical system installed into it from
+    /// the live ISO (chroot, apk): Xorg on eudev, LightDM auto-login to Xfce for a password-less sudo user, no
+    /// compositor, ACPI power button, the iPhone shares at every boot. Prints the same "done" line as the terminal one.
+    public static func alpineDesktopInstall(publicKey: String) -> String {
+        var base = alpineInstall(publicKey: publicKey)
+        while base.last?.isWhitespace == true { base.removeLast() }
+        let tail = "sync\necho \"Cityiscoding: cài đặt xong\"\nexit 0"
+        // Checked by Tools/tests; never a crash in the app: without the known ending, only the base system installs.
+        guard base.hasSuffix(tail) else { return base }
+        return String(base.dropLast(tail.count)) + alpineDesktopPart
+            + "mkdir -p /tmp/r/usr/local/sbin\ncat > /tmp/r/usr/local/sbin/cityiscoding-desktop-shares <<'SHARES_3012'\n"
+            + desktopShares + "SHARES_3012\nchmod 755 /tmp/r/usr/local/sbin/cityiscoding-desktop-shares\n"
+            + alpineDesktopEnd
+    }
+
+    private static let alpineDesktopPart = #"""
+    echo "Cityiscoding: [2/2] cài giao diện Xfce (tải ~300 MB, lâu nhất) / installing the Xfce desktop…"
+    mkdir -p /tmp/r && mount "$ROOTDEV" /tmp/r || exit 4
+    for d in dev proc sys; do mount --bind /$d /tmp/r/$d; done
+    cp /etc/resolv.conf /tmp/r/etc/resolv.conf 2>/dev/null
+    cat > /tmp/r/tmp/3012-desktop.sh <<'DESKTOP_3012'
+    set -u
+    AV=$(cut -d. -f1,2 /etc/alpine-release)
+    grep -q '^[^#].*/community' /etc/apk/repositories ||
+      printf 'https://dl-cdn.alpinelinux.org/alpine/v%s/main\nhttps://dl-cdn.alpinelinux.org/alpine/v%s/community\n' "$AV" "$AV" > /etc/apk/repositories
+    apk update >/dev/null || exit 5
+    apk add xorg-server xf86-input-libinput eudev mesa-dri-gallium dbus dbus-x11 elogind polkit-elogind \
+      lightdm lightdm-gtk-greeter xfce4 xfce4-terminal font-dejavu sudo || exit 6
+    rc-update del mdev sysinit >/dev/null 2>&1
+    for s in udev udev-trigger udev-settle; do rc-update add $s sysinit >/dev/null; done
+    rc-update add udev-postmount default >/dev/null
+    for s in dbus elogind lightdm acpid local; do rc-update add $s default >/dev/null 2>&1; done
+    U=cityiscoding
+    id "$U" >/dev/null 2>&1 || adduser -D -g Cityiscoding "$U"
+    passwd -d "$U" >/dev/null
+    for g in video input audio wheel netdev autologin; do addgroup -S "$g" 2>/dev/null; addgroup "$U" "$g" 2>/dev/null; done
+    mkdir -p /etc/sudoers.d && printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$U" > /etc/sudoers.d/cityiscoding && chmod 440 /etc/sudoers.d/cityiscoding
+    mkdir -p /etc/lightdm/lightdm.conf.d
+    printf '[Seat:*]\nautologin-user=%s\nautologin-user-timeout=0\nautologin-session=xfce\nuser-session=xfce\n' "$U" \
+      > /etc/lightdm/lightdm.conf.d/50-cityiscoding.conf
+    X=/etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml
+    [ -f "$X" ] && sed -i -E 's/(name="use_compositing" type="bool" value=)"true"/\1"false"/' "$X"
+    mkdir -p /etc/local.d
+    printf '#!/bin/sh\n/bin/sh /usr/local/sbin/cityiscoding-desktop-shares --boot >/dev/null 2>&1\n' > /etc/local.d/cityiscoding-shares.start
+    chmod 755 /etc/local.d/cityiscoding-shares.start
+    exit 0
+    DESKTOP_3012
+
+    """# + "\n"
+
+    private static let alpineDesktopEnd = #"""
+    chroot /tmp/r /bin/sh /tmp/3012-desktop.sh; RC=$?
+    rm -f /tmp/r/tmp/3012-desktop.sh
+    for d in sys proc dev; do umount /tmp/r/$d 2>/dev/null; done
+    umount /tmp/r
+    [ "$RC" -eq 0 ] || { echo "Cityiscoding: LỖI / ERROR: cài giao diện thất bại ($RC)"; exit "$RC"; }
+    sync
+    echo "Cityiscoding: cài đặt xong"
+    exit 0
+
     """#
 
     /// Runs inside the freshly installed system (in-target) before the installer reboots.

@@ -32,7 +32,8 @@ public enum DesktopVMProfile {
                      "-device", "usb-net,netdev=net0,bus=xhci.0"]
         case .linux:
             args += ["-device", "virtio-blk-pci,drive=hd0,bootindex=1",
-                     "-device", "virtio-gpu-pci",
+                     // 16:9 fills a phone in landscape better than the default 1280×800.
+                     "-device", "virtio-gpu-pci,xres=1280,yres=720",
                      "-netdev", "user,id=net0",
                      "-device", "virtio-net-pci,netdev=net0,romfile=",
                      "-device", "qemu-xhci,id=xhci,p2=8,p3=8"]

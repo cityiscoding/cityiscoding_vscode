@@ -397,10 +397,10 @@ struct VMSetupView: View {
                     Task { await downloadAlpineStandard() }
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
-                        Label(preferences.tr("Tải Alpine standard (~395 MB) — nhẹ nhất, cài thủ công", "Download Alpine standard (~395 MB) — lightest, manual install"),
+                        Label(preferences.tr("Tải Alpine standard (~395 MB) — nhẹ nhất, tự cài hoàn toàn", "Download Alpine standard (~395 MB) — lightest, fully automatic"),
                               systemImage: "arrow.down.circle")
-                        Text(preferences.tr("Cài xong, chọn menu ⌘ › “giao diện siêu nhẹ IceWM” (nhẹ nhất) hoặc “XFCE” (đầy đủ hơn).",
-                                            "After installing, use ⌘ › “ultra-light IceWM desktop” (lightest) or “XFCE” (fuller)."))
+                        Text(preferences.tr("Không cần thao tác: tự cài Alpine + Xfce, tự đăng nhập, thư mục dự án chung ở ~/Cityiscoding.",
+                                            "Hands-off: Alpine + Xfce, auto-login, the shared projects in ~/Cityiscoding."))
                             .font(.system(size: 11)).foregroundColor(.secondary)
                     }
                 }
