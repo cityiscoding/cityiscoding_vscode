@@ -155,7 +155,7 @@ enum AgentCommandRunner {
             return .handled
         case "plan":
             if ctx.claudeActive {
-                claude.permissionMode = claude.permissionMode == .plan ? .acceptEdits : .plan
+                claude.permissionMode = claude.permissionMode == .plan ? (claude.isVM ? .full : .acceptEdits) : .plan
                 ctx.note("Claude Code: " + claude.permissionMode.title)
             } else {
                 service.planMode.toggle()
@@ -167,6 +167,8 @@ enum AgentCommandRunner {
         case "permissions":
             let lowered = args.lowercased()
             if lowered.hasPrefix("shell") { claude.allowShell = lowered.hasSuffix("on") }
+            if lowered == "full" || lowered == "all" { claude.permissionMode = .full }
+            if lowered == "edits" { claude.permissionMode = .acceptEdits }
             ctx.note("Claude Code: \(claude.permissionMode.title) · shell \(claude.allowShell ? "on" : "off") — /plan, /permissions shell on|off")
             return .handled
         case "context":

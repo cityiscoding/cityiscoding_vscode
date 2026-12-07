@@ -192,12 +192,14 @@ struct ClaudeCodeSheet: View {
                         Text(mode.title).tag(mode)
                     }
                 }
-                Toggle(preferences.tr("Cho phép chạy lệnh shell", "Allow shell commands"), isOn: $service.allowShell)
+                if service.permissionMode == .acceptEdits {
+                    Toggle(preferences.tr("Cho phép chạy lệnh shell", "Allow shell commands"), isOn: $service.allowShell)
+                }
             } header: {
                 Text(preferences.tr("Phiên làm việc", "Session"))
             } footer: {
                 Text(preferences.tr(
-                    "Claude làm việc trực tiếp trong thư mục này trên máy chủ. “Cho phép chạy lệnh shell” cho phép nó chạy lệnh (test, build…) mà không hỏi — chỉ bật với thư mục bạn tin tưởng. Model có thể để trống hoặc dùng sonnet / opus / haiku.",
+                    "“Toàn quyền”: Claude sửa file, chạy mọi lệnh và đọc web mà không hỏi (mặc định trong máy ảo terminal, vốn là môi trường riêng của app). Claude làm việc trực tiếp trong thư mục này trên máy chủ. “Cho phép chạy lệnh shell” cho phép nó chạy lệnh (test, build…) mà không hỏi — chỉ bật với thư mục bạn tin tưởng. Model có thể để trống hoặc dùng sonnet / opus / haiku.",
                     "Claude works directly in this folder on the host. “Allow shell commands” lets it run commands (tests, builds…) without asking — enable only for folders you trust. Model can be empty or sonnet / opus / haiku."
                 ))
             }

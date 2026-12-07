@@ -910,6 +910,11 @@ public struct MainIDEWorkspaceView: View {
                         }
                     }
                 case .desktop:
+                    if VMGuestSetup.canAutoInstallDesktop(vm) {
+                        VMOpenRequest.clear()
+                        if await VMGuestSetup.shared.installDesktop(vm) { startupDesktop = vm }
+                        return
+                    }
                     do {
                         try await vms.start(vm, bootInstaller: !vm.installed)
                         guard VMOpenRequest.load() == request, vms.runningID == vm.id else { return }

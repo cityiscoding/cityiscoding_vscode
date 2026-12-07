@@ -2676,7 +2676,7 @@ public final class AIAgentService: ObservableObject {
         // the index always names them. Until 8.7.2 a question about skills got only the SKILL.md library section, and
         // on a fresh install the model answered "1 skill: /find-skills" (sessions.json, 2026-12-07 11:41).
         let index = library.compactIndex(quickCommands: allSkills.map { "\($0.slashCommand) (\($0.title))" },
-                                         bytes: max(300, min(aboutSkills ? 2000 : 900, budget / (aboutSkills ? 4 : 6))))
+                                         bytes: max(300, min(aboutSkills ? 2400 : 1400, budget / (aboutSkills ? 4 : 6))))
         if !index.isEmpty { sections.append(index) }
         if aboutSkills, let i = extraSections.firstIndex(where: { $0.hasPrefix(AgentSkillLibrary.sectionTitle) }) {
             let section = extraSections.remove(at: i)

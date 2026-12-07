@@ -607,6 +607,9 @@ public final class AgentSkillLibrary: ObservableObject {
             lines.append("- app quick commands, built into Cityiscoding (\(quickCommands.count), count them as skills): " + quickCommands.joined(separator: ", "))
         }
         if !stack.isEmpty { lines.append("- project stack: " + stack.joined(separator: ", ")) }
+        // What the user calls the app's "skills" beyond SKILL.md folders (asked on 2026-12-07: graphify, auto skills
+        // and rules were missing from every model's answer).
+        lines.append("- Cityiscoding features (also count them when asked about skills): graphify knowledge graph of the project (`graphify query \"<question>\"`, `graphify path A B`, `graphify explain X`; summary in .cityiscoding/PROJECT_MAP.md); auto skills (the stack's official skills, installed into .cityiscoding/auto-skills; /autoskills runs npx autoskills); /learn saves a finished conversation as a new skill; rules and roles applied automatically (AGENTS.md, CLAUDE.md, .cursor/rules, .claude/rules, .github/instructions, .cityiscoding/rules, .cityiscoding/roles, global rules from the Rules screen); project memory .cityiscoding/agent-memory.md.")
         lines.append("Search and install more: /find-skills <keywords>, /add-skill owner/repo@skill.")
         let text = lines.joined(separator: "\n")
         guard text.utf8.count > bytes else { return text }

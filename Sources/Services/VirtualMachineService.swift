@@ -228,6 +228,8 @@ public final class VirtualMachineService: ObservableObject {
     /// folder is the shared folder and not the disk directory hidden under the mount.
     @Published public private(set) var guestHooksReady = false
     @Published public private(set) var runningWithShares = false
+    /// The running VM booted its installer disc (a live system, cache=unsafe): nothing on it needs a clean shutdown.
+    public private(set) var runningFromInstaller = false
 
     public func markGuestHooksReady() { guestHooksReady = true }
 
@@ -426,6 +428,8 @@ public final class VirtualMachineService: ObservableObject {
     /// `sync` in the guest, inside a background task so it can finish after the app left the screen.
     public func flushGuest() async {
         guard runState == .running else { return }
+        // Only terminal VMs carry the app's SSH key; on a desktop VM the call waited its whole timeout for nothing.
+        guard runningMachine?.mode != .desktop else { return }
         let task = UIApplication.shared.beginBackgroundTask(withName: "3012.vm.sync")
         defer { if task != .invalid { UIApplication.shared.endBackgroundTask(task) } }
         _ = await VMGuestSSH.shared.run("sync", timeout: 8)
@@ -1580,6 +1584,7 @@ public final class VirtualMachineService: ObservableObject {
             ? Int64(vm.diskSizeGB) * 1_073_741_824 : nil
         if pendingResize != nil { args.append("-S") }
         runningWithShares = shares
+        runningFromInstaller = bootInstaller && vm.hasInstaller
         guestHooksReady = false
         shareStatus = .unknown
         runningWithoutJIT = interpreter
@@ -1737,15 +1742,54 @@ public final class VirtualMachineService: ObservableObject {
         return true
     }
 
+    /// Stops the running VM so another one can start (in a new process): abandons a running install, then
+    /// `sync` + a short power-button wait (terminal), a short wait (installed desktop) or nothing (live installer),
+    /// then `quit`. The 45 s power-button wait of a normal stop made every switch take up to a minute; QEMU's
+    /// `quit` writes its cache to the image, and ext4 replays its journal at the next boot. Returns false when
+    /// QEMU still runs.
+    public func stopForSwitch() async -> Bool {
+        let began = Date()
+        await VMGuestSetup.shared.abandonForSwitch()
+        guard runState.isActive else { return true }
+        let desktop = runningMachine?.mode == .desktop
+        if !runningFromInstaller && !desktop { await flushGuest() }
+        await stop(force: runningFromInstaller, grace: desktop ? 15 : 10)
+        let stopped = await waitForExit(timeout: 15)
+        AppDiagnosticLog.shared.record("vm", "switch: VM stopped=\(stopped) in \(String(format: "%.1f", Date().timeIntervalSince(began))) s")
+        return stopped
+    }
+
+    /// After `stopForSwitch` with a saved `VMOpenRequest`: QEMU runs one VM per process, so the app reopens itself
+    /// (StikDebug / StosDebug, JIT) and the new process starts the requested VM. Returns false when the user must
+    /// reopen the app (no enabler, or no-JIT mode).
+    public func relaunchForPendingRequest() -> Bool {
+        let jit = JITStatusService.shared
+        guard cpuMode != .interpreter, jit.activeEnabler != nil else { return false }
+        busyMessage = "Đang mở lại Cityiscoding để khởi động máy ảo đã chọn…"
+        AppDiagnosticLog.shared.record("vm", "switch: relaunching with JIT to start the selected VM")
+        jit.relaunchWithJIT(forVMStart: true)
+        return true
+    }
+
     /// ACPI power button (the guest shuts down cleanly and flushes its disk), then `quit` if it does not.
-    public func stop(force: Bool = false) async {
+    public func stop(force: Bool = false, grace: TimeInterval = 45) async {
         guard runState.isActive else { return }
+        let began = Date()
+        let name = runningMachine?.name ?? "?"
         runState = .stopping
-        if !force {
+        // A live installer (Alpine's ISO has no acpid) ignores the power button: switching VMs waited the full 45 s,
+        // ~60 s with the SSH sync (on-device test, 2026-12-07). It keeps nothing worth a clean shutdown.
+        let skipACPI = force || runningFromInstaller
+        if !skipACPI {
             sendQMP("system_powerdown")
-            if await waitForExit(timeout: 45) { return }
+            if await waitForExit(timeout: grace) {
+                AppDiagnosticLog.shared.record("vm", "stopped \(name) by the power button in \(String(format: "%.1f", Date().timeIntervalSince(began))) s")
+                return
+            }
+            AppDiagnosticLog.shared.record("vm", "\(name) did not power off within \(Int(grace)) s: quitting QEMU", level: "warning")
         }
         _ = await requestQMP("quit")
+        AppDiagnosticLog.shared.record("vm", "stopped \(name) with quit\(skipACPI ? " (live installer / forced)" : "") in \(String(format: "%.1f", Date().timeIntervalSince(began))) s")
         if !(await waitForExit(timeout: 10)) {
             lastError = "QEMU chưa dừng sau lệnh thoát. Không khởi động VM khác; đóng hẳn app rồi mở lại."
             AppDiagnosticLog.shared.record("vm", "Stop timed out; engine ownership retained", level: "error")

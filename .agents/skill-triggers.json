@@ -19,5 +19,9 @@
   },
   "_find_skills": {
     "keywords": ["skill", "skills", "kỹ năng", "kĩ năng", "how do i", "is there a tool", "có công cụ", "có cách nào", "tìm công cụ"]
+  },
+  "reverse-thinking": {
+    "keywords": ["tư duy ngược", "reverse thinking", "inversion", "pre-mortem", "premortem", "còn sót", "còn xót", "kiểm tra lại",
+                 "giả định", "assumption", "edge case", "bug", "lỗi", "release", "đẩy lên", "push", "commit"]
   }
 }

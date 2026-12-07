@@ -792,6 +792,44 @@ public struct GitHubAccountAndReposSheet: View {
         .padding(.vertical, 4)
     }
 
+    /// A repository of the signed-in account with the name typed (from the loaded list; GitHub ignores case).
+    private var publishNameTaken: String? {
+        let typed = publishRepoName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !typed.isEmpty else { return nil }
+        let login = (githubAuth.activeAccount?.login ?? "").lowercased()
+        return githubAuth.repositories.first { $0.name.lowercased() == typed && $0.ownerLogin.lowercased() == login }?.fullName
+    }
+
+    /// The GitHub repository the open folder is already a clone of, if any.
+    private var existingRemoteSlug: String? {
+        let vm = VMGitService.shared
+        let vmRemote = vm.snapshotRoot?.standardizedFileURL == workspace.rootURL.standardizedFileURL ? vm.snapshot.githubSlug : nil
+        return vmRemote ?? (gitService.remoteOriginURL.contains("github.com") ? gitService.remoteOriginURL : nil)
+    }
+
+    private var publishGuide: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(preferences.tr("Chức năng này làm gì?", "What does this do?")).font(.system(size: 12, weight: .bold))
+            Text(preferences.tr(
+                "Tạo một repository MỚI trên tài khoản GitHub đang đăng nhập rồi đẩy toàn bộ thư mục đang mở (workspace) lên đó. Dùng khi dự án chưa có trên GitHub: dự án viết mới trên iPhone, thư mục tải về, hoặc muốn tách một bản riêng của repo đã clone.",
+                "Creates a NEW repository on the signed-in GitHub account and pushes the whole open folder to it. Use it when the project is not on GitHub yet: written on the iPhone, downloaded, or a separate copy of a clone."
+            ))
+            Text(preferences.tr("Các bước", "Steps")).font(.system(size: 12, weight: .bold)).padding(.top, 2)
+            Text(preferences.tr(
+                "1. Mở đúng thư mục dự án (tên hiện ở “Workspace hiện tại”).\n2. Nhập tên repo chưa có trên tài khoản (chữ, số, - _ .). Tên tự điền là tên thư mục — nếu đó là repo vừa clone thì tên đã tồn tại, hãy đổi tên.\n3. Thêm mô tả nếu muốn, chọn Private (chỉ bạn xem) hoặc Public.\n4. Bấm “Tạo Repo & Push Toàn Bộ Code”. Khi máy ảo terminal đang chạy, git trong máy ảo đẩy cả lịch sử commit; nếu không, app tải từng tệp qua GitHub API (chậm, bỏ qua tệp > 2 MB, chỉ hợp với dự án nhỏ).\n5. Xong: bấm “Mở Repo vừa tạo trên GitHub”. Các lần sau dùng tab Git (Commit & Push), không bấm lại nút này.",
+                "1. Open the project folder (shown as “Active Workspace”).\n2. Type a name the account does not have yet (letters, digits, - _ .). The suggested name is the folder's; for a fresh clone it already exists, so change it.\n3. Optionally add a description; choose Private or Public.\n4. Tap “Create Repo & Push Workspace”. With the terminal VM running, git in the VM pushes the whole history; otherwise the app uploads file by file through the GitHub API (slow, skips files over 2 MB, for small projects only).\n5. Done: open the new repository. Later changes go through the Git tab (Commit & Push), not this button."
+            ))
+            Text(preferences.tr(
+                "Không dùng chức năng này để đẩy thay đổi vào repo đã có — việc đó là Commit & Push ở tab Git. Thư mục bị bỏ qua khi tải qua API: .git, node_modules, .build, bộ nhớ đệm của công cụ.",
+                "Do not use this to push changes to an existing repository — that is Commit & Push in the Git tab. Skipped by the API upload: .git, node_modules, .build, tool caches."
+            ))
+            .foregroundColor(.orange)
+        }
+        .font(.system(size: 11.5))
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.top, 4)
+    }
+
     // MARK: - Tab 2: Publish Workspace & Quick Pull Request
     private var publishAndPRTabView: some View {
         Form {
@@ -875,7 +913,26 @@ public struct GitHubAccountAndReposSheet: View {
                         }
                     }
                     .padding(.vertical, 2)
-                    .disabled(gitService.isBusy || publishRepoName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(gitService.isBusy || publishRepoName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || publishNameTaken != nil)
+
+                    if let taken = publishNameTaken {
+                        Text(preferences.tr(
+                            "Tài khoản đã có repo “\(taken)”. Đặt tên khác để tạo repo mới; muốn đẩy vào repo đó thì dùng tab Git › Commit & Push.",
+                            "The account already has “\(taken)”. Choose another name for a new repository, or push to it from the Git tab."
+                        ))
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let existing = existingRemoteSlug {
+                        Text(preferences.tr(
+                            "Thư mục này đang nối với \(existing). Tạo repo mới sẽ đẩy code sang repo mới; địa chỉ cũ được giữ với tên “upstream”.",
+                            "This folder is linked to \(existing). A new repository receives the code; the old address stays as “upstream”."
+                        ))
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
 
                     if let repoLink = publishedRepoURLString, let url = URL(string: repoLink) {
                         IDEActionButton(prominence: .secondary, tint: .blue, fullWidth: true, compact: true) {
@@ -890,6 +947,8 @@ public struct GitHubAccountAndReposSheet: View {
                 }
             } header: {
                 Text(preferences.tr("Đưa Dự Án Lên GitHub (Publish)", "Publish Local Workspace to GitHub"))
+            } footer: {
+                if githubAuth.isSignedIn { publishGuide }
             }
 
             if !gitService.remoteOriginURL.isEmpty {

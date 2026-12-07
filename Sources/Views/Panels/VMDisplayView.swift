@@ -522,6 +522,7 @@ struct VMDisplayScreen: View {
     var onClose: () -> Void
 
     @ObservedObject private var vms = VirtualMachineService.shared
+    @ObservedObject private var setup = VMGuestSetup.shared
     @ObservedObject private var session = VMDisplaySession.shared
     @State private var showBars = true
     @State private var note = ""
@@ -554,6 +555,9 @@ struct VMDisplayScreen: View {
                 }
                 if showHelp {
                     gestureHelp
+                }
+                if setup.desktopInstallID == machine.id || (setup.desktopFailed && !current.installed) {
+                    installProgress
                 }
                 if !showBars {
                     VStack {
@@ -732,6 +736,10 @@ struct VMDisplayScreen: View {
                                           "Run it in the installed Alpine (log in as root first), then type startx. Much lighter than XFCE.")
                 }
                 Divider()
+                Button(preferences.tr("Gắn thư mục chung (dự án, như máy ảo terminal)", "Mount the shared folders (projects, as in the terminal VMs)")) {
+                    mountSharedFolders()
+                }
+                Divider()
             }
             Button(preferences.tr("Vừa khít màn hình", "Fit to screen")) { handle.view?.resetZoom() }
             Button(preferences.tr("Chụp màn hình vào Cityiscoding/root", "Screenshot into Cityiscoding/root")) { saveScreenshot() }
@@ -760,11 +768,51 @@ struct VMDisplayScreen: View {
         .disabled(!running)
     }
 
+    /// The unattended Debian install runs on the serial console; its progress sits over the (blank) screen.
+    private var installProgress: some View {
+        VStack {
+            HStack(alignment: .top, spacing: 10) {
+                switch setup.phase {
+                case .done: Image(systemName: "checkmark.seal.fill").foregroundColor(.green)
+                case .failed: Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
+                default: ProgressView().tint(.white)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(preferences.tr("Tự cài Debian + Xfce (không cần thao tác)", "Installing Debian + Xfce unattended"))
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(setup.step).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+                    if setup.phase.isWorking, let started = setup.startedAt {
+                        TimelineView(.periodic(from: .now, by: 30)) { context in
+                            Text(preferences.tr("Đã chạy \(Int(context.date.timeIntervalSince(started) / 60)) phút · có thể mất 1–2 giờ; có thể thoát ra, máy vẫn cài (PiP)",
+                                                "Running \(Int(context.date.timeIntervalSince(started) / 60)) min · can take 1–2 hours; you can leave, it keeps installing (PiP)"))
+                                .font(.system(size: 11)).foregroundColor(.gray)
+                        }
+                    }
+                }
+                Spacer(minLength: 0)
+                if setup.phase.isWorking {
+                    Button(preferences.tr("Huỷ", "Cancel"), role: .destructive) { setup.cancel() }
+                        .font(.system(size: 12, weight: .semibold))
+                }
+            }
+            .foregroundColor(.white)
+            .padding(12)
+            .background(Color.black.opacity(0.78))
+            .cornerRadius(12)
+            .padding(10)
+            Spacer()
+        }
+    }
+
     private var stoppedOverlay: some View {
         VStack(spacing: 10) {
             Text(preferences.tr("Máy ảo đang tắt", "The VM is off")).foregroundColor(.white)
             Button {
                 Task {
+                    if VMGuestSetup.canAutoInstallDesktop(current) {
+                        if !(await VMGuestSetup.shared.installDesktop(current)) { note = VMGuestSetup.shared.step }
+                        return
+                    }
                     do {
                         try await vms.start(current, bootInstaller: !current.installed)
                     } catch {
@@ -833,6 +881,26 @@ struct VMDisplayScreen: View {
                 .foregroundColor(.white)
                 .cornerRadius(6)
         }
+    }
+
+    /// Leaves the script in the app's Documents (the guest's `documents` share) and types the command that runs it
+    /// into the guest's focused terminal.
+    private func mountSharedFolders() {
+        guard vms.runningWithShares else {
+            note = preferences.tr("Engine QEMU này không hỗ trợ thư mục chung (virtio-9p).", "This QEMU engine has no shared folders (virtio-9p).")
+            return
+        }
+        let folder = VirtualMachineService.appDocuments.appendingPathComponent(GuestScripts.desktopSharesFolder, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data(GuestScripts.desktopShares.utf8).write(to: folder.appendingPathComponent(GuestScripts.desktopSharesFile), options: .atomic)
+        } catch {
+            note = error.localizedDescription
+            return
+        }
+        session.type(GuestScripts.desktopSharesCommand)
+        note = preferences.tr("Đã gõ lệnh vào cửa sổ đang chọn: mở Terminal của Linux trước. Thư mục dự án hiện ở ~/Cityiscoding, tự gắn lại mỗi lần khởi động.",
+                              "Typed into the focused window: open a Linux terminal first. Projects appear in ~/Cityiscoding and mount again at every boot.")
     }
 
     private func saveScreenshot() {

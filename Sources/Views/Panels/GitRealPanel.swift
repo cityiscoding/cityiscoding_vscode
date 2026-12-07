@@ -141,7 +141,7 @@ struct GitRealPanel: View {
 
     private var commitBox: some View {
         let hasMessage = !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let canCommit = hasMessage && !snapshot.changes.isEmpty && git.busy.isEmpty
+        let canCommit = hasMessage && !snapshot.changes.isEmpty && !snapshot.changesPending && git.busy.isEmpty
         return VStack(spacing: 6) {
             TextField("Nội dung commit…", text: $message)
                 .font(.system(size: 12.5))
@@ -220,7 +220,14 @@ struct GitRealPanel: View {
 
     private var changes: some View {
         VStack(alignment: .leading, spacing: 3) {
-            sectionTitle("THAY ĐỔI (\(max(snapshot.changesTotal, snapshot.changes.count)))")
+            sectionTitle(snapshot.changesPending ? "THAY ĐỔI (đang đọc…)" : "THAY ĐỔI (\(max(snapshot.changesTotal, snapshot.changes.count)))")
+            if snapshot.changesPending {
+                HStack(spacing: 6) {
+                    ProgressView().scaleEffect(0.7)
+                    Text("Đang kiểm tra các tệp đã sửa (dự án lớn mất vài giây lần đầu)…")
+                        .font(.system(size: 11)).foregroundColor(.secondary)
+                }
+            }
             if max(snapshot.changesTotal, snapshot.changes.count) > 200 {
                 Text("Hiện 200 thay đổi đầu tiên. Thêm thư mục lớn vào .gitignore để danh sách gọn hơn.")
                     .font(.system(size: 10))

@@ -57,6 +57,12 @@ public final class AppPiPService: NSObject, ObservableObject {
     private var callViewController: AVPictureInPictureVideoCallViewController?
     private let callImageView = UIImageView()
     private weak var callSourceView: UIView?
+    /// The app's screen as it was when the user left, shown in the window while iOS animates between the app and
+    /// the window. Without it the screen shrank into a different picture (the 16:9 progress page) and grew back out
+    /// of it, which read as a jump in both directions.
+    private var appSnapshot: UIImage?
+    /// Until then the window keeps `appSnapshot` instead of the progress page.
+    private var transitionImageUntil = Date.distantPast
     private var usesVideoCall = !UserDefaults.standard.bool(forKey: Keys.videoCallUnavailable)
     private var possibleCheck: Task<Void, Never>?
     private var controller: AVPictureInPictureController?
@@ -111,7 +117,10 @@ public final class AppPiPService: NSObject, ObservableObject {
             Task { @MainActor in self?.didBecomeActive() }
         }
         center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.log("foreground transition began") }
+            Task { @MainActor in
+                self?.log("foreground transition began")
+                self?.showTransitionImage()
+            }
         }
         center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.willResignActive() }
@@ -154,6 +163,7 @@ public final class AppPiPService: NSObject, ObservableObject {
     private func willResignActive() {
         rearmTask?.cancel()
         guard controller != nil, shouldAutoStart || isActive else { return }
+        captureTransitionSnapshot()
         renderFrame(force: true)
         startFrameTimer(interval: Self.liveInterval)
     }
@@ -414,6 +424,7 @@ public final class AppPiPService: NSObject, ObservableObject {
         manualStartRequested = false
         pendingStart?.cancel()
         startFrameTimer(interval: Self.liveInterval)
+        showTransitionImage()
     }
 
     private func pipDidStart() {
@@ -456,6 +467,38 @@ public final class AppPiPService: NSObject, ObservableObject {
     }
 
     // MARK: - Frames
+
+    /// Leaving the app: its screen, for the window's opening animation (`showTransitionImage`).
+    private func captureTransitionSnapshot() {
+        if usesVideoCall, !isActive { appSnapshot = snapshotOfApp() }
+    }
+
+    /// The source view at screen size, scale 1 (a few hundred KB; drawn from what is already on screen).
+    private func snapshotOfApp() -> UIImage? {
+        guard let view = callSourceView ?? videoCallSourceView(), view.bounds.width > 0, view.bounds.height > 0 else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        var drawn = false
+        let image = UIGraphicsImageRenderer(bounds: view.bounds, format: format).image { _ in
+            drawn = view.drawHierarchy(in: view.bounds, afterScreenUpdates: false)
+        }
+        return drawn ? image : nil
+    }
+
+    /// Puts the app's picture in the window for the length of iOS's animation, then the progress page again.
+    private func showTransitionImage() {
+        guard usesVideoCall, isActive || starting, let snapshot = appSnapshot else { return }
+        transitionImageUntil = Date().addingTimeInterval(0.9)
+        callImageView.contentMode = .scaleAspectFill
+        callImageView.clipsToBounds = true
+        callImageView.image = snapshot
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.95) { [weak self] in
+            guard let self, self.isActive else { return }
+            self.renderFrame(force: true)
+        }
+    }
+
 
     /// What one frame shows. Frames are drawn only when this changes (plus a keep-alive), and off the main thread:
     /// a new bitmap with the whole terminal re-read twice a second on the main thread is what made the app slow
@@ -570,7 +613,10 @@ public final class AppPiPService: NSObject, ObservableObject {
             }
             Task { @MainActor in
                 guard let self else { return }
-                if let image, self.usesVideoCall { self.callImageView.image = UIImage(cgImage: image) }
+                if let image, self.usesVideoCall, Date() >= self.transitionImageUntil {
+                    self.callImageView.contentMode = .scaleAspectFit
+                    self.callImageView.image = UIImage(cgImage: image)
+                }
                 self.rendering = false
                 self.framesDrawn += 1
                 if self.pendingForcedFrame {

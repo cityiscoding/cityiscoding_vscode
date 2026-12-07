@@ -117,6 +117,21 @@ Rules:
 ## Skills
 
 - Project skills live in `.agents/skills/` (read by Cursor, Codex and GitHub Copilot) and are linked into `.claude/skills/` for Claude Code; `skills-lock.json` pins their sources and commits. Installed: `swiftui-pro`, `swift-concurrency-pro`, `bash-defensive-patterns`, `find-skills`; graphify's own skill stays in `.claude/skills/graphify`.
+- `reverse-thinking` (Tư duy ngược) is the project's own skill (`.agents/skills/reverse-thinking`, not from `npx skills`): before calling any change done, and before every commit or push, assume it failed on the iPhone, list the assumptions it depends on, check each against the code and the device logs, and fix the false ones.
 - The project is Swift 5.10 for iOS 15: apply `swift-concurrency-pro`'s checks, but do not adopt the Swift 6.2-only features it describes or change the language mode.
 - Every prompt is matched against `.agents/skill-triggers.json` (English and Vietnamese keywords) by `.claude/hooks/skill-router.py`, which names the fitting skills in the context; Cursor gets the same map through `.cursor/rules/skills.mdc`.
 - No skill fits: search with `/find-skills` (`npx skills find <keywords>`). Install only after the user agrees, for every agent: `npx skills add <owner/repo> --skill <name> -a claude-code cursor codex github-copilot -y`, then add its keywords to `.agents/skill-triggers.json`. `npx skills update` updates the pinned skills.
+
+## Quy trình Debug thực tế trên iPhone 14 Pro Max (WSL Bridge)
+- CLI điều khiển thiết bị: `/home/city/ios-debug-env/bin/pymobiledevice3`
+- Đọc log thời gian thực của LiveContainer: `/home/city/ios-debug-env/bin/pymobiledevice3 syslog live --match LiveContainer`
+- Xuất crash log (.ips): `/home/city/ios-debug-env/bin/pymobiledevice3 crash pull ./crash_logs`
+- Chụp ảnh màn hình iPhone: `/home/city/ios-debug-env/bin/pymobiledevice3 developer dvt screenshot ./screen.png`
+- Lưu ý: Bản build `.ipa` của `Cityiscoding` được build qua CI. Sau khi tôi nạp `.ipa` vào LiveContainer trên iPhone, hãy dùng các lệnh trên hoặc `mobile-mcp` để kiểm tra log, chụp màn hình và debug trực tiếp.
+
+## Quy trình Debug thực tế trên iPhone 14 Pro Max (WSL Bridge)
+- CLI điều khiển thiết bị: `/home/city/ios-debug-env/bin/pymobiledevice3`
+- Đọc log thời gian thực của LiveContainer: `/home/city/ios-debug-env/bin/pymobiledevice3 syslog live --match LiveContainer`
+- Xuất crash log (.ips): `/home/city/ios-debug-env/bin/pymobiledevice3 crash pull ./crash_logs`
+- Chụp ảnh màn hình iPhone: `/home/city/ios-debug-env/bin/pymobiledevice3 developer dvt screenshot ./screen.png`
+- Lưu ý: Bản build `.ipa` của `Cityiscoding` được build qua CI. Sau khi tôi nạp `.ipa` vào LiveContainer trên iPhone, hãy dùng các lệnh trên hoặc `mobile-mcp` để kiểm tra log, chụp màn hình và debug trực tiếp.

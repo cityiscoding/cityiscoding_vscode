@@ -40,6 +40,7 @@ struct VMSetupView: View {
     @State private var showConsole = true
     @State private var displayMachine: VirtualMachineConfig?
     @State private var confirmSwitch = false
+    @State private var showReopenNote = false
 
     private var engineReady: Bool { vms.engineSupports(.aarch64) }
     private var distro: LinuxDistro { LinuxDistro.find(distroID) }
@@ -140,10 +141,14 @@ struct VMSetupView: View {
             }
             .alert(isPresented: $confirmSwitch) {
                 Alert(title: Text(preferences.tr("Chuyển máy ảo?", "Switch VM?")),
-                      message: Text(preferences.tr("Máy đang chạy sẽ được lưu và tắt. Sau đó đóng hẳn ứng dụng rồi mở lại để tiếp tục cài đặt.", "The running VM will be flushed and stopped. Then close the app completely and reopen it to continue setup.")),
+                      message: Text(preferences.tr((setup.phase.isWorking ? "Việc cài đặt đang chạy sẽ bị huỷ (cài lại sau). " : "") + "Máy đang chạy sẽ được lưu và tắt, rồi Cityiscoding tự mở lại để khởi động máy mới (cần StikDebug / StosDebug; nếu không có, bạn tự đóng và mở lại app).", (setup.phase.isWorking ? "The running install is abandoned (redo it later). " : "") + "The running VM will be flushed and stopped, then Cityiscoding reopens itself to start the new one (needs StikDebug / StosDebug; otherwise close and reopen the app yourself).")),
                       primaryButton: .destructive(Text(preferences.tr("Tiếp tục", "Continue"))) { Task { await startInstall() } },
                       secondaryButton: .cancel())
             }
+            .background(EmptyView().alert(isPresented: $showReopenNote) {
+                Alert(title: Text(preferences.tr("Mở lại ứng dụng", "Reopen the app")), message: Text(vms.lastError),
+                      dismissButton: .default(Text("OK")))
+            })
             .onChange(of: distroID) { _ in applyMinimums() }
             .onChange(of: usage) { value in
                 isoURL = value == .terminal ? vms.cachedAlpineISO() : nil
@@ -195,6 +200,12 @@ struct VMSetupView: View {
     /// Anything already running: a second tap must not create or start a second VM.
     private var isBusy: Bool {
         preparing || downloading || setup.phase.isWorking || vms.startInFlight
+    }
+
+    /// Adding another VM while one installs is allowed: the switch abandons that install (the alert says so).
+    private var startBusy: Bool {
+        if purpose == .addMachine, setup.phase.isWorking, !preparing, !downloading { return false }
+        return isBusy
     }
 
     private var isFailed: Bool {
@@ -386,8 +397,8 @@ struct VMSetupView: View {
                     Task { await downloadAlpineStandard() }
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
-                        Label(preferences.tr("Tải Alpine standard (~395 MB) — nhẹ nhất", "Download Alpine standard (~395 MB) — lightest"),
-                              systemImage: "arrow.down.circle.fill")
+                        Label(preferences.tr("Tải Alpine standard (~395 MB) — nhẹ nhất, cài thủ công", "Download Alpine standard (~395 MB) — lightest, manual install"),
+                              systemImage: "arrow.down.circle")
                         Text(preferences.tr("Cài xong, chọn menu ⌘ › “giao diện siêu nhẹ IceWM” (nhẹ nhất) hoặc “XFCE” (đầy đủ hơn).",
                                             "After installing, use ⌘ › “ultra-light IceWM desktop” (lightest) or “XFCE” (fuller)."))
                             .font(.system(size: 11)).foregroundColor(.secondary)
@@ -398,10 +409,10 @@ struct VMSetupView: View {
                     Task { await downloadDebianNetinst() }
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
-                        Label(preferences.tr("Tải Debian netinst arm64 (~700 MB)", "Download Debian netinst arm64 (~700 MB)"),
-                              systemImage: "arrow.down.circle")
-                        Text(preferences.tr("Khi trình cài hỏi, chọn LXQt hoặc Xfce (nhẹ hơn GNOME nhiều).",
-                                            "Pick LXQt or Xfce when the installer asks (far lighter than GNOME)."))
+                        Label(preferences.tr("Tải Debian netinst arm64 (~700 MB) — tự cài hoàn toàn (khuyên dùng)", "Download Debian netinst arm64 (~700 MB) — fully automatic (recommended)"),
+                              systemImage: "arrow.down.circle.fill")
+                        Text(preferences.tr("Không cần thao tác: Cityiscoding tự cài Debian + Xfce nhẹ, tự đăng nhập, gắn sẵn thư mục dự án chung với máy ảo terminal (~/Cityiscoding). Mất 1–2 giờ.",
+                                            "Hands-off: Cityiscoding installs Debian + a light Xfce, auto-login, the projects shared with the terminal VMs (~/Cityiscoding). Takes 1–2 hours."))
                             .font(.system(size: 11)).foregroundColor(.secondary)
                     }
                 }
@@ -500,7 +511,7 @@ struct VMSetupView: View {
     }
 
     private var startDisabled: Bool {
-        if isBusy { return true }
+        if startBusy { return true }
         if purpose == .firstRun, existingPrimary?.installed == true { return true }
         return usage == .desktop && isoURL == nil && reinstalling?.hasInstaller != true
     }
@@ -508,7 +519,7 @@ struct VMSetupView: View {
     private var startSection: some View {
         Section {
             Button {
-                if vms.runState.isActive { confirmSwitch = true } else { Task { await startInstall() } }
+                if vms.runState.isActive || setup.phase.isWorking { confirmSwitch = true } else { Task { await startInstall() } }
             } label: {
                 HStack {
                     if preparing { ProgressView() }
@@ -645,10 +656,8 @@ struct VMSetupView: View {
 
     /// Only one VM runs per QEMU instance: switching machines shuts the running one down cleanly first.
     private func stopRunningMachine() async -> Bool {
-        guard vms.runState.isActive else { return true }
-        await vms.flushGuest()
-        await vms.stop()
-        let stopped = await vms.waitForExit(timeout: 60)
+        guard vms.runState.isActive || setup.phase.isWorking else { return true }
+        let stopped = await vms.stopForSwitch()
         if !stopped {
             vms.lastError = preferences.tr("Không tắt gọn được máy ảo đang chạy. Hãy đóng hẳn Cityiscoding rồi mở lại.",
                                            "The running VM did not stop cleanly. Close Cityiscoding completely and reopen it.")
@@ -657,8 +666,23 @@ struct VMSetupView: View {
         return true
     }
 
+    /// QEMU runs one VM per process, so the new machine starts in a fresh process; the saved `VMOpenRequest` makes
+    /// it open there. Before, the sheet only printed "close the app and reopen it" under the button (off screen),
+    /// so the tap looked like it did nothing (on-device test, 2026-12-07). With StikDebug / StosDebug the app now
+    /// reopens itself with JIT; without one (or in no-JIT mode) it says so in an alert-sized note.
+    private func reopenForPendingRequest() {
+        if vms.relaunchForPendingRequest() {
+            vms.lastError = preferences.tr("Đang mở lại Cityiscoding để khởi động máy ảo mới…",
+                                           "Reopening Cityiscoding to start the new VM…")
+        } else {
+            vms.lastError = preferences.tr("Máy cũ đã tắt. Hãy vuốt đóng hẳn Cityiscoding rồi mở lại: máy ảo mới sẽ tự khởi động.",
+                                           "The old VM is off. Swipe Cityiscoding closed and reopen it: the new VM starts by itself.")
+            showReopenNote = true
+        }
+    }
+
     private func startInstall() async {
-        guard !isBusy else { return }
+        guard !startBusy else { return }
         preparing = true
         defer { preparing = false }
         vms.lastError = ""
@@ -715,11 +739,11 @@ struct VMSetupView: View {
                                       distro: chosen.id, cloudImage: image)
         }
         guard let vm = target else { return }
-        if vms.runState.isActive {
+        if vms.runState.isActive || setup.phase.isWorking {
             guard VMOpenRequest(target: vm.id, action: .install).save() else { vms.lastError = "Could not save the VM request."; return }
             AlpineTerminalManager.shared.closeForMachineSwitch()
             guard await stopRunningMachine() else { return }
-            vms.lastError = preferences.tr("Đóng hẳn ứng dụng rồi mở lại để tiếp tục cài đặt.", "Close the app completely and reopen it to continue installation.")
+            reopenForPendingRequest()
             return
         }
         AlpineTerminalManager.shared.closeForMachineSwitch()
@@ -738,11 +762,16 @@ struct VMSetupView: View {
                                       mode: .desktop, desktopOS: desktopOS)
         }
         guard let vm = target else { return }
-        if vms.runState.isActive {
+        if vms.runState.isActive || setup.phase.isWorking {
             guard VMOpenRequest(target: vm.id, action: .desktop).save() else { vms.lastError = "Could not save the VM request."; return }
             AlpineTerminalManager.shared.closeForMachineSwitch()
             guard await stopRunningMachine() else { return }
-            vms.lastError = preferences.tr("Đóng hẳn ứng dụng rồi mở lại để tiếp tục cài đặt.", "Close the app completely and reopen it to continue installation.")
+            reopenForPendingRequest()
+            return
+        }
+        if VMGuestSetup.canAutoInstallDesktop(vm) {
+            // Debian netinst: installed unattended; the screen shows the progress.
+            if await setup.installDesktop(vm) { displayMachine = vm }
             return
         }
         do {
@@ -814,6 +843,7 @@ struct VMSetupGate: ViewModifier {
     private var presented: Bool {
         guard !skipped, !setup.externalSetupVisible, vms.engineStatus.isAvailable else { return false }
         if VMOpenRequest.load()?.action == .desktop || vms.runningMachine?.mode == .desktop { return false }
+        if setup.desktopFailed || setup.desktopInstallID != nil { return false }
         // Someone who only set up graphical VMs is not forced to install a terminal VM.
         if vms.primary == nil, vms.machines.contains(where: { $0.mode == .desktop }) { return false }
         return !vms.primaryInstalled || (setup.phase != .idle && setup.phase != .done)

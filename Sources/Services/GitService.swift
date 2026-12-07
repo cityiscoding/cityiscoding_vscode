@@ -1446,6 +1446,33 @@ public final class GitService: ObservableObject {
     ) async -> Bool {
         isBusy = true
         statusBanner = L10n.tr("Đang tạo Repository '\(name)' trên GitHub...", "Creating repository '\(name)' on GitHub...")
+        // With the terminal VM the folder is pushed by git itself: its whole history, file modes and large files, in
+        // one transfer. The REST path below uploads one file per request (hours for a clone of 10 000 files, and
+        // GitHub's rate limit stops it), so it is only the fallback without the VM.
+        if Self.vmCanPublish(workspaceRoot) {
+            do {
+                let created = try await GitHubAccountService.shared.createRepository(
+                    name: name, description: description, isPrivate: isPrivate, autoInit: false)
+                statusBanner = L10n.tr("Đã tạo \(created.fullName). Đang đẩy code bằng git trong máy ảo…",
+                                       "Created \(created.fullName). Pushing with git in the VM…")
+                let pushed = await VMGitService.shared.publish(to: created.cloneURL, root: workspaceRoot)
+                isBusy = false
+                if pushed {
+                    remoteOriginURL = created.cloneURL
+                    currentBranch = VMGitService.shared.snapshot.branch.isEmpty ? created.defaultBranch : VMGitService.shared.snapshot.branch
+                    statusBanner = L10n.tr("Đã tạo \(created.fullName) và đẩy toàn bộ code.", "Created \(created.fullName) and pushed the code.")
+                } else {
+                    let detail = VMGitService.shared.outcome.map { $0.hint.isEmpty ? String($0.output.suffix(300)) : $0.hint } ?? ""
+                    statusBanner = L10n.tr("Repo \(created.fullName) đã được tạo (đang trống) nhưng git push lỗi: \(detail). Sửa lỗi rồi bấm Push ở tab Git.",
+                                           "\(created.fullName) was created (empty) but git push failed: \(detail). Fix it, then push from the Git tab.")
+                }
+                return pushed
+            } catch {
+                isBusy = false
+                statusBanner = L10n.tr("Publish thất bại: \(error.localizedDescription)", "Publish failed: \(error.localizedDescription)")
+                return false
+            }
+        }
         do {
             let created = try await GitHubAccountService.shared.createRepository(
                 name: name,
@@ -1474,6 +1501,14 @@ public final class GitService: ObservableObject {
             statusBanner = L10n.tr("Publish thất bại: \(error.localizedDescription)", "Publish failed: \(error.localizedDescription)")
             return false
         }
+    }
+
+    /// The terminal VM runs and sees this folder (its home or one of the shared folders).
+    static func vmCanPublish(_ root: URL) -> Bool {
+        guard VMGuestSSH.shared.isConnected, AlpineRuntimeService.shared.usesVM else { return false }
+        let guest = AlpineRuntimeService.shared.guestPath(for: root)
+        if guest != "/root" { return guest.hasPrefix("/") }
+        return root.standardizedFileURL.path == VirtualMachineService.shared.linuxHomeDirectory.standardizedFileURL.path
     }
 
     private func copyAllPulledFiles(from extractedRoot: URL, into workspaceRoot: URL) throws -> (updatedCount: Int, archiveRelativePaths: Set<String>) {

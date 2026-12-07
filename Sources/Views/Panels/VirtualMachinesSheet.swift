@@ -167,7 +167,7 @@ private struct VirtualMachineDetail: View {
             }
             Button(preferences.tr("Huỷ", "Cancel"), role: .cancel) {}
         } message: {
-            Text(preferences.tr("Máy hiện tại sẽ được lưu và tắt. Bạn phải đóng hẳn ứng dụng rồi mở lại để chạy máy đã chọn.", "The current VM will be flushed and stopped. Close the app completely and reopen it to start the selected VM."))
+            Text(preferences.tr((VMGuestSetup.shared.phase.isWorking ? "Việc cài đặt đang chạy sẽ bị huỷ. " : "") + "Máy hiện tại sẽ được lưu và tắt, rồi Cityiscoding tự mở lại và khởi động máy đã chọn (cần StikDebug / StosDebug).", (VMGuestSetup.shared.phase.isWorking ? "The running install is abandoned. " : "") + "The current VM is flushed and stopped, then Cityiscoding reopens itself and starts the selected VM (needs StikDebug / StosDebug)."))
         }
         .sheet(isPresented: $showReinstall) {
             if let vm = machine {
@@ -345,16 +345,18 @@ private struct VirtualMachineDetail: View {
             return
         }
         AlpineTerminalManager.shared.closeForMachineSwitch()
-        await service.flushGuest()
-        await service.stop()
-        let stopped = await service.waitForExit(timeout: 60)
+        working = preferences.tr("Đang tắt máy hiện tại…", "Stopping the current VM…")
+        let stopped = await service.stopForSwitch()
+        working = ""
+        if stopped, service.relaunchForPendingRequest() { return }
         service.lastError = stopped
-            ? preferences.tr("Đã tắt máy. Đóng hẳn ứng dụng và mở lại để tiếp tục.", "VM stopped. Close the app completely and reopen it to continue.")
+            ? preferences.tr("Đã tắt máy. Vuốt đóng hẳn ứng dụng rồi mở lại: máy đã chọn tự khởi động.", "VM stopped. Swipe the app closed and reopen it: the selected VM starts by itself.")
             : preferences.tr("Máy chưa tắt gọn. Đóng hẳn ứng dụng và mở lại để tiếp tục.", "VM did not stop cleanly. Close the app completely and reopen it to continue.")
     }
 
     private func stopOtherMachine(_ vm: VirtualMachineConfig) async -> Bool {
-        guard service.runState.isActive, service.runningID != vm.id else { return true }
+        let installing = VMGuestSetup.shared.phase.isWorking
+        guard service.runState.isActive || installing, service.runningID != vm.id else { return true }
         pendingSwitch = VMOpenRequest(target: vm.id, action: vm.mode == .desktop ? .desktop : (vm.installed ? .terminal : .install))
         confirmSwitch = true
         return false
@@ -377,7 +379,12 @@ private struct VirtualMachineDetail: View {
     private func openDesktop(_ vm: VirtualMachineConfig) async {
         service.lastError = ""
         guard await stopOtherMachine(vm) else { return }
-        if service.runningID != vm.id {
+        if service.runningID != vm.id, VMGuestSetup.canAutoInstallDesktop(vm) {
+            guard await VMGuestSetup.shared.installDesktop(vm) else {
+                service.lastError = VMGuestSetup.shared.step
+                return
+            }
+        } else if service.runningID != vm.id {
             do {
                 try await service.start(vm, bootInstaller: !vm.installed)
             } catch {

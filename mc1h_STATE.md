@@ -836,3 +836,97 @@ P3 TB cache: tb-size 128 under the TXM script; measure TB flushes (HMP `info jit
 P4 thermal: lower vCPU priority/threads while the app is in the background or thermal ≥ serious.
 Remaining user steps to verify on device: 3 (agent skills, after 8.7.2), 4 (git commit/push speed + index.lock),
 5 (Claude sign-in with the official installer), 6 (background/PiP during VM use).
+
+## Round 2 (2026-12-07, after 8.7.2 commit c6489c8; user tests 8.7.1 on device, wants ONE push at the end)
+User reports: (a) clone then long wait for "Đồng bộ với remote" (Git panel chip); (b) GitHub Integration ›
+"Tạo Repo & Push Toàn Bộ Code" → "Repository creation failed."; wants a full usage description under it.
+Evidence:
+- Clone tai-xiu-product: native 73.7 s (86.4 MiB pack, 10559 files, 347 MiB); history 16.5 s. Native index has
+  stat data + checkStat=minimal (NativeGitClone.swift), so no rehash.
+- In the DietPi terminal: `git status` real 29.3 s, user 1.9 s, sys 56.6 s (9p lstat/readdir); refs-only
+  `git log --branches --not --remotes` 0.19 s. Panel waited for status before showing branch/sync.
+- 8.7.1 GIT_OPTIONAL_LOCKS=0 on every refresh ⇒ the untracked cache / refreshed stat never saved.
+- Publish: name prefilled from the folder = the cloned repo's name ⇒ GitHub 422 "Repository creation failed."
+  with errors[].message "name already exists"; app showed only `message`. REST push uploads one blob per request
+  sequentially (10k files ⇒ hours / rate limit), mode always 100644, files > 2 MB skipped.
+Changes (uncommitted until the user finishes testing):
+- VMGitService: quick refs-only state first (GitParsing.quickStateScript, `changesPending`), status after; status
+  may write the index when no other git runs (pgrep / index.lock); timing logs `[git]` for status ≥ 2 s and every
+  operation; `publish(to:root:)` = init if needed, commit if dirty, old origin → upstream, `git push -u`.
+- GitService.publishWorkspaceToNewRepo: VM path (createRepository autoInit=false + git push) when the VM sees the
+  folder; REST stays the fallback.
+- GitHubAccountService.createRepositoryError: reasons from errors[], VN messages (exists / invalid name / 401 /
+  403-404 scope).
+- GitHubAccountAndReposSheet: inline "name already exists" check (button disabled), note when the folder is a
+  clone (old remote kept as upstream), footer guide (purpose, 5 steps, what not to use it for).
+Observed, not changed: Auto RAM keeps 1536 MiB (default for ≥5.5 GB) although its own background-safe limit is
+1280 MiB; footprint plateaus ≈ 2 GB (guest + TB + app), not a leak.
+Round 2 cont.:
+- Re-measured `git status -s` after the index was written: 20.2 s (sys 44.7 s), "Refresh index 100%
+  (10559/10559)" ⇒ per-file lstat over 9p ≈ 2 ms is the floor for VM git. Plan item: native tracked-file check on
+  the iPhone (read .git/index, compare size + mtime sec), VM only for untracked.
+- Commit & Push of 2 small files slow: `git add -A` + `git commit` each refresh the whole index. Now: commit adds
+  the listed paths only (NUL pathspec file, --literal-pathspecs) when the list is complete; without hooks and
+  outside merge/cherry-pick/revert the commit is write-tree/commit-tree/update-ref (no index refresh); else
+  `git commit`. Tested on a local repo: root commit, modify+delete, untracked dir, nothing-to-commit, hook fallback.
+  After a successful command the panel shows the quick state (changes "đang đọc…") instead of the stale list.
+- Diff of an untracked folder (".cityiscoding/") ran `head` on a directory → lists its new files + first 5 files.
+- App-generated /.cityiscoding/PROJECT_MAP.md and /.cityiscoding/trash/ go into info/exclude (rules, roles,
+  skills, agent-memory.md stay visible).
+Round 3 (agent / PiP, still uncommitted):
+- Evidence: Debug.txt 12:24:35 `[agent] request #1 provider=Claude Code … first data after 1m36s, took 1m36s` =
+  generic non-streamed fallback (ClaudeCodeSSHService.answerForAgent, `claude -p --output-format text`).
+  Cause of fallback + "Agent tab jumps": refreshStatus set `.checking` (isReady false for tens of s) every time
+  the vmWatcher saw ~/.3012-claude/touch change (every `claude` exit, the agent's own runs included); and
+  claudeVMActive required vmSSH.connected (drops under load).
+- Fixes: re-check keeps .ready/.needsLogin; watcher ignores stamps within 45 s after an own run;
+  claudeVMActive = ready && (connected || VM running); send() reconnects the VM SSH first.
+- Permissions: new PermissionMode.full = acceptEdits + --allowedTools all tools (bypassPermissions is refused
+  as root; IS_SANDBOX not confirmed by docs → not used). VM default migrates once to .full (key
+  `<mode>.fullDefault.v1`). /permissions full|edits. Codex (danger-full-access), Copilot (--allow-all), Cursor
+  (--force) already full. API agent: auto-runs commands except `isRisky` and network after browsing — kept.
+- Skills: compactIndex adds Cityiscoding features (graphify, auto skills, /learn, rules, memory); Claude Code
+  runs now get the index (+ full library section when the prompt asks about skills) in --append-system-prompt.
+  User was on 8.7.1 (8.7.2 skills fix not installed).
+- Chat scroll: streamed updates no longer scrollTo bottom within 1.2 s of a user drag/fling.
+- PiP: snapshot of the app at willResignActive shown in the call window during start/return animation (0.9 s),
+  then the progress page. Test stub updated (captureTransitionSnapshot).
+- Claude Edit "String to replace not found" = Claude Code's own tool, retried successfully; not an app bug.
+- `[claude] agent run (…)` timing log per run.
+Round 4 (freeze while Claude worked, history lost; still uncommitted):
+- Debug.txt: hangs 12:32:55 (2.5 s, SwiftUICore) and 12:33:11 (2.2 s, AttributeGraph/GraphHost.flush), process
+  stopped 3 s at 12:33:09, thermal serious; previous session "incomplete, last seen 12:40:21 on screen, 2120 MiB".
+  No Cityiscoding .ips / JetsamEvent for 19:40 local → user force-restarted a frozen app (user confirmed: freeze).
+- Cause addressed: a Claude reply (hundreds of steps) was ONE LazyVStack row → whole reply relaid per streamed
+  line. Now AgentTimeline.chunks(size: 12) rows; first chunk keeps the turn id for scroll memory.
+- Claude chat history was memory-only (lost on crash / JIT relaunch). Now ClaudeCodeMessage/AgentActivity Codable;
+  saved to Application Support/3012AIAgent/claude-<scope>-chat.json (throttled 3 s, at run end), with sessionID
+  (resume). Round-trip + chunking checked with swiftc on Linux.
+- Then: StikDebug relaunch 9 s; CPU mode applied → StosDebug relaunch 1 s (user needs airplane mode for JIT on 5G).
+Round 5 (desktop VM test, 2026-12-07):
+- Bug: with a VM running, "Tạo và mở màn hình" created "Linux Desktop 2", stopped the old VM and only set an orange
+  "close the app and reopen" note below the fold → looked like nothing happened (screenshot 20:01). Fix:
+  VMSetupView.reopenForPendingRequest(): JIT enabler + not interpreter → relaunchWithJIT(forVMStart: true) (the
+  saved VMOpenRequest opens the new VM at launch); otherwise an alert. Also for the terminal path.
+- User feedback for the final plan (not yet done): desktop touch feels unlike a phone, slow; no automatic setup
+  (login, desktop environment) — Alpine needs `setup-desktop` by hand; Debian netinst GUI install manual;
+  VMDisplayScreen toolbar layout poor in portrait and landscape.
+- Switching VMs took ~60 s: flushGuest ran an SSH `sync` (8 s timeout) on a desktop VM (no app key) + powerdown wait
+  45 s (Alpine live ISO has no acpid). Now: flushGuest skips desktop VMs; stop() quits at once when the VM booted
+  its installer (runningFromInstaller); stop timing logged ("[vm] stopped … in X s").
+- Desktop Linux VMs already get the 9p shares (home3012/www3012/srv3012/documents/ext3012) but nothing mounted
+  them. New VMDisplayScreen menu item "Gắn thư mục chung": writes GuestScripts.desktopShares to
+  Documents/.cityiscoding-vm/desktop-shares.sh and types desktopSharesCommand into the focused guest terminal →
+  /mnt/3012/*, fstab nofail, ~/Cityiscoding links, one-time chmod a+rwX on root/www/srv (not .ssh), Alpine acpid.
+  sh -n checked; not run in a guest yet.
+Round 6 → release 8.7.3 (51):
+- Skill `reverse-thinking` (Tư duy ngược) added: .agents/skills/reverse-thinking, linked in .claude/skills, triggers.
+- Desktop Debian unattended: VMGuestSetup.installDesktop (netinst CD; kernel /install.a64/vmlinuz checked in the
+  user's debian-13.8.0-arm64-netinst.iso grub.cfg), GuestScripts.netinstDesktopPreseed / netinstDesktopLateScript
+  (user cityiscoding, no password, NOPASSWD sudo, LightDM autologin Xfce, no compositor, shares service, acpid).
+  Progress card over the VM screen. Unknown until device test: GRUB menu/keys reach the serial console in desktop
+  mode (fallback: message, install on screen); package set installs without questions.
+- VM switch: VirtualMachineService.stopForSwitch (abandons a running install via VMGuestSetup.abandonForSwitch,
+  sync, 10/15 s power-button grace, quit) + relaunchForPendingRequest; used by VMSetupView and VirtualMachinesSheet.
+  Device log 13:01–13:16: switching away from the Debian installer VM took minutes / did nothing in 8.7.1.
+- Not done (next): desktop touch/toolbar redesign; Alpine GUI unattended; thermal throttling of the VM.

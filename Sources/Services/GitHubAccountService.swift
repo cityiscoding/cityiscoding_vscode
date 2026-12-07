@@ -745,7 +745,9 @@ public final class GitHubAccountService: ObservableObject {
         return arr.compactMap { $0["name"] as? String }
     }
 
-    public func createRepository(name: String, description: String, isPrivate: Bool) async throws -> GitHubRepoItem {
+    /// `autoInit`: GitHub writes a first commit (README) — needed by the REST push, which adds a commit on top of a
+    /// branch; a `git push` of an existing history needs an empty repository instead.
+    public func createRepository(name: String, description: String, isPrivate: Bool, autoInit: Bool = true) async throws -> GitHubRepoItem {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty else {
             throw NSError(domain: "GitHubAccountService", code: 400, userInfo: [
@@ -768,7 +770,7 @@ public final class GitHubAccountService: ObservableObject {
             "name": cleanName,
             "description": description.trimmingCharacters(in: .whitespacesAndNewlines),
             "private": isPrivate,
-            "auto_init": true
+            "auto_init": autoInit
         ]
         var req = makeGitHubAPIRequest(url: url, method: "POST", token: token)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -784,7 +786,8 @@ public final class GitHubAccountService: ObservableObject {
         guard (200...201).contains(http.statusCode),
               let dict = json,
               let createdItem = parseRepoJSON(dict) else {
-            let apiMsg = (json?["message"] as? String) ?? L10n.tr("Tạo repository thất bại (HTTP \(http.statusCode)).", "Failed to create repository (HTTP \(http.statusCode)).")
+            let apiMsg = Self.createRepositoryError(json: json, status: http.statusCode, name: cleanName,
+                                                    login: activeAccount?.login ?? "")
             throw NSError(domain: "GitHubAccountService", code: http.statusCode, userInfo: [
                 NSLocalizedDescriptionKey: apiMsg
             ])
@@ -793,6 +796,36 @@ public final class GitHubAccountService: ObservableObject {
         repositories.removeAll { $0.id == createdItem.id }
         repositories.insert(createdItem, at: 0)
         return createdItem
+    }
+
+    /// GitHub answers a refused creation with the generic "Repository creation failed." (HTTP 422); the reason is in
+    /// `errors[].message` ("name already exists on this account"), which the app used to drop.
+    static func createRepositoryError(json: [String: Any]?, status: Int, name: String, login: String) -> String {
+        let reasons = (json?["errors"] as? [[String: Any]] ?? []).compactMap { error -> String? in
+            (error["message"] as? String) ?? (error["code"] as? String).map { "\(error["field"] as? String ?? "") \($0)" }
+        }
+        let joined = reasons.joined(separator: "; ")
+        if joined.lowercased().contains("already exists") {
+            let owner = login.isEmpty ? "" : "\(login)/"
+            return L10n.tr("Tài khoản đã có repo tên “\(owner)\(name)”. Đặt tên khác, hoặc nếu muốn đẩy vào repo đó thì dùng tab Git (Commit & Push).",
+                           "The account already has a repository named “\(owner)\(name)”. Pick another name, or push to it from the Git tab.")
+        }
+        if joined.lowercased().contains("name") && joined.lowercased().contains("invalid") {
+            return L10n.tr("GitHub từ chối tên “\(name)”: chỉ dùng chữ, số, dấu - _ . (HTTP \(status)).",
+                           "GitHub refused the name “\(name)”: use letters, digits, - _ . (HTTP \(status)).")
+        }
+        let message = (json?["message"] as? String) ?? ""
+        switch status {
+        case 401:
+            return L10n.tr("Phiên đăng nhập GitHub đã hết hạn. Đăng nhập lại ở tab Tài khoản.", "The GitHub sign-in has expired. Sign in again.")
+        case 403, 404:
+            return L10n.tr("Token GitHub không có quyền tạo repo (cần quyền “repo”, hoặc “Administration: write” với token fine-grained). \(message) (HTTP \(status))",
+                           "The GitHub token may not create repositories (needs the “repo” scope, or “Administration: write” for a fine-grained token). \(message) (HTTP \(status))")
+        default:
+            let detail = ([message] + reasons).filter { !$0.isEmpty }.joined(separator: ": ")
+            return L10n.tr("Tạo repository thất bại: \(detail.isEmpty ? "không rõ lý do" : detail) (HTTP \(status)).",
+                           "Failed to create repository: \(detail.isEmpty ? "unknown reason" : detail) (HTTP \(status)).")
+        }
     }
 
     private func parseRepoJSON(_ dict: [String: Any], activeLoginOverride: String? = nil, forcedStarred: Bool = false) -> GitHubRepoItem? {

@@ -31,14 +31,22 @@ public final class ClaudeCodeSSHService: ObservableObject {
     public enum PermissionMode: String, CaseIterable, Identifiable {
         case plan
         case acceptEdits
+        /// Every tool without asking: `claude -p` has no one to ask, so a tool not allowed is simply refused ("thiếu
+        /// quyền"). Done with acceptEdits + an allow-list of every tool, not bypassPermissions, which Claude Code
+        /// refuses to run as root — and the terminal VM runs as root.
+        case full
         public var id: String { rawValue }
         public var title: String {
             switch self {
             case .plan: return "Chỉ đọc & lập kế hoạch"
             case .acceptEdits: return "Tự duyệt việc sửa file"
+            case .full: return "Toàn quyền (sửa file, chạy lệnh, web)"
             }
         }
     }
+
+    /// Claude Code's built-in tools, all allowed in `.full`.
+    static let allTools = "Bash,Edit,MultiEdit,Write,Read,Glob,Grep,LS,NotebookEdit,NotebookRead,WebFetch,WebSearch,TodoWrite,Task"
 
     @Published public private(set) var status: Status = .unknown {
         didSet { statusDidChange() }
@@ -50,26 +58,43 @@ public final class ClaudeCodeSSHService: ObservableObject {
     @Published public private(set) var loginStartedAt: Date?
     @Published public private(set) var installLog = ""
     @Published public private(set) var isInstalling = false
-    @Published public private(set) var messages: [ClaudeCodeMessage] = []
+    @Published public private(set) var messages: [ClaudeCodeMessage] = [] {
+        didSet { scheduleHistorySave() }
+    }
     @Published public private(set) var isRunning = false {
         didSet {
             guard isRunning != oldValue else { return }
             if isRunning {
                 runStartedAt = Date()
+                firstOutputAt = nil
                 receivedCharacters = 0
             } else {
+                lastRunEnded = Date()
+                saveHistoryNow()
+                // Where an agent answer's time goes (Debug.txt had only the non-streamed fallback's line).
+                if let started = runStartedAt {
+                    let first = firstOutputAt.map { String(format: "%.1f s", $0.timeIntervalSince(started)) } ?? "none"
+                    AppDiagnosticLog.shared.record("claude", String(format: "agent run (%@, %@): first output after %@, took %.1f s, %d chars",
+                                                                    scope.isEmpty ? "ssh" : scope, permissionMode.rawValue, first,
+                                                                    Date().timeIntervalSince(started), receivedCharacters))
+                }
                 finishOpenSteps()
             }
         }
     }
     /// For the status line while a run is followed.
     public private(set) var runStartedAt: Date?
-    public private(set) var receivedCharacters = 0
+    public private(set) var receivedCharacters = 0 {
+        didSet { if receivedCharacters > 0, firstOutputAt == nil { firstOutputAt = Date() } }
+    }
+    private var firstOutputAt: Date?
     /// The model of the current session, as Claude Code reports it.
     @Published public private(set) var sessionModel = ""
     @Published public private(set) var runNote = ""
     @Published public private(set) var canResumeWatching = false
-    @Published public private(set) var sessionID: String?
+    @Published public private(set) var sessionID: String? {
+        didSet { if sessionID != oldValue { scheduleHistorySave() } }
+    }
     @Published public private(set) var changedRemoteFiles: [String] = []
 
     /// Remote folder Claude works in ("~" = home of the SSH user).
@@ -151,6 +176,8 @@ public final class ClaudeCodeSSHService: ObservableObject {
     }
 
     private var vmWatcher: Task<Void, Never>?
+    /// When the last agent run ended: the wrapper's exit stamp it leaves behind is not a sign-in in the terminal.
+    private var lastRunEnded = Date.distantPast
 
     /// Notices a sign-in done directly in the terminal (`claude` → /login): the VM's `claude` wrapper touches
     /// ~/.3012-claude/touch whenever the CLI exits, and the status is read again when that changes.
@@ -168,7 +195,10 @@ public final class ClaudeCodeSSHService: ObservableObject {
                 if !stamp.isEmpty, stamp != last {
                     let first = last.isEmpty
                     last = stamp
-                    if !first || !self.isReady { await self.refreshStatus(ssh: host) }
+                    // Every `claude` exit touches the stamp, the agent's own runs included: re-reading the status
+                    // after each answer cost two Node starts on the emulated CPU. Only a stamp no agent run explains.
+                    let ownRun = Date().timeIntervalSince(self.lastRunEnded) < 45
+                    if !self.isReady || (!first && !ownRun) { await self.refreshStatus(ssh: host) }
                 }
             }
         }
@@ -226,8 +256,82 @@ public final class ClaudeCodeSSHService: ObservableObject {
         agentChoiceMade = defaults.bool(forKey: Keys.agentChoiceMade)
         if isVM { workingDirectory = "/root" }
         model = defaults.string(forKey: Keys.model) ?? ""
-        permissionMode = PermissionMode(rawValue: defaults.string(forKey: Keys.mode) ?? "") ?? .acceptEdits
+        permissionMode = PermissionMode(rawValue: defaults.string(forKey: Keys.mode) ?? "") ?? (scope == "vm" ? .full : .acceptEdits)
         allowShell = defaults.bool(forKey: Keys.shell)
+        loadHistory()
+        // The terminal VM is the app's own sandbox: its agent gets every tool once (the user asked for no refusals,
+        // 2026-12-07). A choice made after this stays; the user's SSH server keeps its own setting.
+        let fullKey = Keys.mode + ".fullDefault.v1"
+        if scope == "vm", !defaults.bool(forKey: fullKey) {
+            defaults.set(true, forKey: fullKey)
+            // (Observers do not run in init: saved here.)
+            if permissionMode != .plan {
+                permissionMode = .full
+                defaults.set(PermissionMode.full.rawValue, forKey: Keys.mode)
+            }
+        }
+    }
+
+    // MARK: - Chat history
+
+    /// The Claude chat on disk: until 8.7.2 it lived only in memory, and a crash or a relaunch for JIT lost the
+    /// whole conversation and its session (2026-12-07). Saved at most every 3 s while it changes, at once when a run
+    /// ends; long tool outputs are cut.
+    private struct SavedHistory: Codable {
+        var messages: [ClaudeCodeMessage]
+        var sessionID: String?
+        var sessionModel: String
+    }
+
+    private var historyURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("3012AIAgent", isDirectory: true)
+        return base.appendingPathComponent("claude-\(scope.isEmpty ? "ssh" : scope)-chat.json")
+    }
+
+    private static let historyQueue = DispatchQueue(label: "cityiscoding.claude.history", qos: .utility)
+    private var historySaveScheduled = false
+    private var historyLoaded = false
+
+    private func loadHistory() {
+        defer { historyLoaded = true }
+        guard let data = try? Data(contentsOf: historyURL),
+              let saved = try? JSONDecoder().decode(SavedHistory.self, from: data) else { return }
+        // A step still "running" when the app ended never finished.
+        messages = saved.messages.map { message in
+            var copy = message
+            if copy.activity?.state == .running { copy.activity?.state = .failed }
+            return copy
+        }
+        sessionID = saved.sessionID
+        sessionModel = saved.sessionModel
+    }
+
+    private func scheduleHistorySave() {
+        guard historyLoaded, !historySaveScheduled else { return }
+        historySaveScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self else { return }
+            self.historySaveScheduled = false
+            self.saveHistoryNow()
+        }
+    }
+
+    private func saveHistoryNow() {
+        guard historyLoaded else { return }
+        let trimmed = messages.suffix(400).map { message -> ClaudeCodeMessage in
+            var copy = message
+            if copy.text.count > 20_000 { copy.text = String(copy.text.prefix(20_000)) + "\n…" }
+            if let output = copy.activity?.output, output.count > 4000 { copy.activity?.output = String(output.prefix(4000)) + "\n…" }
+            return copy
+        }
+        let saved = SavedHistory(messages: Array(trimmed), sessionID: sessionID, sessionModel: sessionModel)
+        let url = historyURL
+        Self.historyQueue.async {
+            guard let data = try? JSONEncoder().encode(saved) else { return }
+            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? data.write(to: url, options: .atomic)
+        }
     }
 
     // MARK: - Remote scripts
@@ -351,7 +455,14 @@ exit 0
             status = .notConnected
             return
         }
-        status = .checking
+        // A re-check keeps the known state until its answer: `.checking` made `isReady` false for the tens of seconds
+        // the check takes in the VM, and the agent panel switched from the Claude chat to the API chat and back
+        // ("the Agent tab jumps"), sending a prompt meanwhile down the non-streamed fallback (first data after 1m36s,
+        // 2026-12-07).
+        switch status {
+        case .ready, .needsLogin: break
+        default: status = .checking
+        }
         let script = shellPrelude + """
         A3012_APP_CCD="${CLAUDE_CONFIG_DIR:-}"
         for f in /etc/profile "$HOME/.profile" "$HOME/.bashrc" "$HOME/.ashrc"; do [ -f "$f" ] && . "$f" >/dev/null 2>&1 < /dev/null; done
@@ -1059,6 +1170,8 @@ exit 0
                      ssh: any ClaudeShellHost) async {
         let text = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isRunning else { return }
+        // The VM's SSH connection can drop for a moment while the guest is busy; it reconnects on demand.
+        if isVM, !ssh.isConnected { _ = await VMGuestSSH.shared.connect(timeout: 15) }
         guard ssh.isConnected else {
             runNote = "Chưa kết nối SSH."
             return
@@ -1079,8 +1192,12 @@ exit 0
 
         let id = "r" + String(UUID().uuidString.prefix(8)).lowercased()
         currentRunID = id
-        var args = ["--permission-mode", permissionMode.rawValue]
-        if allowShell { args += ["--allowedTools", "Bash"] }
+        var args: [String]
+        switch permissionMode {
+        case .plan: args = ["--permission-mode", "plan"]
+        case .acceptEdits: args = ["--permission-mode", "acceptEdits"] + (allowShell ? ["--allowedTools", "Bash"] : [])
+        case .full: args = ["--permission-mode", "acceptEdits", "--allowedTools", Self.allTools]
+        }
         let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedModel.isEmpty { args += ["--model", trimmedModel] }
         if let sessionID { args += ["--resume", sessionID] }

@@ -21,7 +21,10 @@ public struct AIAgentSidePanel: View {
     /// Claude Code in the terminal VM is the agent when its agent entry (format `.claudeCode`) is selected or the
     /// user switched it on in the Claude Code screen.
     private var claudeVMActive: Bool {
-        claudeVM.isReady && vmSSH.connected && (aiService.activeProfile?.format == .claudeCode || claudeVM.useAsAgent)
+        // The VM running is enough: its SSH link drops for a moment under load and reconnects on the next command;
+        // tying this to the link swapped the whole chat view back and forth.
+        claudeVM.isReady && (vmSSH.connected || VirtualMachineService.shared.isPrimaryRunning)
+            && (aiService.activeProfile?.format == .claudeCode || claudeVM.useAsAgent)
     }
 
     /// The Claude Code instance the panel talks to (VM first, then the user's SSH server).
@@ -751,9 +754,23 @@ public struct AIAgentSidePanel: View {
         }
         let turns = AgentTimeline.turns(from: claude.messages, isRunning: claude.isRunning)
         ForEach(turns) { turn in
-            claudeTurn(turn, live: claude.isRunning && turn.id == turns.last?.id, palette: palette)
-                .id(turn.id)
-                .trackChatRow(turn.id, space: Self.chatSpace)
+            let live = claude.isRunning && turn.id == turns.last?.id
+            if turn.userText != nil {
+                claudeTurn(turn, live: live, palette: palette)
+                    .id(turn.id)
+                    .trackChatRow(turn.id, space: Self.chatSpace)
+            } else {
+                // A long run is hundreds of steps in one reply. As one row, every streamed line made SwiftUI lay
+                // the whole reply out again: 2.2–2.5 s main-thread hangs on a hot iPhone (Debug.txt 12:32–12:33,
+                // 2026-12-07) and a chat that felt frozen. In chunks the LazyVStack builds only what is on screen
+                // and a new line touches the last chunk only.
+                let chunks = AgentTimeline.chunks(turn.items, size: 12)
+                ForEach(Array(chunks.enumerated()), id: \.offset) { index, chunk in
+                    claudeReplyChunk(chunk, first: index == 0, live: live && index == chunks.count - 1, palette: palette)
+                        .id(index == 0 ? AnyHashable(turn.id) : AnyHashable("\(turn.id)-\(index)"))
+                        .modifier(TrackFirstChunk(first: index == 0, id: turn.id, space: Self.chatSpace))
+                }
+            }
         }
         if claude.isRunning {
             let service = claude
@@ -815,6 +832,19 @@ public struct AIAgentSidePanel: View {
             .padding(.horizontal, 3)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    @ViewBuilder
+    private func claudeReplyChunk(_ items: [AgentTimelineItem], first: Bool, live: Bool, palette: IDEColorPalette) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            if first {
+                AgentReplyHeader(title: "Claude Code" + (claude.accountLabel.isEmpty ? "" : " · " + claude.accountLabel),
+                                 model: claude.sessionModel, palette: palette, tint: .orange)
+            }
+            AgentTimelineView(items: items, isStreaming: live, palette: palette, tint: .orange, markdown: renderedMarkdown)
+        }
+        .padding(.horizontal, 3)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: - Trigger list (/ commands, @ context)
@@ -1000,6 +1030,7 @@ public struct AIAgentSidePanel: View {
                 .background(ChatScrollProbe { byReader, distance in
                     guard chatScroll.ready else { return }
                     if byReader {
+                        chatScroll.lastUserScroll = Date()
                         let atBottom = distance < 60
                         if followingChat != atBottom { followingChat = atBottom }
                     } else if distance < 24, !followingChat {
@@ -1044,18 +1075,20 @@ public struct AIAgentSidePanel: View {
                 guard !claudeActive, chatScroll.ready else { return }
                 // Sending a message always jumps to it.
                 if aiService.messages.last?.role == .user { followingChat = true }
+                else if chatScroll.userScrolling { return }
                 if followingChat { withAnimation { proxy.scrollTo("chat-end", anchor: .bottom) } }
             }
             .onChange(of: aiService.streamRevision) { _ in
-                if !claudeActive, followingChat { proxy.scrollTo("chat-end", anchor: .bottom) }
+                if !claudeActive, followingChat, !chatScroll.userScrolling { proxy.scrollTo("chat-end", anchor: .bottom) }
             }
             .onChange(of: claude.messages.count) { _ in
                 guard claudeActive, chatScroll.ready else { return }
                 if claude.messages.last?.role == .user { followingChat = true }
+                else if chatScroll.userScrolling { return }
                 if followingChat { withAnimation { proxy.scrollTo("chat-end", anchor: .bottom) } }
             }
             .onChange(of: claude.messages) { _ in
-                if claudeActive, followingChat { proxy.scrollTo("chat-end", anchor: .bottom) }
+                if claudeActive, followingChat, !chatScroll.userScrolling { proxy.scrollTo("chat-end", anchor: .bottom) }
             }
             .modifier(ClaudeSignInWatcher(
                 ready: claudeVM.isReady,
@@ -1821,7 +1854,15 @@ public struct AIAgentSidePanel: View {
                 rules.available.removeAll { $0.readByClaude && $0.scope == .project }
                 // The VM's Claude Code runs graphify itself: give it the graph's nodes for this request and the commands.
                 let graph = claudeVMActive ? ProjectMapService.shared.graphSection(for: text) : ""
-                let block = [AgentRules.render(rules, bytes: 24_000), graph].filter { !$0.isEmpty }.joined(separator: "\n\n")
+                // The app's skills and features (quick commands, other agents' skills, graphify, auto skills, rules):
+                // Claude Code only sees its own .claude folders, and answered "1 skill: /find-skills".
+                let quick = aiService.allSkills.map { "\($0.slashCommand) (\($0.title))" }
+                var skillInfo = skillLibrary.compactIndex(quickCommands: quick, bytes: 2400)
+                if AgentSkillLibrary.asksAboutSkills(text) {
+                    let full = skillLibrary.promptSection(for: text, explicit: [])
+                    if !full.isEmpty { skillInfo += "\n\n" + String(full.prefix(12_000)) }
+                }
+                let block = [AgentRules.render(rules, bytes: 24_000), skillInfo, graph].filter { !$0.isEmpty }.joined(separator: "\n\n")
                 let note = rules.labels.isEmpty ? "" : "📋 " + preferences.tr("Kèm theo: ", "Attached: ") + rules.labels.joined(separator: ", ")
                 await claude.send(prompt, display: text, rules: block, rulesNote: note, ssh: ssh)
             }
@@ -1878,11 +1919,29 @@ public struct AIAgentSidePanel: View {
 
 /// ▲▼ / ↵ from a hardware keyboard while the `/` or `@` list is open (iOS 17+; the on-screen ▲▼↵ buttons work everywhere).
 /// Scroll bookkeeping that must not redraw the panel while it changes.
+/// Only a reply's first chunk is a scroll-memory row (its id is the turn's).
+private struct TrackFirstChunk: ViewModifier {
+    let first: Bool
+    let id: UUID
+    let space: String
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if first { content.trackChatRow(id, space: space) } else { content }
+    }
+}
+
 private final class ChatScrollBox {
     var chat = ""
     var height: CGFloat = 0
     /// False while the saved position is being restored.
     var ready = false
+    /// Last time the reader's finger (or the fling after it) moved the chat.
+    var lastUserScroll = Date.distantPast
+    /// The reader is scrolling: the streamed output must not pull the chat back to the bottom under their finger.
+    /// Claude's runs change `claude.messages` many times a second, and each change jumped to the end before a drag
+    /// got the 60 points that turn following off, so the history could not be scrolled during a run.
+    var userScrolling: Bool { Date().timeIntervalSince(lastUserScroll) < 1.2 }
 }
 
 private struct ArrowKeySelection: ViewModifier {

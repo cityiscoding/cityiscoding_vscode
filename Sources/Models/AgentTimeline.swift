@@ -2,10 +2,10 @@ import Foundation
 
 /// The one shape every agent's reply is drawn from (API models, Cursor, Copilot, Claude Code): prose, code, tool
 /// steps with their results, thinking and notes, in the order they happened.
-public struct AgentActivity: Equatable, Identifiable {
-    public enum State: Equatable { case running, done, failed }
+public struct AgentActivity: Equatable, Identifiable, Codable {
+    public enum State: String, Equatable, Codable { case running, done, failed }
 
-    public struct Todo: Equatable {
+    public struct Todo: Equatable, Codable {
         public var text: String
         /// "pending", "in_progress" or "completed".
         public var status: String
@@ -245,9 +245,9 @@ public enum AgentTimeline {
 // MARK: - Claude Code
 
 /// One line of the Claude Code conversation shown in the app.
-public struct ClaudeCodeMessage: Identifiable, Equatable {
-    public enum Role: Equatable { case user, assistant, tool, system, error }
-    public let id = UUID()
+public struct ClaudeCodeMessage: Identifiable, Equatable, Codable {
+    public enum Role: String, Equatable, Codable { case user, assistant, tool, system, error }
+    public var id = UUID()
     public var role: Role
     public var text: String
     /// The tool step of a `.tool` line: its input, then its result.
@@ -272,6 +272,37 @@ public struct AgentTurn: Equatable, Identifiable {
 }
 
 public extension AgentTimeline {
+    /// A reply's items in rows of about `size` lines; a run of tool steps longer than that is split too.
+    static func chunks(_ items: [AgentTimelineItem], size: Int) -> [[AgentTimelineItem]] {
+        var flat: [AgentTimelineItem] = []
+        for item in items {
+            if case .steps(let steps) = item, steps.count > size {
+                for start in stride(from: 0, to: steps.count, by: size) {
+                    flat.append(.steps(Array(steps[start..<min(start + size, steps.count)])))
+                }
+            } else {
+                flat.append(item)
+            }
+        }
+        guard !flat.isEmpty else { return [[]] }
+        var result: [[AgentTimelineItem]] = []
+        var current: [AgentTimelineItem] = []
+        var weight = 0
+        for item in flat {
+            let cost: Int
+            if case .steps(let steps) = item { cost = steps.count } else { cost = 1 }
+            if !current.isEmpty, weight + cost > size {
+                result.append(current)
+                current = []
+                weight = 0
+            }
+            current.append(item)
+            weight += cost
+        }
+        if !current.isEmpty { result.append(current) }
+        return result
+    }
+
     static func turns(from messages: [ClaudeCodeMessage], isRunning: Bool) -> [AgentTurn] {
         var turns: [AgentTurn] = []
         var open: AgentTurn?

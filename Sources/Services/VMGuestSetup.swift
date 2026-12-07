@@ -158,11 +158,27 @@ public final class VMGuestSetup: ObservableObject {
         }
     }
 
+    /// A VM switch while an install runs: the install is abandoned (its disk is redone next time) and its task has
+    /// ended before the caller stops QEMU. Before, the install kept waiting on a VM that was going away.
+    public func abandonForSwitch() async {
+        guard phase.isWorking || task != nil else { return }
+        AppDiagnosticLog.shared.record("setup", "install abandoned for a VM switch", level: "warning")
+        let previous = task
+        previous?.cancel()
+        stopListening()
+        phase = .idle
+        step = ""
+        desktopInstallID = nil
+        await previous?.value
+        task = nil
+    }
+
     /// Installs the system of `vm` (which has the ISO attached) onto its disk, then boots the disk.
     public func install(_ vm: VirtualMachineConfig) {
         guard !phase.isWorking, task == nil else { return }
         startedAt = Date()
         lastActivityAt = startedAt
+        desktopFailed = false
         task = Task { await self.run(vm); if !Task.isCancelled { self.task = nil } }
     }
 
@@ -497,6 +513,147 @@ public final class VMGuestSetup: ObservableObject {
         try? await Task.sleep(nanoseconds: 4_000_000_000)
         guard !Task.isCancelled else { return }
         await bootInstalled(installed)
+    }
+
+    // MARK: - Desktop VM: unattended Debian
+
+    /// The desktop VM being installed by `installDesktop` (its screen shows the progress), nil otherwise.
+    @Published public private(set) var desktopInstallID: UUID?
+    /// The last failure came from a desktop install: the terminal VM's setup gate must not open for it.
+    @Published public private(set) var desktopFailed = false
+
+    /// A graphical Linux VM that still boots the Debian netinst CD: the app installs it without questions.
+    public static func canAutoInstallDesktop(_ vm: VirtualMachineConfig) -> Bool {
+        let name = (vm.installerName ?? "").lowercased()
+        return vm.mode == .desktop && vm.desktopOS == .linux && !vm.installed && vm.hasInstaller
+            && name.hasPrefix("debian-") && name.contains("netinst")
+    }
+
+    /// Starts `vm` from its Debian CD and installs a light Xfce desktop unattended (user, auto-login, the iPhone
+    /// shares), then boots it from the disk. Returns once QEMU runs (the caller opens the screen) or failed to start.
+    public func installDesktop(_ vm: VirtualMachineConfig) async -> Bool {
+        guard !phase.isWorking, task == nil else { return false }
+        let vms = VirtualMachineService.shared
+        let server = PreseedServer()
+        let base: String
+        do {
+            let port = try await server.start()
+            base = "http://10.0.2.2:\(port)"
+        } catch {
+            fail("Không mở được máy chủ preseed: \(error.localizedDescription)")
+            return false
+        }
+        let password = UUID().uuidString
+        server.files = ["/preseed.cfg": GuestScripts.netinstDesktopPreseed(server: base, userPassword: password),
+                        "/late.sh": GuestScripts.netinstDesktopLateScript,
+                        "/shares.sh": GuestScripts.desktopShares]
+        startedAt = Date()
+        lastActivityAt = startedAt
+        desktopInstallID = vm.id
+        desktopFailed = false
+        startListening()
+        phase = .booting
+        step = "Đang boot đĩa cài Debian (máy ảo giao diện)…"
+        do {
+            try await vms.start(vm, bootInstaller: true)
+        } catch {
+            server.stop()
+            fail(error.localizedDescription)
+            desktopInstallID = nil
+            desktopFailed = true
+            return false
+        }
+        task = Task {
+            await self.runDesktopNetInstall(vm, server: base)
+            server.stop()
+            if !Task.isCancelled { self.task = nil }
+            if case .failed = self.phase { self.desktopFailed = true }
+            if self.phase != .done { self.desktopInstallID = nil; return }
+            // The "done" card stays over the new desktop for a short while only.
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            if self.desktopInstallID == vm.id, self.phase == .done { self.desktopInstallID = nil }
+        }
+        return true
+    }
+
+    private func runDesktopNetInstall(_ vm: VirtualMachineConfig, server: String) async {
+        let vms = VirtualMachineService.shared
+        // The GRUB menu reaches the serial console through the firmware; if it does not within a few minutes the
+        // install is left to the screen (nothing typed blindly).
+        guard await waitFor(["Graphical install", "Install"], timeout: 8 * 60, from: 0) != nil else {
+            fail(vms.runState.isActive
+                 ? "Không thấy menu GRUB trên console: hãy cài trên màn hình máy ảo (chọn Install, giao diện Xfce)."
+                 : stopped("Máy ảo đã dừng khi boot đĩa cài."))
+            return
+        }
+        try? await Task.sleep(nanoseconds: 1_000_000_000)
+        let mark = position
+        type("c")
+        guard await waitFor(["grub>"], timeout: 120, from: mark) != nil else {
+            fail("GRUB không nhận phím từ console: hãy cài trên màn hình máy ảo (chọn Install, giao diện Xfce).")
+            return
+        }
+        func typeSlowly(_ command: String) async {
+            // GRUB drops characters that arrive faster than it redraws.
+            for character in command {
+                type(String(character))
+                try? await Task.sleep(nanoseconds: 40_000_000)
+            }
+            type("\n")
+        }
+        var chosen: (String, String)?
+        for (kernel, initrd) in GuestScripts.netinstCDKernels {
+            let probe = position
+            await typeSlowly("ls \(kernel)")
+            guard await waitFor(["grub>"], timeout: 30, from: probe) != nil else { continue }
+            if !text(since: probe).contains("not found") { chosen = (kernel, initrd); break }
+        }
+        guard let picked = chosen else {
+            fail("Đĩa cài không có kernel ở vị trí quen thuộc: hãy cài trên màn hình máy ảo.")
+            return
+        }
+        for command in GuestScripts.netinstDesktopGrubCommands(server: server, kernel: picked.0, initrd: picked.1) {
+            await typeSlowly(command)
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+        }
+        phase = .installing
+        step = "Bộ cài Debian đang chạy tự động (Xfce nhẹ, tự đăng nhập, thư mục chung)…"
+        let stages = [("Configure the network", "Cấu hình mạng"), ("Loading additional components", "Tải thành phần bộ cài"),
+                      ("Partition disks", "Chia ổ đĩa"), ("Installing the base system", "Cài hệ thống cơ bản"),
+                      ("Select and install software", "Cài giao diện Xfce (lâu nhất)"),
+                      ("Install the GRUB boot loader", "Cài trình khởi động"), ("Finishing the installation", "Hoàn tất")]
+        let installStart = Date()
+        let installMark = position
+        var current = 0
+        while true {
+            if Task.isCancelled { return }
+            if let error = vms.startupFailure { fail(error); return }
+            let output = text(since: installMark)
+            if output.contains(GuestScripts.netinstDoneMarker) { break }
+            for (index, stage) in stages.enumerated() where index >= current && output.contains(stage.0) { current = index + 1 }
+            let minutes = Int(Date().timeIntervalSince(installStart) / 60)
+            if current > 0 {
+                step = "Bước \(current)/\(stages.count): \(stages[current - 1].1) · \(minutes) phút"
+                if output.suffix(3000).contains("[!!]") { step += " · nếu đứng lâu, xem console (bộ cài đang hỏi)" }
+            }
+            guard vms.runState.isActive else { fail(stopped("Máy ảo đã dừng khi đang cài Debian.")); return }
+            guard Date().timeIntervalSince(installStart) < 6 * 3600 else { fail("Cài đặt chưa xong sau 6 giờ (xem console)."); return }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        phase = .rebooting
+        step = "Đã cài xong, đang khởi động Xfce từ ổ đĩa…"
+        var installed = vms.machines.first { $0.id == vm.id } ?? vm
+        installed.installed = true
+        vms.update(installed)
+        guard !Task.isCancelled else { return }
+        guard await vms.rebootFromDisk() else {
+            if !Task.isCancelled { fail("Đã cài xong nhưng không khởi động lại được từ ổ đĩa: bấm nút nguồn › Khởi động lại.") }
+            return
+        }
+        stopListening()
+        step = "Xong: Debian Xfce tự đăng nhập (người dùng \(GuestScripts.desktopUser), không mật khẩu); dự án ở ~/Cityiscoding."
+        phase = .done
+        AppDiagnosticLog.shared.record("setup", "desktop Debian installed in \(Int(Date().timeIntervalSince(installStart) / 60)) min")
     }
 
     private func bootInstalled(_ vm: VirtualMachineConfig) async {

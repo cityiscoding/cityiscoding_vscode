@@ -3,6 +3,71 @@ import Foundation
 /// Shell scripts that run inside the terminal VM. Kept apart from the Swift services (and free of iOS imports) so
 /// they can be extracted and tested against real Alpine / Debian userlands.
 public enum GuestScripts {
+    /// Where the app leaves `desktopShares` for a desktop VM (inside the `documents` share, so the guest reaches it
+    /// after mounting that one share by hand).
+    public static let desktopSharesFolder = ".cityiscoding-vm"
+    public static let desktopSharesFile = "desktop-shares.sh"
+
+    /// Typed into a terminal of a graphical Linux VM (it has no SSH key of the app): mounts the `documents` share,
+    /// then runs `desktopShares` from it, as root (sudo when the user is not root).
+    public static let desktopSharesCommand =
+        "S=; [ \"$(id -u)\" = 0 ] || S=sudo; $S sh -c 'modprobe 9pnet_virtio; modprobe 9p; mkdir -p /mnt/3012/documents; "
+        + "mountpoint -q /mnt/3012/documents || mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 documents /mnt/3012/documents; "
+        + "sh /mnt/3012/documents/\(desktopSharesFolder)/\(desktopSharesFile)'\n"
+
+    /// Mounts in a desktop VM the same iPhone folders the terminal VMs use (projects = Cityiscoding/root, www, srv,
+    /// the app's Documents, extensions) under /mnt/3012, at every boot (fstab, nofail), and links them into each
+    /// home. Files on the shares belong to the iPhone, not to the desktop user, so write access to the project
+    /// folders is opened once (not under .ssh). Alpine: acpid, so the power button (and switching VMs) shuts it
+    /// down cleanly instead of waiting 45 s.
+    public static let desktopShares = #"""
+    #!/bin/sh
+    # Cityiscoding: thư mục dùng chung cho máy ảo giao diện / shared folders for a desktop VM
+    [ "$(id -u)" = 0 ] || { echo "Cần root (sudo) / needs root"; exit 1; }
+    for m in 9pnet_virtio 9p; do modprobe "$m" 2>/dev/null; done
+    mkdir -p /etc/modules-load.d && printf '9pnet_virtio\n9p\n' > /etc/modules-load.d/3012.conf
+    if [ -f /etc/alpine-release ]; then
+      for m in 9pnet_virtio 9p; do grep -qx "$m" /etc/modules 2>/dev/null || echo "$m" >> /etc/modules; done
+      rc-update add localmount boot >/dev/null 2>&1
+      rc-update add acpid default >/dev/null 2>&1; rc-service acpid start >/dev/null 2>&1
+    fi
+    extra=
+    command -v systemctl >/dev/null 2>&1 && extra=,x-systemd.requires=systemd-modules-load.service
+    tags=$(cat /sys/bus/virtio/drivers/9pnet_virtio/*/mount_tag 2>/dev/null | tr '\000' '\n')
+    ok=
+    for pair in home3012:root www3012:www srv3012:srv documents:documents ext3012:ext; do
+      tag=${pair%%:*}; dir=/mnt/3012/${pair#*:}
+      printf '%s\n' "$tags" | grep -qx "$tag" || { echo "thiếu / missing: $tag"; continue; }
+      mkdir -p "$dir"
+      grep -q "^$tag " /etc/fstab || echo "$tag $dir 9p trans=virtio,version=9p2000.L,msize=262144,cache=mmap,nofail$extra 0 0" >> /etc/fstab
+      mountpoint -q "$dir" || mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144,cache=mmap "$tag" "$dir" ||
+        mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 "$tag" "$dir" || { echo "lỗi gắn / mount failed: $tag"; continue; }
+      ok="$ok ${pair#*:}"
+    done
+    [ -n "$ok" ] || { echo "Không có thư mục chung nào / no share mounted"; exit 1; }
+    # Files on the shares belong to the iPhone: open write access for the desktop user. By hand: now, in the
+    # foreground. At boot (--boot, before the login screen): in the background at the lowest priority.
+    open_shares() {
+      for d in /mnt/3012/root /mnt/3012/www /mnt/3012/srv; do
+        mountpoint -q "$d" && nice -n 19 find "$d" -name .ssh -prune -o ! -perm -0002 -exec chmod a+rwX {} + 2>/dev/null
+      done
+      mkdir -p /var/lib/3012 && touch /var/lib/3012/shares-opened
+    }
+    if [ "${1:-}" = --boot ]; then
+      ( open_shares ) </dev/null >/dev/null 2>&1 &
+    else
+      echo "Đang mở quyền ghi cho thư mục dự án / opening write access to the project folders…"
+      open_shares
+    fi
+    for h in /root /home/* /etc/skel; do
+      [ -d "$h" ] || continue
+      ln -sfn /mnt/3012/root "$h/Cityiscoding"
+      ln -sfn /mnt/3012/documents "$h/Cityiscoding-Documents"
+      [ "$h" = /root ] || [ "$h" = /etc/skel ] || chown -h "$(stat -c %u:%g "$h")" "$h/Cityiscoding" "$h/Cityiscoding-Documents" 2>/dev/null
+    done
+    echo "Xong / done:$ok → /mnt/3012, ~/Cityiscoding (= Cityiscoding/root, như máy ảo terminal / as in the terminal VMs)"
+    """# + "\n"
+
 
     /// Runs on the live ISO as root. Uses Alpine's own installer; only the answers come from Cityiscoding.
     public static func alpineInstall(publicKey: String) -> String {
@@ -1081,6 +1146,93 @@ public enum GuestScripts {
 
         """
     }
+
+    /// Kernel and initrd of the Debian netinst CD (text installer), checked in debian-13.8.0-arm64-netinst.iso's
+    /// boot/grub/grub.cfg (2026-12-07); the mini.iso's /linux and /initrd.gz are the fallback.
+    public static let netinstCDKernels = [("/install.a64/vmlinuz", "/install.a64/initrd.gz"), ("/linux", "/initrd.gz")]
+
+    /// The desktop user: no password (the screen and sudo never ask), auto-login to Xfce.
+    public static let desktopUser = "cityiscoding"
+
+    /// The GRUB commands for a desktop VM: same unattended installer, kernel console on the screen and the serial port
+    /// (the app follows the install there), the desktop's preseed.
+    public static func netinstDesktopGrubCommands(server: String, kernel: String, initrd: String) -> [String] {
+        ["linux \(kernel) auto=true priority=critical preseed/url=\(server)/preseed.cfg console=tty1 console=ttyAMA0 ---",
+         "initrd \(initrd)",
+         "boot"]
+    }
+
+    /// The terminal preseed, changed for a light graphical system: a sudo user instead of root, Xorg + LightDM + the
+    /// core of Xfce without recommends (GNOME / task-xfce-desktop pull in far more than an emulated CPU can carry),
+    /// the netinst CD's own packages first, no question about more media.
+    public static func netinstDesktopPreseed(server: String, userPassword: String) -> String {
+        var text = netinstPreseed(server: server, rootPassword: userPassword)
+            .replacingOccurrences(of: "d-i apt-setup/cdrom/set-first boolean false\n", with: "")
+        let root = ["d-i passwd/root-login boolean true", "d-i passwd/make-user boolean false",
+                    "d-i passwd/root-password password \(userPassword)", "d-i passwd/root-password-again password \(userPassword)"]
+        let user = ["d-i passwd/root-login boolean false", "d-i passwd/make-user boolean true",
+                    "d-i passwd/user-fullname string Cityiscoding", "d-i passwd/username string \(desktopUser)",
+                    "d-i passwd/user-password password \(userPassword)", "d-i passwd/user-password-again password \(userPassword)",
+                    "d-i user-setup/allow-password-weak boolean true", "d-i user-setup/encrypt-home boolean false",
+                    "d-i passwd/user-default-groups string audio cdrom video sudo plugdev netdev users"]
+        text = text.replacingOccurrences(of: root.joined(separator: "\n"), with: user.joined(separator: "\n"))
+        text = text.replacingOccurrences(
+            of: "d-i pkgsel/include string openssh-server sudo git curl ca-certificates tmux socat rsync procps psmisc nano less unzip",
+            with: "d-i pkgsel/include string sudo acpid dbus-x11 xorg lightdm lightdm-gtk-greeter xfce4 xfce4-terminal "
+                + "fonts-dejavu-core git curl ca-certificates nano less unzip")
+        text = text.replacingOccurrences(of: "d-i debian-installer/add-kernel-opts string console=ttyAMA0",
+                                         with: "d-i debian-installer/add-kernel-opts string console=tty1 console=ttyAMA0")
+        text = text.replacingOccurrences(
+            of: "d-i preseed/late_command string wget -O /target/tmp/cityiscoding-late.sh \(server)/late.sh && ",
+            with: "d-i preseed/late_command string wget -O /target/tmp/cityiscoding-late.sh \(server)/late.sh && "
+                + "wget -O /target/usr/local/sbin/cityiscoding-desktop-shares \(server)/shares.sh && ")
+        text += """
+        d-i apt-setup/cdrom/set-first boolean true
+        d-i apt-setup/cdrom/set-next boolean false
+        d-i apt-setup/cdrom/set-failed boolean false
+        d-i apt-setup/disable-cdrom-entries boolean true
+        d-i hw-detect/load_firmware boolean false
+
+        """
+        return text
+    }
+
+    /// In-target, before the reboot: password-less user with sudo, LightDM auto-login to Xfce, no compositor (every
+    /// frame is drawn by the emulated CPU and sent over VNC), the iPhone shares at every boot, ACPI power button.
+    public static let netinstDesktopLateScript = #"""
+    #!/bin/sh
+    U=cityiscoding
+    passwd -l root >/dev/null 2>&1
+    passwd -d "$U" >/dev/null
+    printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$U" > /etc/sudoers.d/cityiscoding
+    chmod 440 /etc/sudoers.d/cityiscoding
+    mkdir -p /etc/lightdm/lightdm.conf.d
+    printf '[Seat:*]\nautologin-user=%s\nautologin-user-timeout=0\nautologin-session=xfce\nuser-session=xfce\n' "$U" \
+      > /etc/lightdm/lightdm.conf.d/50-cityiscoding.conf
+    groupadd -r autologin 2>/dev/null; usermod -aG autologin "$U" 2>/dev/null
+    X=/etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml
+    [ -f "$X" ] && sed -i -E 's/(name="use_compositing" type="bool" value=)"true"/\1"false"/' "$X"
+    chmod 755 /usr/local/sbin/cityiscoding-desktop-shares
+    cat > /etc/systemd/system/cityiscoding-shares.service <<'EOF'
+    [Unit]
+    Description=Cityiscoding shared folders (iPhone)
+    After=systemd-modules-load.service local-fs.target
+    Before=display-manager.service
+
+    [Service]
+    Type=oneshot
+    RemainAfterExit=yes
+    ExecStart=/bin/sh /usr/local/sbin/cityiscoding-desktop-shares --boot
+
+    [Install]
+    WantedBy=multi-user.target
+    EOF
+    systemctl enable cityiscoding-shares.service acpid.service lightdm.service >/dev/null 2>&1
+    systemctl set-default graphical.target >/dev/null 2>&1
+    sed -i -E 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=0/' /etc/default/grub
+    update-grub >/dev/null 2>&1
+    exit 0
+    """#
 
     /// Runs inside the freshly installed system (in-target) before the installer reboots.
     public static func netinstLateScript(publicKey: String) -> String {

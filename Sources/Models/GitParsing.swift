@@ -31,6 +31,8 @@ public struct GitRepoSnapshot: Equatable, Sendable {
     public var changesTotal = 0
     public var commits: [Commit] = []
     public var branches: [String] = []
+    /// Branch and history are known, the list of changes is still being read.
+    public var changesPending = false
 
     public init() {}
 
@@ -237,6 +239,27 @@ public enum GitParsing {
         """
     }
 
+    /// The refresh's sections without `git status`: the "## branch...upstream [ahead a, behind b]" line is built from
+    /// refs, so `snapshot(from:)` reads it like status output.
+    public static let quickStateScript = """
+    git rev-parse --git-dir >/dev/null 2>&1 || exit 1
+    export GIT_OPTIONAL_LOCKS=0
+    B=$(git symbolic-ref --short -q HEAD) || B='HEAD (no branch)'
+    U=$(git rev-parse --abbrev-ref '@{u}' 2>/dev/null) || U=''
+    echo __REMOTE__; git remote get-url origin 2>/dev/null
+    echo __STATUS__
+    if [ -n "$U" ]; then
+      set -- $(git rev-list --left-right --count "HEAD...$U" 2>/dev/null)
+      if [ "${1:-0}" = 0 ] && [ "${2:-0}" = 0 ]; then printf '## %s...%s\n' "$B" "$U"
+      else printf '## %s...%s [ahead %s, behind %s]\n' "$B" "$U" "${1:-0}" "${2:-0}"; fi
+    else
+      printf '## %s\n' "$B"
+    fi
+    echo __LOG__; git log -30 --pretty=format:'%h%x1f%an%x1f%ar%x1f%s' 2>/dev/null; echo
+    echo __UNPUSHED__; git log --branches --not --remotes -100 --pretty=format:'%h' 2>/dev/null; echo
+    echo __BRANCHES__; git branch --format='%(refname:short)' 2>/dev/null
+    """
+
     /// At most this many status lines are sent back and listed; the total is still counted.
     public static let statusLineCap = 1500
 
@@ -249,6 +272,10 @@ public enum GitParsing {
       mkdir -p "$(dirname "$X")" && printf '%s\\n' '\(heavyExcludeMarker)' \(heavyExcludePatterns.joined(separator: " ")) >> "$X"
       git config core.untrackedCache true 2>/dev/null
     fi
+    # What the app generates in .cityiscoding/ (the agents' project map, the agent's trash) is not part of the
+    # project: it showed as a change and went into commits. Rules, roles, skills and agent memory there are the
+    # user's and stay.
+    if [ -n "$X" ]; then for p in /.cityiscoding/PROJECT_MAP.md /.cityiscoding/trash/; do grep -qxF "$p" "$X" 2>/dev/null || printf '%s\n' "$p" >> "$X"; done; fi
     """
 
     /// Before a command that writes the index. Another git (the terminal, a status) holds `.git/index.lock` for a
