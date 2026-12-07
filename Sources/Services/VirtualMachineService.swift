@@ -1111,8 +1111,9 @@ public final class VirtualMachineService: ObservableObject {
         return target
     }
 
-    /// One download through `SegmentedDownloader`: 8 connections in front, iOS's background transfer while the app is
-    /// away (hand-off on didEnterBackground, taken back on willEnterForeground), checksum computed as it arrives.
+    /// One download through `SegmentedDownloader`: 8 connections, which keep going while iOS lets the app run in the
+    /// background; iOS's background transfer takes the pieces only when that time runs out (`BackgroundDownloadWindow`),
+    /// and they come back on willEnterForeground. Checksum computed as it arrives.
     private func segmentedDownload(_ file: String, from url: URL, into partial: URL, expected: String,
                                    progress: @escaping (String) -> Void) async throws -> SegmentedDownloader.Outcome {
         let long = expected.count == 128
@@ -1139,15 +1140,17 @@ public final class VirtualMachineService: ObservableObject {
                 DispatchQueue.main.async { progress(line) }
             })
         let center = NotificationCenter.default
+        let away = BackgroundDownloadWindow(downloader: downloader)
         let leaving = center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
-            Task { @MainActor in Self.handOffInBackground(downloader) }
+            MainActor.assumeIsolated { away.begin() }
         }
         let returning = center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
-            downloader.enterForeground()
+            MainActor.assumeIsolated { away.end() }
         }
         defer {
             center.removeObserver(leaving)
             center.removeObserver(returning)
+            away.end()
         }
         // Started in the background (a woken setup): the pieces go to the background transfer at once.
         if UIApplication.shared.applicationState == .background {
@@ -1165,6 +1168,58 @@ public final class VirtualMachineService: ObservableObject {
             outcome.resumedBytes > 0 ? String(format: ", %.1f MB resumed", Double(outcome.resumedBytes) / 1_048_576) : "",
             outcome.finalURL.host ?? "?"))
         return outcome
+    }
+
+    /// The app left the screen during a download. Until 8.6.7 every piece went to iOS's background transfer at once:
+    /// each in-flight range was cancelled and restarted from its first byte by a transfer iOS paces (much slower on
+    /// cellular), and taken back the same way on return, so every trip to another app or the PiP window threw away
+    /// up to 8 ranges of progress (the download slowed down the longer it ran). Now the connections keep going under
+    /// a UIKit background task, and the hand-off happens only in its expiration handler, when iOS is about to suspend
+    /// the app; with the terminal keep-alive playing, the app keeps running and the connections with it.
+    @MainActor
+    private final class BackgroundDownloadWindow {
+        private let downloader: SegmentedDownloader
+        private var task: UIBackgroundTaskIdentifier = .invalid
+        private var handedOff = false
+
+        init(downloader: SegmentedDownloader) { self.downloader = downloader }
+
+        func begin() {
+            guard task == .invalid else { return }
+            task = UIApplication.shared.beginBackgroundTask(withName: "3012.download") { [weak self] in
+                MainActor.assumeIsolated { self?.expire() }
+            }
+            AppDiagnosticLog.shared.record("download", "app in the background: connections keep going"
+                + String(format: " (%.0f s granted)", min(UIApplication.shared.backgroundTimeRemaining, 9999)))
+            // No background time at all: hand off now.
+            if task == .invalid { expire() }
+        }
+
+        /// Back on screen (or the download is over): the connections take back whatever the background transfer has.
+        func end() {
+            if handedOff {
+                handedOff = false
+                downloader.enterForeground()
+            }
+            finishTask()
+        }
+
+        private func expire() {
+            if !handedOff {
+                handedOff = true
+                AppDiagnosticLog.shared.record("download", "background time over: pieces handed to iOS's background transfer")
+                // Well under a second (cancel requests, create background tasks); still inside the expiring task.
+                downloader.enterBackground()
+            }
+            finishTask()
+        }
+
+        private func finishTask() {
+            if task != .invalid {
+                UIApplication.shared.endBackgroundTask(task)
+                task = .invalid
+            }
+        }
     }
 
     /// A few seconds of runtime (a UIKit background task) to stop the connections and hand the pieces to iOS's

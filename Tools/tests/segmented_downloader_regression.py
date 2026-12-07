@@ -7,6 +7,7 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,6 +21,16 @@ private final class Digest: StreamingDigest {
     func update(_ raw: UnsafeRawBufferPointer) { bytes.append(contentsOf: raw) }
     func hexDigest() -> String { String(bytes.count) }
 }
+private final class RecordingSink: ByteSink {
+    var blocks: [Int64] = []
+    var limit: Int
+    var reserved = 0
+    var released = 0
+    init(limit: Int = .max) { self.limit = limit }
+    func reserve(_ count: Int) -> Int { let n = min(count, limit - reserved); reserved += n; return n }
+    func commit(_ count: Int) { blocks.append(Int64(count)) }
+    func release(_ count: Int) { released += count; reserved -= count }
+}
 @main struct Regression {
     static func main() async throws {
         let args = CommandLine.arguments
@@ -28,8 +39,9 @@ private final class Digest: StreamingDigest {
             let fd = open(file.path, O_RDWR | O_CREAT | O_TRUNC, 0o600)
             precondition(fd >= 0)
             defer { close(fd) }
-            var blocks: [Int64] = []
-            let fetcher = PieceFetcher(fd: fd) { blocks.append($0) }
+            let sink = RecordingSink()
+            let fetcher = PieceFetcher(fd: fd)
+            fetcher.useSink(sink)
             defer { fetcher.close() }
             let session = URLSession(configuration: .ephemeral)
             defer { session.invalidateAndCancel() }
@@ -38,35 +50,52 @@ private final class Digest: StreamingDigest {
             // Deliberately tiny callbacks, with a tail not aligned to a disk block.
             for _ in 0..<size { fetcher.urlSession(session, dataTask: task, didReceive: Data([0x5a])) }
             precondition(fetcher.lastWritten == 1 << 20)
-            precondition(blocks == [Int64](repeating: 256 << 10, count: 4))
+            precondition(sink.blocks == [Int64](repeating: 256 << 10, count: 4))
             fetcher.urlSession(session, task: task, didCompleteWithError: nil)
-            precondition(blocks.last == 73 && blocks.count == 5)
+            precondition(sink.blocks.last == 73 && sink.blocks.count == 5)
             let actual = try Data(contentsOf: file)
             precondition(actual == Data(repeating: 0x5a, count: size))
             // Cancellation discards the unwritten tail rather than publishing it.
+            fetcher.useSink(sink)
             fetcher.urlSession(session, dataTask: task, didReceive: Data([1, 2, 3]))
             fetcher.urlSession(session, task: task, didCompleteWithError: URLError(.cancelled))
-            precondition(fetcher.lastWritten == Int64(size) && blocks.count == 5)
+            precondition(fetcher.lastWritten == Int64(size) && sink.blocks.count == 5)
             // A callback larger than the buffer must split cleanly, then flush its tail.
-            let large = PieceFetcher(fd: fd) { blocks.append($0) }
+            let large = PieceFetcher(fd: fd)
+            let largeSink = RecordingSink()
+            large.useSink(largeSink)
             defer { large.close() }
             large.urlSession(session, dataTask: task, didReceive: Data(repeating: 0x33, count: size))
             large.urlSession(session, task: task, didCompleteWithError: nil)
             let largeActual = try Data(contentsOf: file)
             precondition(largeActual == Data(repeating: 0x33, count: size))
             precondition(large.lastWritten == Int64(size))
-            // Failed disk writes must neither publish bytes nor mark the tail written.
-            let broken = PieceFetcher(fd: -1) { _ in fatalError("published failed write") }
+            // A range cut short (another connection took its second half): writing stops exactly at the new end and
+            // the request ends as a success.
+            let trimmed = PieceFetcher(fd: fd)
+            let trimSink = RecordingSink(limit: 300_000)
+            trimmed.useSink(trimSink)
+            defer { trimmed.close() }
+            trimmed.urlSession(session, dataTask: task, didReceive: Data(repeating: 0x44, count: 600_000))
+            trimmed.urlSession(session, dataTask: task, didReceive: Data(repeating: 0x45, count: 10_000))
+            precondition(trimmed.lastWritten == 300_000 && trimSink.blocks.reduce(0, +) == 300_000)
+            let trimmedActual = try Data(contentsOf: file)
+            precondition(trimmedActual.prefix(300_000) == Data(repeating: 0x44, count: 300_000))
+            precondition(trimmedActual[300_000] == 0x33)
+            // Failed disk writes must neither publish bytes nor mark the tail written; the reservation is released.
+            let broken = PieceFetcher(fd: -1)
+            let brokenSink = RecordingSink()
+            broken.useSink(brokenSink)
             defer { broken.close() }
             broken.urlSession(session, dataTask: task, didReceive: Data(repeating: 0, count: 256 << 10))
             broken.urlSession(session, task: task, didCompleteWithError: nil)
-            precondition(broken.lastWritten == 0)
-            print("buffer: 1,048,649 callbacks -> 5 published writes; tail/cancel/large/I-O failure passed")
+            precondition(broken.lastWritten == 0 && brokenSink.blocks.isEmpty && brokenSink.reserved == 0)
+            print("buffer: 1,048,649 callbacks -> 5 published writes; tail/cancel/large/trim/I-O failure passed")
             return
         }
         let digest = Digest()
         let downloader = SegmentedDownloader(source: URL(string: args[1])!, partial: file,
-            connections: 3, chunkSize: 1 << 20, makeDigest: { digest }, onProgress: { _ in })
+            connections: 3, chunkSize: 1 << 20, minimumSplit: 128 << 10, makeDigest: { digest }, onProgress: { _ in })
         if args.count > 3 && args[3] == "cancel" {
             let task = Task { try await downloader.run() }
             task.cancel()
@@ -83,6 +112,7 @@ private final class Digest: StreamingDigest {
         precondition(digest.bytes == expected)
         precondition(result.bytes == Int64(expected.count))
         if args.count > 4 { precondition(result.resumedBytes == Int64(args[4])!) }
+        precondition(result.seconds >= 0)
         print("download: bytes=\(result.bytes) segmented=\(result.segmented) resumed=\(result.resumedBytes)")
     }
 }
@@ -126,6 +156,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header('ETag', '"fixture-v1"')
         self.end_headers()
         try:
+            if self.path == '/slow' and start == 0:
+                # One slow connection: 1 MiB at about 0.4 MiB/s; every other range at full speed.
+                position = start
+                while position <= end:
+                    chunk = PAYLOAD[position:min(end + 1, position + 16384)]
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                    position += len(chunk)
+                    time.sleep(0.04)
+                return
             if self.path == '/retry' and start == 0 and end > 0:
                 with self.server.guard:
                     fail = not self.server.failed
@@ -183,8 +223,21 @@ class DownloaderTests(unittest.TestCase):
     def test_partial_piece_retry(self):
         self.run_download('retry')
         with self.server.guard:
-            attempts = [r for r in self.server.requests if r == ('/retry', 'bytes=0-1048575')]
-        self.assertEqual(len(attempts), 2)
+            requests = [r[1] for r in self.server.requests if r[0] == '/retry' and r[1]]
+        # The broken first answer wrote one 256 KiB block; the retry continues there instead of from byte 0.
+        self.assertEqual(requests.count('bytes=0-1048575'), 1)
+        self.assertTrue(any(r.startswith('bytes=262144-') for r in requests), requests)
+
+    def test_idle_connection_takes_half_of_slow_range(self):
+        started = time.monotonic()
+        self.run_download('slow')
+        elapsed = time.monotonic() - started
+        with self.server.guard:
+            starts = [int(r[1][6:].split('-')[0]) for r in self.server.requests if r[0] == '/slow' and r[1] and r[1] != 'bytes=0-0']
+        # Some range starts inside a piece: an idle connection took over part of the slow one.
+        self.assertTrue(any(s % (1 << 20) for s in starts), starts)
+        # Alone, the slow connection needs ~2.6 s for its megabyte.
+        self.assertLess(elapsed, 2.4)
 
     def test_resume(self):
         import json

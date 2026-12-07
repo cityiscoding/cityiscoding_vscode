@@ -45,7 +45,10 @@ protocol PieceHandoff: AnyObject {
 /// stream over a long path rarely fills a fast link), a restart from zero after any interruption, and the whole file
 /// read again for its checksum only after the download. Here:
 /// - the file is cut into `chunkSize` pieces handed out in order to `connections` workers, each with its own
-///   `URLSession` (its own connection: one session would multiplex every range over one HTTP/2 connection);
+///   `URLSession` (its own connection: one session would multiplex every range over one HTTP/2 connection); once
+///   every piece has an owner, an idle worker takes the second half of the range with the most bytes left, so all
+///   connections stay busy to the last byte (dynamic segmentation, as download managers do);
+/// - a failed request continues from the last byte written;
 /// - every piece is written in place (`pwrite`) into the `.part` file, sized up front;
 /// - a hasher thread follows the contiguous downloaded prefix, so the digest is ready moments after the last byte;
 /// - a `.state` file next to the `.part` file lists finished pieces: an interrupted download (app in the background,
@@ -98,6 +101,8 @@ final class SegmentedDownloader: @unchecked Sendable {
     let partial: URL
     let connections: Int
     let chunkSize: Int64
+    /// The smallest half an idle connection takes over from a busy one.
+    let minimumSplit: Int64
     private let makeDigest: () -> StreamingDigest
     private let onProgress: @Sendable (Progress) -> Void
     private weak var handoff: PieceHandoff?
@@ -106,9 +111,11 @@ final class SegmentedDownloader: @unchecked Sendable {
         URL(fileURLWithPath: partialPath).appendingPathExtension("state")
     }
 
-    init(source: URL, partial: URL, connections: Int = 8, chunkSize: Int64 = 8 << 20, handoff: PieceHandoff? = nil,
+    init(source: URL, partial: URL, connections: Int = 8, chunkSize: Int64 = 8 << 20, minimumSplit: Int64 = 512 << 10,
+         handoff: PieceHandoff? = nil,
          makeDigest: @escaping () -> StreamingDigest, onProgress: @escaping @Sendable (Progress) -> Void) {
         self.source = source
+        self.minimumSplit = minimumSplit
         self.partial = partial
         self.connections = max(1, connections)
         self.chunkSize = max(1 << 20, chunkSize)
@@ -251,7 +258,8 @@ final class SegmentedDownloader: @unchecked Sendable {
         defer { close(fd) }
         if segmented, ftruncate(fd, off_t(total)) != 0 { throw Failure.file(String(cString: strerror(errno))) }
 
-        let board = Board(total: total, chunk: chunkSize, done: done, received: resumed, streaming: !segmented)
+        let board = Board(total: total, chunk: chunkSize, done: done, received: resumed, streaming: !segmented,
+                          minimumSplit: minimumSplit)
         // Pieces a background transfer of an earlier run may still fetch: this run fetches them itself.
         handoff?.cancel(partialPath: partial.path)
         self.board = board
@@ -278,7 +286,8 @@ final class SegmentedDownloader: @unchecked Sendable {
                     rate = rate == 0 ? instant : rate * 0.7 + instant * 0.3
                 }
                 last = (bytes, now)
-                onProgress(Progress(received: bytes, total: total, bytesPerSecond: rate, connections: workers))
+                onProgress(Progress(received: bytes, total: total, bytesPerSecond: rate,
+                                    connections: segmented ? board.activeSegments : workers))
             }
         }
         defer { ticker.cancel() }
@@ -310,58 +319,57 @@ final class SegmentedDownloader: @unchecked Sendable {
                        connections: workers, resumedBytes: resumed, segmented: segmented, finalURL: probe.finalURL)
     }
 
-    /// One connection: takes the lowest piece nobody has, fetches it, repeats; waits while the app is in the
-    /// background (pieces are with the background transfer) or while only pieces held elsewhere are left. A failed
-    /// piece is retried with backoff on the same connection (up to 5 times) before the whole download fails.
+    /// One connection: takes the lowest piece nobody has; once every piece has an owner it takes the second half of
+    /// the range with the most bytes still to come (`Board.next`), so no connection idles while a slow one holds the
+    /// tail. Until 8.6.7 a connection with nothing left to claim waited, and the last pieces of a file came down over
+    /// fewer and fewer connections (the speed fell towards the end). A failed request is retried from the last byte
+    /// written (up to 5 times without progress, with backoff) instead of from the start of the piece.
     private func work(fd: Int32, url: URL, validator: String?, board: Board) async throws {
-        let fetcher = PieceFetcher(fd: fd) { board.add($0) }
+        let fetcher = PieceFetcher(fd: fd)
         track(fetcher, true)
         defer {
             track(fetcher, false)
             fetcher.close()
         }
         while true {
-            let index: Int
+            let id: Int
             switch board.next() {
             case .finished: return
             case .wait:
                 try await Task.sleep(nanoseconds: 300_000_000)
                 continue
-            case .piece(let claimed): index = claimed
+            case .segment(let claimed): id = claimed
             }
-            let start = Int64(index) * chunkSize
-            let end = min(start + chunkSize, board.total) - 1
+            let sink = SegmentSink(board: board, id: id) { [weak self] in self?.saveState(board, validator: validator) }
             var attempt = 0
-            var finished = false
-            while !finished {
+            // nil: the range went to the background transfer.
+            while let (position, end) = board.position(of: id), position < end {
                 try Task.checkCancellation()
                 do {
-                    let got = try await fetcher.fetch(url: url, range: start...end, ifRange: validator)
-                    guard got == end - start + 1 else { throw Failure.shortPiece(expected: end - start + 1, got: got) }
-                    finished = true
+                    let got = try await fetcher.fetch(url: url, range: position...(end - 1), ifRange: validator, sink: sink)
+                    if got > 0 { attempt = 0; continue }
+                    attempt += 1
+                    if attempt >= 5 { throw Failure.shortPiece(expected: end - position, got: 0) }
                 } catch {
-                    board.add(-fetcher.lastWritten)
-                    // Stopped for the background hand-off (or the piece is no longer ours): not a failure.
-                    if !board.ownedByForeground(index) { break }
+                    if board.position(of: id) == nil { break }
+                    if fetcher.lastWritten > 0 { attempt = 0 }
                     attempt += 1
                     if case Failure.http(let code) = error, (400..<500).contains(code), code != 408, code != 429 { throw error }
                     if case Failure.badRange = error { throw error }
+                    if case Failure.file = error { throw error }
                     if error is CancellationError || Task.isCancelled || attempt >= 5 { throw error }
                     try await Task.sleep(nanoseconds: UInt64(attempt * attempt) * 500_000_000)
                 }
             }
-            if finished, board.complete(index, viaHandoff: false) { saveState(board, validator: validator) }
+            board.endSegment(id)
         }
     }
 
     /// The server ignores ranges (or gave no size): one plain stream, written in order.
     private func stream(fd: Int32, url: URL, board: Board) async throws {
-        let fetcher = PieceFetcher(fd: fd) { written in
-            board.add(written)
-            board.advanceStream(by: written)
-        }
+        let fetcher = PieceFetcher(fd: fd)
         defer { fetcher.close() }
-        _ = try await fetcher.fetch(url: url, range: nil, ifRange: nil)
+        _ = try await fetcher.fetch(url: url, range: nil, ifRange: nil, sink: StreamSink(board: board))
     }
 
     private let stateLock = NSLock()
@@ -418,17 +426,37 @@ final class SegmentedDownloader: @unchecked Sendable {
 
 // MARK: - Shared state
 
-/// Who has each piece, bytes received, the contiguous prefix the hasher may read. Thread-safe.
+/// Who has each piece, which byte ranges the connections are fetching, bytes received, the contiguous prefix the
+/// hasher may read. Thread-safe.
+///
+/// Pieces (`chunk` bytes) are the unit of the resume state and of the background hand-off. In front, a connection
+/// fetches a *segment*: a byte range that starts as one whole piece and can be cut in two (`next`), so an idle
+/// connection takes over the second half of the slowest range. Bytes are counted per piece as they are written; a
+/// piece is done when all of its bytes are.
 private final class Board: @unchecked Sendable {
     enum Owner { case nobody, foreground, background, done }
-    enum Next { case piece(Int), wait, finished }
+    enum Next { case segment(Int), wait, finished }
+
+    private struct Segment {
+        /// Written up to here (absolute offset).
+        var cursor: Int64
+        /// Promised to a write in progress up to here (≥ cursor).
+        var reserved: Int64
+        /// Exclusive; lowered when the range is split.
+        var end: Int64
+    }
 
     let total: Int64
     let chunk: Int64
+    /// A range is split only when both halves get at least this much.
+    let minimumSplit: Int64
     /// One plain stream (no pieces): the readable prefix is what has been written.
     let streaming: Bool
     private let condition = NSCondition()
     private var owners: [Owner]
+    private var written: [Int64]
+    private var segments: [Int: Segment] = [:]
+    private var nextSegmentID = 1
     private var paused = false
     private var frontierPiece = 0
     private var streamed: Int64 = 0
@@ -436,12 +464,15 @@ private final class Board: @unchecked Sendable {
     private var _received: Int64
     private var _failure: Error?
 
-    init(total: Int64, chunk: Int64, done: [Bool], received: Int64, streaming: Bool) {
+    init(total: Int64, chunk: Int64, done: [Bool], received: Int64, streaming: Bool, minimumSplit: Int64 = 512 << 10) {
         self.total = total
         self.chunk = chunk
         self.streaming = streaming
+        self.minimumSplit = max(64 << 10, minimumSplit)
         self.owners = done.map { $0 ? .done : .nobody }
+        self.written = []
         self._received = received
+        self.written = done.indices.map { done[$0] ? length(of: $0) : 0 }
         advanceFrontier()
     }
 
@@ -453,32 +484,104 @@ private final class Board: @unchecked Sendable {
 
     var received: Int64 { condition.lock(); defer { condition.unlock() }; return _received }
     var failure: Error? { condition.lock(); defer { condition.unlock() }; return _failure }
+    /// Connections fetching right now.
+    var activeSegments: Int { condition.lock(); defer { condition.unlock() }; return segments.count }
 
+    /// Plain stream only (no pieces).
     func add(_ bytes: Int64) {
         condition.lock(); _received += bytes; condition.unlock()
     }
 
+    /// A whole free piece, else the second half of the range with the most bytes left, else wait.
     func next() -> Next {
         condition.lock(); defer { condition.unlock() }
         if _failure != nil || !owners.contains(where: { $0 != .done }) { return .finished }
         if paused { return .wait }
-        guard let index = owners.firstIndex(of: .nobody) else { return .wait }
-        owners[index] = .foreground
-        return .piece(index)
+        if let index = owners.firstIndex(of: .nobody) {
+            owners[index] = .foreground
+            let start = Int64(index) * chunk
+            return .segment(add(Segment(cursor: start, reserved: start, end: start + length(of: index))))
+        }
+        guard let (victim, segment) = segments.max(by: { $0.value.end - $0.value.reserved < $1.value.end - $1.value.reserved }),
+              segment.end - segment.reserved >= 2 * minimumSplit else { return .wait }
+        // Half of what is left, on a 64 KiB boundary.
+        let middle = (segment.reserved + (segment.end - segment.reserved) / 2) & ~Int64((64 << 10) - 1)
+        guard middle - segment.reserved >= minimumSplit / 2, segment.end - middle >= minimumSplit / 2 else { return .wait }
+        segments[victim]!.end = middle
+        return .segment(add(Segment(cursor: middle, reserved: middle, end: segment.end)))
     }
 
-    func ownedByForeground(_ index: Int) -> Bool {
+    private func add(_ segment: Segment) -> Int {
+        let id = nextSegmentID
+        nextSegmentID += 1
+        segments[id] = segment
+        return id
+    }
+
+    /// Where segment `id` continues and where it ends; nil when it is gone (handed to the background transfer).
+    func position(of id: Int) -> (Int64, Int64)? {
         condition.lock(); defer { condition.unlock() }
-        return owners[index] == .foreground && !paused
+        guard _failure == nil, let segment = segments[id] else { return nil }
+        return (segment.cursor, segment.end)
     }
 
-    /// Marks `index` done; true the first time. A piece from the background transfer adds its bytes here (foreground
-    /// pieces count as they arrive).
+    func endSegment(_ id: Int) {
+        condition.lock(); segments[id] = nil; condition.unlock()
+    }
+
+    /// How many of `count` bytes at the segment's write position may be written (0: its range is over or gone).
+    func reserve(_ id: Int, _ count: Int) -> Int {
+        condition.lock(); defer { condition.unlock() }
+        guard _failure == nil, let segment = segments[id] else { return 0 }
+        let allowed = Int(max(0, min(Int64(count), segment.end - segment.reserved)))
+        segments[id]!.reserved += Int64(allowed)
+        return allowed
+    }
+
+    /// A reservation that was not written (I/O error).
+    func release(_ id: Int, _ count: Int) {
+        condition.lock()
+        if segments[id] != nil { segments[id]!.reserved -= Int64(count) }
+        condition.unlock()
+    }
+
+    /// `count` bytes written at the segment's cursor. True when that finished a piece.
+    func commit(_ id: Int, _ count: Int) -> Bool {
+        condition.lock(); defer { condition.unlock() }
+        guard let segment = segments[id] else { return false }
+        var from = segment.cursor
+        let to = segment.cursor + Int64(count)
+        segments[id]!.cursor = to
+        var finished = false
+        while from < to {
+            let index = Int(from / chunk)
+            let pieceEnd = min(Int64(index + 1) * chunk, total)
+            let part = min(to, pieceEnd) - from
+            // Bytes of a piece the background transfer already finished are not counted twice.
+            if owners[index] != .done {
+                written[index] += part
+                _received += part
+                if written[index] >= length(of: index) {
+                    owners[index] = .done
+                    finished = true
+                }
+            }
+            from += part
+        }
+        if finished {
+            advanceFrontier()
+            condition.broadcast()
+        }
+        return finished
+    }
+
+    /// Marks `index` done; true the first time (background transfer: the bytes not counted yet are added).
     func complete(_ index: Int, viaHandoff: Bool) -> Bool {
         condition.lock(); defer { condition.unlock() }
         guard index >= 0, index < owners.count, owners[index] != .done else { return false }
         owners[index] = .done
-        if viaHandoff { _received += length(of: index) }
+        _received += length(of: index) - written[index]
+        written[index] = length(of: index)
         advanceFrontier()
         condition.broadcast()
         return true
@@ -488,12 +591,16 @@ private final class Board: @unchecked Sendable {
         condition.lock(); paused = true; condition.unlock()
     }
 
-    /// Every piece not done goes to the background transfer.
+    /// Every piece not done goes to the background transfer, whole: its bytes written so far stop counting (the
+    /// background transfer fetches the piece from its start) and every segment ends.
     func handOff() -> [Int] {
         condition.lock(); defer { condition.unlock() }
+        segments.removeAll()
         var pieces: [Int] = []
         for index in owners.indices where owners[index] != .done {
             owners[index] = .background
+            _received -= written[index]
+            written[index] = 0
             pieces.append(index)
         }
         return pieces
@@ -545,6 +652,44 @@ private final class Board: @unchecked Sendable {
             condition.wait()
         }
     }
+}
+
+/// Where a fetcher's bytes go and how far it may write.
+protocol ByteSink: AnyObject {
+    /// How many of `count` bytes may be written at the current position (fewer: the range ends there).
+    func reserve(_ count: Int) -> Int
+    func commit(_ count: Int)
+    /// Reserved, not written.
+    func release(_ count: Int)
+}
+
+/// One segment of the board.
+private final class SegmentSink: ByteSink {
+    private let board: Board
+    private let id: Int
+    private let pieceFinished: () -> Void
+
+    init(board: Board, id: Int, pieceFinished: @escaping () -> Void) {
+        self.board = board
+        self.id = id
+        self.pieceFinished = pieceFinished
+    }
+
+    func reserve(_ count: Int) -> Int { board.reserve(id, count) }
+    func commit(_ count: Int) { if board.commit(id, count) { pieceFinished() } }
+    func release(_ count: Int) { board.release(id, count) }
+}
+
+/// The plain stream: no limit, the hasher follows what was written.
+private final class StreamSink: ByteSink {
+    private let board: Board
+    init(board: Board) { self.board = board }
+    func reserve(_ count: Int) -> Int { count }
+    func commit(_ count: Int) {
+        board.add(Int64(count))
+        board.advanceStream(by: Int64(count))
+    }
+    func release(_ count: Int) {}
 }
 
 /// Reads the file from the start as far as the board allows and feeds the digest, on its own thread.
@@ -642,10 +787,11 @@ private final class HeaderProbe: NSObject, URLSessionDataDelegate, @unchecked Se
     }
 }
 
-/// One connection's worth of requests (its own session), batching small callbacks into disk writes.
+/// One connection's worth of requests (its own session), batching small callbacks into disk writes. Each write is
+/// first reserved with the sink: when the sink's range has been cut short (another connection took its second half),
+/// the write stops at the new end and the request is ended as a success.
 private final class PieceFetcher: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let fd: Int32
-    private let onWritten: (Int64) -> Void
     private var session: URLSession!
     private let lock = NSLock()
     private var offset: Int64 = 0
@@ -657,13 +803,15 @@ private final class PieceFetcher: NSObject, URLSessionDataDelegate, @unchecked S
     // Accessed only on the serial delegate queue. Unflushed bytes are never published to the board/hasher.
     private let writeBufferSize = 256 << 10
     private var pending = Data()
+    private var sink: ByteSink?
+    /// The sink's range ended inside this response: the rest is not needed.
+    private var reachedEnd = false
 
     /// Bytes written by the last (possibly failed) fetch.
     var lastWritten: Int64 { lock.lock(); defer { lock.unlock() }; return written }
 
-    init(fd: Int32, onWritten: @escaping (Int64) -> Void) {
+    init(fd: Int32) {
         self.fd = fd
-        self.onWritten = onWritten
         super.init()
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpMaximumConnectionsPerHost = 1
@@ -681,7 +829,8 @@ private final class PieceFetcher: NSObject, URLSessionDataDelegate, @unchecked S
         session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
     }
 
-    func fetch(url: URL, range: ClosedRange<Int64>?, ifRange: String?) async throws -> Int64 {
+    /// Fetches `range` (or everything) into the file at the range's start; returns the bytes written.
+    func fetch(url: URL, range: ClosedRange<Int64>?, ifRange: String?, sink: ByteSink) async throws -> Int64 {
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         if let range {
@@ -701,8 +850,14 @@ private final class PieceFetcher: NSObject, URLSessionDataDelegate, @unchecked S
                 self.task = task
                 let cancelled = Task.isCancelled
                 lock.unlock()
-                if cancelled { task.cancel() }
-                task.resume()
+                // `sink`, `reachedEnd` and `pending` belong to the delegate queue.
+                session.delegateQueue.addOperation {
+                    self.sink = sink
+                    self.reachedEnd = false
+                    self.pending.removeAll(keepingCapacity: true)
+                    if cancelled { task.cancel() }
+                    task.resume()
+                }
             }
         } onCancel: {
             lock.lock(); let task = self.task; lock.unlock()
@@ -716,6 +871,12 @@ private final class PieceFetcher: NSObject, URLSessionDataDelegate, @unchecked S
     func cancelCurrent() {
         lock.lock(); let task = self.task; lock.unlock()
         task?.cancel()
+    }
+
+    /// For tests: the sink used by delegate calls made directly.
+    func useSink(_ sink: ByteSink) {
+        self.sink = sink
+        reachedEnd = false
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
@@ -740,12 +901,13 @@ private final class PieceFetcher: NSObject, URLSessionDataDelegate, @unchecked S
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !reachedEnd else { return }
         do {
-            try data.withUnsafeBytes { raw in
+            try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
                 var consumed = 0
-                while consumed < raw.count {
+                while consumed < raw.count, !reachedEnd {
                     let count = min(writeBufferSize - pending.count, raw.count - consumed)
-                    pending.append(contentsOf: raw.bindMemory(to: UInt8.self)[consumed..<(consumed + count)])
+                    pending.append(UnsafeRawBufferPointer(rebasing: raw[consumed..<(consumed + count)]).bindMemory(to: UInt8.self))
                     consumed += count
                     if pending.count == writeBufferSize { try flushPending() }
                 }
@@ -754,37 +916,43 @@ private final class PieceFetcher: NSObject, URLSessionDataDelegate, @unchecked S
             pending.removeAll(keepingCapacity: true)
             lock.lock(); failure = error; lock.unlock()
             dataTask.cancel()
+            return
         }
+        if reachedEnd { dataTask.cancel() }
     }
 
-    /// Publishes only bytes actually written, including a partial write before an I/O failure.
+    /// Writes what the sink allows and publishes only bytes actually written, including a partial write before an
+    /// I/O failure. Sets `reachedEnd` when the sink's range ends inside the buffer.
     private func flushPending() throws {
         guard !pending.isEmpty else { return }
+        let allowed = sink?.reserve(pending.count) ?? pending.count
+        if allowed < pending.count { reachedEnd = true }
         lock.lock(); let at = offset + written; lock.unlock()
         var done = 0
         defer {
             if done > 0 {
                 lock.lock(); written += Int64(done); lock.unlock()
-                onWritten(Int64(done))
+                sink?.commit(done)
             }
+            if allowed > done { sink?.release(allowed - done) }
+            pending.removeAll(keepingCapacity: true)
         }
         try pending.withUnsafeBytes { raw in
-            while done < raw.count {
-                let n = pwrite(fd, raw.baseAddress! + done, raw.count - done, off_t(at + Int64(done)))
+            while done < allowed {
+                let n = pwrite(fd, raw.baseAddress! + done, allowed - done, off_t(at + Int64(done)))
                 if n <= 0 {
-                    if errno == EINTR { continue }
+                    if n < 0, errno == EINTR { continue }
                     throw SegmentedDownloader.Failure.file(String(cString: strerror(errno)))
                 }
                 done += n
             }
         }
-        pending.removeAll(keepingCapacity: true)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        // Flush the final short block only on success; failed/cancelled pieces are retried from their start.
+        // Flush the final short block on success; a failed/cancelled request is retried from the last written byte.
         lock.lock(); let failed = failure != nil; lock.unlock()
-        if error == nil && !failed {
+        if error == nil && !failed && !reachedEnd {
             do { try flushPending() }
             catch { lock.lock(); failure = error; lock.unlock() }
         }
@@ -793,8 +961,10 @@ private final class PieceFetcher: NSObject, URLSessionDataDelegate, @unchecked S
         let cont = continuation
         continuation = nil
         let result = written
-        let problem = failure ?? error
+        // Cancelled by this fetcher because the range ended: a success.
+        let problem = failure ?? (reachedEnd ? nil : error)
         lock.unlock()
+        sink = nil
         if let problem { cont?.resume(throwing: problem) } else { cont?.resume(returning: result) }
     }
 }

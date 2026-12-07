@@ -358,6 +358,12 @@ final class AppHealthMonitor {
     private func sampleMemory() {
         guard let memory = AppDiagnosticLog.memory() else { return }
         AppDiagnosticLog.shared.remember((foreground ? "on screen; " : "in background; ") + AppDiagnosticLog.describe(memory))
+        // Every 60 s in the background, a line in the log itself: the last one before a gap shows when iOS stopped
+        // (suspended, or ended) the process, which the freeze on the way back from PiP / the app switcher turns on.
+        if !foreground, ticks % 120 == 1 {
+            AppDiagnosticLog.shared.record("app", "still running in the background (" + Self.duration(Date().timeIntervalSince(phaseSince))
+                                           + "); " + AppDiagnosticLog.describe(memory))
+        }
         let low = memory.available < 300
         let moved = loggedFootprint < 0 || abs(memory.footprint - loggedFootprint) >= 128
         guard moved || (low && Date().timeIntervalSince(lastMemoryLog) >= 60) else { return }

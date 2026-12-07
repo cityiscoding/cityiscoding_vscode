@@ -4,9 +4,14 @@ import Combine
 import CoreText
 import UIKit
 
-/// Sample-buffer PiP with the foreground/background policy used in releases 6 and 7.
-/// Returning to the app closes PiP. AVKit restores the existing screen without navigating SwiftUI during its callback.
-/// Frame drawing remains off the main thread; AVKit owns the floating-window transition.
+/// PiP the way LiveContainer opens it (LiveContainerSwiftUI/MultitaskSupport/PiPManager.m, 5e25b29, 2026-12-05): a
+/// video-call content source (`AVPictureInPictureVideoCallViewController` + `activeVideoCallSourceView`) whose window
+/// shows a plain view of the app, with the audio session set to playback once. No sample buffers, no playback
+/// delegate, no frame stream to keep PiP "possible": AVKit has no media pipeline of the app's to tear down on the
+/// way back. The window's image is refreshed only while it is open. Policy of releases 6 and 7: returning to the app
+/// closes PiP, AVKit restores the existing screen.
+/// Fallback: when a video-call source never becomes possible on this iPhone (4 s after it is built while the app is
+/// on screen), the sample-buffer source of releases 6/7 is used from then on (remembered, logged).
 @MainActor
 public final class AppPiPService: NSObject, ObservableObject {
     public static let shared = AppPiPService()
@@ -38,6 +43,7 @@ public final class AppPiPService: NSObject, ObservableObject {
         }
     }
     private enum Keys {
+        static let videoCallUnavailable = "3012.pip.videoCallUnavailable"
         static let auto = "3012.pip.auto"
         static let requireJIT = "3012.pip.requireJIT"
         static let preferPiP = "3012.pip.preferPiP"
@@ -47,6 +53,12 @@ public final class AppPiPService: NSObject, ObservableObject {
 
     private let displayLayer = AVSampleBufferDisplayLayer()
     private let hostView = UIView()
+    /// Video-call source (LiveContainer): the window shows this controller's view.
+    private var callViewController: AVPictureInPictureVideoCallViewController?
+    private let callImageView = UIImageView()
+    private weak var callSourceView: UIView?
+    private var usesVideoCall = !UserDefaults.standard.bool(forKey: Keys.videoCallUnavailable)
+    private var possibleCheck: Task<Void, Never>?
     private var controller: AVPictureInPictureController?
     private var proxy: PiPProxy?
     private var possibleObservation: NSKeyValueObservation?
@@ -169,7 +181,8 @@ public final class AppPiPService: NSObject, ObservableObject {
         guard shouldAutoStart, isSupported, UIApplication.shared.applicationState == .active else { return }
         guard ensureController() != nil else { return }
         renderFrame(force: true)
-        if !isActive { startFrameTimer(interval: 1) }
+        // A sample-buffer source needs a frame now and then to stay "possible"; a video-call source does not.
+        if !isActive, !usesVideoCall { startFrameTimer(interval: 1) }
     }
 
     // MARK: - Manual control
@@ -222,19 +235,43 @@ public final class AppPiPService: NSObject, ObservableObject {
 
     private func ensureController() -> AVPictureInPictureController? {
         if let controller {
-            // The window the layer lived in can be replaced (scene reconnects): the layer must stay on screen.
-            if hostView.window == nil {
-                hostView.removeFromSuperview()
-                attachHostView()
+            if usesVideoCall {
+                // The source view went away with its window (scene reconnect): build again on the new one.
+                if callSourceView?.window != nil || isActive { return controller }
+                tearDownController()
+            } else {
+                // The window the layer lived in can be replaced (scene reconnects): the layer must stay on screen.
+                if hostView.window == nil {
+                    hostView.removeFromSuperview()
+                    attachHostView()
+                }
+                return controller
             }
-            return controller
         }
         guard isSupported else { return nil }
         configureAudioSession()
-        attachHostView()
-        guard hostView.window != nil else { return nil }
+        let content: AVPictureInPictureController.ContentSource
+        if usesVideoCall {
+            guard let source = videoCallSourceView() else { return nil }
+            let call = callViewController ?? AVPictureInPictureVideoCallViewController()
+            call.preferredContentSize = frameSize
+            call.view.backgroundColor = UIColor(red: 0.055, green: 0.063, blue: 0.09, alpha: 1)
+            if callImageView.superview !== call.view {
+                callImageView.frame = call.view.bounds
+                callImageView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                callImageView.contentMode = .scaleAspectFit
+                call.view.addSubview(callImageView)
+            }
+            callViewController = call
+            callSourceView = source
+            content = AVPictureInPictureController.ContentSource(activeVideoCallSourceView: source, contentViewController: call)
+        } else {
+            attachHostView()
+            guard hostView.window != nil else { return nil }
+            content = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: displayLayer, playbackDelegate: proxyForSampleBuffer())
+        }
 
-        let proxy = PiPProxy()
+        let proxy = self.proxy ?? PiPProxy()
         proxy.onWillStart = { [weak self] in Task { @MainActor in self?.pipWillStart() } }
         proxy.onStart = { [weak self] in Task { @MainActor in self?.pipDidStart() } }
         proxy.onStop = { [weak self] in Task { @MainActor in self?.pipDidStop() } }
@@ -243,14 +280,15 @@ public final class AppPiPService: NSObject, ObservableObject {
         proxy.onPlaying = { [weak self] playing in Task { @MainActor in self?.setPaused(!playing) } }
         self.proxy = proxy
 
-        let source = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: displayLayer, playbackDelegate: proxy)
-        let pip = AVPictureInPictureController(contentSource: source)
+        let pip = AVPictureInPictureController(contentSource: content)
         pip.delegate = proxy
-        // Restore the releases 6/7 linear playback policy: no seek timeline for a live terminal.
-        pip.requiresLinearPlayback = true
+        // Releases 6/7 linear playback policy for the sample-buffer source: no seek timeline for a live terminal.
+        if !usesVideoCall { pip.requiresLinearPlayback = true }
         pip.canStartPictureInPictureAutomaticallyFromInline = shouldAutoStart
         controller = pip
-        log("controller ready (auto start \(shouldAutoStart ? "on" : "off"), \(Self.audioSummary()))")
+        log("controller ready (" + (usesVideoCall ? "video-call source" : "sample-buffer source")
+            + ", auto start \(shouldAutoStart ? "on" : "off"), \(Self.audioSummary()))")
+        if usesVideoCall { checkVideoCallPossible(pip) }
 
         possibleObservation = pip.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] _, change in
             let possible = change.newValue ?? false
@@ -258,6 +296,54 @@ public final class AppPiPService: NSObject, ObservableObject {
         }
         renderFrame(force: true)
         return pip
+    }
+
+    /// The view the window grows out of: the app's own screen, as LiveContainer uses the app's view.
+    private func videoCallSourceView() -> UIView? {
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .sorted { ($0.activationState == .foregroundActive ? 0 : 1) < ($1.activationState == .foregroundActive ? 0 : 1) }
+            .flatMap { $0.windows }
+        guard let window = windows.first(where: { $0.isKeyWindow }) ?? windows.first(where: { !$0.isHidden }) else { return nil }
+        return window.rootViewController?.view ?? window
+    }
+
+    private func proxyForSampleBuffer() -> PiPProxy {
+        if let proxy { return proxy }
+        let proxy = PiPProxy()
+        self.proxy = proxy
+        return proxy
+    }
+
+    /// A video-call source that iOS never calls possible while the app is on screen falls back to the sample-buffer
+    /// source for good on this iPhone.
+    private func checkVideoCallPossible(_ pip: AVPictureInPictureController) {
+        possibleCheck?.cancel()
+        possibleCheck = Task { @MainActor in
+            for _ in 0..<20 {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled, self.controller === pip else { return }
+                if pip.isPictureInPicturePossible { return }
+                // Not on screen: no verdict (iOS calls nothing possible for an app in the background).
+                if UIApplication.shared.applicationState != .active { return }
+            }
+            guard self.controller === pip, !pip.isPictureInPicturePossible, !self.isActive else { return }
+            self.log("video-call source not possible after 4 s: sample-buffer source from now on", level: "warning")
+            UserDefaults.standard.set(true, forKey: Keys.videoCallUnavailable)
+            self.usesVideoCall = false
+            self.tearDownController()
+            self.armIfNeeded()
+        }
+    }
+
+    private func tearDownController() {
+        possibleCheck?.cancel()
+        possibleObservation = nil
+        controller?.delegate = nil
+        controller = nil
+        callSourceView = nil
+        isReady = false
+        loggedPossible = false
     }
 
     private func possibleChanged(_ possible: Bool) {
@@ -346,7 +432,7 @@ public final class AppPiPService: NSObject, ObservableObject {
         manualStartRequested = false
         statusText = "PiP lỗi: " + message
         log("failed to start: \(domain) \(code) \(message) (\(Self.audioSummary()))", level: "warning")
-        if UIApplication.shared.applicationState == .active, shouldAutoStart {
+        if UIApplication.shared.applicationState == .active, shouldAutoStart, !usesVideoCall {
             startFrameTimer(interval: 1)
         } else {
             stopFrameTimer()
@@ -362,7 +448,7 @@ public final class AppPiPService: NSObject, ObservableObject {
         statusText = ""
         paused = false
         proxy?.paused = false
-        if UIApplication.shared.applicationState == .active, shouldAutoStart {
+        if UIApplication.shared.applicationState == .active, shouldAutoStart, !usesVideoCall {
             startFrameTimer(interval: 1)
         } else {
             stopFrameTimer()
@@ -473,13 +559,18 @@ public final class AppPiPService: NSObject, ObservableObject {
         let layer = displayLayer
         let size = frameSize
         let factory = frameFactory
+        let videoCall = usesVideoCall
         renderQueue.async { [weak self] in
             var failure: String?
-            if let buffer = factory.makeSampleBuffer(size: size, draw: { canvas in Self.drawHUD(snapshot, on: canvas) }) {
+            var image: CGImage?
+            if videoCall {
+                image = factory.makeImage(size: size, draw: { canvas in Self.drawHUD(snapshot, on: canvas) })
+            } else if let buffer = factory.makeSampleBuffer(size: size, draw: { canvas in Self.drawHUD(snapshot, on: canvas) }) {
                 failure = Self.enqueue(buffer, on: layer)
             }
             Task { @MainActor in
                 guard let self else { return }
+                if let image, self.usesVideoCall { self.callImageView.image = UIImage(cgImage: image) }
                 self.rendering = false
                 self.framesDrawn += 1
                 if self.pendingForcedFrame {
@@ -837,6 +928,19 @@ final class PiPProxy: NSObject, AVPictureInPictureControllerDelegate, AVPictureI
 final class PiPFrameFactory: @unchecked Sendable {
     private var pool: CVPixelBufferPool?
     private var poolSize = CGSize.zero
+
+    /// The frame as an image (video-call source). `draw` gets a top-left-origin canvas of `size` points.
+    func makeImage(size: CGSize, draw: (PiPCanvas) -> Void) -> CGImage? {
+        let width = Int(size.width)
+        let height = Int(size.height)
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue) else { return nil }
+        context.translateBy(x: 0, y: CGFloat(height))
+        context.scaleBy(x: 1, y: -1)
+        draw(PiPCanvas(context: context, bounds: CGRect(x: 0, y: 0, width: size.width, height: size.height)))
+        return context.makeImage()
+    }
 
     /// `draw` gets a top-left-origin canvas of `size` points.
     func makeSampleBuffer(size: CGSize, draw: (PiPCanvas) -> Void) -> CMSampleBuffer? {
