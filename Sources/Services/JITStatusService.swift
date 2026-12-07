@@ -166,21 +166,18 @@ public final class JITStatusService: ObservableObject {
 
     /// The app is leaving the screen. A debugger still attached then is what can stop the whole app in the background
     /// (every signal waits for StikDebug / StosDebug, which iOS may suspend): the PiP window and the way back freeze.
-    /// Cityiscoding's script (or a universal.js that took its handler) is let go now, unless a VM start is about to
-    /// reach QEMU's `brk #0x69`; any attached debugger is written down for the next Debug.txt.
+    /// Only record it here. An in-process detach trap would stop every thread while the enabler may be suspended.
+    /// Normal QEMU preparation ends the attach in the debugger's script.
     private func noteLeaving() {
         guard debuggerAttached else { return }
         let start = VirtualMachineService.shared.startInFlight
         let script = ownScriptAttached ? "Cityiscoding's script" : adoptedScript ? "a script with Cityiscoding's handler" : "an unknown script"
         log("leaving the app with a debugger attached (\(script)\(start ? ", VM start in flight" : ""))", level: "warning")
         AppDiagnosticLog.shared.remember("left the app with a debugger attached (\(script))")
-        // Right after a JIT launch the VM start is still to come (a Control Center pull also lands here).
-        let inLaunchGrace = launchGraceUntil.map { Date() < $0 } ?? false
-        if !start, !inLaunchGrace { releaseDebuggerIfUnneeded(reason: "the app left the screen") }
     }
 
     /// After QEMU started under Cityiscoding's script: the script must be gone once QEMU's code buffer is prepared.
-    /// One still attached a few seconds later is asked to go while the app is on screen (the PiP / background freeze).
+    /// A delayed check is diagnostic only: never execute a process-stopping trap from a timer.
     public func confirmDetachedAfterQEMU() {
         guard usesScript, state != .entitled else { return }
         Task { @MainActor in
@@ -189,7 +186,6 @@ public final class JITStatusService: ObservableObject {
             if gone { return }
             let script = self.ownScriptAttached ? "Cityiscoding's script" : self.adoptedScript ? "a script with Cityiscoding's handler" : "an unknown script"
             self.log("debugger still attached 8 s after QEMU started (\(script))", level: "warning")
-            self.releaseDebuggerIfUnneeded(reason: "QEMU's code buffer is ready")
         }
     }
 

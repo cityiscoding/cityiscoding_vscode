@@ -791,16 +791,6 @@ public struct MainIDEWorkspaceView: View {
             }
         }
         // Agent commands that only work interactively (e.g. Claude Code's /agents) run in a new terminal tab.
-        .onReceive(NotificationCenter.default.publisher(for: .cityiscodingPiPRestore)) { note in
-            // Back from the PiP window: open what it showed (a terminal tab, or the agent).
-            if let id = note.userInfo?["terminal"] as? UUID {
-                AlpineTerminalManager.shared.selectedID = id
-                bottomTab = .terminal
-                withAnimation { showBottomPanel = true }
-            } else if note.userInfo?["agent"] as? Bool == true {
-                withAnimation(IDEMotion.panel) { showRightAIPanel = true }
-            }
-        }
         .onReceive(NotificationCenter.default.publisher(for: .cityiscodingRunInTerminal)) { note in
             guard let command = note.userInfo?["command"] as? String else { return }
             let cwd = (note.userInfo?["cwd"] as? String) ?? AlpineRuntimeService.shared.guestPath(for: workspace.rootURL)

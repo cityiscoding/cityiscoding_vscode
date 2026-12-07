@@ -218,7 +218,7 @@ public final class LocalDaemonService: ObservableObject {
     private func startSilentAudioLoopIfNeeded() {
         isKeepAliveActive = true
         if keepAliveStartedAt == nil { keepAliveStartedAt = Date() }
-        guard !silentLoopOn else { return }
+        // The audio queue checks actual playback, including a retained player stopped by an interruption.
         silentLoopOn = true
         silentAudio.startKeepAlive(wav: Self.makeSilentWAVData(), mixWithOthers: true, anyPlayback: true)
     }
@@ -301,7 +301,7 @@ public final class LocalDaemonService: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if rawType == AVAudioSession.InterruptionType.ended.rawValue,
-                   self.runningJobsCount > 0 && self.keepTerminalAliveInBackground {
+                   (self.runningJobsCount > 0 || AlpineRuntimeService.shared.activeProcessCount > 0) && self.keepTerminalAliveInBackground {
                     // The interruption stopped the player: a new one (queued after the stop, in order).
                     self.stopSilentAudioLoop()
                     self.startSilentAudioLoopIfNeeded()

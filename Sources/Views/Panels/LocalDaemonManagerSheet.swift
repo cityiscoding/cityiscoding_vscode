@@ -149,7 +149,6 @@ public struct LocalDaemonManagerSheet: View {
                         Toggle(preferences.tr("Chỉ khi JIT đang bật", "Only while JIT is on"), isOn: $pip.requireJIT)
                             .disabled(!pip.autoEnabled)
                         Toggle(preferences.tr("Ưu tiên PiP (có thể tạm dừng nhạc đang phát)", "Prioritise PiP (may pause other audio)"), isOn: $pip.preferPiP)
-                        Toggle(preferences.tr("Đóng PiP khi quay lại app", "Close PiP when returning to the app"), isOn: $pip.closeOnReturn)
                         Button {
                             pip.toggleNow()
                         } label: {
@@ -158,8 +157,8 @@ public struct LocalDaemonManagerSheet: View {
                                   : preferences.tr("Bật PiP ngay (thử)", "Start PiP now (test)"),
                                   systemImage: pip.isActive ? "pip.exit" : "pip.enter")
                         }
-                        Text(preferences.tr("Cửa sổ PiP có các trang: Tiến trình (thiết lập máy ảo, cài gói, clone, agent kèm %), từng tab terminal, Agent. Trong PiP: ⏮ / ⏭ đổi trang, ⏯ dừng / tiếp tục cập nhật, nút về app mở đúng tab đang xem. iOS không cho chạm hay gõ vào cửa sổ PiP, nên chỉ điều khiển được bằng các nút đó. PiP đã mở sẽ ở lại khi chuyển qua lại giữa các app cho tới khi bạn đóng (trừ khi bật “Đóng PiP khi quay lại app”).",
-                                            "The PiP window has pages: Progress (VM setup, packages, clone, agent with %), every terminal tab, Agent. In PiP: ⏮ / ⏭ switch pages, ⏯ pauses / resumes updates, the back-to-app button opens the tab shown. iOS allows no touch or typing in a PiP window, so those buttons are the controls. An open PiP window stays while you switch apps until you close it (unless “Close PiP when returning to the app” is on)."))
+                        Text(preferences.tr("PiP tự đóng khi quay lại app, giống cấu hình bản 6/7. Nút khôi phục của iOS mở lại màn hình đang dùng, không tự đổi tab trong lúc chuyển cảnh. Bộ điều khiển nền terminal vẫn do cài đặt giữ nền quản lý; PiP không tạo thêm trình phát âm thanh im lặng.",
+                                            "PiP closes when returning to the app, as in releases 6/7. The iOS restore button returns to the existing screen without changing tabs during the transition. Terminal background execution uses the background settings; PiP does not create another silent audio player."))
                             .font(.system(size: 11.5))
                             .foregroundColor(.secondary)
                         HStack(spacing: 6) {

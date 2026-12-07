@@ -4,24 +4,9 @@ import Combine
 import CoreText
 import UIKit
 
-extension Notification.Name {
-    /// The PiP window's "back to the app" button. userInfo: "terminal" (UUID) when it showed a terminal tab, "agent"
-    /// (true) when it showed the agent.
-    static let cityiscodingPiPRestore = Notification.Name("cityiscoding.pipRestore")
-}
-
-/// Floating Picture-in-Picture window (like YouTube's on iOS) that keeps the live terminal output on screen while the
-/// user is in another app. iOS only allows PiP for video, so the window plays a "video" whose frames are drawn here
-/// (progress, every terminal tab, the agent) through `AVSampleBufferDisplayLayer` (iOS 15+).
-///
-/// iOS gives a PiP window no touch or keyboard input; its own buttons drive it: ⏮ / ⏭ switch pages, ⏯ freezes or
-/// resumes the picture, "back to the app" opens the app on the page shown (that terminal tab, or the agent).
-///
-/// Once open, the window stays open across app switches until the user closes it (unless "close when returning" is on).
-/// It used to be closed on every return to the app, even for Control Center or an alert, and opening it again when the
-/// app was left relies on `canStartPictureInPictureAutomaticallyFromInline`, which iOS does not guarantee for sample
-/// buffer sources: that is how it got lost. While it is open with the app in the background a silent audio loop keeps
-/// the app running, so the frames keep coming. Every step is written to the diagnostic log ("pip").
+/// Sample-buffer PiP with the foreground/background policy used in releases 6 and 7.
+/// Returning to the app closes PiP. AVKit restores the existing screen without navigating SwiftUI during its callback.
+/// Frame drawing remains off the main thread; AVKit owns the floating-window transition.
 @MainActor
 public final class AppPiPService: NSObject, ObservableObject {
     public static let shared = AppPiPService()
@@ -52,17 +37,10 @@ public final class AppPiPService: NSObject, ObservableObject {
             if controller != nil { configureAudioSession() }
         }
     }
-    /// Close the window when the user comes back to the app from another one (YouTube-style). Off by default: then the
-    /// window is never lost by switching apps.
-    @Published public var closeOnReturn: Bool {
-        didSet { UserDefaults.standard.set(closeOnReturn, forKey: Keys.closeOnReturn) }
-    }
-
     private enum Keys {
         static let auto = "3012.pip.auto"
         static let requireJIT = "3012.pip.requireJIT"
         static let preferPiP = "3012.pip.preferPiP"
-        static let closeOnReturn = "3012.pip.closeOnReturn"
     }
 
     public var isSupported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
@@ -80,9 +58,6 @@ public final class AppPiPService: NSObject, ObservableObject {
     /// Frame timer while the window is open: changes show within half a second (frames are drawn only on changes).
     private static let liveInterval: TimeInterval = 0.5
 
-    /// The app went to the background since it was last active (Control Center, alerts and the app switcher only make
-    /// it inactive).
-    private var inBackground = false
     /// Between iOS's "will start" and "did start" / "failed".
     private var starting = false
     /// The next start comes from the PiP button, not from leaving the app.
@@ -90,33 +65,21 @@ public final class AppPiPService: NSObject, ObservableObject {
     private var startedAutomatically = false
     private var activeSince: Date?
     private var framesDrawn = 0
-    /// Audio session + silent keep-alive player, worked on off the main thread (`PiPAudio`).
+    /// Audio session configuration off the main thread. This PiP instance never starts a silent player.
     private lazy var audio: PiPAudio = {
         let audio = PiPAudio()
         audio.onError = { [weak self] text in Task { @MainActor in self?.log(text, level: "warning") } }
         return audio
     }()
-    private lazy var silentWAV = LocalDaemonService.makeSilentWAVData()
-    private var keepAliveOn = false
-    /// When the window's "back to the app" button was tapped (for the time it took to be back, in the log).
-    private var restoreTappedAt: Date?
-    private var restoring = false
     private var rearmTask: Task<Void, Never>?
-    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
-    private var autoStartCheck: Task<Void, Never>?
     private var pendingStart: Task<Void, Never>?
     private var loggedPossible = false
     private var layerFailureLogged = false
-    /// iOS not opening the window by itself is logged once, then at most every ten minutes with a count.
-    private var autoStartMisses = 0
-    private var lastAutoStartMissLog = Date.distantPast
-
     private override init() {
         let defaults = UserDefaults.standard
         autoEnabled = (defaults.object(forKey: Keys.auto) as? Bool) ?? true
         requireJIT = (defaults.object(forKey: Keys.requireJIT) as? Bool) ?? true
         preferPiP = (defaults.object(forKey: Keys.preferPiP) as? Bool) ?? false
-        closeOnReturn = (defaults.object(forKey: Keys.closeOnReturn) as? Bool) ?? false
         super.init()
     }
 
@@ -164,74 +127,29 @@ public final class AppPiPService: NSObject, ObservableObject {
     }
 
     private func didBecomeActive() {
-        if let tapped = restoreTappedAt {
-            restoreTappedAt = nil
-            let seconds = Date().timeIntervalSince(tapped)
-            if seconds < 30 {
-                log(String(format: "app active %.2f s after the window's back button", seconds), level: seconds > 2 ? "warning" : "info")
-            }
-        }
-        let returning = inBackground
-        inBackground = false
-        autoStartCheck?.cancel()
-        endBackgroundTask()
-        // In the foreground the app runs anyway.
-        stopKeepAlive()
-        if isActive, returning, closeOnReturn {
-            log("closed on return to the app (setting)")
-            controller?.stopPictureInPicture()
-        }
-        guard shouldAutoStart else { return }
-        // Let AVKit finish its return transition before touching its source or audio session again.
+        // Releases 6/7 always returned to the existing app screen and closed the floating window.
+        stopFrameTimer()
+        if isActive { controller?.stopPictureInPicture() }
         rearmTask?.cancel()
+        guard shouldAutoStart else { return }
         rearmTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
-            guard !Task.isCancelled, !self.restoring else { return }
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
             self.armIfNeeded()
         }
     }
 
     private func willResignActive() {
         rearmTask?.cancel()
-        guard !restoring, controller != nil, shouldAutoStart || isActive else { return }
-        configureAudioSession()
+        guard controller != nil, shouldAutoStart || isActive else { return }
         renderFrame(force: true)
-        startFrameTimer(interval: isActive ? Self.liveInterval : 1)
+        startFrameTimer(interval: Self.liveInterval)
     }
 
     private func didEnterBackground() {
-        inBackground = true
-        if isActive || starting {
-            startKeepAlive()
-            return
-        }
-        guard controller != nil, shouldAutoStart else {
-            stopFrameTimer()
-            return
-        }
-        // iOS decides now whether to open the window by itself: keep the frames coming meanwhile, then report.
-        beginBackgroundTask()
-        let possible = controller?.isPictureInPicturePossible ?? false
-        autoStartCheck?.cancel()
-        autoStartCheck = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
-            guard !Task.isCancelled else { return }
-            if self.inBackground, !self.isActive, !self.starting {
-                self.autoStartMissed(possible: possible)
-                self.stopFrameTimer()
-            }
-            self.endBackgroundTask()
-        }
-    }
-
-    private func autoStartMissed(possible: Bool) {
-        autoStartMisses += 1
-        statusText = "iOS không tự mở PiP khi rời app: bấm nút PiP (thanh tab terminal) trước khi rời app, cửa sổ sẽ ở lại khi chuyển app."
-        guard Date().timeIntervalSince(lastAutoStartMissLog) > 600 else { return }
-        lastAutoStartMissLog = Date()
-        log("iOS did not open the window by itself on leaving the app (\(autoStartMisses)x since last report; possible=\(possible), \(Self.audioSummary()))",
-            level: "warning")
-        autoStartMisses = 0
+        // Do not create a second silent audio player or extend PiP startup with a background task.
+        // Terminal background execution remains owned by LocalDaemonService, as in releases 6/7.
+        if !isActive { stopFrameTimer() }
     }
 
     private var shouldAutoStart: Bool {
@@ -248,12 +166,10 @@ public final class AppPiPService: NSObject, ObservableObject {
     /// Only while the automatic start is wanted (switch on, and JIT active when "only with JIT" is set), so users
     /// who never use PiP pay nothing for it. The manual button builds everything on demand.
     private func armIfNeeded() {
-        guard !restoring, shouldAutoStart, isSupported, UIApplication.shared.applicationState == .active else { return }
+        guard shouldAutoStart, isSupported, UIApplication.shared.applicationState == .active else { return }
         guard ensureController() != nil else { return }
-        configureAudioSession()
-        // Armed only: one frame now and a slow keep-alive; frames are drawn only when something changed.
         renderFrame(force: true)
-        if !isActive { startFrameTimer(interval: 5) }
+        if !isActive { startFrameTimer(interval: 1) }
     }
 
     // MARK: - Manual control
@@ -325,19 +241,13 @@ public final class AppPiPService: NSObject, ObservableObject {
         proxy.onFail = { [weak self] domain, code, message in Task { @MainActor in self?.pipFailed(domain: domain, code: code, message: message) } }
         proxy.onSkip = { [weak self] forward in Task { @MainActor in self?.turnPage(forward: forward) } }
         proxy.onPlaying = { [weak self] playing in Task { @MainActor in self?.setPaused(!playing) } }
-        proxy.onRestore = { [weak self] completion in
-            Task { @MainActor in
-                guard let self else { completion(false); return }
-                self.restoreApp(completion: completion)
-            }
-        }
         self.proxy = proxy
 
         let source = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: displayLayer, playbackDelegate: proxy)
         let pip = AVPictureInPictureController(contentSource: source)
         pip.delegate = proxy
-        // Skip buttons on: they switch the window's pages (progress / each terminal tab / agent).
-        pip.requiresLinearPlayback = false
+        // Restore the releases 6/7 linear playback policy: no seek timeline for a live terminal.
+        pip.requiresLinearPlayback = true
         pip.canStartPictureInPictureAutomaticallyFromInline = shouldAutoStart
         controller = pip
         log("controller ready (auto start \(shouldAutoStart ? "on" : "off"), \(Self.audioSummary()))")
@@ -380,7 +290,7 @@ public final class AppPiPService: NSObject, ObservableObject {
         case .began:
             log("audio session interrupted")
         case .ended:
-            if keepAliveOn { audio.resumeKeepAlive(mixWithOthers: !preferPiP) } else { configureAudioSession() }
+            configureAudioSession()
             log("audio session back after the interruption")
         @unknown default:
             break
@@ -391,10 +301,6 @@ public final class AppPiPService: NSObject, ObservableObject {
         guard controller != nil else { return }
         log("media services were reset: audio session set up again", level: "warning")
         configureAudioSession()
-        if keepAliveOn {
-            stopKeepAlive()
-            startKeepAlive()
-        }
     }
 
     /// The layer must live in the window hierarchy or iOS never reports PiP as possible; it is practically invisible.
@@ -422,7 +328,6 @@ public final class AppPiPService: NSObject, ObservableObject {
         manualStartRequested = false
         pendingStart?.cancel()
         startFrameTimer(interval: Self.liveInterval)
-        if inBackground { startKeepAlive() }
     }
 
     private func pipDidStart() {
@@ -430,12 +335,9 @@ public final class AppPiPService: NSObject, ObservableObject {
         isActive = true
         activeSince = Date()
         framesDrawn = 0
-        autoStartCheck?.cancel()
-        statusText = "PiP đang chạy: ⏮ ⏭ đổi trang, ⏯ dừng / tiếp, nút về app mở đúng trang đang xem."
+        statusText = "PiP đang chạy. Nút về app mở lại màn hình hiện tại; PiP đóng khi app trở lại."
         startFrameTimer(interval: Self.liveInterval)
         renderFrame(force: true)
-        if inBackground || UIApplication.shared.applicationState == .background { startKeepAlive() }
-        endBackgroundTask()
         log("started " + (startedAutomatically ? "by iOS on leaving the app" : "from the button") + " (\(pageName))")
     }
 
@@ -444,10 +346,8 @@ public final class AppPiPService: NSObject, ObservableObject {
         manualStartRequested = false
         statusText = "PiP lỗi: " + message
         log("failed to start: \(domain) \(code) \(message) (\(Self.audioSummary()))", level: "warning")
-        stopKeepAlive()
-        endBackgroundTask()
         if UIApplication.shared.applicationState == .active, shouldAutoStart {
-            startFrameTimer(interval: 5)
+            startFrameTimer(interval: 1)
         } else {
             stopFrameTimer()
         }
@@ -457,67 +357,16 @@ public final class AppPiPService: NSObject, ObservableObject {
         let seconds = activeSince.map { Int(Date().timeIntervalSince($0)) } ?? 0
         log("closed after \(seconds) s, \(framesDrawn) frames")
         isActive = false
-        restoring = false
         starting = false
         activeSince = nil
         statusText = ""
         paused = false
         proxy?.paused = false
-        stopKeepAlive()
         if UIApplication.shared.applicationState == .active, shouldAutoStart {
-            startFrameTimer(interval: 5)
+            startFrameTimer(interval: 1)
         } else {
             stopFrameTimer()
         }
-    }
-
-    /// "Back to the app": the app opens on what the window showed.
-    private func restoreApp(completion: @escaping (Bool) -> Void) {
-        restoring = true
-        stopFrameTimer()
-        rearmTask?.cancel()
-        var info: [String: Any] = [:]
-        switch currentPage {
-        case .terminal(let id): info["terminal"] = id
-        case .agent: info["agent"] = true
-        case .overview: break
-        }
-        restoreTappedAt = Date()
-        log("back to the app from the window (\(pageName))")
-        NotificationCenter.default.post(name: .cityiscodingPiPRestore, object: nil, userInfo: info)
-        // The notification's UI mutations must run before AVKit tears down PiP. Never wait synchronously for
-        // scene activation here: AVKit needs this completion to finish the transition that activates the scene.
-        DispatchQueue.main.async { [weak self] in
-            self?.log("restore UI prepared; completing AVKit handoff")
-            completion(true)
-        }
-    }
-
-    // MARK: - Keeping the app running while the window is open
-
-    private func startKeepAlive() {
-        guard !keepAliveOn else { return }
-        keepAliveOn = true
-        audio.startKeepAlive(wav: silentWAV, mixWithOthers: !preferPiP)
-    }
-
-    private func stopKeepAlive() {
-        guard keepAliveOn else { return }
-        keepAliveOn = false
-        audio.stopKeepAlive()
-    }
-
-    private func beginBackgroundTask() {
-        guard backgroundTask == .invalid else { return }
-        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "3012.PiPAutoStart") { [weak self] in
-            Task { @MainActor in self?.endBackgroundTask() }
-        }
-    }
-
-    private func endBackgroundTask() {
-        guard backgroundTask != .invalid else { return }
-        UIApplication.shared.endBackgroundTask(backgroundTask)
-        backgroundTask = .invalid
     }
 
     // MARK: - Frames
@@ -609,7 +458,6 @@ public final class AppPiPService: NSObject, ObservableObject {
     private func renderFrame(force: Bool = false) {
         // Even forced frames must respect the single in-flight limit. A transition may stall the renderer;
         // accumulating forced frames behind it retains pixel buffers and competes with UI restoration.
-        guard !restoring else { return }
         guard !rendering else {
             pendingForcedFrame = pendingForcedFrame || force
             return
@@ -819,7 +667,7 @@ public final class AppPiPService: NSObject, ObservableObject {
             y += step
         }
         canvas.fill(CGRect(x: 0, y: footerY - 3, width: rect.width, height: 1), PiPCanvas.rgb(0.15, 0.15, 0.17))
-        canvas.text("⏮ ⏭ đổi trang   ⏯ dừng / tiếp   ⤢ mở trang này trong app", x: 20, y: footerY + 2, size: 13,
+        canvas.text("⏯ dừng / tiếp   ⤢ trở về màn hình app", x: 20, y: footerY + 2, size: 13,
                     color: faint, width: rect.width - 40)
     }
 
@@ -850,7 +698,7 @@ final class PiPAudio: @unchecked Sendable {
     /// reset PiP's movie mode, which can end an open window); otherwise PiP's playback / movie playback is set.
     func startKeepAlive(wav: Data, mixWithOthers: Bool, anyPlayback: Bool = false) {
         queue.async {
-            guard self.player == nil else { return }
+            guard self.player?.isPlaying != true else { return }
             if anyPlayback {
                 let session = AVAudioSession.sharedInstance()
                 do {
@@ -886,7 +734,10 @@ final class PiPAudio: @unchecked Sendable {
             player.numberOfLoops = -1
             player.volume = 0
             player.prepareToPlay()
-            player.play()
+            guard player.play() else {
+                onError?("background keep-alive failed: audio player refused playback")
+                return
+            }
             self.player = player
         } catch {
             onError?("background keep-alive failed: \(error.localizedDescription)")
@@ -918,7 +769,6 @@ final class PiPProxy: NSObject, AVPictureInPictureControllerDelegate, AVPictureI
     /// ⏭ (true) / ⏮ (false): next / previous page.
     var onSkip: ((Bool) -> Void)?
     var onPlaying: ((Bool) -> Void)?
-    var onRestore: ((@escaping (Bool) -> Void) -> Void)?
     private let lock = NSLock()
     private var _paused = false
     /// Read by AVKit on its own queue.
@@ -947,8 +797,9 @@ final class PiPProxy: NSObject, AVPictureInPictureControllerDelegate, AVPictureI
 
     func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
                                     restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
-        guard let onRestore else { completionHandler(false); return }
-        onRestore(completionHandler)
+        // No custom presentation to restore: the existing scene is already the destination, as in releases 6/7.
+        // Complete on AVKit's calling queue without waiting for a MainActor task or another lifecycle callback.
+        completionHandler(true)
     }
 
     // AVPictureInPictureSampleBufferPlaybackDelegate

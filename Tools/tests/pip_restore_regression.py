@@ -20,19 +20,27 @@ let proxy = PiPProxy()
 let controller = AVPictureInPictureController()
 var result: Bool? = nil
 proxy.pictureInPictureController(controller, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler: { result = $0 })
-precondition(result == false)
-var saved: ((Bool) -> Void)?
-proxy.onRestore = { completion in saved = completion }
-result = nil
-proxy.pictureInPictureController(controller, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler: { result = $0 })
-precondition(result == nil, "must not finish before restoration")
-saved?(true)
-precondition(result == true)
+precondition(result == true, "existing app scene restores immediately")
+var completions = 0
+proxy.pictureInPictureController(controller, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler: { restored in
+    precondition(restored)
+    completions += 1
+})
+precondition(completions == 1)
+// Restoration must not depend on a main-queue task. Block this thread while AVKit's queue completes.
+let finished = DispatchSemaphore(value: 0)
+DispatchQueue.global().async {
+    proxy.pictureInPictureController(controller, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler: { restored in
+        precondition(restored)
+        finished.signal()
+    })
+}
+precondition(finished.wait(timeout: .now() + 2) == .success)
 proxy.pictureInPictureController(controller, setPlaying: false)
 precondition(proxy.pictureInPictureControllerIsPlaybackPaused(controller))
 proxy.pictureInPictureController(controller, setPlaying: true)
 precondition(!proxy.pictureInPictureControllerIsPlaybackPaused(controller))
-print("PASS: missing restore handler, deferred completion, play/pause")
+print("PASS: immediate restoration, exactly-once completion, no main-queue dependency, play/pause")
 '''
 work=Path(tempfile.mkdtemp(prefix='pip-restore-'))
 p=work/'main.swift';p.write_text(stubs+proxy+test)
