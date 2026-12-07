@@ -2666,8 +2666,21 @@ public final class AIAgentService: ObservableObject {
         // They stay after "Active file:": the CLI agents keep only the prompt from that line on.
         let userRules = AgentRules.render(ctx.rules, bytes: min(24_000, max(min(1500, budget / 2), budget * 3 / 10)))
         if !userRules.isEmpty { sections.append(userRules) }
+        // The skill list goes before the file content, which takes most of a small prompt: a free model (5 KB) lost
+        // the whole library section at the end and answered that no skills were installed. A question about the
+        // skills gets the full library section here instead.
+        let library = AgentSkillLibrary.shared
+        let aboutSkills = AgentSkillLibrary.asksAboutSkills(ctx.requestText)
+        var extraSections = ctx.extraSections
+        if aboutSkills, let i = extraSections.firstIndex(where: { $0.hasPrefix(AgentSkillLibrary.sectionTitle) }) {
+            let section = extraSections.remove(at: i)
+            sections.append(AIContextBudget.clipped(section, bytes: max(1200, min(12_000, budget * 35 / 100))))
+        } else {
+            let index = library.compactIndex(quickCommands: allSkills.map(\.slashCommand), bytes: max(300, min(900, budget / 6)))
+            if !index.isEmpty { sections.append(index) }
+        }
         let references = ctx.requestText + "\n" + ctx.screenshotText + "\n" + ctx.diagnosticsSummary + "\n" + ctx.lastConsoleOutput + "\n" + ctx.terminalTail
-        let fileBudget = max(0, (budget - rules.utf8.count - userRules.utf8.count - 300) * 60 / 100)
+        let fileBudget = max(0, (budget - sections.joined(separator: "\n\n").utf8.count - 300) * 60 / 100)
         if let content = ctx.activeFileContent {
             sections.append("Active file content:\n" + AIContextBudget.fileContext(
                 content, path: ctx.activeFilePath, references: references, bytes: fileBudget))
@@ -2687,7 +2700,7 @@ public final class AIAgentService: ObservableObject {
         append("Active skills:", ctx.activeSkillInstructions, cap: 2000)
         if let terminal = terminalPromptSection() { append("Terminal:", terminal, cap: 2500) }
         append("Referenced @files:", ctx.mentionedFilesBlock, cap: 3000)
-        for section in ctx.extraSections {
+        for section in extraSections {
             // Matched skills (up to 3 × 5 KB) and the project map + code graph need more room than a memory note.
             let cap = section.hasPrefix(AgentSkillLibrary.sectionTitle) ? 12_000 : section.hasPrefix(ProjectMapService.sectionTitle) ? 6_000 : 2000
             append("Shared context:", section, cap: cap)

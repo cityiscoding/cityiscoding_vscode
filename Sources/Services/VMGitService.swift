@@ -64,14 +64,17 @@ public final class VMGitService: ObservableObject {
             problem = "Dự án có kho Git. Mở tab Terminal và đợi máy ảo chạy để commit / push đúng."
             return
         }
-        if refreshing == root {
-            refreshAgain = true
+        // A commit / push / pull refreshes when it ends; a status read beside it only slows it down.
+        if refreshing == root || !busy.isEmpty {
+            if refreshing == root { refreshAgain = true }
             return
         }
         refreshing = root
         defer { refreshing = nil }
         let result = await run(root, GitParsing.heavyExcludeLines + """
 
+        # Reading never takes .git/index.lock (git status would, to save refreshed stat data).
+        export GIT_OPTIONAL_LOCKS=0
         S=$(mktemp 2>/dev/null || echo /tmp/cityiscoding-status.$$)
         git -c core.quotepath=off status --porcelain=v1 -b > "$S" 2>&1; RC=$?
         echo __REMOTE__; git remote get-url origin 2>/dev/null
@@ -106,35 +109,39 @@ public final class VMGitService: ObservableObject {
     private func perform(_ title: String, root: URL, _ body: String, timeout: TimeInterval = 300) async -> Bool {
         guard busy.isEmpty else { return false }
         busy = title
-        defer { busy = "" }
         let result = await run(root, body, timeout: timeout)
         let ok = result.code == 0
         outcome = Outcome(title: title, ok: ok, hint: ok ? "" : (GitParsing.explain(result.output) ?? ""),
                           output: result.output.trimmingCharacters(in: .whitespacesAndNewlines))
+        // Not busy any more before the refresh: refresh() skips while a command runs.
+        busy = ""
         await refresh(root)
         return ok
     }
 
     /// Lets git use the GitHub account for this one command, only for a github.com remote. The token is read from a
-    /// private file by a helper; it is never written into the repository's configuration or remote address.
-    private func authentication() async -> String {
+    /// private file by a helper; it is never written into the repository's configuration or remote address. Part of
+    /// the command's own script (one SSH round trip, not three); the file goes when the script ends, however it ends.
+    private func authentication() -> String {
         let token = GitHubAccountService.shared.activeToken
-        guard !token.isEmpty, snapshot.githubSlug != nil, snapshot.remote.hasPrefix("https://") else { return "" }
+        guard !token.isEmpty, snapshot.githubSlug != nil, snapshot.remote.hasPrefix("https://") else { return "G=''\n" }
         let secret = Data(token.utf8).base64EncodedString()
-        _ = await VMGuestSSH.shared.run("""
-        umask 077; mkdir -p /root/.3012-git 2>/dev/null; D=/var/lib/cityiscoding-git; mkdir -p "$D"
-        printf %s '\(secret)' | base64 -d > "$D/token"
+        return """
+        D=/var/lib/cityiscoding-git; ( umask 077; mkdir -p "$D"; printf %s '\(secret)' | base64 -d > "$D/token" )
+        trap 'rm -f /var/lib/cityiscoding-git/token' EXIT
         printf '#!/bin/sh\\ncase "$1" in Username*) echo x-access-token ;; *) cat /var/lib/cityiscoding-git/token ;; esac\\n' > "$D/askpass"
-        chmod 700 "$D/askpass"; rmdir /root/.3012-git 2>/dev/null; true
-        """, timeout: 30)
-        return "export GIT_ASKPASS=/var/lib/cityiscoding-git/askpass\nG='-c credential.helper='\n"
-    }
+        chmod 700 "$D/askpass"
+        export GIT_ASKPASS=/var/lib/cityiscoding-git/askpass
+        G='-c credential.helper='
 
-    private func forgetToken() async {
-        _ = await VMGuestSSH.shared.run("rm -f /var/lib/cityiscoding-git/token", timeout: 20)
+        """
     }
 
     private func commitLines(_ message: String) -> String {
+        GitParsing.indexLockGuard + commitBody(message)
+    }
+
+    private func commitBody(_ message: String) -> String {
         let login = GitHubAccountService.shared.activeAccount?.login ?? "cityiscoding"
         let quoted = SSHWorkspaceService.shellQuote(message)
         return """
@@ -163,30 +170,21 @@ public final class VMGitService: ObservableObject {
     }
 
     public func commitAndPush(_ message: String, root: URL) async -> Bool {
-        let auth = await authentication()
-        let ok = await perform("Commit & Push", root: root, auth + commitLines(message) + pushLines)
-        await forgetToken()
-        return ok
+        await perform("Commit & Push", root: root, authentication() + commitLines(message) + pushLines)
     }
 
     public func push(root: URL) async -> Bool {
-        let auth = await authentication()
-        let ok = await perform("Push", root: root, auth + pushLines)
-        await forgetToken()
-        return ok
+        await perform("Push", root: root, authentication() + pushLines)
     }
 
     public func pull(root: URL) async -> Bool {
-        let auth = await authentication()
-        let ok = await perform("Pull", root: root, auth + "git $G pull --ff-only 2>&1")
-        await forgetToken()
-        return ok
+        await perform("Pull", root: root, authentication() + GitParsing.indexLockGuard + "git $G pull --ff-only 2>&1")
     }
 
     public func checkout(_ branch: String, create: Bool, root: URL) async -> Bool {
         let name = SSHWorkspaceService.shellQuote(branch)
         return await perform(create ? "Tạo nhánh \(branch)" : "Chuyển nhánh \(branch)", root: root,
-                             (create ? "git checkout -b " : "git checkout ") + name + " 2>&1")
+                             GitParsing.indexLockGuard + (create ? "git checkout -b " : "git checkout ") + name + " 2>&1")
     }
 
     public func setRemote(_ url: String, root: URL) async -> Bool {
@@ -197,12 +195,12 @@ public final class VMGitService: ObservableObject {
     public func discard(_ path: String, untracked: Bool, root: URL) async -> Bool {
         let quoted = SSHWorkspaceService.shellQuote(path)
         return await perform("Bỏ thay đổi \(path)", root: root,
-                             untracked ? "rm -f -- \(quoted)" : "git checkout HEAD -- \(quoted) 2>&1")
+                             untracked ? "rm -f -- \(quoted)" : GitParsing.indexLockGuard + "git checkout HEAD -- \(quoted) 2>&1")
     }
 
     /// Brings back only the files that are missing from the folder; changed files are not touched.
     public func restoreMissing(root: URL) async -> Bool {
-        await perform("Khôi phục file bị thiếu", root: root, "git ls-files -z --deleted | xargs -0 -r git checkout -- 2>&1")
+        await perform("Khôi phục file bị thiếu", root: root, GitParsing.indexLockGuard + "git ls-files -z --deleted | xargs -0 -r git checkout -- 2>&1")
     }
 
     /// The name of the step that links a downloaded folder to its GitHub repository.
@@ -223,16 +221,13 @@ public final class VMGitService: ObservableObject {
         // The remote is not in the repository yet, so the credentials are set up for the address being added.
         snapshot = GitRepoSnapshot()
         snapshot.remote = "https://github.com/\(slug).git"
-        let auth = await authentication()
-        let ok = await perform(Self.adoptTitle, root: root, "G=''\n" + auth + GitParsing.adoptScript(slug: slug, branch: branch), timeout: 600)
-        await forgetToken()
-        return ok
+        return await perform(Self.adoptTitle, root: root, authentication() + GitParsing.adoptScript(slug: slug, branch: branch), timeout: 600)
     }
 
     /// The diff of one changed file (its content when git does not track it yet).
     public func diff(_ change: GitRepoSnapshot.Change, root: URL) async -> String {
         let quoted = SSHWorkspaceService.shellQuote(change.path)
-        let body = change.badge == "U" ? "head -c 20000 -- \(quoted)" : "git diff HEAD --no-color -- \(quoted) | head -c 20000"
+        let body = change.badge == "U" ? "head -c 20000 -- \(quoted)" : "export GIT_OPTIONAL_LOCKS=0; git diff HEAD --no-color -- \(quoted) | head -c 20000"
         let result = await run(root, body, timeout: 60)
         return result.output.isEmpty ? "(không có khác biệt dạng văn bản)" : result.output
     }

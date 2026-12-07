@@ -444,7 +444,7 @@ exit 0
     public func install(ssh: any ClaudeShellHost) async {
         guard ssh.isConnected, !isInstalling else { return }
         isInstalling = true
-        installLog = isVM ? "Đang cài Claude Code (gói npm chính thức) trong máy ảo…\n" : "Đang cài Claude Code trên máy chủ…\n"
+        installLog = isVM ? "Đang cài Claude Code (trình cài chính thức) trong máy ảo…\n" : "Đang cài Claude Code trên máy chủ…\n"
         defer { isInstalling = false }
         if isVM {
             await installInVM(ssh: ssh)

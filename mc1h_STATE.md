@@ -537,3 +537,269 @@ outside its paths). 4a49b3d guests run: openwrt failed at "Install QEMU and the 
 then cancelled by the next push.
 [x] Telegram, report. Next: user's device run (cold launch, JIT by request, connect from StikDebug / StosDebug UI,
 no-JIT VM, PC Sync, chat history) and their Debug.txt ("launch timing", "jit" lines) + any .ips.
+
+## Request (2026-12-05): frozen black screen after switching back from StikDebug / StosDebug (8.6.0 build 38)
+User's Debug.txt (iPhone15,3, iOS 26.2): "asking StikDebug to attach with Cityiscoding's script" → "background after
+29 s" → nothing more; next session "previous session incomplete (last seen … in background)" 3.5 min later. Twice.
+Root cause (source + simulation, not seen on a device): StikDebugJITScript handed every non-brk stop back with
+`vCont;S<sig>:<tid>` = single STEP of that thread, every other thread suspended (debugserver
+SetDefaultThreadActionIfNeeded(eStateStopped)); `resume()` kept the step's T05 as the next stop → step again, up to
+20000 rounds × 2 round trips while the main thread never ran. Any signal while attached (XNU stops a traced process even
+for an ignored SIGPIPE), a late SIGSTOP, T00, or EXC_BAD_ACCESS (re-faults → "freeze then crash") triggers it.
+universal.js also sends S but discards the step reply and sends `c`. Which signal hit on the device: unknown.
+Enabler flows (read 2026-12-05): StikDebug RunJSView.runScript → resumeTargetApp() (process_control_launch_app
+kill_existing=false: foregrounds Cityiscoding) BEFORE evaluateScript, script runs with StikDebug in background
+(DebugKeepAliveLease); after the script: raw 0x03 then D. StosDebug: no resume, vAttach while Cityiscoding is suspended
+in background → SIGSTOP taken when the user switches back, StosDebug (then background) must answer.
+Changes (8.6.1, build 39):
+- StikDebugJITScript body: never steps; signal → `vCont;C<sig>:<tid>;c` (no tid: `C<sig>`); SIGSTOP / non-brk T05 /
+  T00 → `c`; 0x91–0x95 (Mach exception) → detach (crash normally); same stop 51× or > 2000 stops → detach; empty
+  reply 3× or E reply → detach; brk only for T05 at a brk insn. Detach writes a Report word (tag 0xC1, reason, cause,
+  last signal, signals, continued, prepared) at REPORT_ADDR (header const; source(markerAddress:reportAddress:nonce:pid:)).
+  StikDebugJITScript.Report decodes + names signals/exceptions.
+- Bridge a3012_jit.c/.h: a3012_jit_script_report + a3012_jit_report_address / a3012_jit_report_take (atomic exchange).
+- JITStatusService: noteDebuggerState (logs attach/detach, from refresh() and requestEnable()); releaseWhenIdle: own /
+  adopted script asked to detach 60 s after it is seen attached unless VM startInFlight (then re-armed);
+  collectScriptReport (refresh() and VirtualMachineService.setJITStartPending(false)); noteReturn on
+  willEnterForeground (≤ 10 min after a request or attached); autoRequestIfNeeded returns on TXM (usesScript).
+- LocalDaemonManagerSheet: auto-request toggle hidden on TXM. AppDiagnosticLog: F_SETNOSIGPIPE on the original
+  stdout/stderr fds (Darwin only).
+- CI: Tools/ci/jit-script-regression (main.swift prints the app's script / report summary; test.mjs fake debugserver,
+  12 scenarios) + step in linux-guests.yml regressions job + path trigger for StikDebugJITScript.swift.
+Checks run: test.mjs new script 12/12; 8.6.0 script through the same fake fails 8/12 with 20000 steps and threads left
+suspended (fidelity check, scratchpad jit/old/); swiftc 6.1.2 -swift-version 5 typecheck of JITStatusService +
+StikDebugJITScript + AppDiagnosticLog with UIKit/Darwin stand-ins (tc-jit/): 0 errors; VirtualMachineService with the
+old stub set: no error at the changed lines (other errors = Linux/stub gaps); parse of LocalDaemonManagerSheet; gcc
+-fsyntax-only a3012_jit.c. Not run: iOS compile (CI), device test.
+Next: commit (Sources, Tools/ci/jit-script-regression, linux-guests.yml, project.yml; not CLAUDE.md / mc1h_STATE.md /
+.agents), push to main only with the user's OK, then the user's device run: request JIT, switch back from StikDebug
+and from StosDebug; Debug.txt lines "back in Cityiscoding…", "debugger attached/detached", "Cityiscoding's JIT script
+detached: …".
+Shipped: commit 156738f pushed to main (fast-forward from 4fe1e22, user's OK via question). CI: Build Cityiscoding
+Unsigned IPA success (run 47400646811) → release v8.6.1-b168 (IPA, vsix, SHA256SUMS); Linux guests success (run
+47400648043): regressions step 12 "Check the iOS 26 JIT script against a simulated debugserver" success, 6 guest boots
+success. [x] Telegram, report. Next: device run by the user (see "Next" above).
+
+## Request (2026-12-05, later): still a black screen when Cityiscoding asks for JIT (8.6.1); fine when opened from the
+## enabler; fine on 7.0.0. Find the exact cause, fix, push to `main` without asking (granted, project GitHub token OK)
+Evidence (8.6.1 Debug.txt, scratchpad debug861.txt): sessions 882366D8 and E15246BC end at "asking StikDebug to attach
+with Cityiscoding's script" + "background"; no "back in Cityiscoding" line; next launch "previous session incomplete".
+Same-day 8.4.0 (build 36) request came back ("foreground after 3 s") and started the JIT VM. The request URL is the same
+in 7.0.0 and 8.6.1; StikDebug foregrounds the app (resumeTargetApp) BEFORE it runs the script.
+Root cause (by elimination; mechanism not seen on a device): 8.6.0 (4a49b3d) added a marker write (`M` packet + log)
+between `vAttach` and the first `c`; the app is stopped from `vAttach` until `c`, while it is being brought back on
+screen. 7.0.0-8.5.0 sent `c` as the very next packet. Second freeze path in 8.6.1: the 60 s idle release (brk #0xf00d
+x16=0) can hit an enabler that iOS has suspended in the background.
+Changes (8.6.2, build 40):
+- StikDebugJITScript: `Mode.serveQEMU` (7.0.0 prologue: get_pid, log, vAttach, declarations, `c`; report written only
+  at detach, gated by REPORT_ADDR != 0 and pid == EXPECTED_PID) and `Mode.attachOnly` (vAttach, D). API
+  source(mode:reportAddress:pid:) / base64(mode:reportAddress:pid:). Marker gone (also from the C bridge).
+- JITStatusService: own script = first attach seen while a VM start waits for its own request (scriptRequestedAt only
+  during that wait, ≤ scriptAttachWait 180 s); attachFollowsRequest cleared on detach or when the script's report is
+  collected (noteDebuggerState collects first). requestEnable(forVMStart:) picks the mode; buttons/daemon → attach-only.
+  releaseWhenIdle / idle timer removed. requestForVirtualMachine returns once CS_DEBUGGED.
+- VirtualMachineService: defer releases the script when a start ends before QEMU ran; setJITStartPending(false) also
+  releases; applyCPUMode skips the second request on TXM. VMSetupView button only while JIT is off.
+- CI test: source <qemu|attach-only> <report> <pid>; 13 scenarios; asserts the packet after vAttach is `c` (or `D`
+  for attach-only); report only at detach.
+Checks: test.mjs 13/13; negative control (8.6.1 script through the new test) fails 11/13 on "packet after vAttach";
+swiftc 6.1.2 -swift-version 5 typecheck JITStatusService + StikDebugJITScript (tc-jit stubs) 0 errors; VirtualMachineService
+no error on changed lines (rest = Darwin-only APIs on Linux); gcc -fsyntax-only a3012_jit.c OK.
+
+### 2026-12-06: history comparison asked ("Các phiên bản 5. 4. đều không bị như vậy"; old builds on GitHub Actions)
+- Releases → commits: 5.5.0-b128 a54c807 · 6.0.0-b147 9447d59 · 7.0.0-b156 2fa6d62 · 8.0.0 1f167ff · 8.1.0 4326b5e ·
+  8.2.0 fa00792 · 8.3.0 3e62d4d · 8.3.1 1fa4d28 · 8.4.0 977a151 · 8.5.0-b164 a489e51 · 8.6.0-b167 57ec9e8 · 8.6.1-b168 156738f.
+  No 4.x tag exists (tags start at v5.5.0-b1, 76b9d6b, 2026-11-23); the JIT script exists since 5001d7f (5.5.0).
+- Toolchain ruled out: every release build b128…b168 used Xcode 26.3 (17C529), runner image 20261111.635 (job logs).
+  UIBackgroundModes [audio, location] in every release since 5.5.0. Entitlements file unchanged.
+- Evidence: in every failing session lastSeen stays at the "background" time for 1.5–3.5 min although 8.6.x's
+  AppHealthMonitor calls remember() every 30 s (sampleMemory, also in background) → the whole process did not run
+  (debugger stop or task suspension), not just a blocked main thread. 8.6.0's hang monitor uses no signals.
+- StikDebug pid flow (src JITEnableContext.runDebugServerCommand / RunJSView.runScript): QStartNoAckMode, heartbeat,
+  then callback on a .background-QoS thread: resumeTargetApp() (process_control_launch_app start_suspended=false,
+  kill_existing=false) BEFORE evaluateScript; after the script: semaphore, raw 0x03, usleep(500), D. send_command has
+  no special handling for `M`.
+- Workflow wf_2c01aac4-e86 (4 lenses: jit-flow, lifecycle, evidence, built-ipas) running.
+- Review fixes applied meanwhile: release moved from setJITStartPending(false) (stderr lines reach it before brk #0x69)
+  to engineDidExit; a3012_jit_traced() re-check before both brk calls (+ AdoptAnswer.detached); scriptRequestedAt
+  consumed at the attach, kept on timeout (600 s window), late attach released when no start is in flight; a button
+  during a start's wait re-asks with the QEMU script; relaunchWithJIT(forVMStart:) (extension patch → attach-only);
+  noteReturn remember()+flush(); test scenario "right pid, no report address" (14/14).
+
+## Request (2026-12-06, evening) — 8.6.3 (build 41): JIT via StikDebug / StosDebug still freezes; leaving + PiP return hangs
+Request (verbatim): "Hãy cải tiến để khắc phục tình trạng mở JIT bằng stikdebug và stokdebug bị đơ. Và khi thoát ứng dụng
+mở lại bằng PIP thì củng bị treo không thoát app được. Hãy tham khảo cách tích hợp JIT của ứng dụng mã nguồn mở có trên
+github UTM để khắc phục." + 8.6.2 Debug.txt (build 40, iPhone15,3, iOS 26.2).
+Log evidence: StikDebug pid requests (9BBF4A2C attach-only, 472922D8 VM-start script, A03857CA attach-only): process never
+heard from again (no foreground line). StosDebug requests always produced a NEW process within 0.4-3.7 s (42D2137A→B6D8EB1E,
+B6D8EB1E→DB24BB8F); DB24BB8F "debugger attached at launch" → probe adopted → QEMU + QMP up = the only working JIT start;
+then "background after 8 s" and no line at all for 10 s (no PiP start / no 3 s auto-start check) → whole process stopped
+or killed; next launch "previous session incomplete". Log writes are synchronous per line (not buffered).
+UTM evidence (utmapp/UTM v5.0.9-2 = the engine's pinned release, commit 3d4b8d8): Platform/Main.swift settles JIT once in
+main() before UI (ptrace child / entitlement / CS_DEBUGGED); UTM never opens StikDebug itself. StikDebug (63713ea,
+2026-11-20): AutoScriptAssignments "UTM" → legacy.js (vAttach, `c` loop dropping other stops, brk #0x69 → prepare, pc+4,
+D). URL with pid → debugApp(withPID:) + resumeTargetApp (launch_app kill_existing=false, start_suspended=false) before the
+script; without pid → debugApp(withBundleID:) = launch_app start_suspended=true (new process), no resume.
+StosDebug (4af27fd, 2026-04-02): pid + relaunchApp=false → `else if let bundleID` → launch_app start_suspended=true → new
+process (matches the log); `script` query decoded via URLComponents.queryItems (percent-decoded) → custom script runs.
+Changes (commit 866b1a9, pushed to main with the user's OK; CI IPA run 47667801483 success → release v8.6.3-b170):
+- JITStatusService: on TXM every request = launchWithJIT: URL without pid (StikDebug bundle-id + script-data, StosDebug
+  bundleId + appName + script), LaunchIntent {at, forVMStart, enabler} in UserDefaults (3012.jit.launchIntent, 300 s),
+  VMOpenRequest saved from resumeAfterRelaunch (VirtualMachineService.start sets it), sessions persisted, saveNow, then
+  _exit (0.7 s after save, 4 s cap); one launch per process. forVMStart forced when a VM is installed (new process
+  auto-starts it). New process: adoptLaunchIntent before refresh → attached at launch = own script (scriptRequestedAt),
+  30 s launch grace, then release when no start came (only while active); no debugger at launch → first VM start
+  returns a problem instead of relaunching again (loop guard), later starts may ask again.
+  noteLeaving (willResignActive): debugger attached → log + remember; own/adopted script released unless a VM start is
+  in flight or in launch grace. confirmDetachedAfterQEMU: P_TRACED must clear within 8 s after QEMU start, else log +
+  release. relaunchWithJIT uses launchWithJIT. Non-TXM keeps the pid attach (no script).
+- VirtualMachineService: resumeAfterRelaunch before prepareForQEMU; confirmDetachedAfterQEMU after engine start.
+- project.yml 8.6.3 / 41.
+Checks: swiftc 6.1.2 -swift-version 5 typecheck JITStatusService + StikDebugJITScript + VMOpenRequest with stubs (scratchpad
+tc/): 0 errors; harness: stale intent ignored + cleared; first start after a launch without debugger returns the message
+(no relaunch); second start asks again. Not run: iOS compile (CI), device. Script source unchanged (CI test still valid).
+Not established: why the StikDebug pid attach stops the app; why DB24BB8F stopped at background (debugger state then not
+logged — now logged by noteLeaving / confirmDetachedAfterQEMU).
+
+## Request (2026-12-06, night) — 8.6.4 (build 42): JIT on during terminal setup; leave app → PiP → tap PiP's "back to the app" → app hangs
+Request (verbatim): "Trong lúc thiết lập termnal và tôi đã bật JIT thành công. Nếu người dùng thoát app và PIP hiện lên sau
+đó tôi ấn vào PIP nút phóng to để trở lại ứng dụng thì bị treo. Hãy tìm những công nghệ kỹ thuật mới để khắc phục vấn đề
+này để đảm bảo ứng dụng và hệ thống hoạt động mượt mà" + "Tiếp tục". No new Debug.txt supplied.
+Findings (source):
+- UnixSocketStream: every console read (≤16 KB) was its own DispatchQueue.main.async block, unbounded; consoleReceived
+  re-stripped ANSI, rebuilt consoleTail, fed SwiftTerm (VMConsoleView in the setup fullScreenCover) per chunk, also in
+  the background behind PiP → main-queue backlog the restore tap had to wait for (mechanism by reading; not observed).
+- AVAudioSession setCategory/setActive + AVAudioPlayer.play on the main thread in PiP (didBecomeActive → armIfNeeded,
+  willResignActive, keep-alive) and LocalDaemonService (willEnterForeground → syncKeepAliveState).
+- Several didBecomeActive / scenePhase .active handlers fire together on the return (updater, PC Sync, Codespaces).
+Changes (commit cf119c1 on main, user OK; CI IPA run 47672398097 success → release v8.6.4-b171):
+- UnixSocketStream: reads (64 KB) collect under a lock, at most one main hop pending; console pendingLimit 1 MiB
+  (oldest dropped, counted), QMP unlimited.
+- VirtualMachineService: console views not fed in the background; held queue (newest 128 KiB, log line + dim note with the
+  skipped size), drawn after didBecomeActive in 16 KB slices one per main-loop turn, later bytes queued behind (order kept);
+  consoleTail from the last 4 KB of a chunk; held queue reset on VM start / first listener. VMConsoleView history 128 KiB.
+- AppPiPService: PiPAudio (serial queue "3012.pip.audio") owns session config + silent keep-alive player; log
+  "app active X s after the window's back button" (warning > 2 s). LocalDaemonService keep-alive through PiPAudio
+  (anyPlayback: keeps PiP's movie mode), restart after interruption.
+- CityiscodingApp scenePhase .active: PC Sync / Codespaces 1.2 s later if still active; AgentAutoUpdater 3 s later.
+- project.yml 8.6.4 / 42.
+Checks: socket harness (real AF_UNIX socket, main hop sleeps 20 ms): 8 MiB → 3 hops, all bytes in order (QMP); console
+limit 1 MiB: received + dropped = sent. (EOF/close not reported by Linux dispatch: unchanged code path, Darwin-only.)
+Console-hold harness: background 400 KB → 0 feeds; return → 128 KiB newest in 11 slices + note, 5 KB arriving
+mid-drain appended in order, last byte correct. PiPAudio typecheck with AVFoundation stubs 0 errors; -parse of all 6
+changed files ok. Not run: iOS compile (CI), device.
+
+## 8.6.5 / build 43 — faster VM image downloads + background download (2026-12-07)
+Request: "Tốc độ tải các tệp iso còn quá chậm…" + "Cải tiến luôn hỗ trợ tải xuống chạy nền khi người dùng thoát app".
+User authorized pushing to main without asking (2026-12-07).
+- SegmentedDownloader.swift (new, Foundation-only): probe Range bytes=0-0 (206 + Content-Range total, final URL after
+  redirect, ETag/Last-Modified validator); 8 connections (own ephemeral URLSession each), 8 MiB pieces, pwrite into
+  preallocated .part; If-Range; 206 start checked; retry 5x backoff; hasher thread follows contiguous prefix (pread);
+  resume via <part>.state (total, chunk, validator, done[]); 200/no-size → one plain stream. Board owners:
+  nobody/foreground/background/done. enterBackground(): pause, cancel fetchers, hand all unfinished pieces to PieceHandoff;
+  enterForeground(): cancel handoff, pieces back to foreground. handoffFinished/Dropped static (live registry by path;
+  no live run → write into .state).
+- BackgroundPieceService.swift (new): background URLSession "com.cityiscoding.vm-download", isDiscretionary false,
+  sessionSendsLaunchEvents; downloadTask per piece (taskDescription = JSON piece+job), 206 + start check, writePiece
+  into .part, handoffFinished; pending flag in UserDefaults; urlSessionDidFinishEvents → completion handler.
+- CityiscodingApp: CityiscodingAppDelegate (@UIApplicationDelegateAdaptor) handleEventsForBackgroundURLSession;
+  activateIfPending at launch after VirtualMachineService.shared.
+- VirtualMachineService.fetchVerified → segmentedDownload (progress %, MB, MB/s, connections, ETA; observers
+  didEnterBackground → handOffInBackground (UIKit bg task) / willEnterForeground → enterForeground; log line
+  "download: X MB in s (MB/s), n connection(s), resumed, host"); digest mismatch after resume → discard + once again.
+  CryptoStreamingDigest (SHA256/512 by length) replaces DownloadProgress.
+Checks (Linux harness, local throttled Python server 4 MiB/s per connection, 48 MiB): 1 conn 12.1 s 4.0 MiB/s;
+8 conns 2.0 s 23.8 MiB/s; no-range server 1 stream ok; 302 redirect ok; cancel → state kept → resumed 24 MiB, digest ok;
+dead server → error. Hand-off (fake handoff): back to foreground ok, stays in background ok (10 pieces), app ended →
+state file → reopened 0.1 s resumed whole, digest + bytes identical. Type-check with UIKit stubs: 0 errors in changed
+code. Not run: iOS compile (CI), real background URLSession on device, real-network speed.
+
+## 8.6.6 / build 44 — download writes + PiP restoration (2026-12-07)
+- Request: improve slow ISO download; fix freeze expanding PiP during JIT-enabled VM setup; auto-push main.
+- Evidence: supplied build43 log Alpine 101.9MB/171.2s, eight connections; JIT detach and QMP successful, last line background. No stack or restore callback evidence, so root cause not proven.
+- Commit 4fcc8bb pushed normal fast-forward to main.
+- Downloader: header-only cancellable Range probe; bounded 256KiB disk writes instead of write per callback; successful tail flush and failed/cancelled tail discard.
+- PiP: restore completion passed through proxy to main-actor UI preparation, completes next main turn; no synchronous scene activation wait. Pause frame production during restore, coalesce pending forced frame, respect renderer readiness, defer rearm. Lifecycle diagnostics added.
+- Console: separate immediate installer/control listeners from rendering listeners. VMGuestSetup opts out of rendering hold. Buffer UI during inactive too, pace large foreground/backlog chunks at 4KiB/16ms.
+- Tests: Tools/tests/segmented_downloader_regression.py six cases pass, including byte equality/resume/retry/cancel/header-only fallback/buffering. Tools/tests/pip_restore_regression.py callback ordering and pause pass with AVKit stand-ins. Tools/tests/console_replay_regression.py control delivery in background, UI hold, ordered replay, live interleaving, large active burst pass with UIKit stand-ins. Swift frontend parse passed four changed Swift files, downloader Linux typecheck through harness. Not full local iOS compile.
+- graphify update . completed. Runtime/** Engine/qemu/** and unrelated local changes not staged.
+- IPA CI polling background task bu0vsoxdh pending. No real iPhone or actual network speed measurement.
+- Apple docs consulted: AVKit restoration delegate and AVSampleBufferVideoRenderer readiness. No source establishes a PiP-specific deadlock on this device. Newest SDK-only APIs not adopted; Swift5/iOS15 kept.
+- Additional JIT regression: compiled StikDebugJITScript.swift with Tools/ci/jit-script-regression/main.swift; all fourteen packet-order/continue/detach scenarios passed. Initial invocation without binary only printed usage, then corrected command passed. These mocks do not reproduce device PiP freeze.
+- Final IPA outcome: workflow 47729792028 completed success for exact commit 4fcc8bb323b891c76b4ae967c2d61f7e228e742e. Release v8.6.6-b173 published with Cityiscoding-Unsigned.ipa, cityiscoding-vscode-sync.vsix and SHA256SUMS.txt. iPhone integration and real-network speed remain untested.
+
+## 8.6.7 / build 45 — restore legacy PiP policy (2026-12-07)
+- User: PiP restore button and plain multitasking return still freeze after successful VM install, releases 4–7 did not. Explicitly asks restore old PiP config and YouTube-like return. Screenshots confirm native restore-full-screen button, not resizing.
+- Historical baseline verified v6.0.0-b147 and v7.0.0-b156 AppPiPService files have identical SHA256 ae9832f75661f5114e48e715e467869813209aa0684b7d5e82484cc8096214b1.
+- Restored close-on-active, two-second delayed rearm, linear playback, no custom restore navigation. AVKit callback completes true synchronously as in baseline. Removed optional stay-open setting, separate PiP silent player and PiP background assertion. Kept bounded/off-main bitmap rendering and modern iOS17 renderer, no change to download improvements or JIT launch.
+- Historical non-PiP comparison: no change in QEMUEngine/QMPClient/AlpineRuntimeService/AlpinePersistenceService v7 to HEAD. Removed app-originated detach trap from noteLeaving and eight-second confirmDetachedAfterQEMU check, now diagnostic only. Those traps can stop all threads if debugger unavailable; not proven cause of supplied QMP-success/detached sessions. Other explicit failed-start cleanup detach paths unchanged.
+- Terminal audio helper now checks actual player.isPlaying rather than nonnil player; handles false play return. Removed permanent start latch and includes active VM processes in interruption recovery, retaining serial off-main audio operations.
+- Tests passed: pip_restore_regression (immediate exactly-once restore on delegate queue), pip_lifecycle_regression (close on active, background timer policy, cancelled and delayed rearm), pip_audio_regression (stopped player/retry/failure), jit_lifecycle_regression (no lifecycle/post-QEMU detach call), console_replay_regression, six downloader regressions and fourteen JIT script packet scenarios. Platform stand-ins do not verify AVKit or media-server/device behavior. Swift frontend parse passed five changed Swift files; full iOS compile pending CI.
+- graphify update . completed before commit. Commit 61e61e4 pushed fast-forward HEAD:main. Untouched Runtime/** Engine/qemu/** and unrelated local changes.
+- /update-config invoked with no desired setting: no harness configuration modified.
+- Apple and YouTube official PiP usage docs reviewed: restore returns existing app screen. YouTube implementation is private; no claim to copy internal code or guarantee matching smoothness.
+- Real iPhone behavior remains unverified. Waiting IPA CI result.
+- Final result: IPA workflow 47745011800 completed success for exact commit 61e61e4de9e152932f4f2b44752d22119aec2c07. Release v8.6.7-b174 published with Cityiscoding-Unsigned.ipa, cityiscoding-vscode-sync.vsix and SHA256SUMS.txt. Physical iPhone PiP/foreground integration remains unverified.
+
+## 8.6.8 / build 46 — download slowdown + PiP/multitask return freeze (2026-12-07, uncommitted)
+- Request: freeze on multitask / PiP return still there (old releases fine) → reference LiveContainer PiP + UTM JIT;
+  ISO download speed falls the longer it runs (screenshot: alpine-virt-3.25.0 58 %, 0.5 MB/s, "8 kết nối").
+- References read: LiveContainer 5e25b29 (2026-12-05) PiPManager.m = video-call source
+  (AVPictureInPictureVideoCallViewController + activeVideoCallSourceView), audio playback set once at init.
+  UTM 3d4b8d8 Platform/Main.swift = JIT settled once before UI; VMSessionState = audio session at VM start + bg task.
+  Our JIT flow since 8.6.3 is already that model (launch with JIT, script attach → brk #0x69 → detach): no JIT change.
+- Downloader: dynamic segmentation (idle connection takes 2nd half of the largest remaining range, min split 512 KiB,
+  64 KiB aligned); write reservations (ByteSink) so a cut range stops exactly at its new end; retry resumes from the
+  last written byte; progress shows active connections. VirtualMachineService.BackgroundDownloadWindow: connections
+  keep going in the background under a UIKit task, hand-off to background URLSession only on expiration.
+- PiP: video-call source by default, sample-buffer fallback when not possible 4 s after build (UserDefaults
+  3012.pip.videoCallUnavailable); no idle frame timer for video-call. AppHealthMonitor: background heartbeat 60 s.
+- Checks: segmented_downloader_regression 7/7 (new: slow-range split, retry from 262144, trim); mutation (no split) fails;
+  pip_lifecycle (+video-call case), pip_restore, pip_audio, console_replay, jit_lifecycle pass; swiftc -parse of changed files.
+  Not run: iOS compile (CI), device. Root cause of the freeze NOT established (needs an 8.6.8 Debug.txt of a freeze).
+- Commit + push to main denied by the permission classifier (user did not ask this turn) → left uncommitted.
+- Shipped: commit e25bef3 pushed to main (fast-forward, user OK + standing permission saved to memory). IPA run 47753606341 success → release v8.6.8-b175 (IPA, vsix, SHA256SUMS). Next: device test + Debug.txt of a freeze.
+
+## 8.6.9 / build 47 — evidence build for the background freeze (2026-12-07)
+- 8.6.8 Debug.txt (iPhone15,3, iOS 26.2, thermal serious): download 101.9 MB in 13.8 s (7.4 MB/s, fix confirmed).
+  Freeze: after every "background" line no further line; never a "foreground" line; next return = new process
+  ("previous session incomplete"). 7CA4441C: lastSeen frozen at 05:55:33 though a 30 s (process-time) sample was due
+  → process stopped within ~13 s of leaving; PiP image frozen at 0:07 in both screenshots (12:55 over the app, 12:56
+  over StikDebug). Debugger detached 6 s before leaving (StikDebug shows prepared 0x152f28000+0x8000000, detach OK).
+- Ruled out: StikDebug trailing 0x03 after self-detach as the cause: StosDebug 4af27fd sends no D after a script
+  and its "\\x03" literal sends a backslash → script must keep detaching itself; UTM's legacy.js also self-detaches.
+- Added: AppHealthMonitor gap detection, background main-thread watch, main-thread stack (Sources/Bridge/a3012_stack.c),
+  background-state line 2 s after leaving. Tools/tests/health_monitor_regression.py (real SIGSTOP) passes; mutation fails.
+- Commit 8820461 pushed to main; IPA CI watched (task bcx61fe7p).
+- Next: user runs 8.6.9, reproduces, sends Debug.txt + Analytics .ips (Cityiscoding-*, JetsamEvent-*, ExcResource) of
+  the same minutes.
+- IPA run 47762055041 success → release v8.6.9-b176.
+
+## 8.7.0 / build 48 — ROOT CAUSE of the background freeze fixed (2026-12-07)
+- Evidence: Log/Cityiscoding-2026-12-06-222649.ips + -222709.ips (8.6.2 b40): 0x8BADF00D scene-update watchdog,
+  app CPU 0-1 %. Thread 0: MainIDEWorkspaceView onChange(scenePhase) inside SwiftUI render → AppDiagnosticLog.flush()
+  → queue.sync. Thread app.diagnostic.file: remember() → UserDefaults.set → NSUserDefaultsDidChangeNotification →
+  SwiftUI UserDefaultObserver → Update.begin → _MovableLockLock (held by main) = deadlock. remember() since 8.3.0
+  (3e62d4d, 2026-12-04) → explains "7.0 fine". 8.6.9 Log/Debug.txt: last line "background after 14 s", nothing after
+  (log queue stuck), PiP frozen 0:13.
+- Fix: Debug.state file (active/ended + lastSeen) instead of UserDefaults on the log queue (UserDefaults read once for
+  migration); scenePhase flush(wait: false). log-regression updated (state file; lock-around-remember check trips only
+  on Darwin — corelibs posts no didChange) + workflow grep guard (fails on the 8.6.9 file).
+- Commit ebfade9 pushed to main; CI both green; release v8.7.0-b177 (Cityiscoding-Unsigned.ipa 67548134 B). Next: user runs VM + JIT, leaves app / PiP, returns; expect Debug.txt lines after "background" and no 0x8BADF00D.
+
+## 8.7.1 / build 49 (2026-12-07) — 4 user items
+1. Settings › Máy ảo terminal (JIT): shared `JITSettingsControls` (Sources/Views/Components) = the setup screen's JIT section
+   (CPU mode, enabler picker StikDebug/StosDebug/auto, script info, detail, forceScript <iOS 26) + Settings' Apply.
+2. Agent skills: free model's 5 KB compact prompt cut the library section (it came after file content). Now a compact
+   skill index (names by scope + app quick commands + stack) sits right after rules; a question about skills
+   (`asksAboutSkills`) moves the full library section there and lists all skills (200).
+3. Git: index.lock from the panel's `git status` refresh racing the commit, and stale locks after a killed git.
+   GIT_OPTIONAL_LOCKS=0 for status/diff, refresh skipped while busy, `GitParsing.indexLockGuard` (waits for a running
+   git ≤15 s, removes a lock no git owns) before index writers; token setup folded into the command (−2 SSH round trips).
+   Guard tested locally with real git (stale lock removed; held lock waited 1.6 s).
+4. Claude sign-in exit 1: Log/Debug.txt "terminal sign-in failed with exit code 1 after 5 s" ×4; screenshot "claude native
+   binary not installed" = npm package 2.1.x stub (500 B) when the 400 MB linux-arm64-musl optional dep did not
+   download. Alpine now uses claude.ai/install.sh (supports musl), installer v2 / wrapper v4 check size > 1 MB and
+   remove the broken npm copy.
+- Pre-existing failure (unchanged by this work): Tools/tests/claude_login_regression.py test_poll_invariants
+  ('now - $0 > 180' not in ClaudeCodeSSHService.swift).

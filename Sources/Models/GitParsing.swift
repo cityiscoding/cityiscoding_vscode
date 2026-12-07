@@ -251,6 +251,22 @@ public enum GitParsing {
     fi
     """
 
+    /// Before a command that writes the index. Another git (the terminal, a status) holds `.git/index.lock` for a
+    /// moment: wait for it. A lock no running git owns is left by a git that was killed (an SSH timeout, the VM
+    /// stopped): git never removes it itself and refuses every later commit ("Unable to create …/index.lock: File
+    /// exists"), so it is removed, and that is said in the output.
+    public static let indexLockGuard = """
+    L="$(git rev-parse --git-path index.lock 2>/dev/null)"
+    if [ -n "$L" ] && [ -e "$L" ]; then
+      i=0
+      while [ -e "$L" ] && [ $i -lt 30 ] && { pgrep -x git >/dev/null 2>&1 || ps -o comm= 2>/dev/null | grep -qx git; }; do sleep 0.5; i=$((i+1)); done
+      if [ -e "$L" ] && ! { pgrep -x git >/dev/null 2>&1 || ps -o comm= 2>/dev/null | grep -qx git; }; then
+        rm -f "$L" && echo "Cityiscoding: đã gỡ khoá .git/index.lock cũ (một lệnh git trước đó bị ngắt giữa chừng)."
+      fi
+    fi
+
+    """
+
     /// The marker line of that block (the app's own clone writes the same block, so the script then skips it).
     public static let heavyExcludeMarker = "# cityiscoding: caches"
     public static let heavyExcludePatterns = [

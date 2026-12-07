@@ -585,18 +585,44 @@ public final class AgentSkillLibrary: ObservableObject {
             .sorted { $0.1 + 0.6 * $0.2 > $1.1 + 0.6 * $1.2 }
     }
 
+    /// "skill", "kỹ năng": the user is asking about the skills themselves (what is installed, which to use).
+    public nonisolated static func asksAboutSkills(_ prompt: String) -> Bool {
+        let lowered = prompt.lowercased()
+        return ["skill", "kỹ năng", "kĩ năng", "ky nang", "plugin"].contains { lowered.contains($0) }
+    }
+
+    /// Every skill by name, in a few hundred bytes: the system prompt puts it next to the rules, so even a small
+    /// endpoint (a free model's 5 KB prompt, where the full library section is cut away) knows what is installed.
+    /// `quickCommands` are the app's own slash commands (/fix, /ui…). Empty when nothing is installed.
+    public func compactIndex(quickCommands: [String], bytes: Int = 900) -> String {
+        guard !skills.isEmpty || !quickCommands.isEmpty else { return "" }
+        let grouped = Dictionary(grouping: skills, by: \.scope)
+        var lines = ["Skills installed in Cityiscoding (this is the system's skill list; when asked what skills exist, list these, never say none are provided). The user calls one with /name, matching ones are applied automatically:"]
+        let scopes: [(LibrarySkillScope, String)] = [(.project, "project"), (.global, "personal, every project"), (.builtIn, "built in")]
+        for (scope, label) in scopes {
+            let names = (grouped[scope] ?? []).map { "/" + $0.name }
+            if !names.isEmpty { lines.append("- \(label) (\(names.count)): " + names.joined(separator: " ")) }
+        }
+        if !quickCommands.isEmpty { lines.append("- app quick commands: " + quickCommands.joined(separator: " ")) }
+        if !stack.isEmpty { lines.append("- project stack: " + stack.joined(separator: ", ")) }
+        lines.append("Search and install more: /find-skills <keywords>, /add-skill owner/repo@skill.")
+        let text = lines.joined(separator: "\n")
+        guard text.utf8.count > bytes else { return text }
+        return String(decoding: text.utf8.prefix(bytes), as: UTF8.self) + "…"
+    }
+
     /// Prompt section: a one-line index of every skill + the full text of the ones that match (or were typed).
     public func promptSection(for prompt: String, explicit: [LibrarySkill]) -> String {
         guard !skills.isEmpty else { return "" }
         // BM25 scores stay low while the library is small, so a request that talks about skills also gets find-skills.
-        let lowered = prompt.lowercased()
-        let asksForSkills = autoUse && (lowered.contains("skill") || lowered.contains("kỹ năng") || lowered.contains("kĩ năng"))
+        let asksForSkills = autoUse && Self.asksAboutSkills(prompt)
         let finder = asksForSkills ? skills.filter { $0.name == Self.findSkillsBuiltIn.name } : []
         let picked = (explicit + relevant(for: prompt) + finder).reduce(into: [LibrarySkill]()) { list, skill in
             if !list.contains(where: { $0.id == skill.id }) { list.append(skill) }
         }
         var parts: [String] = []
-        let index = skills.prefix(40).map { "- /\($0.name): \($0.description.prefix(110))" }.joined(separator: "\n")
+        // A question about the skills lists all of them; otherwise the first 40 (the compact index names the rest).
+        let index = skills.prefix(Self.asksAboutSkills(prompt) ? 200 : 40).map { "- /\($0.name): \($0.description.prefix(110))" }.joined(separator: "\n")
         let stackLine = stack.isEmpty ? "" : "Project stack (detected from its manifests): \(stack.joined(separator: ", ")).\n"
         parts.append(Self.sectionTitle + " (SKILL.md, \(skills.count)). \(stackLine)Follow a skill's steps instead of improvising when it fits the task; the user can call one with /name:\n" + index)
         for skill in picked.prefix(3) {

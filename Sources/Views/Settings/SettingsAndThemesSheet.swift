@@ -405,32 +405,10 @@ public struct SettingsAndThemesSheet: View {
                 }
 
                 Section {
-                    if vms.interpreterAvailable() {
-                        Picker(preferences.tr("Chế độ CPU máy ảo", "VM CPU mode"), selection: $vms.cpuMode) {
-                            ForEach(VirtualMachineService.CPUMode.allCases) { mode in
-                                Text(mode.title).tag(mode)
-                            }
-                        }
-                    Button(preferences.tr("Áp dụng chế độ CPU", "Apply CPU mode")) {
-                        Task { await vms.applyCPUMode(vms.cpuMode) }
-                    }
-                    .disabled(vms.switchingToJIT)
-                    }
-                    Text(vms.cpuSummary)
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                    Label(
-                        jit.isEnabled ? preferences.tr("JIT đang bật", "JIT is on") : preferences.tr("JIT đang tắt", "JIT is off"),
-                        systemImage: jit.isEnabled ? "bolt.fill" : "bolt.slash"
-                    )
-                    .foregroundColor(jit.isEnabled ? .green : .orange)
+                    // The same JIT choices as the first terminal setup (enabler app, script, CPU mode).
+                    JITSettingsControls(preferences: preferences, applyCPUMode: true)
                     if vms.switchingToJIT {
                         HStack { ProgressView(); Text(vms.busyMessage.isEmpty ? preferences.tr("Đang chuyển chế độ CPU…", "Switching CPU mode…") : vms.busyMessage).font(.footnote) }
-                    }
-                    if !jit.isEnabled {
-                        Button(preferences.tr("Bật JIT ngay", "Enable JIT now")) {
-                            jit.requestForVirtualMachine()
-                        }
                     }
                     if vms.jitUpgradeAvailable {
                         Button(preferences.tr("Khởi động lại máy ảo với JIT", "Restart VM with JIT")) {
@@ -441,8 +419,8 @@ public struct SettingsAndThemesSheet: View {
                     Text(preferences.tr("Máy ảo terminal (JIT)", "Terminal VM (JIT)"))
                 } footer: {
                     Text(preferences.tr(
-                        "JIT nhanh hơn nhiều. Không JIT dùng cùng ổ đĩa, chậm hơn. Đổi chế độ sẽ tắt máy ảo rồi bật lại; nếu engine kia đã nạp trong phiên này hãy đóng hẳn app rồi mở lại.",
-                        "JIT is much faster. No-JIT uses the same disk, slower. Switching stops and starts the VM; if the other engine is already loaded, fully close and reopen the app."
+                        "JIT nhanh hơn nhiều. Không JIT dùng cùng ổ đĩa, chậm hơn. Đổi chế độ CPU sẽ tắt máy ảo rồi bật lại; nếu engine kia đã nạp trong phiên này hãy đóng hẳn app rồi mở lại. Trình bật JIT mới được dùng từ lần khởi động máy ảo kế tiếp.",
+                        "JIT is much faster. No-JIT uses the same disk, slower. Switching the CPU mode stops and starts the VM; if the other engine is already loaded, fully close and reopen the app. A new JIT enabler is used from the next VM start."
                     ))
                 }
 

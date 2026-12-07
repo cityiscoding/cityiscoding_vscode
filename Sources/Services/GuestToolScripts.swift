@@ -193,16 +193,21 @@ public enum GuestToolScripts {
     /usr/local/bin/node --version
     """#
 
-    /// Installs or updates the official Claude Code. Debian / Ubuntu: Anthropic's native installer, kept on the VM
-    /// disk (the VM's home is a folder shared with the iPhone). Alpine: the official npm package, system ripgrep.
+    /// Installs or updates the official Claude Code with Anthropic's native installer (https://claude.ai/install.sh),
+    /// kept on the VM disk (the VM's home is a folder shared with the iPhone). Alpine too: the installer picks the
+    /// linux-arm64-musl build, which needs libgcc, libstdc++ and the system ripgrep. Until 8.7.0 Alpine used the npm
+    /// package; its 400 MB platform binary often failed to download in the VM and npm skips a failed optional
+    /// dependency, leaving a 500-byte stub that only prints "claude native binary not installed" (sign-in exit 1).
     public static let claudeInstall = #"""
     #!/bin/sh
-    # cityiscoding-claude-install v1 [--update]
+    # cityiscoding-claude-install v2 [--update]
     H=/var/lib/cityiscoding-home
     NATIVE=$H/.local/bin/claude
     say() { echo "Cityiscoding: $*"; }
     mkdir -p "$H" /var/lock
-    installed() { [ -x "$NATIVE" ] || { [ -f /etc/alpine-release ] && [ -x /usr/local/bin/claude ]; }; }
+    # A real program is tens of MB; the npm package's stub is a 500-byte script.
+    big() { [ -x "$1" ] && [ "$(wc -c < "$1" 2>/dev/null || echo 0)" -gt 1000000 ]; }
+    installed() { big "$NATIVE"; }
     if command -v flock >/dev/null 2>&1; then
       exec 9>/var/lock/cityiscoding-claude.lock
       if ! flock -n 9; then
@@ -212,12 +217,14 @@ public enum GuestToolScripts {
       fi
     fi
     if [ -f /etc/alpine-release ]; then
-      say "đang cài Claude Code (gói npm chính thức)…"
-      apk --wait 900 add --no-cache nodejs npm libgcc libstdc++ ripgrep bash curl util-linux-misc || { say "cài gói thất bại"; exit 1; }
-      npm install -g @anthropic-ai/claude-code@latest
-      exit $?
-    fi
-    if ! command -v curl >/dev/null 2>&1 || ! command -v bash >/dev/null 2>&1; then
+      say "cài thư viện cho Claude Code (libgcc, libstdc++, ripgrep)…"
+      apk --wait 900 add --no-cache libgcc libstdc++ ripgrep bash curl util-linux-misc || { say "cài gói thất bại"; exit 1; }
+      # The npm copy of earlier builds: a stub when its platform binary never arrived. It sits ahead on PATH.
+      if [ -e /usr/local/lib/node_modules/@anthropic-ai/claude-code ] && ! big /usr/local/bin/claude; then
+        say "gỡ bản npm hỏng (thiếu chương trình chính)…"
+        rm -rf /usr/local/lib/node_modules/@anthropic-ai/claude-code /usr/local/bin/claude
+      fi
+    elif ! command -v curl >/dev/null 2>&1 || ! command -v bash >/dev/null 2>&1; then
       say "cài curl…"
       /usr/local/sbin/cityiscoding-apt-heal >/dev/null 2>&1
       apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends curl ca-certificates bash || { say "không cài được curl"; exit 1; }
@@ -241,7 +248,7 @@ public enum GuestToolScripts {
     rc=$?
     kill "$beat" 2>/dev/null
     rm -f "$F"
-    if [ $rc -ne 0 ] || [ ! -x "$NATIVE" ]; then
+    if [ $rc -ne 0 ] || ! big "$NATIVE"; then
       say "cài Claude Code thất bại (mã $rc). Máy ảo cần đủ RAM: tắt bớt tiến trình, hoặc tăng RAM trong cài đặt máy ảo."
       exit 1
     fi
@@ -250,14 +257,15 @@ public enum GuestToolScripts {
 
     /// What `claude` is in the VM: the official program, run unchanged. The marker in the second line is how the
     /// boot hooks know whether the one on the disk is current.
-    public static let claudeWrapperMarker = "cityiscoding-vm-claude v3"
+    public static let claudeWrapperMarker = "cityiscoding-vm-claude v4"
     public static let claudeWrapper = #"""
     #!/bin/sh
-    # cityiscoding-vm-claude v3: runs the official Claude Code unchanged; installs it first when it is missing.
+    # cityiscoding-vm-claude v4: runs the official Claude Code unchanged; installs it first when it is missing.
     NATIVE=/var/lib/cityiscoding-home/.local/bin/claude
+    big() { [ -x "$1" ] && [ "$(wc -c < "$1" 2>/dev/null || echo 0)" -gt 1000000 ]; }
     real() {
-      if [ -x "$NATIVE" ]; then echo "$NATIVE"
-      elif [ -f /etc/alpine-release ] && [ -x /usr/local/bin/claude ]; then echo /usr/local/bin/claude
+      if big "$NATIVE"; then echo "$NATIVE"
+      elif [ -f /etc/alpine-release ] && big /usr/local/bin/claude; then echo /usr/local/bin/claude
       else return 1; fi
     }
     if [ "${1:-}" = --cityiscoding-installed ]; then real >/dev/null; exit; fi
