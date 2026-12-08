@@ -655,9 +655,11 @@ exit 0
         }
     }
 
-    /// One prompt through `claude -p` in the terminal VM for the generic agent path (provider format `.claudeCode`).
-    /// The agent panel uses the richer `send` (streamed tool steps) instead.
-    public static func answerForAgent(system: String, history: [AIChatTurn], model: String) async throws -> String {
+    /// One prompt through `claude -p` in the terminal VM for the generic agent path (provider format `.claudeCode`),
+    /// streamed: text arrives token by token (`--include-partial-messages`; an older CLI without it streams whole
+    /// messages). The agent panel's own Claude chat uses the richer `send` (tool steps) instead.
+    public static func streamAgent(system: String, history: [AIChatTurn], model: String,
+                                   emit: @escaping (String) -> Void) async throws {
         let service = ClaudeCodeSSHService.vm
         let host = VMGuestSSH.shared
         guard await AlpineRuntimeService.shared.prepare(), host.isConnected else {
@@ -668,21 +670,88 @@ exit 0
         for turn in history {
             transcript.append((turn.role.rawValue == "user" ? "User: " : "Assistant: ") + turn.text)
         }
-        let prompt = transcript.joined(separator: "\n\n")
-        let b64 = Data(prompt.utf8).base64EncodedString()
+        let b64 = Data(transcript.joined(separator: "\n\n").utf8).base64EncodedString()
         let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let modelArg = (trimmedModel.isEmpty || trimmedModel == "default") ? "" : " --model " + SSHWorkspaceService.shellQuote(trimmedModel)
+        let id = "a" + String(UUID().uuidString.prefix(8)).lowercased()
         let script = Scripts.prelude(vm: true) + """
-        printf %s '\(b64)' | base64 -d > "$D/agent.prompt"
+        printf %s '\(b64)' | base64 -d > "$D/\(id).prompt"
         cd \(service.remoteDirectoryExpression()) 2>/dev/null || cd "$HOME"
-        claude -p --output-format text\(modelArg) < "$D/agent.prompt" 2>&1
-        RC=$?; rm -f "$D/agent.prompt"; exit $RC
+        run() { claude -p --output-format stream-json --verbose\(modelArg) "$@" < "$D/\(id).prompt" 2>"$D/\(id).err"; }
+        run --include-partial-messages; RC=$?
+        # A CLI older than --include-partial-messages says so at once: run again without it (whole messages).
+        if [ $RC != 0 ] && grep -qi 'unknown option\\|include-partial' "$D/\(id).err"; then run; RC=$?; fi
+        [ $RC != 0 ] && cat "$D/\(id).err"
+        rm -f "$D/\(id).prompt" "$D/\(id).err"; exit $RC
         """
-        let result = await host.run(script, timeout: 30 * 60)
-        guard result.code == 0 else {
-            throw NSError(domain: "ClaudeCode", code: Int(result.code), userInfo: [NSLocalizedDescriptionKey: result.output.isEmpty ? "claude -p lỗi (mã \(result.code))" : String(result.output.suffix(800))])
+
+        final class RunState {
+            var buffer: [UInt8] = []
+            var reader = ClaudeStreamReader()
+            var plain = ""
+            var errors = ""
+            var process: AlpineProcess?
         }
-        return result.output
+        let state = RunState()
+        let probe = AIStreamProbe.current
+        func handle(_ line: String) {
+            let clean = Self.stripANSI(line)
+            guard let events = state.reader.read(clean) else {
+                // Not stream-json: the CLI's error text (sign-in, unknown model) or the shell's.
+                if !clean.trimmingCharacters(in: .whitespaces).isEmpty { state.plain += clean + "\n" }
+                return
+            }
+            for event in events {
+                switch event {
+                case .text(let text): emit(text)
+                case .model(let name): probe?.noteModel(name)
+                case .error(let message): state.errors += message + "\n"
+                }
+            }
+        }
+
+        let code: Int32 = await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Int32, Never>) in
+                let process = host.startProcess(program: "/bin/sh", arguments: ["-c", script],
+                                                environment: ["TERM": "dumb", "NO_COLOR": "1"], cwd: "/root")
+                state.process = process
+                var resumed = false
+                let liveness = host.watchLiveness(process)
+                let watchdog = DispatchWorkItem { [weak process] in process?.signal(15) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 30 * 60, execute: watchdog)
+                process.onOutput = { bytes in
+                    state.buffer.append(contentsOf: bytes)
+                    while let nl = state.buffer.firstIndex(of: 0x0A) {
+                        let line = String(decoding: state.buffer[..<nl], as: UTF8.self)
+                        state.buffer.removeSubrange(...nl)
+                        handle(line)
+                    }
+                }
+                process.onExit = { status in
+                    liveness.cancel()
+                    watchdog.cancel()
+                    guard !resumed else { return }
+                    resumed = true
+                    if !state.buffer.isEmpty { handle(String(decoding: state.buffer, as: UTF8.self)); state.buffer.removeAll() }
+                    cont.resume(returning: status > 255 ? status >> 8 : status)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in state.process?.signal(15) }
+        }
+        try Task.checkCancellation()
+        // The CLI reported success and the answer arrived: a lost exit status from the transport does not undo that.
+        let succeeded = state.reader.finishedWithError == false && state.reader.sawText
+        guard code == 0 || succeeded, state.reader.finishedWithError != true else {
+            let detail = (state.errors + state.plain).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw NSError(domain: "ClaudeCode", code: Int(code == 0 ? 1 : code), userInfo: [NSLocalizedDescriptionKey:
+                detail.isEmpty ? "claude -p lỗi (mã \(code))" : String(detail.suffix(800))])
+        }
+        if !state.reader.sawText {
+            let plain = state.plain.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !plain.isEmpty else { throw AIProviderError.emptyResponse }
+            emit(plain)
+        }
     }
 
     public func beginLogin(ssh: any ClaudeShellHost) async {
@@ -761,6 +830,15 @@ exit 0
         loginTask = Task { await self.pollLogin(runID: runID, ssh: ssh) }
     }
 
+    /// Sign-in polling limits, in seconds (checked by Tools/tests-rs). No SSH answer for `loginTransportLimit` ends the
+    /// wait; with no sign-in URL yet, no new output for `loginIdleLimit` does too; an unused URL expires after
+    /// `loginURLLifetime`; the whole sign-in stops after `loginTotalLimit`; one poll waits `loginPollTimeout` at most.
+    nonisolated static let loginTransportLimit: TimeInterval = 150
+    nonisolated static let loginIdleLimit: TimeInterval = 180
+    nonisolated static let loginURLLifetime: TimeInterval = 15 * 60
+    nonisolated static let loginTotalLimit: TimeInterval = 25 * 60
+    nonisolated static let loginPollTimeout: TimeInterval = 25
+
     private func pollLogin(runID: String, ssh: any ClaudeShellHost) async {
         let startedAt = ProcessInfo.processInfo.systemUptime
         var lastVisible = ""
@@ -770,10 +848,10 @@ exit 0
         var lastTransportAt = startedAt
         var lastCPU = -1
         // Installing first (when missing) takes many minutes on an emulated CPU.
-        while !Task.isCancelled, loginRunID == runID, ProcessInfo.processInfo.systemUptime - startedAt < 25 * 60 {
+        while !Task.isCancelled, loginRunID == runID, ProcessInfo.processInfo.systemUptime - startedAt < Self.loginTotalLimit {
             let command = loginPrelude(runID) + "P=$(cat \"$D/login.pid\" 2>/dev/null); if kill -0 \"$P\" 2>/dev/null; then echo __CC_ALIVE__; fi\n" + Self.loginCPUProbe
                 + "tail -c 8000 \"$D/login.out\" 2>/dev/null\nprintf '\\n__CC_LOGIN_DONE__:%s\\n' \"$(cat \"$D/login.done\" 2>/dev/null)\"\n"
-            let output = await ssh.executeCommand(command, timeout: 25)
+            let output = await ssh.executeCommand(command, timeout: Self.loginPollTimeout)
             guard !Task.isCancelled, loginRunID == runID else { return }
             let now = ProcessInfo.processInfo.systemUptime
             let doneMarker = "__CC_LOGIN_DONE__:"
@@ -785,10 +863,10 @@ exit 0
             // A dropped SSH channel (no marker) is not the end of the login: it keeps running detached.
             guard text.contains(doneMarker) else {
                 // Each poll now gives up after 25 s, so a busy VM gets several tries before the sign-in is dropped.
-                if now - lastTransportAt > 150 {
+                if now - lastTransportAt > Self.loginTransportLimit {
                     await cleanupLogin(runID, ssh: ssh)
                     guard loginRunID == runID else { return }
-                    loginPhase = .failed("Không đọc được trạng thái CLI qua SSH trong 150 giây. Kết nối lại và thử lại.")
+                    loginPhase = .failed("Không đọc được trạng thái CLI qua SSH trong \(Int(Self.loginTransportLimit)) giây. Kết nối lại và thử lại.")
                     return
                 }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -823,8 +901,8 @@ exit 0
                 codeSubmittedAt = nil
                 loginMessage = "CLI chưa xác nhận mã. Có thể gửi lại mã hoặc bắt đầu phiên mới."
             }
-            if (urlSeenAt.map { now - $0 > 15 * 60 } ?? false)
-                || (loginURL == nil && now - lastChange > 180) {
+            if (urlSeenAt.map { now - $0 > Self.loginURLLifetime } ?? false)
+                || (loginURL == nil && now - lastChange > Self.loginIdleLimit) {
                 await cleanupLogin(runID, ssh: ssh)
                 guard loginRunID == runID else { return }
                 let ran: String = cliStartedAt.map { " (đã chạy \(Int(now - $0)) s)" } ?? ""

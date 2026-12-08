@@ -578,8 +578,8 @@ public enum AIProviderClient {
                                 temperature: temperature, maxTokens: maxOutputTokens)
                             for try await chunk in stream { emit(chunk) }
                         case .claudeCode:
-                            let text = try await ClaudeCodeSSHService.answerForAgent(system: systemPrompt, history: history, model: model)
-                            emit(text)
+                            // Streamed token by token (it waited for the whole answer before: first data after 1m36s).
+                            try await ClaudeCodeSSHService.streamAgent(system: systemPrompt, history: history, model: model, emit: emit)
                         case .copilotCLI:
                             // Copilot's own agent in the project folder; its answer streams in as it is printed.
                             try await CopilotCLIService.streamAgent(system: systemPrompt, history: history, model: model, emit: emit)

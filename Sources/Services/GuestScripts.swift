@@ -1162,6 +1162,48 @@ public enum GuestScripts {
     /// The desktop user: no password (the screen and sudo never ask), auto-login to Xfce.
     public static let desktopUser = "cityiscoding"
 
+    /// The desktop VMs' clock: the user's own time zone (the emulated RTC stays UTC).
+    public static let desktopTimeZone = "Asia/Ho_Chi_Minh"
+
+    /// Shared by the Alpine (chroot) and Debian (in-target) desktop installs, run as root after the user exists:
+    /// Vietnam time, Vietnamese session language, fcitx5 + Unikey (Ctrl+Space switches between English and Vietnamese),
+    /// and a second way to mount the iPhone shares: at login (sudo), in case the boot hook did not run or failed.
+    /// The light browser (Falkon) is in each distribution's package list.
+    public static let desktopRegional = #"""
+    # Việt Nam: giờ, ngôn ngữ, bộ gõ / time zone, language, input method
+    TZ3012=\#(desktopTimeZone)
+    if [ -e "/usr/share/zoneinfo/$TZ3012" ]; then
+      ln -sf "/usr/share/zoneinfo/$TZ3012" /etc/localtime; echo "$TZ3012" > /etc/timezone
+    fi
+    if [ -f /etc/locale.gen ]; then
+      sed -i -E 's/^# *(vi_VN\.UTF-8 UTF-8)/\1/; s/^# *(en_US\.UTF-8 UTF-8)/\1/' /etc/locale.gen
+      locale-gen >/dev/null 2>&1
+      update-locale LANG=vi_VN.UTF-8 >/dev/null 2>&1
+    fi
+    mkdir -p /etc/profile.d /etc/xdg/autostart
+    printf 'export LANG=vi_VN.UTF-8\nexport GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx XMODIFIERS=@im=fcitx SDL_IM_MODULE=fcitx\n' \
+      > /etc/profile.d/cityiscoding-vi.sh
+    for v in GTK_IM_MODULE=fcitx QT_IM_MODULE=fcitx XMODIFIERS=@im=fcitx; do
+      grep -qx "$v" /etc/environment 2>/dev/null || echo "$v" >> /etc/environment
+    done
+    [ -e /etc/xdg/autostart/org.fcitx.Fcitx5.desktop ] ||
+      printf '[Desktop Entry]\nType=Application\nName=Fcitx 5\nExec=fcitx5 -d\nNoDisplay=true\n' > /etc/xdg/autostart/cityiscoding-fcitx5.desktop
+    for h in /etc/skel /home/*; do
+      [ -d "$h" ] || continue
+      mkdir -p "$h/.config/fcitx5"
+      [ -f "$h/.config/fcitx5/profile" ] ||
+        printf '[Groups/0]\nName=Default\nDefault Layout=us\nDefaultIM=keyboard-us\n\n[Groups/0/Items/0]\nName=keyboard-us\nLayout=\n\n[Groups/0/Items/1]\nName=unikey\nLayout=\n\n[GroupOrder]\n0=Default\n' \
+          > "$h/.config/fcitx5/profile"
+      [ "$h" = /etc/skel ] || chown -R "$(stat -c %u:%g "$h")" "$h/.config"
+    done
+    mkdir -p /usr/local/bin
+    printf '#!/bin/sh\nmountpoint -q /mnt/3012/root 2>/dev/null && exit 0\nsudo -n /bin/sh /usr/local/sbin/cityiscoding-desktop-shares --boot >>/tmp/cityiscoding-shares.log 2>&1\n' \
+      > /usr/local/bin/cityiscoding-shares-login
+    chmod 755 /usr/local/bin/cityiscoding-shares-login
+    printf '[Desktop Entry]\nType=Application\nName=Cityiscoding shares\nExec=/usr/local/bin/cityiscoding-shares-login\nNoDisplay=true\n' \
+      > /etc/xdg/autostart/cityiscoding-shares.desktop
+    """#
+
     /// The GRUB commands for a desktop VM: same unattended installer, kernel console on the screen and the serial port
     /// (the app follows the install there), the desktop's preseed.
     public static func netinstDesktopGrubCommands(server: String, kernel: String, initrd: String) -> [String] {
@@ -1187,7 +1229,9 @@ public enum GuestScripts {
         text = text.replacingOccurrences(
             of: "d-i pkgsel/include string openssh-server sudo git curl ca-certificates tmux socat rsync procps psmisc nano less unzip",
             with: "d-i pkgsel/include string sudo acpid dbus-x11 xorg lightdm lightdm-gtk-greeter xfce4 xfce4-terminal "
-                + "fonts-dejavu-core git curl ca-certificates nano less unzip")
+                + "fonts-dejavu-core git curl ca-certificates nano less unzip locales tzdata falkon "
+                + "fcitx5 fcitx5-unikey fcitx5-frontend-gtk3 fcitx5-frontend-qt6")
+        text = text.replacingOccurrences(of: "d-i time/zone string UTC", with: "d-i time/zone string \(desktopTimeZone)")
         text = text.replacingOccurrences(of: "d-i debian-installer/add-kernel-opts string console=ttyAMA0",
                                          with: "d-i debian-installer/add-kernel-opts string console=tty1 console=ttyAMA0")
         text = text.replacingOccurrences(
@@ -1200,6 +1244,7 @@ public enum GuestScripts {
         d-i apt-setup/cdrom/set-failed boolean false
         d-i apt-setup/disable-cdrom-entries boolean true
         d-i hw-detect/load_firmware boolean false
+        d-i localechooser/supported-locales multiselect en_US.UTF-8, vi_VN.UTF-8
 
         """
         return text
@@ -1236,6 +1281,7 @@ public enum GuestScripts {
     WantedBy=multi-user.target
     EOF
     systemctl enable cityiscoding-shares.service acpid.service lightdm.service >/dev/null 2>&1
+    \#(desktopRegional)
     systemctl set-default graphical.target >/dev/null 2>&1
     sed -i -E 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=0/' /etc/default/grub
     update-grub >/dev/null 2>&1
@@ -1258,7 +1304,7 @@ public enum GuestScripts {
     }
 
     private static let alpineDesktopPart = #"""
-    echo "Cityiscoding: [2/2] cài giao diện Xfce (tải ~300 MB, lâu nhất) / installing the Xfce desktop…"
+    echo "Cityiscoding: [2/2] cài giao diện Xfce, tiếng Việt, Falkon (tải ~700 MB, lâu nhất) / installing the Xfce desktop…"
     mkdir -p /tmp/r && mount "$ROOTDEV" /tmp/r || exit 4
     for d in dev proc sys; do mount --bind /$d /tmp/r/$d; done
     cp /etc/resolv.conf /tmp/r/etc/resolv.conf 2>/dev/null
@@ -1270,6 +1316,10 @@ public enum GuestScripts {
     apk update >/dev/null || exit 5
     apk add xorg-server xf86-input-libinput eudev mesa-dri-gallium dbus dbus-x11 elogind polkit-elogind \
       lightdm lightdm-gtk-greeter xfce4 xfce4-terminal font-dejavu sudo || exit 6
+    # Vietnamese and the light browser: a missing extra must not cost the whole desktop.
+    apk add tzdata musl-locales fcitx5 fcitx5-unikey fcitx5-gtk3 fcitx5-qt falkon xfce4-panel-lang xfce4-session-lang \
+      xfce4-settings-lang xfdesktop-lang xfwm4-lang thunar-lang xfce4-terminal-lang lightdm-gtk-greeter-lang ||
+      echo "Cityiscoding: CẢNH BÁO / WARNING: thiếu gói tiếng Việt hoặc trình duyệt / Vietnamese or browser packages missing"
     rc-update del mdev sysinit >/dev/null 2>&1
     for s in udev udev-trigger udev-settle; do rc-update add $s sysinit >/dev/null; done
     rc-update add udev-postmount default >/dev/null
@@ -1285,8 +1335,9 @@ public enum GuestScripts {
     X=/etc/xdg/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml
     [ -f "$X" ] && sed -i -E 's/(name="use_compositing" type="bool" value=)"true"/\1"false"/' "$X"
     mkdir -p /etc/local.d
-    printf '#!/bin/sh\n/bin/sh /usr/local/sbin/cityiscoding-desktop-shares --boot >/dev/null 2>&1\n' > /etc/local.d/cityiscoding-shares.start
+    printf '#!/bin/sh\n/bin/sh /usr/local/sbin/cityiscoding-desktop-shares --boot >/var/log/cityiscoding-shares.log 2>&1\n' > /etc/local.d/cityiscoding-shares.start
     chmod 755 /etc/local.d/cityiscoding-shares.start
+    \#(desktopRegional)
     exit 0
     DESKTOP_3012
 

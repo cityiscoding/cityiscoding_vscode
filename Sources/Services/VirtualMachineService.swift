@@ -650,9 +650,10 @@ public final class VirtualMachineService: ObservableObject {
         default: physicalDefault = 768
         }
         let available = Int(os_proc_available_memory() / 1_048_576)
-        guard available > 0 else { return physicalDefault }
+        guard available > 0 else { return max(512, min(physicalDefault, autoMemoryGrowthLimitMB)) }
         let budget = max(512, ((available - translationCacheMB - 384) / 256) * 256)
-        return min(physicalDefault, budget)
+        // A new terminal VM starts at the size Auto RAM keeps in the background (1280 MiB on a 6 GB iPhone).
+        return max(512, min(physicalDefault, budget, autoMemoryGrowthLimitMB))
     }
 
     /// Headroom left to the app itself (editor, SwiftUI, file cache, SSH) and iOS on top of the engine reserve.
@@ -660,17 +661,19 @@ public final class VirtualMachineService: ObservableObject {
 
     /// Guest RAM for an `autoMemory` terminal VM, in 256 MB steps, capped by the device maximum, never under the
     /// distro minimum; nil when the available memory is unknown. The configured size stays when it fits, grows only up
-    /// to `backgroundSafeMB` (and what the app can spare above engine + headroom), and shrinks to what fits when memory
-    /// is short. Growing to everything free was a trap: file work (clone, installs) fills the guest's RAM with page cache,
-    /// QEMU never gets those pages back, and iOS ends a background app that holds that much once the app on screen
-    /// needs memory.
+    /// to `backgroundSafeMB` (and what the app can spare above engine + headroom), shrinks to it when it is bigger,
+    /// and to what fits when memory is short. Growing to everything free was a trap: file work (clone, installs) fills
+    /// the guest's RAM with page cache, QEMU never gets those pages back, and iOS ends a background app that holds
+    /// that much once the app on screen needs memory.
     nonisolated static func autoMemoryMB(current: Int, minimum: Int, availableMB: Int, reserveMB: Int,
                                          maximum: Int? = nil, physicalMB: Int? = nil) -> Int? {
         guard availableMB > 0 else { return nil }
         let cap = maximum ?? maximumMemoryMB
         let fit = ((availableMB - reserveMB - autoMemoryHeadroomMB) / 256) * 256
         let safe = backgroundSafeMB(physicalMB: physicalMB ?? physicalMemoryMB, reserveMB: reserveMB)
-        let target = current + reserveMB <= availableMB ? max(current, min(fit, safe)) : fit
+        // Never above the background-safe size, even when the configured size is bigger: 8.7.4 kept 1536 MiB on a
+        // 6 GB iPhone whose limit is 1280 MiB (device log 2026-12-08), the size iOS ends first in the background.
+        let target = current + reserveMB <= availableMB ? min(safe, max(current, min(fit, safe))) : min(fit, safe)
         return max(minimum, min(cap, target))
     }
 

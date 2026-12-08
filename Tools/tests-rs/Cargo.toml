@@ -1,0 +1,11 @@
+[package]
+name = "cityiscoding-regression"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Regression checks for Cityiscoding sources (no network, no credentials). Replaces the Python tests."
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]

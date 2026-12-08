@@ -941,3 +941,19 @@ Release 8.7.4 (52), the gaps left in 8.7.3:
   with two fingers, arrow hidden in touch mode; portrait compact top bar + inline mouse row; landscape side rail;
   virtio-gpu 1280×720.
 - Unknown until device test: Alpine package set in chroot; LightDM autologin on Alpine; QMP stop/cont side effects.
+Release 8.7.5 (53), 2026-12-09:
+- Device check of 8.7.4 (syslog Log/device/syslog-874.txt 01:06–01:23, crash pull): no Cityiscoding .ips after
+  2026-12-06; JetsamEvents 2026-12-07 (8.7.3) list Cityiscoding as largest (706 MB / 1907 MB) but not killed.
+- claude_login_regression.py root cause: literal source checks (`> 60`) broken by edits, hardcoded swiftc path, never
+  in CI. Now named constants (ClaudeCodeSSHService.login*Limit) + Rust crate Tools/tests-rs (claude_login.rs,
+  claude_stream.rs, desktop_autoinstall.rs; desktop_autoinstall_regression.py removed too), run in build-ipa.yml.
+- Agent panel: long assistant replies of every model render as 12-line rows (AgentTimeline.chunks), not one row.
+- `.claudeCode` provider path streams: ClaudeCodeSSHService.streamAgent (stream-json, --include-partial-messages with
+  fallback) + ClaudeStreamReader (Foundation-only, tested). Was text output = whole answer at once (1 m 36 s).
+- Auto VM RAM: never above backgroundSafeMB (1536 → 1280 on the 6 GB iPhone). Device jetsam check pending.
+- Desktop VMs (Alpine + Debian): Asia/Ho_Chi_Minh, LANG=vi_VN.UTF-8, fcitx5 + Unikey (Ctrl+Space), Falkon
+  (Alpine 3.25 has no Midori; Falkon pulls Qt WebEngine/KF6, ~700 MB download). Package names checked in Alpine
+  v3.25 aarch64 APKINDEX and Debian trixie arm64 Packages. Shares: boot hook now logs to
+  /var/log/cityiscoding-shares.log + login fallback (XDG autostart → sudo -n cityiscoding-desktop-shares).
+  Desktops installed before 8.7.5 have no hook: reinstall, or the menu item once.
+- Unknown until device test: fcitx env reaching the Alpine LightDM session; Falkon start time under TCG.

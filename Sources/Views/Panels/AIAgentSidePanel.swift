@@ -994,9 +994,20 @@ public struct AIAgentSidePanel: View {
                         claudeConversation(palette: palette)
                     } else {
                         ForEach(aiService.messages) { msg in
-                            messageBubble(msg, palette: palette)
-                                .id(msg.id)
-                                .trackChatRow(msg.id, space: Self.chatSpace)
+                            if let chunks = Self.replyChunks(msg), chunks.count > 1 {
+                                // Same as the Claude conversation: a long reply as one row made every streamed token lay the
+                                // whole reply out again (main-thread hangs on a hot iPhone). In rows of about 12 lines the
+                                // LazyVStack builds only what is on screen and a new token touches the last row only.
+                                ForEach(Array(chunks.enumerated()), id: \.offset) { index, chunk in
+                                    chatBubble(msg, palette: palette, chunk: chunk, first: index == 0, last: index == chunks.count - 1)
+                                        .id(index == 0 ? AnyHashable(msg.id) : AnyHashable("\(msg.id)-\(index)"))
+                                        .modifier(TrackFirstChunk(first: index == 0, id: msg.id, space: Self.chatSpace))
+                                }
+                            } else {
+                                messageBubble(msg, palette: palette)
+                                    .id(msg.id)
+                                    .trackChatRow(msg.id, space: Self.chatSpace)
+                            }
                         }
                         if aiService.isThinking || !aiService.activityStatus.isEmpty {
                             AgentStatusLine(status: aiService.activityStatus.isEmpty
@@ -1267,12 +1278,24 @@ public struct AIAgentSidePanel: View {
         )
     }
 
+    /// An assistant reply's timeline in rows of about 12 lines; nil for anything shown as one row.
+    private static func replyChunks(_ msg: AIChatMessage) -> [[AgentTimelineItem]]? {
+        guard msg.role == .assistant, !msg.isToolReport, !msg.text.isEmpty else { return nil }
+        return AgentTimeline.chunks(timelineItems(msg), size: 12)
+    }
+
+    /// One message, or one row of a long reply: `chunk` is that row's timeline; the header comes with the first row and
+    /// the edits, commands and footer with the last.
     @ViewBuilder
-    private func chatBubble(_ msg: AIChatMessage, palette: IDEColorPalette) -> some View {
+    private func chatBubble(_ msg: AIChatMessage, palette: IDEColorPalette, chunk: [AgentTimelineItem]? = nil,
+                            first: Bool = true, last: Bool = true) -> some View {
         let pendingEditsCount = msg.proposedEdits.filter { $0.state == .pending }.count
 
         VStack(alignment: .leading, spacing: 9) {
-            if msg.role == .user {
+            if !first {
+                AgentTimelineView(items: chunk ?? [], isStreaming: msg.isStreaming && last, palette: palette,
+                                  tint: Self.agentTint, markdown: renderedMarkdown)
+            } else if msg.role == .user {
                 Label(preferences.tr("Bạn", "You"), systemImage: "person")
                     .font(.system(size: 10, weight: .bold))
                     .foregroundColor(Color(hex: palette.accent))
@@ -1291,7 +1314,7 @@ public struct AIAgentSidePanel: View {
                 }
             }
 
-            if !msg.attachedImages.isEmpty {
+            if first, !msg.attachedImages.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(msg.attachedImages) { img in
@@ -1307,12 +1330,14 @@ public struct AIAgentSidePanel: View {
                 }
             }
 
-            if let thought = msg.reasoning, !thought.isEmpty {
+            if first, let thought = msg.reasoning, !thought.isEmpty {
                 AgentTimelineView(items: [.thinking(thought)], isStreaming: false, palette: palette, tint: Self.agentTint,
                                   markdown: renderedMarkdown)
             }
 
-            if msg.isStreaming && msg.text.isEmpty {
+            if !first {
+                EmptyView()
+            } else if msg.isStreaming && msg.text.isEmpty {
                 // The status line below says what is being waited for.
                 AgentDot(color: Self.agentTint, pulsing: true)
             } else if msg.role == .user {
@@ -1321,76 +1346,78 @@ public struct AIAgentSidePanel: View {
                     .foregroundColor(Color(hex: palette.foreground))
                     .textSelection(.enabled)
             } else {
-                AgentTimelineView(items: Self.timelineItems(msg), isStreaming: msg.isStreaming,
+                AgentTimelineView(items: chunk ?? Self.timelineItems(msg), isStreaming: msg.isStreaming && last,
                                   palette: palette, tint: Self.agentTint, markdown: renderedMarkdown)
             }
 
-            if pendingEditsCount > 1 {
-                HStack(spacing: 8) {
-                    Button {
-                        aiService.acceptAllEdits(in: msg.id) { rel, body in
-                            workspace.applyAgentFileEdit(relativePath: rel, newContent: body)
+            if last {
+                if pendingEditsCount > 1 {
+                    HStack(spacing: 8) {
+                        Button {
+                            aiService.acceptAllEdits(in: msg.id) { rel, body in
+                                workspace.applyAgentFileEdit(relativePath: rel, newContent: body)
+                            }
+                        } label: {
+                            Label(preferences.tr("Accept All (\(pendingEditsCount))", "Accept All (\(pendingEditsCount))"), systemImage: "checkmark.circle.fill")
+                                .font(.system(size: 10.5, weight: .bold))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(Color.green.opacity(0.85))
+                                .foregroundColor(.black)
+                                .cornerRadius(6)
                         }
-                    } label: {
-                        Label(preferences.tr("Accept All (\(pendingEditsCount))", "Accept All (\(pendingEditsCount))"), systemImage: "checkmark.circle.fill")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Color.green.opacity(0.85))
-                            .foregroundColor(.black)
-                            .cornerRadius(6)
-                    }
 
-                    Button {
-                        aiService.rejectAllEdits(in: msg.id)
-                    } label: {
-                        Label(preferences.tr("Reject All", "Reject All"), systemImage: "xmark.circle")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(Color.red.opacity(0.18))
-                            .foregroundColor(.red)
-                            .cornerRadius(6)
+                        Button {
+                            aiService.rejectAllEdits(in: msg.id)
+                        } label: {
+                            Label(preferences.tr("Reject All", "Reject All"), systemImage: "xmark.circle")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(Color.red.opacity(0.18))
+                                .foregroundColor(.red)
+                                .cornerRadius(6)
+                        }
                     }
                 }
-            }
 
-            if msg.proposedEdits.count > 1 {
-                // Cursor-style summary of the whole change set.
-                HStack(spacing: 6) {
-                    Image(systemName: "doc.on.doc")
-                    Text(preferences.tr("\(msg.proposedEdits.count) file đã sửa", "\(msg.proposedEdits.count) files changed"))
-                    Text("+\(msg.proposedEdits.reduce(0) { $0 + $1.addedCount })").foregroundColor(.green)
-                    Text("−\(msg.proposedEdits.reduce(0) { $0 + $1.removedCount })").foregroundColor(.red)
-                }
-                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                .foregroundColor(Color(hex: palette.gutterForeground))
-            }
-            ForEach(msg.proposedEdits) { edit in
-                diffCard(messageID: msg.id, edit: edit, palette: palette)
-            }
-
-            if !msg.toolCalls.isEmpty {
-                let unlisted = Self.callsWithoutLine(msg)
-                if !unlisted.isEmpty { AgentStepGroup(steps: unlisted.map { Self.activity(for: $0) }, palette: palette) }
-                if msg.toolCalls.contains(where: { $0.name == "browse" }) { browserButton(msg.toolCalls, palette: palette) }
-            }
-
-            ForEach(msg.proposedCommands) { command in
-                commandCard(messageID: msg.id, command: command, palette: palette)
-            }
-
-            if let stop = msg.stop {
-                // Actions only make sense on the newest reply.
-                let isLast = msg.id == aiService.messages.last?.id && !aiService.isThinking
-                AgentStopCard(info: stop, palette: palette,
-                              onContinue: isLast ? { continueStoppedTask() } : nil,
-                              onRetry: isLast ? { retryStoppedRequest() } : nil,
-                              onChangeModel: isLast ? { changeModel() } : nil)
-            } else if msg.role == .assistant, !msg.isStreaming, let elapsed = msg.elapsed {
-                Text(replyFooter(msg, elapsed: elapsed))
-                    .font(.system(size: 9.5, design: .monospaced))
+                if msg.proposedEdits.count > 1 {
+                    // Cursor-style summary of the whole change set.
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc.on.doc")
+                        Text(preferences.tr("\(msg.proposedEdits.count) file đã sửa", "\(msg.proposedEdits.count) files changed"))
+                        Text("+\(msg.proposedEdits.reduce(0) { $0 + $1.addedCount })").foregroundColor(.green)
+                        Text("−\(msg.proposedEdits.reduce(0) { $0 + $1.removedCount })").foregroundColor(.red)
+                    }
+                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                     .foregroundColor(Color(hex: palette.gutterForeground))
+                }
+                ForEach(msg.proposedEdits) { edit in
+                    diffCard(messageID: msg.id, edit: edit, palette: palette)
+                }
+
+                if !msg.toolCalls.isEmpty {
+                    let unlisted = Self.callsWithoutLine(msg)
+                    if !unlisted.isEmpty { AgentStepGroup(steps: unlisted.map { Self.activity(for: $0) }, palette: palette) }
+                    if msg.toolCalls.contains(where: { $0.name == "browse" }) { browserButton(msg.toolCalls, palette: palette) }
+                }
+
+                ForEach(msg.proposedCommands) { command in
+                    commandCard(messageID: msg.id, command: command, palette: palette)
+                }
+
+                if let stop = msg.stop {
+                    // Actions only make sense on the newest reply.
+                    let isLast = msg.id == aiService.messages.last?.id && !aiService.isThinking
+                    AgentStopCard(info: stop, palette: palette,
+                                  onContinue: isLast ? { continueStoppedTask() } : nil,
+                                  onRetry: isLast ? { retryStoppedRequest() } : nil,
+                                  onChangeModel: isLast ? { changeModel() } : nil)
+                } else if msg.role == .assistant, !msg.isStreaming, let elapsed = msg.elapsed {
+                    Text(replyFooter(msg, elapsed: elapsed))
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundColor(Color(hex: palette.gutterForeground))
+                }
             }
         }
         .padding(.horizontal, msg.role == .user ? 9 : 3)
