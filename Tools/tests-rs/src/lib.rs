@@ -139,7 +139,7 @@ impl Drop for ProcessGroup {
 }
 
 /// Opens a FIFO for writing without blocking: retries while no reader has it open (ENXIO), up to `limit`.
-pub fn open_fifo_writer(path: &Path, limit: Duration) -> fs::File {
+pub fn open_fifo_writer(path: &Path, limit: Duration) -> std::io::Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     #[cfg(target_os = "linux")]
     const O_NONBLOCK: i32 = 0o4000;
@@ -148,12 +148,12 @@ pub fn open_fifo_writer(path: &Path, limit: Duration) -> fs::File {
     let started = Instant::now();
     loop {
         match fs::OpenOptions::new().write(true).custom_flags(O_NONBLOCK).open(path) {
-            Ok(file) => return file,
+            Ok(file) => return Ok(file),
             Err(e) if started.elapsed() < limit => {
                 let _ = e;
                 thread::sleep(Duration::from_millis(20));
             }
-            Err(e) => panic!("no reader opened {} within {limit:?}: {e}", path.display()),
+            Err(e) => return Err(e),
         }
     }
 }

@@ -89,7 +89,16 @@ fn login_script_pty_fifo() {
         thread::sleep(Duration::from_millis(20));
     }
     // Non-blocking open with a limit: a script that died before reading must fail the test, not hang it.
-    let mut f = open_fifo_writer(&fifo, Duration::from_secs(10));
+    let mut f = open_fifo_writer(&fifo, Duration::from_secs(10)).unwrap_or_else(|e| {
+        thread::sleep(Duration::from_millis(500));
+        let state = child.try_wait().ok().flatten().map(|s| s.to_string()).unwrap_or_else(|| "running".into());
+        panic!(
+            "no reader opened login.fifo within 10 s ({e}); login script {state}\nlogin.done: {:?}\nlogin.rc: {:?}\nlogin.out:\n{}",
+            fs::read_to_string(run.join("login.done")).unwrap_or_default(),
+            fs::read_to_string(run.join("login.rc")).unwrap_or_default(),
+            fs::read_to_string(run.join("login.out")).unwrap_or_default()
+        )
+    });
     f.write_all(b"test-code\n").expect("write code");
     drop(f);
 

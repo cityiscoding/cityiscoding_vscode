@@ -320,7 +320,7 @@ jobs:
           # Failures as annotations: they can be read without signing in, the job log cannot.
           if [ "$rc" -ne 0 ]; then
             grep -E "panicked at|^test .* FAILED|^---- " "$RUNNER_TEMP/rust-tests.log" | head -n 20 | while IFS= read -r line; do echo "::error title=Rust test::$line"; done
-            grep -A6 "panicked at" "$RUNNER_TEMP/rust-tests.log" | head -n 40 | tr '\n' ' ' | cut -c1-3000 | sed 's/^/::error title=Rust test detail::/'
+            grep -A6 "panicked at" "$RUNNER_TEMP/rust-tests.log" | head -n 60 | tr '\n' ' ' | cut -c1-3000 | sed 's/^/::error title=Rust test detail::/'
           fi
           exit "$rc"
 
