@@ -417,11 +417,20 @@ HOLD=$!
 rm -f "$D/login.rc"
 # `script` itself often exits 0 whatever the CLI did: the CLI's own status is written to login.rc.
 if [ "$(uname)" = Darwin ]; then
-  script -q /dev/null sh -c 'stty cols 1000 rows 50 2>/dev/null; claude auth login '"$1"'; echo $? > "'"$D"'/login.rc"' < "$D/login.fifo" >> "$D/login.out" 2>&1
+  # A macOS FIFO is a socket: BSD script's tcgetattr on it fails with EOPNOTSUPP (only ENOTTY is tolerated) and it
+  # exits 1 before starting the CLI. The code reaches it through cat and a plain pipe instead; ending the holder
+  # once script is done gives cat its EOF, so the pipeline ends.
+  cat "$D/login.fifo" | {
+    script -q /dev/null sh -c 'stty cols 1000 rows 50 2>/dev/null; claude auth login '"$1"'; echo $? > "'"$D"'/login.rc"' >> "$D/login.out" 2>&1
+    echo "$?" > "$D/login.src"
+    kill "$HOLD" 2>/dev/null
+  }
+  RC=$(tr -cd '0-9' < "$D/login.src" 2>/dev/null); rm -f "$D/login.src"
+  [ -n "$RC" ] || RC=1
 else
   script -qfc "stty cols 1000 rows 50 2>/dev/null; claude auth login $1; echo \$? > \"$D/login.rc\"" /dev/null < "$D/login.fifo" >> "$D/login.out" 2>&1
+  RC=$?
 fi
-RC=$?
 CLI_RC=$(cat "$D/login.rc" 2>/dev/null | tr -cd '0-9')
 [ -n "$CLI_RC" ] && RC=$CLI_RC
 # The CLI ended without a word: say what can be checked from here instead of guessing.
