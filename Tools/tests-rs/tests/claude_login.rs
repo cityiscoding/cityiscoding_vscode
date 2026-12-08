@@ -2,10 +2,10 @@
 //! and the polling limits. Replaces Tools/tests/claude_login_regression.py: no network, no credentials.
 
 use cityiscoding_regression::*;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -64,13 +64,18 @@ fn login_script_pty_fifo() {
     fs::write(&login, script).unwrap();
 
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
-    let mut child = Command::new("sh")
-        .arg(&login)
-        .env("HOME", root)
-        .env("A3012_LOGIN_DIR", &run)
-        .env("PATH", path)
-        .spawn()
-        .expect("start login script");
+    // Own process group, output discarded: whatever happens, nothing it starts survives the test.
+    let mut group = ProcessGroup::spawn(
+        Command::new("sh")
+            .arg(&login)
+            .env("HOME", root)
+            .env("A3012_LOGIN_DIR", &run)
+            .env("PATH", path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
+    let child = &mut group.0;
 
     // The code goes in through the FIFO the script holds open, as the app sends it over SSH.
     let fifo = run.join("login.fifo");
@@ -83,13 +88,12 @@ fn login_script_pty_fifo() {
         }
         thread::sleep(Duration::from_millis(20));
     }
-    let writer = thread::spawn(move || {
-        let mut f = OpenOptions::new().write(true).open(&fifo).expect("open fifo");
-        f.write_all(b"test-code\n").expect("write code");
-    });
+    // Non-blocking open with a limit: a script that died before reading must fail the test, not hang it.
+    let mut f = open_fifo_writer(&fifo, Duration::from_secs(10));
+    f.write_all(b"test-code\n").expect("write code");
+    drop(f);
 
-    let status = wait_with_deadline(&mut child, Duration::from_secs(10), "login script");
-    writer.join().expect("fifo writer");
+    let status = wait_with_deadline(child, Duration::from_secs(20), "login script");
     let out = fs::read_to_string(run.join("login.out")).unwrap_or_default();
     assert!(status.success(), "login script exit {status}\n{out}");
     assert_eq!(fs::read_to_string(run.join("login.done")).unwrap().trim(), "exit:0", "{out}");

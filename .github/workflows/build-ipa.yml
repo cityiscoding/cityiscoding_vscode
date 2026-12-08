@@ -308,10 +308,21 @@ jobs:
 
       # After the uploads, so a failing check still leaves the .ipa artifact to inspect; it does block the release.
       - name: Regression tests (Rust, no network or credentials)
+        timeout-minutes: 20
         run: |
           command -v cargo >/dev/null 2>&1 || { curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal; }
           export PATH="$HOME/.cargo/bin:$PATH"
-          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" SWIFTC="$(xcrun --find swiftc)" cargo test --manifest-path Tools/tests-rs/Cargo.toml
+          set +e
+          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" SWIFTC="$(xcrun --find swiftc)" \
+            cargo test --manifest-path Tools/tests-rs/Cargo.toml -- --test-threads=1 > "$RUNNER_TEMP/rust-tests.log" 2>&1
+          rc=$?
+          cat "$RUNNER_TEMP/rust-tests.log"
+          # Failures as annotations: they can be read without signing in, the job log cannot.
+          if [ "$rc" -ne 0 ]; then
+            grep -E "panicked at|^test .* FAILED|^---- " "$RUNNER_TEMP/rust-tests.log" | head -n 20 | while IFS= read -r line; do echo "::error title=Rust test::$line"; done
+            grep -A6 "panicked at" "$RUNNER_TEMP/rust-tests.log" | head -n 40 | tr '\n' ' ' | cut -c1-3000 | sed 's/^/::error title=Rust test detail::/'
+          fi
+          exit "$rc"
 
       - name: Publish Cityiscoding-Unsigned.ipa to GitHub Releases
         if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')

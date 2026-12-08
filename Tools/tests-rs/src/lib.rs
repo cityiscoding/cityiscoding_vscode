@@ -90,12 +90,70 @@ pub fn wait_with_deadline(child: &mut Child, limit: Duration, what: &str) -> Exi
     }
 }
 
-/// Runs a command to completion and panics with its output when it fails.
+/// Runs a command to completion (at most 10 minutes, whole process group killed after that) and panics with its
+/// output when it fails or overruns.
 pub fn run_ok(command: &mut Command, what: &str) -> String {
-    let output = command.output().unwrap_or_else(|e| panic!("{what}: cannot start: {e}"));
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    if !output.status.success() {
-        panic!("{what} failed ({}):\n{stdout}\n{}", output.status, String::from_utf8_lossy(&output.stderr));
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut group = ProcessGroup::spawn(command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()));
+    let mut out_pipe = group.0.stdout.take().expect("stdout");
+    let mut err_pipe = group.0.stderr.take().expect("stderr");
+    let out_reader = thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = out_pipe.read_to_end(&mut text);
+        text
+    });
+    let err_reader = thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = err_pipe.read_to_end(&mut text);
+        text
+    });
+    let status = wait_with_deadline(&mut group.0, Duration::from_secs(600), what);
+    drop(group);
+    let stdout = String::from_utf8_lossy(&out_reader.join().unwrap_or_default()).into_owned();
+    let stderr = String::from_utf8_lossy(&err_reader.join().unwrap_or_default()).into_owned();
+    if !status.success() {
+        panic!("{what} failed ({status}):\n{stdout}\n{stderr}");
     }
     stdout
+}
+
+/// A child started in its own process group; dropping the guard kills the whole group, so a background helper of a
+/// shell script (`sleep 1800 > fifo &`) cannot outlive the test and keep the CI step's output pipe open.
+pub struct ProcessGroup(pub Child);
+
+impl ProcessGroup {
+    pub fn spawn(command: &mut Command) -> ProcessGroup {
+        use std::os::unix::process::CommandExt;
+        ProcessGroup(command.process_group(0).spawn().expect("spawn process group"))
+    }
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        let group = format!("-{}", self.0.id());
+        let _ = Command::new("kill").args(["-KILL", &group]).status();
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Opens a FIFO for writing without blocking: retries while no reader has it open (ENXIO), up to `limit`.
+pub fn open_fifo_writer(path: &Path, limit: Duration) -> fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(target_os = "linux")]
+    const O_NONBLOCK: i32 = 0o4000;
+    #[cfg(not(target_os = "linux"))]
+    const O_NONBLOCK: i32 = 0x0004;
+    let started = Instant::now();
+    loop {
+        match fs::OpenOptions::new().write(true).custom_flags(O_NONBLOCK).open(path) {
+            Ok(file) => return file,
+            Err(e) if started.elapsed() < limit => {
+                let _ = e;
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => panic!("no reader opened {} within {limit:?}: {e}", path.display()),
+        }
+    }
 }
