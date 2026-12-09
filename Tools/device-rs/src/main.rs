@@ -158,7 +158,13 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("ready={} wda={}", v["value"]["ready"], v["value"]["build"]["version"]);
         }
         "session" => {
-            let caps = json!({"capabilities":{"alwaysMatch":{"bundleId":a(1),"shouldWaitForQuiescence":false}}});
+            // No bundle: a session that launches nothing. Asking for com.apple.springboard locks the iPhone on
+            // iOS 26 (seen 2026-12-09), and asking for the app relaunches it (and kills a running VM).
+            let caps = if a(1).is_empty() {
+                json!({"capabilities":{"alwaysMatch":{"shouldWaitForQuiescence":false}}})
+            } else {
+                json!({"capabilities":{"alwaysMatch":{"bundleId":a(1),"shouldWaitForQuiescence":false}}})
+            };
             let v = http("POST", "/session", Some(&caps), 90)?;
             let id = v["sessionId"].as_str().or(v["value"]["sessionId"].as_str()).ok_or("no sessionId")?;
             std::fs::write(session_file(), id).map_err(|e| e.to_string())?;

@@ -1519,6 +1519,16 @@ public final class VirtualMachineService: ObservableObject {
         let vm = try preflight(vm)
         let jit = JITStatusService.shared
         var interpreter = plannedInterpreter(for: vm.architecture)
+        let jitFailedAt = UserDefaults.standard.double(forKey: Self.jitFailedKey)
+        if interpreter, cpuMode == .automatic, jit.activeEnabler != nil, !jit.isEnabled, !jitCrashedRecently, jitFailedAt > 0 {
+            // Chosen without asking StikDebug (a JIT failure in the last 12 h): the setup screen showed nothing about it
+            // until 8.7.10, so a resumed first boot looked like a normal, just slower, start. A plain stop and start
+            // asks nothing either: only "Chuyển sang JIT" forgets the failure and relaunches through StikDebug.
+            let when = Date(timeIntervalSince1970: jitFailedAt).formatted(date: .omitted, time: .shortened)
+            lastExitDetail = "Máy ảo chạy không JIT (chậm hơn) vì lần bật JIT lúc \(when) thất bại. Để dùng JIT: bấm «Chuyển sang JIT» "
+                + "ở thanh vàng trong tab Terminal (trên 4G/5G bật chế độ máy bay trước, tắt lại khi máy ảo đã chạy)."
+            AppDiagnosticLog.shared.record("vm", "starting without JIT: the JIT attempt at \(when) failed, StikDebug not asked")
+        }
         if !interpreter {
             busyMessage = "Đang chuẩn bị JIT…"
             // If JIT needs a new launch (iOS 26), the new process carries on with this start.

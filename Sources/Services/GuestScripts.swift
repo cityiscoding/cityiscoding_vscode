@@ -1425,6 +1425,15 @@ public enum GuestScripts {
     # No service may start while installing: port 22 still belongs to the server this script runs on.
     printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
     chmod 755 /usr/sbin/policy-rc.d
+    # Every package with a unit runs `systemctl daemon-reload` from its postinst: ~2.1 s each on an emulated CPU,
+    # 12 of them (~30 s) in this install on 2026-12-09. Skip them while apt runs and reload once afterwards. The
+    # flag is in /run, so a shim left behind by an interrupted run does nothing after the next boot.
+    # Dropbear's root PATH has no /usr/local/sbin: put it first so apt's maintainer scripts find the shim.
+    export PATH="/usr/local/sbin:$PATH"
+    : > /run/cityiscoding-noreload
+    printf '%s\n' '#!/bin/sh' 'if [ -e /run/cityiscoding-noreload ]; then for a; do [ "$a" = daemon-reload ] && exit 0; done; fi' \
+      'exec /usr/bin/systemctl "$@"' > /usr/local/sbin/systemctl
+    chmod 755 /usr/local/sbin/systemctl
     """#
 
     private static let dietpiFirstBootTail = #"""
@@ -1440,7 +1449,8 @@ public enum GuestScripts {
     /usr/local/sbin/cityiscoding-apt-heal || say "apt update lỗi / apt update failed"
     apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends openssh-server sudo git curl ca-certificates tmux socat rsync procps psmisc nano less unzip
     RC=$?
-    rm -f /usr/sbin/policy-rc.d
+    rm -f /usr/sbin/policy-rc.d /usr/local/sbin/systemctl /run/cityiscoding-noreload
+    /usr/bin/systemctl daemon-reload
     [ "$RC" -eq 0 ] || { say "apt lỗi / apt failed ($RC)"; exit "$RC"; }
     grep -q '^Include /etc/ssh/sshd_config.d/' /etc/ssh/sshd_config || sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
     ssh-keygen -A >/dev/null 2>&1

@@ -465,7 +465,9 @@ public final class JITStatusService: ObservableObject {
             }
             let pending = scriptRequestedAt.map { Date().timeIntervalSince($0) < 60 } ?? false
             if !pending {
-                status("Đang mở \(activeEnabler?.title ?? "StikDebug") để mở lại Cityiscoding với JIT (kèm script iOS 26 của Cityiscoding)…")
+                // Seen on iOS 26.2 with StikDebug 3.2.2: it attaches in ~3 s with airplane mode on, and fails with a
+                // Connection Error on 5G; the hint has to be on screen before the app leaves.
+                status("Đang mở \(activeEnabler?.title ?? "StikDebug") để mở lại Cityiscoding với JIT. Cần LocalDevVPN bật; trên 4G/5G hãy bật chế độ máy bay trước, tắt lại khi máy ảo đã chạy…")
                 guard requestEnable(forVMStart: true) else {
                     return "Không thấy StikDebug hay StosDebug. Trên iOS 26 cần một trong hai (mã nguồn mở) để bật JIT cho máy ảo."
                 }
