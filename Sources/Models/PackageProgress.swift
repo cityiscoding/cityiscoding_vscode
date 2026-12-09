@@ -47,7 +47,10 @@ public struct PackageProgress: Equatable {
             let size = downloadSize.isEmpty ? "" : " (\(downloadSize))"
             return "Đang tải \(min(downloaded, total))/\(total)\(size)\(name)"
         case .unpacking: return "Giải nén \(min(unpacked, total))/\(total)\(name)"
-        case .configuring: return "Cấu hình \(min(configured, total))/\(total)\(name)"
+        case .configuring:
+            // `dpkg --configure -a` finishing an install that was cut short prints "Setting up" with no count first.
+            if total == 0 { return "Cấu hình nốt gói còn dở (\(configured))\(name)" }
+            return "Cấu hình \(min(configured, total))/\(total)\(name)"
         case .installing: return "Cài \(configured)/\(total)\(name)"
         }
     }

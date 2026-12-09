@@ -33,6 +33,26 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
     /// Output of the previous run, replayed (dimmed) when the tab is restored after the app was closed.
     var restoredTranscript: String?
     var restoredAt: Date?
+    /// Text written before the terminal had a real width: SwiftTerm does not reflow, so the previous-session
+    /// transcript fed into the zero-frame view stayed wrapped at 1–2 columns. Held until `sizeChanged` reports a
+    /// usable width (or the shell starts).
+    private var pendingText: String?
+
+    private func emit(_ text: String) {
+        if pendingText == nil, terminalView.getTerminal().cols >= Self.minimumFeedCols {
+            terminalView.feed(text: text)
+        } else {
+            pendingText = (pendingText ?? "") + text
+        }
+    }
+
+    private func flushPendingText() {
+        guard let text = pendingText else { return }
+        pendingText = nil
+        terminalView.feed(text: text)
+    }
+
+    private static let minimumFeedCols = 20
 
     private static let stampFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -74,29 +94,29 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
         if let old = restoredTranscript, !old.isEmpty {
             let stamp = restoredAt.map { Self.stampFormatter.string(from: $0) } ?? ""
             let body = old.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: "\r\n")
-            tv.feed(text: "\u{001B}[2m" + body + "\r\n── " + stamp + " · phiên trước / previous session ──\u{001B}[0m\r\n")
+            emit("\u{001B}[2m" + body + "\r\n── " + stamp + " · phiên trước / previous session ──\u{001B}[0m\r\n")
         }
         restoredTranscript = nil
         let inVM = AlpineRuntimeService.shared.usesVM
         let system = inVM ? VirtualMachineService.shared.terminalDistro.name : "Alpine Linux"
-        tv.feed(text: "\u{001B}[1;36m" + system + "\u{001B}[0m " + (inVM ? "(máy ảo QEMU, ổ đĩa riêng)" : "on Cityiscoding") + "\r\n")
+        emit("\u{001B}[1;36m" + system + "\u{001B}[0m " + (inVM ? "(máy ảo QEMU, ổ đĩa riêng)" : "on Cityiscoding") + "\r\n")
         startTask = Task { @MainActor in
             let service = AlpineRuntimeService.shared
-            let ok = await service.prepare { [weak tv] message in
-                tv?.feed(text: message + "\r\n")
+            let ok = await service.prepare { [weak self] message in
+                self?.emit(message + "\r\n")
             }
             guard !Task.isCancelled, !self.closing, self.generation == currentGeneration else { return }
             guard ok else {
                 var detail = "Alpine chưa sẵn sàng."
                 if case .failed(let reason) = service.state { detail = reason }
-                tv.feed(text: "\u{001B}[31m\(detail)\u{001B}[0m\r\n")
+                self.emit("\u{001B}[31m\(detail)\u{001B}[0m\r\n")
                 self.started = false
                 return
             }
             let term = tv.getTerminal()
             guard let p = service.startShell(cwd: cwd, cols: max(term.cols, 20), rows: max(term.rows, 5),
                                              persistentName: self.persistentName) else {
-                tv.feed(text: "\u{001B}[31mKhông mở được shell Alpine.\u{001B}[0m\r\n")
+                self.emit("\u{001B}[31mKhông mở được shell Alpine.\u{001B}[0m\r\n")
                 self.started = false
                 return
             }
@@ -105,6 +125,7 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
             p.onOutput = { [weak self, weak tv] bytes in
                 guard let tv else { return }
                 guard let self else { tv.feed(byteArray: bytes[...]); return }
+                self.flushPendingText()
                 self.outputRevision &+= 1
                 for event in self.codespaceScanner.feed(bytes) { self.codespaceEvent(event) }
                 // A CLI asked to open a browser (xdg-open / $BROWSER shim in the VM): open Safari right away.
@@ -461,6 +482,7 @@ public final class AlpineTerminalSession: NSObject, ObservableObject, Identifiab
     /// Each size sent made the shell (and any full-screen program) redraw over the VM connection, which made the drag lag.
     private var resizeGeneration = 0
     public func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
+        if newCols >= Self.minimumFeedCols { flushPendingText() }
         resizeGeneration &+= 1
         let generation = resizeGeneration
         Task { @MainActor [weak self] in
