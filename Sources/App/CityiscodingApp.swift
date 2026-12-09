@@ -2704,7 +2704,7 @@ public struct MainIDEWorkspaceView: View {
                 presentWorkspaceDocumentPicker(.zip)
             }
             welcomeRow("terminal", preferences.tr("Mở Terminal Linux", "Open the Linux terminal"),
-                       preferences.tr("Cài máy ảo lần đầu", "Sets up the VM first"), palette: palette) {
+                       terminalRowNote, palette: palette) {
                 bottomTab = .terminal
                 withAnimation(.easeOut(duration: 0.18)) { showBottomPanel = true }
             }
@@ -2769,6 +2769,15 @@ public struct MainIDEWorkspaceView: View {
             .font(.system(size: 15, weight: .semibold))
             .foregroundColor(Color(hex: palette.foreground))
             .padding(.bottom, 4)
+    }
+
+    /// "Sets up the VM first" only while there is no installed VM (it still said so after the install: device
+    /// test 2026-12-09). Read when the welcome screen is built, which happens again once the setup sheet closes.
+    private var terminalRowNote: String {
+        if let vm = VirtualMachineService.shared.primary, vm.installed {
+            return vm.name
+        }
+        return preferences.tr("Cài máy ảo lần đầu", "Sets up the VM first")
     }
 
     private func welcomeRow(_ icon: String, _ title: String, _ detail: String, palette: IDEColorPalette,

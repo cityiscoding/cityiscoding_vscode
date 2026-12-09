@@ -723,6 +723,13 @@ struct TerminalTabsHost<SSHView: View>: View {
         }
     }
 
+    /// Running without JIT although StikDebug / StosDebug is installed (JIT failed earlier, e.g. with the VPN off, and
+    /// automatic mode then waits 12 h): before, the banner only said so, with nothing to tap (device test 2026-12-09).
+    private var canRelaunchForJIT: Bool {
+        alpine.usesVM && vms.runningWithoutJIT && vms.runState.isActive && vms.jitCrashNote.isEmpty
+            && JITStatusService.shared.activeEnabler != nil
+    }
+
     /// JIT came on while the VM still runs the interpreter engine: one tap restarts it with JIT (same disk).
     @ViewBuilder
     private func jitUpgradeBar(palette: IDEColorPalette) -> some View {
@@ -730,8 +737,11 @@ struct TerminalTabsHost<SSHView: View>: View {
             Image(systemName: "bolt.fill").foregroundColor(.yellow)
             Text(vms.switchingToJIT
                  ? (vms.busyMessage.isEmpty ? preferences.tr("Đang chuyển sang JIT…", "Switching to JIT…") : vms.busyMessage)
-                 : preferences.tr("JIT đã bật nhưng máy ảo vẫn chạy chế độ không JIT. Khởi động lại máy ảo với JIT để nhanh hơn nhiều lần.",
-                                  "JIT is on but the VM still runs without it. Restart the VM with JIT for a large speed-up."))
+                 : vms.jitUpgradeAvailable
+                 ? preferences.tr("JIT đã bật nhưng máy ảo vẫn chạy chế độ không JIT. Khởi động lại máy ảo với JIT để nhanh hơn nhiều lần.",
+                                  "JIT is on but the VM still runs without it. Restart the VM with JIT for a large speed-up.")
+                 : preferences.tr("Máy ảo đang chạy không JIT (chậm). Bấm để mở lại qua StikDebug / StosDebug với JIT (cần LocalDevVPN bật).",
+                                  "The VM runs without JIT (slow). Tap to reopen through StikDebug / StosDebug with JIT (LocalDevVPN must be on)."))
                 .font(.system(size: 11))
                 .foregroundColor(Color(hex: palette.foreground))
                 .lineLimit(3)
@@ -901,7 +911,7 @@ struct TerminalTabsHost<SSHView: View>: View {
                 .padding(.vertical, 5)
                 .background(Color.orange.opacity(0.12))
             }
-            if vms.jitUpgradeAvailable || vms.switchingToJIT {
+            if vms.jitUpgradeAvailable || vms.switchingToJIT || canRelaunchForJIT {
                 jitUpgradeBar(palette: palette)
             } else if alpine.usesVM, vms.runningWithoutJIT, vms.runState.isActive {
                 HStack(spacing: 6) {
