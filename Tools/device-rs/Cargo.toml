@@ -1,0 +1,12 @@
+[package]
+name = "device-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Drive the test iPhone through WebDriverAgent (tap, swipe, type, element list, screenshot)"
+
+[[bin]]
+name = "wda"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = "1"

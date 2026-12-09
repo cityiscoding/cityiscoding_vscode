@@ -197,6 +197,9 @@ struct VMSetupView: View {
         diskGB = max(diskGB, distro.minDiskGB)
     }
 
+    /// QEMU keeps process-global state: once it has run (and exited) in this process, a VM starts only in a new one.
+    private var needsFreshProcess: Bool { QEMUEngine.shared.requiresRelaunch }
+
     /// Anything already running: a second tap must not create or start a second VM.
     private var isBusy: Bool {
         preparing || downloading || setup.phase.isWorking || vms.startInFlight
@@ -675,8 +678,8 @@ struct VMSetupView: View {
             vms.lastError = preferences.tr("Đang mở lại Cityiscoding để khởi động máy ảo mới…",
                                            "Reopening Cityiscoding to start the new VM…")
         } else {
-            vms.lastError = preferences.tr("Máy cũ đã tắt. Hãy vuốt đóng hẳn Cityiscoding rồi mở lại: máy ảo mới sẽ tự khởi động.",
-                                           "The old VM is off. Swipe Cityiscoding closed and reopen it: the new VM starts by itself.")
+            vms.lastError = preferences.tr("Máy ảo chỉ khởi động được trong một phiên mới của Cityiscoding. Hãy vuốt đóng hẳn app rồi mở lại: máy ảo sẽ tự cài / khởi động.",
+                                           "The VM can only start in a fresh Cityiscoding process. Swipe the app closed and reopen it: the VM installs / starts by itself.")
             showReopenNote = true
         }
     }
@@ -686,11 +689,9 @@ struct VMSetupView: View {
         preparing = true
         defer { preparing = false }
         vms.lastError = ""
-        if QEMUEngine.shared.requiresRelaunch {
-            vms.lastError = preferences.tr("QEMU đã dừng đột ngột trong phiên này. Hãy đóng hẳn Cityiscoding rồi mở lại để cài tiếp.",
-                                           "QEMU stopped abruptly in this session. Close Cityiscoding completely and reopen it to continue.")
-            return
-        }
+        // QEMU already ran in this process (Huỷ, a failed boot, a switch): it cannot start again here. The disk is still
+        // prepared below, then a saved request makes the next process install it (relaunched through StikDebug when
+        // there is one). Before, the tap only wrote a note under the button, off screen: on-device test 2026-12-09.
         if let existing = reinstalling ?? (purpose == .firstRun ? existingPrimary : nil), vms.runState.isActive, vms.runningID == existing.id {
             vms.lastError = preferences.tr("Không thể cài lại ổ đĩa đang chạy. Hãy tắt máy, đóng hẳn ứng dụng và mở lại rồi cài lại.", "Cannot reinstall a running disk. Stop the VM, close the app completely and reopen it before reinstalling.")
             return
@@ -739,7 +740,7 @@ struct VMSetupView: View {
                                       distro: chosen.id, cloudImage: image)
         }
         guard let vm = target else { return }
-        if vms.runState.isActive || setup.phase.isWorking {
+        if vms.runState.isActive || setup.phase.isWorking || needsFreshProcess {
             guard VMOpenRequest(target: vm.id, action: .install).save() else { vms.lastError = "Could not save the VM request."; return }
             AlpineTerminalManager.shared.closeForMachineSwitch()
             guard await stopRunningMachine() else { return }
@@ -762,7 +763,7 @@ struct VMSetupView: View {
                                       mode: .desktop, desktopOS: desktopOS)
         }
         guard let vm = target else { return }
-        if vms.runState.isActive || setup.phase.isWorking {
+        if vms.runState.isActive || setup.phase.isWorking || needsFreshProcess {
             guard VMOpenRequest(target: vm.id, action: .desktop).save() else { vms.lastError = "Could not save the VM request."; return }
             AlpineTerminalManager.shared.closeForMachineSwitch()
             guard await stopRunningMachine() else { return }
