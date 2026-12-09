@@ -2709,7 +2709,7 @@ public struct MainIDEWorkspaceView: View {
                 withAnimation(.easeOut(duration: 0.18)) { showBottomPanel = true }
             }
             welcomeRow("desktopcomputer", preferences.tr("Đồng bộ với máy tính", "Sync with a computer"),
-                       "Wi-Fi / 4G", palette: palette) {
+                       preferences.tr("Wi-Fi / di động", "Wi-Fi / cellular"), palette: palette) {
                 showPCSyncSheet = true
             }
         }

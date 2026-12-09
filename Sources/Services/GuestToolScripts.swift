@@ -35,7 +35,9 @@ public enum GuestToolScripts {
         fi
       fi
     fi
-    updated() { [ -z "${A3012_APT_ETC:-}" ] && date +%s > "$OK" 2>/dev/null; exit 0; }
+    # The tools job skips its own `apt update` while $STAMP is fresh: the first boot's update counts (it ran a
+    # second full update minutes after this one).
+    updated() { [ -z "${A3012_APT_ETC:-}" ] && { date +%s > "$OK"; touch "$STAMP"; } 2>/dev/null; exit 0; }
     if [ "$CODE" = bullseye ]; then
       moved=
       for f in "$ETC"/sources.list "$ETC"/sources.list.d/*.list "$ETC"/sources.list.d/*.sources "$ETC"/mirrors/*.list; do

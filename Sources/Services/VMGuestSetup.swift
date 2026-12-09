@@ -405,7 +405,7 @@ public final class VMGuestSetup: ObservableObject {
                         step = "\(name): đang chờ máy ảo mở SSH để cấu hình (đã \(waited) giây, lần đầu thường 1–5 phút)…"
                     }
                 }
-            } else if let log = await ssh.runWithPassword(["tail -c 4000 /root/cityiscoding-setup.log"], user: "root",
+            } else if let log = await ssh.runWithPassword(["tail -c 60000 /root/cityiscoding-setup.log"], user: "root",
                                                           password: "dietpi", port: port) {
                 if log.contains(CloudSeed.readyMarker) { break }
                 if log.contains("cityiscoding-exit:") {
@@ -413,12 +413,7 @@ public final class VMGuestSetup: ObservableObject {
                     fail("\(name): cấu hình lỗi. \(tail)")
                     return
                 }
-                // apt without a terminal separates its messages with \r: only the last one is the current step (the
-                // whole run of them was cut at 160 characters, mid-word, until 8.7.2).
-                if let line = log.split(whereSeparator: { $0 == "\n" || $0 == "\r" })
-                    .last(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
-                    step = "\(name): " + String(line.replacingOccurrences(of: "Cityiscoding: ", with: "").prefix(160))
-                }
+                if let current = Self.firstBootStep(log) { step = "\(name): " + current }
             } else if await ssh.connect(timeout: 5) != nil {
                 // The default password is locked once everything is in place.
                 break
@@ -432,6 +427,25 @@ public final class VMGuestSetup: ObservableObject {
         installed.installed = true
         vms.update(installed)
         await bootInstalled(installed)
+    }
+
+    /// The progress line of a DietPi first boot from the end of its log: the script's own "Cityiscoding: …" step,
+    /// or a count of apt's work after it ("Giải nén 12/31 · git"). Until 8.7.9 it was apt's last raw line, which
+    /// the row cut mid-word ("Unpacking libedit2:arm6"). Nil while the log is empty.
+    nonisolated static func firstBootStep(_ log: String) -> String? {
+        // apt without a terminal separates its messages with \r.
+        let lines = log.split(whereSeparator: { $0 == "\n" || $0 == "\r" })
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard let last = lines.last else { return nil }
+        let own = lines.lastIndex { $0.hasPrefix("Cityiscoding: ") }
+        if own == lines.count - 1 { return String(last.dropFirst("Cityiscoding: ".count).prefix(160)) }
+        var progress = PackageProgress()
+        progress.consume(lines[((own ?? -1) + 1)...].joined(separator: "\n") + "\n")
+        // Counts need apt's "N newly installed" line; without it (cut off the tail) the raw line is shown.
+        if progress.total > 0 || progress.stage == .updatingLists || progress.stage == .configuring {
+            return progress.summary
+        }
+        return String(last.prefix(160))
     }
 
     /// The Debian netboot ISO: the app starts the installer from GRUB's command line with a preseed address it

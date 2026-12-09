@@ -509,7 +509,7 @@ public final class JITStatusService: ObservableObject {
             return nil
         }
         if adoptedScript { return nil }
-        log("a debugger without Cityiscoding's script is attached (connected from StikDebug / StosDebug, or relaunched)")
+        log("a debugger is attached but this process did not send its script (opened from StikDebug / StosDebug, or relaunched): asking the attached script to take QEMU's handler")
         // The probe is a `brk`: a debugger whose script never answers it keeps the whole app stopped. If that
         // happened (the mark is still there), do not try again for a while.
         let crashed = UserDefaults.standard.double(forKey: Self.probeKey)
@@ -733,7 +733,7 @@ public final class JITStatusService: ObservableObject {
         if debugged {
             state = .debugged
             detail = usesScript
-                ? "JIT đang bật. iOS 26 (TXM): mỗi lần khởi động máy ảo, Cityiscoding mở StikDebug / StosDebug kèm script để chuẩn bị vùng JIT (hoặc dùng script đang gắn sẵn)."
+                ? "JIT đang bật: debugger đã gắn, script đã sẵn sàng cho QEMU."
                 : "JIT đang bật (có debugger/JIT enabler gắn vào)."
         } else if Self.probeMapJIT() {
             state = .entitled
@@ -741,7 +741,7 @@ public final class JITStatusService: ObservableObject {
         } else {
             state = .unavailable
             if usesScript {
-                detail = "JIT chưa bật. Trên iOS 26 (TXM), Cityiscoding tự mở StikDebug / StosDebug kèm script JIT của mình mỗi lần khởi động máy ảo."
+                detail = "JIT chưa bật lúc này: sẽ được bật khi bạn khởi động máy ảo."
             } else {
                 detail = "JIT chưa bật. Cần StikDebug (hoặc SideStore/AltStore/TrollStore) để cấp JIT — app sẽ tự yêu cầu khi có."
             }

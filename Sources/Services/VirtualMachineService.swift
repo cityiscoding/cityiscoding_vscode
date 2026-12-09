@@ -1528,7 +1528,7 @@ public final class VirtualMachineService: ObservableObject {
                 // Automatic mode: no JIT now → run the same VM with the interpreter instead of failing.
                 if cpuMode == .automatic, interpreterAvailable(vm.architecture), !Task.isCancelled {
                     UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.jitFailedKey)
-                    lastExitDetail = "Chưa bật được JIT (\(problem)) nên máy ảo chạy không JIT. Khi JIT sẵn sàng, khởi động lại máy ảo để chạy nhanh hơn."
+                    lastExitDetail = "Máy ảo đang chạy không JIT (chậm hơn). Lý do: \(problem)"
                     interpreter = true
                 } else {
                     busyMessage = ""
