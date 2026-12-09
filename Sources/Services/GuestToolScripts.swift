@@ -18,6 +18,24 @@ public enum GuestToolScripts {
     OSR=${A3012_OS_RELEASE:-/etc/os-release}
     CODE=$(. "$OSR" 2>/dev/null; echo "${VERSION_CODENAME:-}")
     STAMP=${A3012_APT_STAMP:-/var/lib/apt/3012-updated}
+    # The tools install, node-deps and node-lts each call this, often at once: two `apt-get update` side by side
+    # cost twice the CPU on an emulated machine. One run at a time; a run that waited is done when the other one
+    # finished an update after it was asked for.
+    OK=/var/lib/3012/apt-heal-ok
+    if [ -z "${A3012_APT_ETC:-}" ] && [ "${1:-}" != --sources-only ] && command -v flock >/dev/null 2>&1; then
+      mkdir -p /var/lock "${OK%/*}"
+      began=$(date +%s)
+      exec 8>/var/lock/cityiscoding-apt-heal.lock
+      if ! flock -n 8; then
+        echo "Cityiscoding: đang có một lần cập nhật apt khác, chờ… / another apt update is running, waiting…"
+        flock -w 1800 8 || exit 1
+        if [ "$(cat "$OK" 2>/dev/null || echo 0)" -ge "$began" ] 2>/dev/null; then
+          echo "Cityiscoding: danh sách gói vừa được cập nhật / package lists were just updated"
+          exit 0
+        fi
+      fi
+    fi
+    updated() { [ -z "${A3012_APT_ETC:-}" ] && date +%s > "$OK" 2>/dev/null; exit 0; }
     if [ "$CODE" = bullseye ]; then
       moved=
       for f in "$ETC"/sources.list "$ETC"/sources.list.d/*.list "$ETC"/sources.list.d/*.sources "$ETC"/mirrors/*.list; do
@@ -124,14 +142,14 @@ public enum GuestToolScripts {
     }
     # A first boot cut short leaves dpkg half configured, and then every install fails.
     [ -z "${A3012_APT_ETC:-}" ] && dpkg --configure -a > /dev/null 2>&1
-    update && exit 0
+    update && updated
     # The chosen mirror failed: back to Ubuntu's own site.
     picked=$(cat "$MARK" 2>/dev/null)
     if [ -n "$picked" ] && [ "$picked" != "$PORTS" ] && [ -n "$(sources_with "$picked")" ]; then
       echo "Cityiscoding: mirror $picked lỗi, quay về / failed, back to $PORTS"
       sed -i "s#$picked#$PORTS#g" $(sources_with "$picked")
       echo "$PORTS" > "$MARK"
-      update && exit 0
+      update && updated
     fi
     changed=
     for s in $(gone); do
@@ -142,7 +160,8 @@ public enum GuestToolScripts {
       esac
     done
     [ -n "$changed" ] || exit 100
-    update
+    update && updated
+    exit 1
     """#
 
     /// Debian 11 ships Node 12, which current tools cannot run on: install the official Node.js 22 LTS build

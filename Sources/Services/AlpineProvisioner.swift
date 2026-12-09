@@ -458,6 +458,8 @@ public final class AlpineProvisioner: ObservableObject {
         let job = ToolchainJob.script(system: system, packages: packages, lowPriority: slow)
         packageProgress = PackageProgress()
         parsing = PackageProgress()
+        trailingPublish?.cancel()
+        trailingPublish = nil
         let result: ToolchainJob.Outcome
         if alpine.usesVM {
             result = await runDetached(job, groupIndex: groupIndex, groupCount: groupCount)
@@ -600,7 +602,25 @@ public final class AlpineProvisioner: ObservableObject {
     /// times a second so typing stays smooth.
     private func consume(_ text: String, groupIndex: Int, groupCount: Int) {
         pendingLog += parsing.consume(text).filter(Self.isProgressLine)
-        guard Date().timeIntervalSince(lastPublish) >= 0.25 else { return }
+        guard Date().timeIntervalSince(lastPublish) >= 0.25 else {
+            // The end of a burst (apt's "Hit:" lines, then minutes of silent list parsing on an emulated CPU) was
+            // throttled away and the banner kept "Đang tính danh sách gói…": publish it shortly after instead.
+            guard trailingPublish == nil else { return }
+            trailingPublish = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard let self, !Task.isCancelled else { return }
+                self.publish(groupIndex: groupIndex, groupCount: groupCount)
+            }
+            return
+        }
+        publish(groupIndex: groupIndex, groupCount: groupCount)
+    }
+
+    private var trailingPublish: Task<Void, Never>?
+
+    private func publish(groupIndex: Int, groupCount: Int) {
+        trailingPublish?.cancel()
+        trailingPublish = nil
         lastPublish = Date()
         flushLog()
         packageProgress = parsing

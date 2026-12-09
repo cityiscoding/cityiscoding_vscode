@@ -62,7 +62,7 @@ public final class AlpineNodeCompat: ObservableObject {
     public var summary: String {
         switch state {
         case .unknown: return ""
-        case .checking: return "Đang kiểm tra Node.js trong Alpine…"
+        case .checking: return "Đang kiểm tra Node.js…"
         case .installing: return detail.isEmpty ? "Đang cài Node.js tương thích với iSH…" : detail
         case .needsRepair(let reason): return reason
         case .ready(let version): return "Node.js \(version) hoạt động"

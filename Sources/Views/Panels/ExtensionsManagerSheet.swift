@@ -150,8 +150,8 @@ public struct ExtensionsManagerSheet: View {
                 } footer: {
                     Text(alpine.usesVM
                          ? preferences.tr(
-                            "Extension host chạy bằng Node.js chuẩn của Alpine (apk add nodejs npm) trong máy ảo terminal, trên CPU arm64 thật được giả lập đầy đủ, nên extension cần Node mới (và gói native linux-arm64 / alpine-arm64) chạy như trên PC.",
-                            "The extension host runs on Alpine's own Node.js (apk add nodejs npm) inside the terminal VM, a fully emulated arm64 CPU, so extensions that need a recent Node (and native linux-arm64 / alpine-arm64 packages) run as on a PC.")
+                            "Extension host chạy bằng Node.js của bản Linux trong máy ảo terminal (Alpine: apk, Debian / DietPi: Node.js 22 chính thức), trên CPU arm64 thật được giả lập đầy đủ, nên extension cần Node mới (và gói native linux-arm64 / alpine-arm64) chạy như trên PC.",
+                            "The extension host runs on the VM Linux's Node.js (Alpine: apk, Debian / DietPi: official Node.js 22) inside the terminal VM, a fully emulated arm64 CPU, so extensions that need a recent Node (and native linux-arm64 / alpine-arm64 packages) run as on a PC.")
                          : preferences.tr(
                             "Node 20.15 của Alpine 3.19 bị lỗi “Illegal instruction” (mã 132) trên trình giả lập iSH nên extension không chạy được. Cityiscoding tự cài bản Node 20.8.1 + ICU 73 từ kho Alpine 3.18 (cần Wi-Fi, ~40 MB) rồi chạy extension host bằng bản đó.",
                             "Node 20.15 from Alpine 3.19 crashes with “Illegal instruction” (code 132) on the iSH emulator, so extensions could not start. Cityiscoding installs Node 20.8.1 + ICU 73 from the Alpine 3.18 repositories (needs Wi-Fi, ~40 MB) and runs the extension host with it."))

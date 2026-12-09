@@ -486,8 +486,8 @@ public final class ExtensionManagerService: ObservableObject {
 
         // Alpine 3.19's Node dies with SIGILL (exit 132) in iSH: make sure a working build is installed first.
         runningCommandID = command?.id ?? viewID ?? "activate"
-        hostStatus = "Đang kiểm tra Node.js trong Alpine…"
-        log("· Kiểm tra Node.js trong Alpine…")
+        hostStatus = "Đang kiểm tra Node.js…"
+        log("· Kiểm tra Node.js…")
         // In the VM, Node comes from Alpine's own packages (a quick apk add); iSH needed a pinned build.
         let nodeOK = await AlpineNodeCompat.shared.ensureNode(userInitiated: interactive, allowInstall: interactive || alpine.usesVM)
         hostStatus = ""

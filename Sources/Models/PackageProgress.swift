@@ -86,6 +86,11 @@ public struct PackageProgress: Equatable {
             }
             return
         }
+        // The tools job says so before apt prints anything ("Cityiscoding: cập nhật danh sách gói / updating package lists").
+        if total == 0, line.hasSuffix("updating package lists") {
+            stage = .updatingLists
+            return
+        }
         if line.hasPrefix("Get:") || line.hasPrefix("Hit:") || line.hasPrefix("fetch ") {
             if total == 0 {
                 stage = .updatingLists
