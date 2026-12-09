@@ -588,7 +588,11 @@ struct VMSetupView: View {
                         .disabled(isBusy)
                 }
             }
-            if !vms.lastExitDetail.isEmpty {
+            if !vms.lastExitDetail.isEmpty, setup.phase.isWorking || vms.runState.isActive {
+                // While QEMU runs this holds only a start note (no JIT → interpreter), not an error to copy
+                // (on-device test 2026-12-09: "Sao chép lỗi QEMU" showed during a normal boot).
+                Text(vms.lastExitDetail).font(.system(size: 12)).foregroundColor(.secondary)
+            } else if !vms.lastExitDetail.isEmpty {
                 Button {
                     UIPasteboard.general.string = vms.lastExitDetail
                 } label: {
