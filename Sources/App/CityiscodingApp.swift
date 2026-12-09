@@ -271,7 +271,9 @@ public struct MainIDEWorkspaceView: View {
                                     }
                                 }
                                 // Kept alive (editor state, webview) but collapsed while the terminal has the keyboard.
-                                .frame(maxHeight: terminalTakesOver ? 0 : .infinity)
+                                // minHeight 0 as well: with only maxHeight the frame kept the view's own minimum, and a
+                                // ~35 pt strip of the welcome screen stayed above the terminal (iPhone, 2026-12-09).
+                                .frame(minHeight: terminalTakesOver ? 0 : nil, maxHeight: terminalTakesOver ? 0 : .infinity)
                                 .clipped()
                                 .allowsHitTesting(!terminalTakesOver)
 
@@ -286,15 +288,20 @@ public struct MainIDEWorkspaceView: View {
                             }
                         }
 
-                        if !isFullScreenZenMode && plan.showsStatusBar && !editorTakesOver {
+                        if !isFullScreenZenMode && plan.showsStatusBar && !editorTakesOver && !terminalTakesOver {
                             statusBar(palette: palette)
                         }
 
                         // iPhone activity bar stays on screen with the software keyboard (GeometryReader does not
-                        // shrink for it). Compact while the keyboard is up; hide-keyboard lives on the bar.
-                        if editorTakesOver {
-                            // Only the keyboard's space: the code stays visible above it.
-                            Color.clear.frame(height: max(0, terminalFocus.keyboardHeight - geo.safeAreaInsets.bottom))
+                        // shrink for it). Compact while the keyboard is up; hide-keyboard lives on the bar (and on the
+                        // terminal's key row, which is why the bar steps aside while the terminal takes over).
+                        // The keyboard's frame includes the bottom safe area the GeometryReader already keeps clear:
+                        // padding by the whole height left an empty 34 pt band above the keys.
+                        let keyboardSpace = max(0, terminalFocus.keyboardHeight - geo.safeAreaInsets.bottom)
+                        if editorTakesOver || terminalTakesOver {
+                            // Only the keyboard's space: the code or the terminal output stays visible above it. The
+                            // terminal's key row has its own hide-keyboard key, so the activity bar steps aside too.
+                            Color.clear.frame(height: keyboardSpace)
                         } else if !isFullScreenZenMode && !plan.usesRail {
                             activityBar(
                                 vertical: false,
@@ -302,7 +309,7 @@ public struct MainIDEWorkspaceView: View {
                                 compact: terminalFocus.keyboardHeight > 1,
                                 showHideKeyboard: terminalFocus.keyboardHeight > 1
                             )
-                            .padding(.bottom, terminalFocus.keyboardHeight)
+                            .padding(.bottom, keyboardSpace)
                         }
                     }
                     .background(Color(hex: palette.editorBackground))
@@ -1036,6 +1043,8 @@ public struct MainIDEWorkspaceView: View {
             max(customBottomPanelHeight ?? bottomDetent.height(in: totalHeight), minBottomH),
             maxBottomH
         )
+        // Nothing to resize while the terminal has the whole height.
+        if !terminalTakesOver {
         resizableSplitBar(
             isHorizontal: true,
             palette: palette,
@@ -1060,6 +1069,7 @@ public struct MainIDEWorkspaceView: View {
                 UserDefaults.standard.removeObject(forKey: "3012.ui.bottomPanelHeight")
             }
         )
+        }
         BottomConsolePreviewPanel(
             selectedTab: $bottomTab,
             detent: $bottomDetent,

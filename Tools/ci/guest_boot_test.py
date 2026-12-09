@@ -95,6 +95,13 @@ def swift_string(source, after, raw=False):
     return text if raw else text.replace("\\\\", "\\")
 
 
+def expand_snippets(source, text):
+    """Swift's `\\#(name)` interpolations of other raw-string snippets, as the app builds the script."""
+    def one(match):
+        return swift_string(source, "static let " + match.group(1) + " = ", raw=True)
+    return re.sub(r"\\#\((\w+)\)", one, text)
+
+
 def netboot_files(server, key):
     source = open(SCRIPTS, encoding="utf-8").read()
     marker = re.search(r'netinstDoneMarker = "([^"]+)"', source).group(1)
@@ -118,6 +125,9 @@ def dietpi_launch(key):
               + "cat > /usr/local/sbin/cityiscoding-apt-heal <<'A3012_APT_HEAL'\n" + heal
               + "\nA3012_APT_HEAL\nchmod 755 /usr/local/sbin/cityiscoding-apt-heal\n"
               + swift_string(source, "let dietpiFirstBootTail", raw=True))
+    script = expand_snippets(source, script)
+    if "\\#(" in script:
+        raise Failed("an interpolation in the DietPi script was not expanded")
     import base64
     setup = open(SETUP, encoding="utf-8").read()
     length = int(re.search(r"let pieceLength = (\d+)", setup).group(1))

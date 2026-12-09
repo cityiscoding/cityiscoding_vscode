@@ -598,10 +598,14 @@ struct VMDisplayScreen: View {
                     if showBars { sideRail }
                 }
             } else {
+                // While typing, the guest screen gets the room: the top bar and the mouse buttons step aside (the
+                // key bar keeps a hide-keyboard key), as the IDE's terminal does with the keyboard up.
                 VStack(spacing: 0) {
-                    if showBars { topBar }
+                    if showBars && !session.keyboardVisible { topBar }
                     screenArea
-                    if showBars && showMouseBar && running { mouseBar.frame(maxWidth: .infinity).background(Color(white: 0.08)) }
+                    if showBars && showMouseBar && running && !session.keyboardVisible {
+                        mouseBar.frame(maxWidth: .infinity).background(Color(white: 0.08))
+                    }
                     if showBars { keyBar }
                 }
             }
@@ -621,6 +625,13 @@ struct VMDisplayScreen: View {
         .onChange(of: vms.runState) { state in
             if state == .running, running { session.connect(to: current) }
             if !state.isActive { session.disconnect() }
+        }
+        // The keyboard can leave without our button (a hardware keyboard, the app going to the background): the flag
+        // must follow, or the top bar stays hidden with no keyboard on screen.
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidChangeFrameNotification)) { note in
+            guard session.keyboardVisible,
+                  let end = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+            if end.height < 1 || end.minY >= UIScreen.main.bounds.height - 1 { session.keyboardVisible = false }
         }
     }
 
@@ -964,6 +975,17 @@ struct VMDisplayScreen: View {
     private var keyBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
+                if session.keyboardVisible && !landscape {
+                    Button { session.keyboardVisible = false } label: {
+                        Image(systemName: "keyboard.chevron.compact.down")
+                            .font(.system(size: 13, weight: .semibold))
+                            .padding(.horizontal, 8).padding(.vertical, 6)
+                            .background(Color.white.opacity(0.12))
+                            .foregroundColor(.white)
+                            .cornerRadius(6)
+                    }
+                    .accessibilityLabel(preferences.tr("Ẩn bàn phím", "Hide keyboard"))
+                }
                 modifierKey("Ctrl", RFBKeys.control)
                 modifierKey("Alt", RFBKeys.alt)
                 modifierKey("⊞", RFBKeys.meta)
